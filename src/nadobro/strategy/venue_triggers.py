@@ -30,6 +30,15 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 
+def triggers_refused_on(product: str, network: str) -> bool:
+    """True where the Reverse Grid cannot trade: it is made of trigger orders, and none
+    is accepted on an isolated-margin-only market. The older maker version still runs."""
+    from src.nadobro.strategy.engine_runtime import revgrid_trigger_enabled
+    from src.nadobro.venue.product_catalog import is_product_isolated_only
+
+    return revgrid_trigger_enabled() and is_product_isolated_only(product, network=network)
+
+
 def _pending_digest(row: object) -> Optional[str]:
     """Digest of a still-PENDING ``get_trigger_orders`` row (shared parser with
     the engine adapter so both read the venue's row shape the same way)."""
@@ -47,7 +56,7 @@ def _norm(digest: object) -> str:
 
 async def cancel_bot_trigger_orders(
     client: Any, network: str, product_id: int, *, session_id: int | None = None,
-    extra_digests: Any = (), exclude_digests: Any = (),
+    extra_digests: Any = (), exclude_digests: Any = (), keep_rail_stops: bool = False,
 ) -> dict:
     """Cancel the bot's own PENDING trigger orders on ``product_id``.
 
@@ -58,10 +67,11 @@ async def cancel_bot_trigger_orders(
     trigger digests persisted as telemetry (``grid_trigger_digests``), so a missed
     placement→session DB link cannot leave a rung armed. ``exclude_digests`` keeps
     the run's protective reduce-only stop when the position is being LEFT open
-    (boot stand-down, a failed flatten). Returns ``{"success": bool, "cancelled":
-    int, ...}``; ``success`` is False only when the venue could not be read or a
-    cancel was rejected — both mean "not confirmed clear", never "clear". Never
-    raises.
+    (boot stand-down, a failed flatten); ``keep_rail_stops`` keeps every stop the
+    session rail armed as well. Those go by their own tag and not by saved state, which
+    a retried stop no longer has. Returns ``{"success": bool, "cancelled": int, ...}``;
+    ``success`` is False only when the venue or the registry could not be read or a
+    cancel was rejected — all mean "not confirmed clear", never "clear". Never raises.
     """
     pid = int(product_id or 0)
     if client is None or pid <= 0:
@@ -80,6 +90,11 @@ async def cancel_bot_trigger_orders(
         from src.nadobro.models.database import get_bot_linked_digests
 
         linked = await run_blocking_db(get_bot_linked_digests, network, pending, session_id=session_id)
+        if keep_rail_stops:
+            from src.nadobro.strategy.venue_stop import _load_rail_stops
+
+            rail = await run_blocking_db(_load_rail_stops, network, [d.lower() for d in pending])
+            exclude_digests = [*(exclude_digests or ()), *rail]
     except Exception as exc:  # noqa: BLE001 - registry unreadable: cancel nothing, say so
         return {"success": False, "cancelled": 0, "error": f"intent registry unavailable: {exc}"}
     pending_norm = {_norm(d): d for d in pending}
@@ -125,8 +140,8 @@ async def cancel_session_trigger_orders_for_state(
     the session when it is unknown, so a leftover from an earlier run on the same
     product is cleared too). The run's own persisted digests
     (``grid_trigger_digests``) are unioned in; with ``keep_protective`` the run's
-    reduce-only stop (``grid_stop_digest``) is left armed because the position is
-    being left open. Only the single-perp strategies own triggers."""
+    reduce-only stop (``grid_stop_digest``) and the rail's (by its tag) are left armed
+    because the position is being left open. Only the single-perp strategies own triggers."""
     strategy = str(state.get("strategy") or "").lower()
     if strategy not in ("grid", "rgrid", "dgrid", "mid"):
         return {"success": True, "cancelled": 0, "skipped": "not a single-perp strategy"}
@@ -147,8 +162,18 @@ async def cancel_session_trigger_orders_for_state(
     except (TypeError, ValueError):
         sid_int = None
     extra = state.get("grid_trigger_digests") or []
-    exclude = [state.get("grid_stop_digest")] if (keep_protective and state.get("grid_stop_digest")) else []
+    exclude: list = []
+    if keep_protective:
+        # The rail's stop gets its tag again: one from before stops were tagged would
+        # stay on the venue for good.
+        rail = state.get("_venue_stop") or {}
+        exclude = [d for d in [state.get("grid_stop_digest"), *(rail.get("digests") or [])] if d]
+        if rail:
+            from src.nadobro.strategy.venue_stop import tag_stop
+
+            await tag_stop(network, rail, sid_int)
     return await cancel_bot_trigger_orders(
         client, network, int(pid), session_id=sid_int,
         extra_digests=[d for d in extra if d], exclude_digests=exclude,
+        keep_rail_stops=keep_protective,
     )

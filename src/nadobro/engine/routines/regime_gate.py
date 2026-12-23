@@ -86,6 +86,10 @@ GATE_REASON_HUMAN: Dict[str, str] = {
     "stop_budget_too_tight": "stop too tight — fees alone would hit the PnL stop",
     # Mid's fills no longer add up to the venue position (closed or changed by hand).
     "venue_position_changed": "the position was changed outside this run",
+    # R-Grid placed a whole ladder and the venue accepted none of it (gridengine-9).
+    "venue_rejected_triggers": "the exchange is not accepting orders for this market",
+    # R-Grid cannot confirm that its previous ladder is off the venue (gridengine-7).
+    "venue_cancel_pending": "old orders on this market are not confirmed cancelled yet",
 }
 
 # Reasons whose resume condition is "a trend forms" (reverse grid), NOT "the
@@ -99,7 +103,7 @@ REVGRID_GATE_REASONS: frozenset = frozenset({"revgrid_chop"})
 # trend forms", and the gate never emits pause/resume events for them.
 VENUE_GATE_REASONS: frozenset = frozenset({
     "venue_unreadable", "venue_residual", "venue_foreign_position", "venue_min_notional",
-    "stop_budget_too_tight", "venue_position_changed",
+    "stop_budget_too_tight", "venue_position_changed", "venue_rejected_triggers", "venue_cancel_pending",
 })
 
 

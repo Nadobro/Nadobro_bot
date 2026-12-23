@@ -101,6 +101,7 @@ def test_a_residual_beyond_the_baseline_is_closed_reduce_only_before_the_grid_sp
         adapter = MockNadoAdapter(mid=Decimal("63373.5"), venue_held={PAIR: Decimal("0.03")})
         orch, c = _ctrl(adapter)
         c._venue_baseline = Decimal("0.02")          # the run began with 0.02 held
+        c._phase_net = Decimal("0.01")               # and the last phase held 0.01
         await orch.spawn_controller(c)
         await orch.tick_controller(c.id)
         first = _markets(adapter)[0]

@@ -1295,6 +1295,7 @@ def test_dgrid_trend_spawn_closes_a_venue_residual_before_the_delegate_baselines
                "dgrid_trend_follow": 1, "trend_uses_trigger": True, "trend_rgrid": trend_cfg}
         dg = DynamicGridController(user_id=1, orchestrator=ExecutorOrchestrator(),
                                    adapter=a, inventory=InventoryRepository(), configs=cfg)
+        dg._phase_net = Decimal("0.5")                # what the grid phase last held
         assert dg._inventory_net_base() == 0          # the inventory gate would pass...
         assert a.venue_held["P"] == Decimal("0.5")    # ...but the venue is NOT flat
 
@@ -3271,3 +3272,376 @@ def test_the_markout_defence_reads_the_rows_that_were_written(monkeypatch):
     assert "product_id=int(product_id)" in call
     assert "strategy = 'mid'" in inspect.getsource(md._load_samples)
     assert "max(1.0, min(float(MAX_FACTOR)" in inspect.getsource(md._refresh)
+
+
+@pytest.mark.parametrize("failure", ["throttled", "refused"])
+def test_a_filled_rung_is_never_left_without_an_owner_or_an_exit(failure):
+    """gridengine-2/-4/-5: a close that could not be placed was never tried again, or
+    ended the executor with the position open. Behaviour:
+    tests/engine/controllers/test_grid_close_leg.py, tests/strategy/test_grid_recovery.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError, AdapterThrottled
+    from src.nadobro.engine.executors.grid_executor import (
+        GridExecutor, GridExecutorConfig, GridLevelState,
+    )
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        broken = True
+
+        async def place_order(self, pair, side, *a, **k):
+            if side is TradeType.SELL and self.broken:
+                raise (AdapterThrottled if failure == "throttled" else AdapterError)("no")
+            return await super().place_order(pair, side, *a, **k)
+
+    async def run():
+        adapter = Adapter(mid=MID, auto_fill_market=False)
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        await ex.on_create()
+        level = ex.levels[-1]
+        adapter.fill_order(level.open_order_id)
+        await ex.on_tick()
+        assert ex.is_active and level.state is GridLevelState.OPEN_ORDER_FILLED
+        adapter.broken = False
+        await ex.on_tick()
+        assert level.state is GridLevelState.CLOSE_ORDER_PLACED and level.close_order_id
+
+    asyncio.run(run())
+
+
+def test_a_profit_tier_is_not_sold_twice_while_its_fill_is_unknown():
+    """gridengine-1: the venue's reply to a marketable limit does not say what it
+    filled. Read as "nothing", the tier sold the same slice again every tick until the
+    position was gone. Behaviour: tests/engine/controllers/test_dgrid_tier_settles.py."""
+    import asyncio
+
+    from src.nadobro.engine.executors.grid_executor import GridExecutor, GridExecutorConfig
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, auto_fill_market=False, fill_marketable_limits=False)
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.02"), max_open_orders=1),
+            user_id=1, controller_id="G", adapter=adapter)
+        await ex.on_create()
+        adapter.fill_order(ex.levels[0].open_order_id)
+        await ex.on_tick()
+        before = len(adapter.placed)
+        assert await ex.reduce_position(Decimal(1)) == 0
+        assert ex.exit_pending and len(adapter.placed) == before + 1
+        assert await ex.reduce_position(Decimal(1)) == 0
+        assert len(adapter.placed) == before + 1, "the same slice was sent again"
+        adapter.fill_order(ex._exit_id)
+        await ex.on_tick()
+        assert ex.take_settled_exit() == Decimal(1) and not ex.exit_pending
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
+@pytest.mark.parametrize("levels", [2, 4, 10, 20])
+def test_every_rung_of_the_ladder_is_worth_the_venue_minimum(strategy, levels):
+    """gridengine-6 (DGRID-/GRID-MINNOTIONAL-CAP-LOST): the client grows a rung under
+    the venue minimum up to it, so rungs x minimum must stay within the approved size,
+    and a fresh map of the same settings must give the same ladder every cycle.
+    The real two-cycle run: tests/strategy/test_grid_level_cap.py."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    def cycle():
+        settings = {"notional_usd": 100.0, "levels": levels, "mm_leverage_override": 3.0}
+        cfg = er.map_strategy_config(strategy, settings, Decimal(100), product="BTC", leverage=3)
+        er._cap_grid_levels(strategy, cfg, Decimal(100), Decimal(100))
+        return cfg, er.map_risk_limits(settings, strategy, leverage=3)
+
+    (cfg, limits), again = cycle(), cycle()
+    rungs = int(cfg["max_open_orders"])
+    assert rungs == cfg["levels_count"] == min(levels, 3)
+    assert rungs * 100 <= cfg["total_amount_quote"]
+    assert er._live_config_signature(cfg, limits) == er._live_config_signature(*again)
+
+
+def _reverse_grid_rig():
+    from src.nadobro.engine.controllers.reverse_grid import ReverseGridController
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=MID, lot=Decimal("0.0001"), venue_held={PRODUCT: Decimal(0)})
+    return adapter, ReverseGridController(
+        user_id=1, orchestrator=object(), adapter=adapter, inventory=None,
+        configs={"trading_pair": PRODUCT, "levels": 2, "step_pct": Decimal("0.01"),
+                 "order_amount_quote": Decimal(100), "revgrid_chop_stand_down": False})
+
+
+def test_the_reverse_grid_never_stacks_a_ladder_over_one_it_could_not_cancel():
+    """gridengine-7, sameproductcontention-3: a rung whose cancel failed was forgotten and
+    a second ladder armed over it, so a breakout filled twice the size the user set.
+    Behaviour: tests/engine/test_reverse_grid_lost_cancels.py."""
+    import asyncio
+
+    async def run():
+        adapter, ctrl = _reverse_grid_rig()
+        await ctrl.on_tick()
+        first = set(adapter._triggers)
+        adapter.fail_on, adapter.fail_remaining = {"cancel_trigger_order"}, 10 ** 6
+        adapter.set_mid(MID * Decimal("1.03"))
+        await ctrl.on_tick()
+        assert set(adapter._triggers) == first
+        assert first <= set(ctrl.grid_metrics()["grid_trigger_digests"])
+
+    asyncio.run(run())
+
+
+def test_the_reverse_grid_never_stops_out_a_position_it_did_not_open():
+    """sameproductcontention-2: a position opened by hand mid-run got the run's tight
+    reduce-only stop. Behaviour: tests/engine/test_reverse_grid_foreign_fills.py."""
+    import asyncio
+
+    async def run():
+        adapter, ctrl = _reverse_grid_rig()
+        await ctrl.on_tick()
+        adapter.venue_held[PRODUCT] = Decimal(50)
+        for _ in range(3):
+            await ctrl.on_tick()
+        assert not [t for t in adapter._triggers.values() if t.get("kind") == "reduce"]
+        assert ctrl.gate_reason == "venue_foreign_position"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("manual", ["-50", "50"])
+def test_dgrid_never_closes_a_position_it_did_not_open(manual):
+    """sameproductcontention-4: at a phase change D-Grid market-closed whatever the venue
+    held beyond its baseline, the user's own mid-run trade included.
+    Behaviour: tests/engine/test_dgrid_phase_handoff.py."""
+    import asyncio
+
+    from src.nadobro.engine.controllers.dynamic_grid import DynamicGridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, venue_held={PRODUCT: Decimal(0)})
+        ctrl = DynamicGridController(
+            user_id=1, orchestrator=ExecutorOrchestrator(), adapter=adapter,
+            inventory=InventoryRepository(),
+            configs={"trading_pair": PRODUCT, "total_amount_quote": "100", "levels_count": 2,
+                     "dgrid_trend_follow": 1, "trend_uses_trigger": True})
+        assert await ctrl._capture_venue_baseline()
+        adapter.venue_held[PRODUCT] = Decimal(manual)
+        for phase in ("rgrid", "grid"):
+            assert await ctrl._spawn_phase(phase, MID) is False
+        assert adapter.placed == [] and adapter.venue_held[PRODUCT] == Decimal(manual)
+        assert ctrl.gate_reason == "venue_foreign_position"
+
+    asyncio.run(run())
+
+
+def test_the_orphan_sweep_reads_the_venues_real_rows():
+    """Handover (d), VENUE-STOP-ORPHAN: a trigger row nests its digest and never says it
+    is reduce-only, so a sweep keyed on either cancelled nothing. The tag written when the
+    stop is placed says it is ours. Behaviour: tests/services/test_venue_stop.py."""
+    import asyncio
+    from unittest import mock
+
+    from src.nadobro.core import async_utils
+    from src.nadobro.strategy import venue_stop
+
+    row = {"status": "waiting_price", "order": {
+        "product_id": 2, "digest": "0xLEFT", "trigger": {
+            "price_trigger": {"price_requirement": {"mid_price_below": "1"}}}}}
+    manual = {**row, "order": {**row["order"], "digest": "0xmanual"}}
+    client = mock.AsyncMock(network="mainnet")
+    client.get_trigger_orders.return_value = [row, manual]
+    client.cancel_trigger_orders.return_value = {"success": True}
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+
+    with mock.patch.dict("os.environ", {"NADO_VENUE_STOP_ENABLED": "1"}), \
+         mock.patch.object(async_utils, "run_blocking_db", inline), \
+         mock.patch.object(venue_stop, "_load_rail_stops", lambda _net, ds: {"0xleft"} & set(ds)):
+        assert asyncio.run(venue_stop.reconcile_venue_stops(client, 2)) == 1
+    client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xleft"])
+
+
+def test_grid_min_spread_raises_the_step_like_dgrids_does():
+    """config-grid-spread-band-dead: Grid's Min Spread button moved nothing, the ladder
+    ran at the fee floor. The overlay may not go under it either. A spread above the
+    saved Max is the user's own number and is never cut."""
+    from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
+    from src.nadobro.strategy.overlay_actuator import apply_overrides_to_configs
+
+    base = {"notional_usd": 100, "leverage": 5, "levels": 4, "fill_anchored": 0}
+    cfg = map_strategy_config("grid", {**base, "spread_bp": 5.0, "min_spread_bp": 10.0}, MID, product=PRODUCT)
+    assert cfg["step_pct"] == cfg["min_spread_between_orders"] == cfg["step_floor_pct"] == Decimal("0.001")
+    apply_overrides_to_configs("grid", cfg, {"spread_factor": 0.75})
+    assert Decimal(str(cfg["min_spread_between_orders"])) >= Decimal("0.001")
+    # The shipped default (2bp) is under the fee floor: nobody else's step moves.
+    default = map_strategy_config("grid", {**base, "spread_bp": 5.0, "min_spread_bp": 2.0}, MID, product=PRODUCT)
+    assert default["step_pct"] == MIXED_ROUND_TRIP_RATE
+    wide = map_strategy_config("grid", {**base, "spread_bp": 50.0, "max_spread_bp": 10.0}, MID, product=PRODUCT)
+    assert wide["step_pct"] == Decimal("0.005")
+
+
+def test_no_trend_phase_where_the_exchange_takes_no_triggers(monkeypatch):
+    """Handover (a): the trend phase is a trigger ladder with a trigger stop. On an
+    isolated-margin-only market all of it is refused, so D-Grid sat in a phase that could
+    neither open nor protect anything. Starts: tests/strategy/test_isolated_only_triggers.py."""
+    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
+    settings = {"notional_usd": 100.0, "levels": 4, "dgrid_trend_follow": 1}
+    follow = lambda **kw: map_strategy_config(  # noqa: E731
+        "dgrid", {**settings, **kw}, MID, product=PRODUCT)["dgrid_trend_follow"]
+    assert follow(triggers_refused=True) is False
+    assert follow(triggers_refused=False) is True and follow() is True
+
+
+def test_a_grid_stop_out_ends_when_its_position_is_already_gone():
+    """gridengine-2/-4/-5 (review): a position closed by hand left the stop asking for a
+    reduce-only close for ever, and the next position the user opened was sold by it.
+    Behaviour: tests/engine/controllers/test_grid_closed_outside.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError
+    from src.nadobro.engine.executors import grid_executor as ge
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        held, closes = Decimal(0), 0
+
+        async def held_base(self, _pair):
+            return self.held
+
+        async def place_order(self, pair, side, *a, **k):
+            if side is TradeType.SELL:
+                self.closes += 1
+                if self.held <= 0:
+                    raise AdapterError("reduce only")
+            return await super().place_order(pair, side, *a, **k)
+
+    async def run():
+        adapter = Adapter(mid=MID, auto_fill_market=False)
+        ex = ge.GridExecutor(
+            ge.GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                                  Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        await ex.on_create()
+        adapter.fill_order(ex.levels[-1].open_order_id)
+        await ex.on_tick()                                  # the venue is flat: refused
+        ex.config.limit_price = MID
+        for _ in range(4):
+            if getattr(ex, "_missing", None) is not None:   # the two reads are seconds apart
+                ex._missing = (ex._missing[0] - 60, ex._missing[1])
+            try:
+                await ex.on_tick()
+            except ge.ExecutorFailed:
+                pass
+        assert ex.is_terminated and ex._net_base() == 0
+        sent, adapter.held = adapter.closes, Decimal(50)    # the user's next position
+        await ex.on_tick()
+        assert adapter.closes == sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["opened_after_a_flat_rebuild", "close_reply_lost"])
+def test_the_reverse_grid_never_closes_the_users_part(when):
+    """sameproductcontention-2 (review): a controller rebuilt while flat adopted the next
+    position the user opened, and a close whose reply was lost was sent a second time,
+    out of the user's position. Behaviour: tests/engine/test_reverse_grid_foreign_fills.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown
+    from tests.engine.test_reverse_grid_controller import PAIR, _adapter, _controller
+
+    async def run():
+        a = _adapter()
+        if when == "opened_after_a_flat_rebuild":
+            c = _controller(a, venue_baseline=Decimal(0))
+            await c.on_tick()
+        else:
+            c = _controller(a)
+            await c.on_tick()
+            a.set_mid(Decimal("101.5"))
+            a.cross_triggers(Decimal("101.5"))
+            await c.on_tick()
+        a.venue_held[PAIR] += Decimal(50)
+        for _ in range(2):
+            await c.on_tick()
+        real = a.place_order
+
+        async def lost(*args, **kw):
+            raise AdapterOutcomeUnknown("timeout", order=await real(*args, **kw))
+        a.place_order = lost
+        for _ in range(4):
+            if await c.flatten_now(Decimal("101.5")):
+                break
+        assert a.venue_held[PAIR] == 50 and c._pos_base == 0
+
+    asyncio.run(run())
+
+
+def test_a_retried_stop_never_cancels_the_stop_of_an_open_position():
+    """Handover (d), review: the rail's stop is tagged as the session's, so the retry of a
+    stop whose close had failed cancelled the position's last protection. Behaviour:
+    tests/strategy/test_stop_cancels_venue_stop.py, tests/strategy/test_venue_triggers.py."""
+    import asyncio
+    from unittest import mock
+
+    from src.nadobro.core import async_utils
+    from src.nadobro.strategy import venue_stop, venue_triggers
+
+    pytest.importorskip("psycopg2")
+    client = mock.AsyncMock(network="mainnet")
+    client.get_trigger_orders.return_value = [
+        {"status": "waiting_price", "order": {"digest": d}} for d in ("0xrung", "0xstop")]
+    client.cancel_trigger_orders.return_value = {"success": True}
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+
+    with mock.patch.object(async_utils, "run_blocking_db", inline), \
+         mock.patch("src.nadobro.config.get_product_id", lambda *_a, **_k: 2), \
+         mock.patch("src.nadobro.models.database.get_bot_linked_digests", lambda _n, ds, **_k: set(ds)), \
+         mock.patch.object(venue_stop, "_load_rail_stops", lambda _n, ds: {"0xstop"} & set(ds)):
+        asyncio.run(venue_triggers.cancel_session_trigger_orders_for_state(
+            client, "mainnet", {"strategy": "grid", "product": "BTC"}, keep_protective=True))
+    client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xrung"])
+
+
+@pytest.mark.parametrize("recorded,left", [("2", "0"), ("1", "2")])
+def test_a_rebuilt_dgrid_closes_its_own_late_fill_and_nothing_else(recorded, left):
+    """sameproductcontention-4, review: a fill between the last save and the rebuild was
+    held as somebody else's position, with no exit.
+    Behaviour: tests/strategy/test_dgrid_rebuild_own_size.py."""
+    import asyncio
+
+    from src.nadobro.engine.controllers.dynamic_grid import DynamicGridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def net_of_session(_pair):
+        return Decimal(recorded)
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, venue_held={PRODUCT: Decimal(2)})
+        ctrl = DynamicGridController(
+            user_id=1, orchestrator=ExecutorOrchestrator(), adapter=adapter,
+            inventory=InventoryRepository(),
+            configs={"trading_pair": PRODUCT, "total_amount_quote": "100", "levels_count": 2,
+                     "venue_baseline": "0", "venue_own_base": "0",
+                     "session_fill_provider": net_of_session})
+        await ctrl._ensure_venue_flat_for_trend(MID)
+        assert adapter.venue_held[PRODUCT] == Decimal(left)
+
+    asyncio.run(run())

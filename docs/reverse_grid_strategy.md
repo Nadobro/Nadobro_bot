@@ -53,8 +53,19 @@ card (`strategy_handler.rgrid_trigger_plan`) so they can never disagree.
   Reduce-only exits act on the whole account position, so the run cannot manage
   its own exposure on top of one; it arms with a zero baseline once the position
   is gone. A mid-session rebuild restores the persisted baseline so the run's own
-  position is re-protected, never treated as foreign. Do not trade manually on a
-  market where R-Grid runs — a later manual fill is read as the run's.
+  position is re-protected, never treated as foreign.
+- A position somebody opens on the product **while the run is armed** (by hand, a
+  copy, the Desk) is held the same way: the rungs come off, the run keeps a stop
+  for its own part only, and it arms again once the other position is gone. The
+  venue reports one number per product, so the run tells the two apart by its
+  ladder: growth is its own when the mid passed enough rungs or the venue no
+  longer lists them. While the trigger list cannot be read, growth up to the size
+  of the armed rungs counts as the run's, because an unprotected fill is the worse
+  mistake. So trading by hand on a market where R-Grid runs still pauses it.
+- A trigger whose cancel failed stays tracked and is retried. No new ladder arms
+  until it is gone: `Quoting: PAUSED (old orders on this market are not confirmed
+  cancelled yet)`. A ladder of which the venue took no rung shows
+  `Quoting: PAUSED (the exchange is not accepting orders for this market)`.
 
 ## Settings (all wired end-to-end; the card shows the effective values)
 

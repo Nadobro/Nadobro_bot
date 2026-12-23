@@ -10,6 +10,7 @@ by default.
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -25,6 +26,8 @@ from src.nadobro.strategy.venue_stop import (
 
 
 class _MockClient:
+    network = "mainnet"
+
     def __init__(self, place_ok: bool = True, digest: str = "0xdead", trigger_rows=None) -> None:
         self.placed: list[dict] = []
         self.cancelled: list[dict] = []
@@ -46,6 +49,50 @@ class _MockClient:
     async def get_trigger_orders(self, *, product_ids=None, **kw):
         self.listed.append({"product_ids": product_ids})
         return list(self._rows)
+
+
+def _row(digest, requirement="mid_price_below", status="waiting_price"):
+    """A row exactly as ``get_trigger_orders`` returns it. The SDK model has no field
+    for the appendix, so nothing in it says reduce-only (checked against the SDK)."""
+    return {"status": status, "placed_at": 1, "updated_at": 1, "order": {
+        "product_id": 2, "digest": digest, "signature": "0x0",
+        "order": {"sender": "0x1", "priceX18": "1", "amount": "-1", "expiration": "1", "nonce": "1"},
+        "trigger": {"price_trigger": {"price_requirement": {requirement: "1"}}}}}
+
+
+class _Registry:
+    """The order_intents tags, keyed like the table."""
+
+    def __init__(self):
+        self.tags: dict[str, dict] = {}
+        self.broken = False
+
+    def link(self, digest, network, **kw):
+        if self.broken:
+            return False
+        self.tags[digest.lower()] = dict(kw, network=network)
+        return True
+
+    def rail_stops(self, network, digests):
+        if self.broken:
+            raise RuntimeError("db down")
+        return {d for d in digests if self.tags.get(d, {}).get("network") == network
+                and self.tags[d].get("reduce_only") and self.tags[d].get("source") == "strategy"}
+
+
+@pytest.fixture(autouse=True)
+def registry(monkeypatch):
+    from src.nadobro.core import async_utils
+    from src.nadobro.strategy import venue_stop
+    from src.nadobro.trading import order_intents
+
+    async def inline(fn, *a, **k):
+        return fn(*a, **k)
+    reg = _Registry()
+    monkeypatch.setattr(async_utils, "run_blocking_db", inline)
+    monkeypatch.setattr(order_intents, "link_digest_intent", reg.link)
+    monkeypatch.setattr(venue_stop, "_load_rail_stops", reg.rail_stops, raising=False)
+    return reg
 
 
 def _snap(side="long", size=1.0, entry=100.0, lev=10.0, pid=2, has_pos=True,
@@ -170,17 +217,52 @@ def test_explicit_cancel_also_reconciles_by_product(monkeypatch):
     assert c.listed                                       # reconcile-by-product listed too
 
 
-def test_reconcile_sweeps_only_our_reduce_only_stops(monkeypatch):
+def test_the_next_run_sweeps_the_stop_the_last_one_left(monkeypatch, registry):
+    """Handover (d): the sweep looked for a top-level ``digest`` and ``reduce_only``. The
+    venue's rows have neither, so it never cancelled one. What is ours is now known from
+    the tag written at placement; the user's own TP/SL triggers carry none."""
     monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
-    rows = [
-        {"digest": "0xours", "reduce_only": True, "trigger": {"price_trigger": {"price_requirement": {"mid_price_below": "1"}}}},
-        {"digest": "0xtheirs", "reduce_only": False, "trigger": {"limit": 1}},   # not ours -> keep
-        {"digest": "0xkeep", "reduce_only": True, "trigger": {"mid_price_above": "2"}},
-    ]
-    c = _MockClient(trigger_rows=rows)
-    swept = _run(reconcile_venue_stops(c, 2, keep_digests=["0xkeep"]))
-    assert swept == 1
-    assert c.cancelled == [{"product_id": 2, "digests": ["0xours"]}]
+    c = _MockClient(digest="0xOLD")
+    _run(sync_session_venue_stop(c, _snap(), 10.0, {"strategy_session_id": 7}, now=1.0))
+    assert registry.tags["0xold"] == {
+        "network": "mainnet", "source": "strategy", "strategy_session_id": 7,
+        "product_id": 2, "reduce_only": True}
+    c._rows = [_row("0xOLD"), _row("0xmanual"), _row("0xgone", status="cancelled")]
+    c._digest = "0xnew"
+    state = {"strategy_session_id": 8}
+    _run(sync_session_venue_stop(c, _snap(), 10.0, state, now=2.0))
+    assert [d.lower() for row in c.cancelled for d in row["digests"]] == ["0xold"]
+    assert state["_venue_stop"]["digests"] == ["0xnew"] and state["_venue_stop_reconciled"] is True
+
+
+def test_the_sweep_leaves_the_engines_and_the_kept_stop(monkeypatch, registry):
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    registry.link("0xrung", "mainnet", source="strategy", strategy_session_id=8)
+    for d in ("0xkeep", "0xorphan"):
+        registry.link(d, "mainnet", source="strategy", strategy_session_id=7, reduce_only=True)
+    registry.link("0xother", "testnet", source="strategy", strategy_session_id=7, reduce_only=True)
+    c = _MockClient(trigger_rows=[_row(d) for d in ("0xrung", "0xkeep", "0xorphan", "0xother")])
+    assert _run(reconcile_venue_stops(c, 2, keep_digests=["0xKEEP"])) == 1
+    assert c.cancelled == [{"product_id": 2, "digests": ["0xorphan"]}]
+
+
+def test_an_unreadable_registry_sweeps_nothing_and_is_not_done(monkeypatch, registry):
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    registry.broken = True
+    c = _MockClient(trigger_rows=[_row("0xorphan")])
+    assert _run(reconcile_venue_stops(c, 2)) is None and c.cancelled == []
+
+
+def test_a_stop_is_tagged_whatever_the_reply_carried(monkeypatch, registry):
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    c = _MockClient()
+    c.place_reduce_only_stop = AsyncMock(side_effect=[
+        {"success": True, "response": {}, "local_digest": "0xlocal"},
+        {"success": False, "outcome_unknown": True, "digest": "0xmaybe"}])
+    for want in ("0xlocal", "0xmaybe"):
+        state = {"strategy_session_id": 7}
+        _run(sync_session_venue_stop(c, _snap(), 10.0, state, now=1.0))
+        assert state["_venue_stop"]["digests"] == [want] and want in registry.tags
 
 
 def test_place_failure_clears_tracker_so_next_poll_retries(monkeypatch):
@@ -316,12 +398,13 @@ def test_session_end_reports_an_unconfirmed_cancel(monkeypatch):
     assert _run(cancel_session_venue_stop(c, state)) is True and c.cancelled[-1]["digests"] == ["0xdead"]
 
 
-def test_an_unread_list_is_swept_again_next_time(monkeypatch):
+def test_an_unread_list_is_swept_again_next_time(monkeypatch, registry):
     c = _DeniedClient()
     state = _armed(c, monkeypatch)
     assert _run(reconcile_venue_stops(c, 2)) is None
     assert not state.get("_venue_stop_reconciled")
     c.deny_list = c.deny_cancel = False
-    c._rows = [{"digest": "0xorphan", "reduce_only": True, "trigger": {"mid_price_below": "1"}}]
+    c._rows = [_row("0xorphan")]
+    registry.link("0xorphan", "mainnet", source="strategy", strategy_session_id=1, reduce_only=True)
     assert _run(sync_session_venue_stop(c, _snap(), 10.0, state, now=2.0)) is True, "the sweep must be persisted"
     assert c.cancelled[-1]["digests"] == ["0xorphan"] and state["_venue_stop_reconciled"] is True

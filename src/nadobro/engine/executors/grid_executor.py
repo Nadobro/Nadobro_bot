@@ -20,11 +20,12 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
 from src.nadobro.engine.adapter.base import (
+    AdapterOutcomeUnknown,
     AdapterThrottled,
     Fill,
     NadoAdapterBase,
@@ -57,6 +58,17 @@ _EXIT_CROSS_BP = Decimal("30")
 # Rungs one pass may have refused (each after its own retries) before it gives up
 # until the next tick: the rest would only drain the execute budget.
 _MAX_REJECTED_RUNGS = 2
+
+# A refused close is tried again on the next tick, then after 30s, 60s, ... up to this.
+_CLOSE_RETRY_MAX_S = 300.0
+
+# A position smaller than the book is believed once two reads this far apart say so.
+_GONE_CONFIRM_S = 5.0
+
+
+def _untracked(exc: ExecutorFailed) -> bool:
+    """The order was sent, its reply was lost, and it has no digest to poll."""
+    return isinstance(exc.__cause__, AdapterOutcomeUnknown)
 
 
 class GridLevelState(Enum):
@@ -96,6 +108,11 @@ class GridLevel:
     _close_booked_base: Decimal = Decimal(0)
     filled_base: Decimal = Decimal(0)
     filled_quote: Decimal = Decimal(0)
+    # Refusals in a row of this level's close, and when it may be sent again.
+    _close_refusals: int = 0
+    _close_retry_at: float = 0.0
+    # Its entry was refused: not sent again while the market is through its price.
+    _open_refused: bool = False
 
 
 @dataclass
@@ -213,9 +230,35 @@ class GridExecutor(Executor):
         self._book_recorded_base = Decimal(0)
         self._book_recorded_quote = Decimal(0)
         self._book_recorded_fee = Decimal(0)
-        # A stop-out in progress, and the flatten order it is waiting on.
+        # The crossing exit (profit tier or stop-out flatten) whose fill is not
+        # booked yet, and the tier base booked since ``take_settled_exit``.
+        self._exit_id: Optional[str] = None
+        self._settled_exit = Decimal(0)
+        # A stop-out in progress.
         self._stopping: Optional[CloseType] = None
-        self._flatten_id: Optional[str] = None
+        # An order that may be live and cannot be polled or cancelled (see
+        # ``_untracked``). Sending more next to it could double it, so this
+        # executor only works what it already has.
+        self.lost_order = False
+        # The same for the stop-out's own flatten: never sent a second time.
+        self._flatten_lost = False
+        # Closes refused in this pass, and (when, how much) of the book the venue was
+        # first seen not to hold. See ``_write_off_missing``.
+        self._refused_closes = 0
+        self._missing: Optional[Tuple[float, Decimal]] = None
+
+    def _owns_anything(self) -> bool:
+        """An order on the venue, or inventory nobody else would close."""
+        return self._exit_id is not None or self._net_base() > 0 or any(
+            lv.open_order_id or lv.close_order_id for lv in self.levels)
+
+    def _terminate(self, close_type: CloseType) -> None:
+        # gridengine-4: ending cancels and closes nothing, so an executor may not
+        # give up over a failed venue call while it still owns something. It stays
+        # active and the next tick tries again; the stop-out is what ends it.
+        if close_type is CloseType.FAILED and self._owns_anything():
+            return
+        super()._terminate(close_type)
 
     @property
     def open_side(self) -> TradeType:
@@ -250,20 +293,123 @@ class GridExecutor(Executor):
             level.filled_base - level._close_recorded - level._close_booked_base,
         )
 
+    async def _passive_close_price(self, target: Decimal) -> Decimal:
+        """``target``, or the passive side of the book when the market has already
+        passed it. The leg is post-only: at the old target the venue refuses it, and
+        the touch is a better price than the target anyway."""
+        try:
+            book = await self.adapter.order_book(self.trading_pair)
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(no book: the venue judges the target itself)
+            logger.debug("grid %s: no book to price the close against: %s", self.id, exc)
+            return target
+        tick = self.adapter.tick_size(self.trading_pair)
+        bid = book.bids[0].price if book.bids else Decimal(0)
+        ask = book.asks[0].price if book.asks else Decimal(0)
+        if self.close_side is TradeType.SELL:
+            return target if bid <= 0 or target >= bid + tick else max(target, ask, bid + tick)
+        return target if ask <= 0 or target <= ask - tick else min(target, bid or target, ask - tick)
+
     async def _place_close_remaining(self, level: GridLevel, base_amount: Decimal) -> None:
+        """Rest the exit for ``base_amount``. A close that cannot be placed leaves the
+        level OPEN_ORDER_FILLED without an id, and every tick tries again
+        (gridengine-2/-4/-5): it never raises, or the caller would lose the rest of
+        its pass over one leg."""
         if base_amount <= 0:
             level.state = GridLevelState.COMPLETE
             return
-        order = await self._guard(
-            lambda: self.adapter.place_order(
-                self.trading_pair, self.close_side, OrderType.LIMIT_MAKER,
-                base_amount, level.close_price, self.config.leverage, True,
-            ),
-            label="grid_close",
-        )
+        if self.lost_order or self.adapter.executes_throttled_this_cycle():
+            return      # a drained budget is not asked again once per rung
+        if self._refused_closes >= _MAX_REJECTED_RUNGS or time.time() < level._close_retry_at:
+            return
+        price = await self._passive_close_price(level.close_price)
+        try:
+            order = await self._guard(
+                lambda: self.adapter.place_order(
+                    self.trading_pair, self.close_side, OrderType.LIMIT_MAKER,
+                    base_amount, price, self.config.leverage, True,
+                ),
+                label="grid_close", fatal=False,
+            )
+        except (AdapterThrottled, ExecutorFailed) as exc:
+            if isinstance(exc, ExecutorFailed):
+                if _untracked(exc):
+                    self._note_lost_order(exc)
+                else:
+                    self._refused_closes += 1
+                    level._close_refusals += 1
+                    if level._close_refusals > 1:
+                        level._close_retry_at = time.time() + min(
+                            _CLOSE_RETRY_MAX_S, 30.0 * 2 ** min(level._close_refusals - 2, 10))
+            logger.warning("grid %s: close for the rung at %s not placed (will be retried): %s",
+                           self.id, level.open_price, exc)
+            return
+        level._close_refusals, level._close_retry_at = 0, 0.0
+        self._missing = None            # the venue does hold something to close
+        # The venue counts this order's fills from zero, so what an earlier close
+        # leg of this level filled moves out of the per-order counters.
+        level._close_booked_base += level._close_recorded
+        level._close_recorded = level._close_quote_recorded = level._close_fee_recorded = Decimal(0)
         level.close_order_id = order.id
         level.state = GridLevelState.CLOSE_ORDER_PLACED
         self.orders_placed += 1
+
+    async def _write_off_missing(self) -> None:
+        """The venue refused a reduce-only close: drop from the book what the account
+        no longer holds.
+
+        gridengine-4: a position closed by hand, by a TP/SL or by a liquidation left
+        its rungs asking for a close that can never be accepted, so the ladder never
+        ended, and the retry sold into the next position the user opened. Two reads
+        must agree, since one can be older than our last fill; a failed read decides
+        nothing. Base under a close order of ours is left out: that order may be what
+        closed it, and its own poll books it."""
+        if self._exit_id is not None:
+            return
+        try:
+            held = await self.adapter.held_base(self.trading_pair)
+        except Exception as exc:  # noqa: BLE001 - unknown, not flat
+            logger.warning("grid %s: position read failed: %s", self.id, exc)
+            held = None
+        if held is None:
+            return
+        ours = max(Decimal(0), _dec(held) if self.open_side is TradeType.BUY else -_dec(held))
+        loose = [(lv, lv.filled_base - lv._close_recorded - lv._close_booked_base)
+                 for lv in self.levels if lv.close_order_id is None]
+        gone = sum((base for _lv, base in loose), Decimal(0)) - ours
+        if gone <= 0:
+            self._missing = None
+            return
+        now = time.time()
+        if self._missing is None:
+            self._missing = (now, gone)
+            return
+        since, first = self._missing
+        if now - since < _GONE_CONFIRM_S:
+            return
+        self._missing, gone = None, min(gone, first)
+        logger.warning("grid %s: %s of %s was closed outside this run (the account holds %s); "
+                       "taken off the book", self.id, gone, self.trading_pair, held)
+        if self.inventory is not None:
+            # At the average entry, so the write-off itself books no profit or loss.
+            # Not a fill of ours: the trade recorder never sees it.
+            hold = self.inventory.get(self.user_id, self.trading_pair, self.controller_id)
+            entry = hold.avg_buy_price if self.open_side is TradeType.BUY else hold.avg_sell_price
+            self.inventory.apply_fill(self.user_id, self.trading_pair, self.controller_id,
+                                      self.close_side, gone, gone * (entry or Decimal(0)))
+        for lv, base in loose:
+            take = min(base, gone)
+            if take <= 0:
+                continue
+            gone -= take
+            lv._close_booked_base += take
+            lv._close_refusals, lv._close_retry_at = 0, 0.0
+            if self._stopping is None:
+                await self._maybe_complete_level(lv)
+
+    def _note_lost_order(self, exc: Exception) -> None:
+        self.lost_order = True
+        logger.error("grid %s: an order on %s may be live but cannot be tracked; no new "
+                     "orders from this ladder: %s", self.id, self.trading_pair, exc)
 
     def _ingest(self, level: GridLevel, order: NadoOrder, side: TradeType, *, opening: bool) -> None:
         """Record the *delta* between the venue's current cumulative fill
@@ -311,7 +457,7 @@ class GridExecutor(Executor):
         # Regime gate / inventory cap: the owning controller sets this flag
         # to stop NEW entry orders while letting existing close legs, stops,
         # and fills keep managing. Pause is "stop digging", never "flatten".
-        if self.suppress_new_entries:
+        if self.suppress_new_entries or self.lost_order:
             return
         if self.config.order_frequency > 0:
             if time.time() - self._last_place_ts < self.config.order_frequency:
@@ -333,6 +479,9 @@ class GridExecutor(Executor):
             # would 429 anyway. Remaining rungs are placed next tick once it refills.
             if self.adapter.opening_budget_exhausted() or self.adapter.execute_budget_exhausted():
                 break
+            if level._open_refused and (level.open_price >= mid if self.open_side is TradeType.BUY
+                                        else level.open_price <= mid):
+                continue    # post-only and the market is still through it: refused again
             if level.state is GridLevelState.NOT_ACTIVE and self._within_bounds(level.open_price, mid):
                 # gridengine-3: once a rung rests, a rung that fails is left
                 # NOT_ACTIVE for the next tick. Letting the failure end this
@@ -345,9 +494,14 @@ class GridExecutor(Executor):
                         raise                       # nothing rests: a clean defer
                     break
                 except ExecutorFailed as exc:
+                    if _untracked(exc):
+                        self._note_lost_order(exc)
                     if self.is_terminated:
                         raise
+                    if self.lost_order:
+                        break
                     rejected += 1
+                    level._open_refused = True
                     last_rejection = exc
                     logger.warning("grid %s: rung at %s not placed (retried next tick): %s",
                                    self.id, level.open_price, exc)
@@ -439,6 +593,7 @@ class GridExecutor(Executor):
                     kept.append(lv)
                     continue
                 lv.open_order_id = None
+                lv.state = GridLevelState.NOT_ACTIVE
                 if lv.filled_base > 0:
                     # Partial inventory now held — book its close leg and keep it.
                     lv.state = GridLevelState.OPEN_ORDER_FILLED
@@ -467,8 +622,13 @@ class GridExecutor(Executor):
             "grid %s recentered: kept=%s holding inventory, requoted=%s opens in [%s, %s]",
             self.id, len(kept), len(fresh), start, end,
         )
-        # Place the re-priced opens now (subject to the usual suppress/bounds).
-        await self._maybe_place_opens()
+        # Place the re-priced opens now (subject to the usual suppress/bounds). The
+        # caller awaits this outside the orchestrator, so a failure here would end
+        # the whole controller; on_tick lays the rungs instead.
+        try:
+            await self._maybe_place_opens()
+        except (AdapterThrottled, ExecutorFailed) as exc:
+            logger.warning("grid %s: re-centered rungs not placed (retried next tick): %s", self.id, exc)
 
     def _exit_cross_price(self, mid: Decimal) -> Optional[Decimal]:
         """A limit price far enough THROUGH the touch to cross, and no further.
@@ -520,6 +680,53 @@ class GridExecutor(Executor):
         await self._advance_close_accounting(delta_base)
         return delta_base
 
+    @property
+    def held_base(self) -> Decimal:
+        """What this ladder holds, signed. From its own books: no read."""
+        net = self._net_base()
+        return net if self.open_side is TradeType.BUY else -net
+
+    @property
+    def exit_pending(self) -> bool:
+        """A crossing exit was sent and what it filled is not known yet."""
+        return self._exit_id is not None or self.lost_order
+
+    def take_settled_exit(self) -> Decimal:
+        """Base closed by a tier after its ``reduce_position`` call returned."""
+        settled, self._settled_exit = self._settled_exit, Decimal(0)
+        return settled
+
+    def _track_exit(self, order: NadoOrder) -> None:
+        """``order`` is the crossing exit to settle; its fills count from zero."""
+        self._exit_id = order.id
+        self._book_recorded_base = Decimal(0)
+        self._book_recorded_quote = Decimal(0)
+        self._book_recorded_fee = Decimal(0)
+        self.orders_placed += 1
+
+    async def _book_exit(self, order: Optional[NadoOrder]) -> Decimal:
+        """Book what a crossing exit filled so far (a marketable limit IS a taker
+        fill), attributed across the levels like any external close."""
+        if order is None:
+            return Decimal(0)
+        booked = await self._ingest_book(order, crossed=True)
+        if order.state.is_terminal:
+            self._exit_id = None
+        return booked
+
+    async def _settle_exit(self) -> None:
+        """Book the pending tier; withdraw it when the market moved away from its
+        limit (it would rest as a stale order), then book again."""
+        if self._exit_id is None:
+            return
+        booked = await self._book_exit(await self._stop_poll(self._exit_id))
+        if self._exit_id is not None:
+            await self._stop_cancel(self._exit_id)
+            booked += await self._book_exit(await self._stop_poll(self._exit_id))
+        self._settled_exit += booked
+        if booked > 0:
+            self.orders_filled += 1
+
     async def reduce_position(
         self, amount_base: object, mid: Optional[Decimal] = None,
     ) -> Decimal:
@@ -536,17 +743,19 @@ class GridExecutor(Executor):
         Entries and the ladder's paired per-level close legs stay post-only —
         those have no deadline and earn the spread.
 
-        Synchronous: a reduce-only MARKET either fills now or comes back unfilled,
-        and only what actually FILLED is booked. Booking the request regardless
-        would inject a phantom close at price 0 into inventory and wrongly advance
-        per-level accounting.
+        Only what actually FILLED is booked: booking the request would inject a
+        phantom close at price 0 into inventory and wrongly advance per-level
+        accounting. The venue's reply does not say what a marketable limit filled,
+        so the order stays pending (``exit_pending``) until a poll does; no other
+        exit is sent meanwhile, and ``take_settled_exit`` hands over the late part
+        (gridengine-1: reading that reply as "unfilled" sold the slice every tick).
 
         DGRID-BOOK-RACE fix (kept): the reduction is routed THROUGH this executor
         rather than fired at the adapter behind its back, so the fill lands in the
         shared inventory AND advances per-level close accounting — its resting
         close legs and the controller's net view cannot drift apart.
         """
-        if self.is_terminated or self._stopping is not None:
+        if self.is_terminated or self._stopping is not None or self.exit_pending:
             return Decimal(0)
         amount = _dec(amount_base)
         if amount <= 0:
@@ -572,17 +781,19 @@ class GridExecutor(Executor):
                 reduce, self._exit_cross_price(_dec(mid or 0)),
                 self.config.leverage, True,
             )
+        except AdapterOutcomeUnknown as exc:
+            if exc.order is None:
+                self._note_lost_order(exc)
+                return Decimal(0)
+            order = exc.order
         except Exception as exc:  # noqa: BLE001 - booking is best-effort, retry next tick
             logger.warning("grid %s: profit-tier book failed (retry next tick): %s",
                            self.id, exc)
             return Decimal(0)
         if order is None:
             return Decimal(0)
-        self._book_recorded_base = Decimal(0)
-        self._book_recorded_quote = Decimal(0)
-        self._book_recorded_fee = Decimal(0)
-        self.orders_placed += 1
-        booked = await self._ingest_book(order, crossed=True)
+        self._track_exit(order)
+        booked = await self._book_exit(order)
         if booked > 0:
             self.orders_filled += 1
         return booked
@@ -616,12 +827,26 @@ class GridExecutor(Executor):
             try:
                 await self._guard(lambda: self.adapter.cancel_order(cid), label=label)
                 self.orders_cancelled += 1
-            except Exception as exc:  # noqa: BLE001 - cancel is best-effort
+            except Exception as exc:  # noqa: BLE001 - retried: the order may still rest
                 logger.warning("grid %s: completing level cancel failed for %s: %s",
                                self.id, cid, exc)
+                return False
+            if not await self._ingest_cancelled(lv, cid, opening=attr == "open_order_id"):
+                return False        # on_tick polls it until its fill is known
             setattr(lv, attr, None)
+        if lv._close_recorded + lv._close_booked_base < lv.filled_base:
+            lv.state = GridLevelState.OPEN_ORDER_FILLED     # its entry filled some more
+            return True                                     # on_tick rests the exit for it
         lv.state = GridLevelState.COMPLETE
         return True
+
+    async def _ingest_cancelled(self, lv: GridLevel, oid: str, *, opening: bool) -> bool:
+        """Book what a just-cancelled leg filled up to its cancel; False = not known yet."""
+        order = await self._stop_poll(oid)
+        if order is None:
+            return False
+        self._ingest(lv, order, self.open_side if opening else self.close_side, opening=opening)
+        return order.state.is_terminal
 
     async def _advance_close_accounting(self, filled: Decimal) -> None:
         """Attribute ``filled`` base of closing volume across the levels holding
@@ -655,6 +880,8 @@ class GridExecutor(Executor):
                     logger.warning("grid %s: close-leg resize cancel failed for %s: %s",
                                    self.id, cid, exc)
                     continue          # leave it be rather than double-place
+                if not await self._ingest_cancelled(lv, cid, opening=False):
+                    continue          # on_tick places the rest once its fill is known
                 lv.close_order_id = None
                 lv.state = GridLevelState.OPEN_ORDER_FILLED
                 await self._place_close_remaining(
@@ -669,6 +896,7 @@ class GridExecutor(Executor):
             # already cancelled, and resuming would lay a new one.
             await self._stop_out(self._stopping)
             return
+        await self._settle_exit()
         mid = await self._guard(lambda: self.adapter.mid_price(self.trading_pair), label="mid")
         if self._stop_breached(mid):
             await self._stop_out(CloseType.STOP_LOSS)
@@ -681,8 +909,22 @@ class GridExecutor(Executor):
             # flattens the position to lock the gain.
             await self._stop_out(CloseType.TAKE_PROFIT)
             return
+        failed = 0
         for level in self.levels:
-            await self._process_level(level, mid)
+            try:
+                await self._process_level(level, mid)
+            except ExecutorFailed as exc:
+                # One unreadable order must not stop the others from being managed.
+                failed += 1
+                logger.warning("grid %s: rung at %s not managed this tick: %s",
+                               self.id, level.open_price, exc)
+                if failed >= _MAX_REJECTED_RUNGS:
+                    break
+        refused, self._refused_closes = self._refused_closes, 0
+        if failed >= _MAX_REJECTED_RUNGS:
+            return
+        if refused:
+            await self._write_off_missing()
         if self.config.recycle_levels:
             # Continuous grid: re-arm round-tripped levels so the band keeps
             # working. New entries still pass through _maybe_place_opens, which
@@ -801,12 +1043,15 @@ class GridExecutor(Executor):
                         "grid %s: post-cancel status probe failed for %s — last fills may be unbooked: %s",
                         self.id, oid, exc,
                     )
+                    return      # keep the id: dropping it would lose the fill
                 level.open_order_id = None
                 if level.filled_base > 0:
                     level.state = GridLevelState.OPEN_ORDER_FILLED
                     await self._place_close(level)
                 else:
                     level.state = GridLevelState.NOT_ACTIVE
+        elif level.state is GridLevelState.OPEN_ORDER_FILLED:
+            await self._place_close(level)      # its close could not be placed earlier
         elif level.state is GridLevelState.CLOSE_ORDER_PLACED:
             assert level.close_order_id is not None
             cid = level.close_order_id
@@ -889,35 +1134,44 @@ class GridExecutor(Executor):
                         closing += refreshed.amount_base - refreshed.filled_base
                 else:
                     setattr(level, attr, None)
-        # The flatten an earlier pass sent: a second one before we know what it
+        # The exit an earlier pass or a profit tier sent: a second one before we know what it
         # filled would sell the same base twice.
-        if self._flatten_id is not None:
-            await self._stop_cancel(self._flatten_id)
-            await self._book_flatten(await self._stop_poll(self._flatten_id))
+        if self._exit_id is not None:
+            await self._stop_cancel(self._exit_id)
+            await self._book_exit(await self._stop_poll(self._exit_id))
         net = self._net_base() - closing
-        if not self.config.keep_position and net > 0 and self._flatten_id is None:
+        if self._flatten_lost:
+            await self._write_off_missing()     # all that can still tell what it did
+        elif not self.config.keep_position and net > 0 and self._exit_id is None:
             stop_mid = await self._guard(
                 lambda: self.adapter.mid_price(self.trading_pair), label="grid_stop_mid",
             )
             exit_px = self._exit_cross_price(_dec(stop_mid or 0))
-            flat = await self._guard(
-                lambda: self.adapter.place_order(
-                    self.trading_pair, self.close_side, OrderType.LIMIT, net,
-                    exit_px, self.config.leverage, True,
-                ),
-                label="grid_flatten",
-            )
-            self._flatten_id = flat.id
-            self._book_recorded_base = Decimal(0)
-            self._book_recorded_quote = Decimal(0)
-            self._book_recorded_fee = Decimal(0)
-            await self._book_flatten(flat)
+            try:
+                flat = await self._guard(
+                    lambda: self.adapter.place_order(
+                        self.trading_pair, self.close_side, OrderType.LIMIT, net,
+                        exit_px, self.config.leverage, True,
+                    ),
+                    label="grid_flatten",
+                )
+            except ExecutorFailed as exc:
+                if _untracked(exc):         # a second flatten could sell the base twice
+                    self._note_lost_order(exc)
+                    self._flatten_lost = True
+                    raise
+                await self._write_off_missing()
+                if self._net_base() > closing:
+                    raise
+            else:
+                self._track_exit(flat)
+                await self._book_exit(flat)
         remaining = Decimal(0) if self.config.keep_position else self._net_base()
-        if unknown or self._flatten_id is not None or remaining > Decimal("1e-12"):
+        if unknown or self._exit_id is not None or remaining > Decimal("1e-12"):
             logger.warning(
                 "grid %s: %s not finished (open base=%s, flatten=%s, unresolved orders=%s); "
                 "executor remains active for retry",
-                self.id, close_type.name, remaining, self._flatten_id, unknown,
+                self.id, close_type.name, remaining, self._exit_id, unknown,
             )
             return
         self._terminate(close_type)
@@ -930,15 +1184,6 @@ class GridExecutor(Executor):
         except Exception as exc:  # noqa: BLE001 - unknown: the next pass asks again
             logger.warning("grid %s: stop-out status refresh failed for %s: %s", self.id, oid, exc)
             return None
-
-    async def _book_flatten(self, order: Optional[NadoOrder]) -> None:
-        """Book what the stop-out flatten filled (a marketable limit IS a taker
-        fill), attributed across the levels like any external close."""
-        if order is None:
-            return
-        await self._ingest_book(order, crossed=True)
-        if order.state.is_terminal:
-            self._flatten_id = None
 
     async def on_stop(self, close_type: CloseType = CloseType.EARLY_STOP) -> None:
         if self.is_terminated:
