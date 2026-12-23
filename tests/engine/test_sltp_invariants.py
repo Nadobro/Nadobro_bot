@@ -2764,3 +2764,32 @@ def test_a_retried_stop_never_cancels_the_stop_of_an_open_position():
         asyncio.run(venue_triggers.cancel_session_trigger_orders_for_state(
             client, "mainnet", {"strategy": "grid", "product": "BTC"}, keep_protective=True))
     client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xrung"])
+
+
+@pytest.mark.parametrize("recorded,left", [("2", "0"), ("1", "2")])
+def test_a_rebuilt_dgrid_closes_its_own_late_fill_and_nothing_else(recorded, left):
+    """sameproductcontention-4, review: a fill between the last save and the rebuild was
+    held as somebody else's position, with no exit.
+    Behaviour: tests/strategy/test_dgrid_rebuild_own_size.py."""
+    import asyncio
+
+    from src.nadobro.engine.controllers.dynamic_grid import DynamicGridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def net_of_session(_pair):
+        return Decimal(recorded)
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, venue_held={PRODUCT: Decimal(2)})
+        ctrl = DynamicGridController(
+            user_id=1, orchestrator=ExecutorOrchestrator(), adapter=adapter,
+            inventory=InventoryRepository(),
+            configs={"trading_pair": PRODUCT, "total_amount_quote": "100", "levels_count": 2,
+                     "venue_baseline": "0", "venue_own_base": "0",
+                     "session_fill_provider": net_of_session})
+        await ctrl._ensure_venue_flat_for_trend(MID)
+        assert adapter.venue_held[PRODUCT] == Decimal(left)
+
+    asyncio.run(run())

@@ -53,6 +53,11 @@ baseline is known; an unreadable venue defers and the card shows why. A rebuild
 of the controller mid-session (worker handoff / recovery) restores the persisted
 baseline so the run's own position is still read as the run's.
 
+A fill between the last save and the rebuild is not in the saved size. Until a phase
+has armed again, D-Grid therefore also asks the session's recorded fills: when they
+account for the whole position it is the run's and is closed. The record follows the
+venue by up to one sync (about 30 s); the run holds with the message above until then.
+
 A residual is closed only up to what the last phase was last known to hold, on the
 same side. Anything else on the product (your own later trade, a copy, the Desk) is
 somebody else's: D-Grid closes nothing and holds with the same message until it is

@@ -202,6 +202,26 @@ def _cancel_resting_for_stop(user_id: int, network: str, strategy: str) -> dict:
     return bot_runtime.cancel_orders_on_products(int(user_id), network, pids)
 
 
+def _session_fill_provider(session_id: int, network: str, pid_by_pair: dict[str, int]):
+    """A controller's way to ask what its session holds on a pair, from the recorded
+    fills. ``None`` = unknown."""
+    async def provider(pair: str):
+        pid = pid_by_pair.get(str(pair))
+        if pid is None:
+            return None
+        try:
+            from src.nadobro.core.async_utils import run_blocking_db
+            from src.nadobro.models.database import get_session_net_base_by_product
+
+            by_pid = await run_blocking_db(get_session_net_base_by_product, session_id, network)
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown -> the controller falls back to what it knows)
+            logger.warning("session-fill attribution read failed for %s", pair, exc_info=True)
+            return None
+        return (by_pid or {}).get(int(pid))
+
+    return provider
+
+
 async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) -> dict:
     """Cancel the bot's own venue trigger orders for a strategy stopped WITHOUT a
     local controller (product + session resolved from the running session row;
@@ -3443,31 +3463,8 @@ async def _run_engine_cycle_locked(
                         except (TypeError, ValueError, AttributeError):
                             continue
 
-                async def _session_fill_provider(
-                    pair: str, _sid=int(_sid), _net=network, _map=_pid_by_pair
-                ):
-                    """Net base this session holds on ``pair``, or None if unknown."""
-                    pid = _map.get(str(pair))
-                    if pid is None:
-                        return None
-                    try:
-                        from src.nadobro.core.async_utils import run_blocking_db
-                        from src.nadobro.models.database import (
-                            get_session_net_base_by_product,
-                        )
-
-                        by_pid = await run_blocking_db(
-                            get_session_net_base_by_product, _sid, _net
-                        )
-                    except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown -> caller falls back to the in-memory book)
-                        logger.warning(
-                            "dn: session-fill attribution read failed for %s", pair,
-                            exc_info=True,
-                        )
-                        return None
-                    return (by_pid or {}).get(int(pid))
-
-                configs["session_fill_provider"] = _session_fill_provider
+                configs["session_fill_provider"] = _session_fill_provider(
+                    int(_sid), network, _pid_by_pair)
         # SPOT-EXIT-GUARANTEE (moved AFTER _materialize_dn_leg_meta, audit round
         # 3: it used to run BEFORE the DN legs were registered, so
         # meta.get("BASE-USDT0") was always None and the floor was DEAD for DN).
@@ -3606,6 +3603,11 @@ async def _run_engine_cycle_locked(
                     # sameproductcontention-4: how much of the venue's position is the
                     # run's own to clear. The rest belongs to somebody else.
                     configs["venue_own_base"] = _dec(str(_f(state, "grid_net_base", 0.0)))
+                    # A fill after the last save is not in it, but it is in the session's
+                    # recorded fills once the sync has seen it.
+                    if state.get("strategy_session_id"):
+                        configs["session_fill_provider"] = _session_fill_provider(
+                            int(state["strategy_session_id"]), network, {product: int(product_id)})
         # Fill-anchored (grid/rgrid) exposure VWAP must be peculiar to THIS
         # session + user. Seed it from the run's OWN recorded fills
         # (get_session_recent_fills is scoped by strategy_session_id + user_id) so

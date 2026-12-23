@@ -33,7 +33,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from src.nadobro.engine.adapter.base import Fill
 from src.nadobro.engine.controllers.controller_base import (
@@ -249,6 +249,11 @@ class DynamicGridController(Controller):
         if self._venue_baseline is not None:
             _own = self.cfg("venue_own_base")
             self._phase_net = None if _own is None else _dec(_own)
+        # A fill after the last save is missing from it: until a phase has armed, the
+        # session's recorded fills may show that the run holds more. (Taken here because
+        # a live settings update replaces ``configs``.)
+        self._recorded_net: Any = (
+            self.cfg("session_fill_provider") if self._venue_baseline is not None else None)
 
     async def on_start(self) -> None:
         return None
@@ -1166,7 +1171,8 @@ class DynamicGridController(Controller):
             self._venue_hold_ticks = 0
             return True                        # venue already flat (for this run)
         own = self._phase_net
-        if own is not None and (residual * own <= 0 or abs(residual) > abs(own) + dust):
+        if (own is not None and (residual * own <= 0 or abs(residual) > abs(own) + dust)
+                and not await self._session_opened(residual, dust)):
             # sameproductcontention-4: the last phase cannot have left this. The user,
             # a copy or the Desk holds it, and it is not ours to close.
             self._note_venue_hold(
@@ -1204,6 +1210,15 @@ class DynamicGridController(Controller):
             self._venue_hold_ticks = 0
         return flat
 
+    async def _session_opened(self, residual: Decimal, dust: Decimal) -> bool:
+        """After a rebuild: do this session's recorded fills account for all of
+        ``residual``? Anything else, a failed read included, is not ours to close; the
+        next tick asks again, because the record trails the venue."""
+        if self._recorded_net is None:
+            return False
+        net = await self._recorded_net(self.trading_pair)
+        return net is not None and abs(_dec(net) - residual) <= dust
+
     async def _spawn_trend(self, mid: Optional[Decimal]) -> bool:
         if mid is None or mid <= 0:
             logger.warning("dgrid %s: no mid for trend spawn — retry next tick", self.id)
@@ -1230,7 +1245,7 @@ class DynamicGridController(Controller):
             controller_id=self.id,
         )
         self._trend._set_active()
-        self._phase_net = Decimal(0)
+        self._phase_net, self._recorded_net = Decimal(0), None
         self.current_phase = variance_regime.RGRID
         self._grid_anchor_mid = _dec(mid)
         self.realized_move_bp = 0.0
@@ -1299,7 +1314,7 @@ class DynamicGridController(Controller):
         )
         if spawned:
             self.current_phase = phase
-            self._phase_net = Decimal(0)
+            self._phase_net, self._recorded_net = Decimal(0), None
             self._bank_trend_counts()
             self._trend = None
             self._grid_anchor_mid = _dec(mid)
