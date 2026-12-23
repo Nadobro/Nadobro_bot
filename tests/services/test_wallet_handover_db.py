@@ -167,3 +167,72 @@ def test_an_unproven_address_detaches_nobody(handover):
     handover.link()
     assert handover.row(NEW)["main_address"] is None
     assert handover.row(OLD)["linked_signer_address"] == OLD_SIGNER
+
+
+@pytest.fixture
+def automation():
+    """A copied trader with an open position and a running Desk plan on the old account."""
+    from src.nadobro.db import execute, execute_returning, query_all
+
+    def clean():
+        for net in ("mainnet", "testnet"):
+            execute(f"DELETE FROM desk_plans_{net} WHERE user_id = %s", (OLD,))
+        execute("DELETE FROM copy_positions WHERE user_id = %s", (OLD,))
+        execute("DELETE FROM copy_mirrors WHERE user_id = %s", (OLD,))
+        execute("DELETE FROM copy_traders WHERE wallet_address = '0xhandover'")
+
+    def add(network="mainnet"):
+        trader = execute_returning(
+            "INSERT INTO copy_traders (wallet_address) VALUES ('0xhandover') RETURNING id")["id"]
+        mirror = execute_returning(
+            "INSERT INTO copy_mirrors (user_id, trader_id, network) VALUES (%s, %s, %s) RETURNING id",
+            (OLD, trader, network))["id"]
+        execute("INSERT INTO copy_positions (mirror_id, user_id, product_id, product_name, side, "
+                "entry_price, size, leverage, status) VALUES (%s, %s, 2, 'BTC-PERP', 'LONG', 60000, 0.01, 1, 'open')",
+                (mirror, OLD))
+        execute(f"INSERT INTO desk_plans_{network} (user_id, plan_id, status, plan_json) "
+                "VALUES (%s, 'handover', 'running', '{}')", (OLD,))
+
+    def live(network="mainnet"):
+        return (
+            len(query_all("SELECT 1 FROM copy_mirrors WHERE user_id = %s AND active", (OLD,))),
+            len(query_all("SELECT 1 FROM copy_positions WHERE user_id = %s AND status = 'open'", (OLD,))),
+            len(query_all(f"SELECT 1 FROM desk_plans_{network} WHERE user_id = %s AND status = 'running'", (OLD,))),
+        )
+
+    clean()
+    yield SimpleNamespace(add=add, live=live)
+    clean()
+
+
+def test_copies_and_desk_plans_do_not_keep_the_old_account_linked(handover, automation):
+    """The user's own unlink is refused while these run; a replaced key cannot stop them properly."""
+    automation.add()
+    handover.link()
+    assert automation.live() == (0, 0, 0)
+    old = handover.row(OLD)
+    assert (old["main_address"], old["linked_signer_address"], old["encrypted_linked_signer_pk"]) == (None,) * 3
+    assert _polled() == {NEW, BYSTANDER}
+    assert any("Check your open orders and positions" in text for text in handover.said[NEW])
+
+
+def test_only_the_network_of_the_dead_key_is_stood_down(handover, automation):
+    handover.registered["testnet"] = OLD_SIGNER
+    automation.add("testnet")
+    handover.link()
+    assert automation.live("testnet") == (1, 1, 1)
+    assert handover.row(OLD)["linked_signer_address"] == OLD_SIGNER
+
+
+def test_an_account_that_could_not_be_stood_down_keeps_its_link(handover, automation, monkeypatch, caplog):
+    """Unlinked with a live copy, that copy would act on whatever wallet it links next."""
+    from src.nadobro.trading import copy_service
+
+    def _down(*_a, **_k):
+        raise RuntimeError("db down")
+
+    automation.add()
+    monkeypatch.setattr(copy_service, "stop_copy_mirror", _down)
+    handover.link()
+    assert handover.row(OLD)["main_address"] is not None
+    assert "could not detach" in caplog.text

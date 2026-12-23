@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from src.nadobro.quant.portfolio_calculator import derive_unrealized_pnl
@@ -270,6 +270,8 @@ def _venue_position(
 SINGLE_PERP_STRATEGIES = ("grid", "rgrid", "dgrid", "mid")
 _FOREIGN_SOURCES = ("manual", "copy", "desk")
 _BASE_EPS = 1e-9
+# The bot stamps an order it placed a moment after the venue filled it.
+_OWN_CLOCK_SLACK_SECONDS = 5.0
 
 
 def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product_id: int, started_at) -> list:
@@ -282,7 +284,7 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     return query_all(
         f"""
-        SELECT t.order_digest, i.reduce_only,
+        SELECT t.order_digest, i.reduce_only, COALESCE(t.filled_at, t.created_at) AS at,
                -- A hand limit close stores BUY/SELL.
                CASE WHEN LOWER(t.side) IN ('long', 'buy') THEN 'long' ELSE 'short' END AS side,
                COALESCE(t.order_type, '') ILIKE '%%close%%' AS close_row,
@@ -409,6 +411,21 @@ def foreign_ledger(telegram_id: int, network: str, session: Optional[dict]) -> t
     if not foreign:
         return 0.0, 0.0, 0.0
     return foreign, entry, _load_own_base(sid, telegram_id, network, pid) + taken
+
+
+def foreign_base_before(
+    session_id: int, telegram_id: int, network: str, product_id: int, digest: str, *, at: datetime,
+) -> float:
+    """Signed base of what others held on the product (see ``foreign_ledger``) when
+    the order ``digest`` filled ``at``. RAISES when unreadable."""
+    from src.nadobro.models.database import get_strategy_session_by_id
+
+    started_at = (get_strategy_session_by_id(int(session_id)) or {})["started_at"]
+    until = at + timedelta(seconds=_OWN_CLOCK_SLACK_SECONDS)
+    return _replay_foreign_fills([
+        r for r in _load_foreign_fills(int(session_id), telegram_id, network, int(product_id), started_at)
+        if str(r["order_digest"]).lower() != str(digest).lower() and r["at"] <= until
+    ])[0]
 
 
 def foreign_part(net: float, ledger: tuple[float, float, float]) -> float:

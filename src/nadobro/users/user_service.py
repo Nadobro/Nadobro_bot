@@ -496,6 +496,14 @@ def remove_user_private_key(telegram_id: int, network: str = "testnet") -> tuple
     except Exception:  # noqa: BLE001 - removing now would leave automation behind for the next wallet
         logger.warning("wallet removal preparation failed user=%s", telegram_id, exc_info=True)
         return False, _loc("Could not check what is running on this wallet. Try again in a moment.")
+    unlink_wallet(telegram_id, network)
+    msg = _loc("{network} wallet unlinked. You can link again via Wallet button.").format(network=network)
+    return True, f"{msg}\n{leftovers}" if leftovers else msg
+
+
+def unlink_wallet(telegram_id: int, network: str) -> None:
+    """Forget the wallet and its key, whatever still runs on it: the caller has ended
+    that (see ``remove_user_private_key``). Blocking (DB)."""
     # Resolve the address BEFORE wiping the row so we can target this user's
     # entries in the global caches instead of nuking every other user's.
     prior_user = get_user(telegram_id)
@@ -514,8 +522,6 @@ def remove_user_private_key(telegram_id: int, network: str = "testnet") -> tuple
         record_audit_event(telegram_id, "wallet_unlinked", f"network={network}")
     except Exception:
         pass
-    msg = _loc("{network} wallet unlinked. You can link again via Wallet button.").format(network=network)
-    return True, f"{msg}\n{leftovers}" if leftovers else msg
 
 
 def update_user_language(telegram_id: int, lang: str, *, source: str = "settings"):

@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 
 from src.nadobro.db import query_all
-from src.nadobro.users.user_service import remove_user_private_key
+from src.nadobro.users.user_service import unlink_wallet
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ def detach_previous_accounts(telegram_id: int, main_address: str, network: str) 
     """Stop, and unlink, every other account on ``main_address``. Blocking.
 
     Call only after ``telegram_id``'s signer was read back as the registered one
-    on ``network``. A run on ``network`` is stopped. The account is unlinked too,
+    on ``network``. Whatever runs on ``network`` is stopped. The account is unlinked too,
     unless its signer is still registered on the OTHER network or could not be
     checked there: that key may still work.
     Returns ``{"telegram_id", "language", "was_running"}`` per account.
@@ -63,8 +63,11 @@ def detach_previous_accounts(telegram_id: int, main_address: str, network: str) 
                 # No venue cancel or flatten: Nado rejects everything this key signs.
                 bot_runtime.stop_user_bot(holder, cancel_orders=False)
                 account["was_running"] = True
+            dead_networks = (network, other_network) if dead_everywhere else (network,)
+            if bot_runtime.end_automation_of_dead_key(holder, dead_networks):
+                account["was_running"] = True
             if dead_everywhere:
-                remove_user_private_key(holder, network)
+                unlink_wallet(holder, network)
             else:
                 logger.info("wallet handover: uid=%s keeps its link (key may work on %s)", holder, other_network)
         except Exception:  # policy: degrade-ok(the new link stands; this account stays as it was)

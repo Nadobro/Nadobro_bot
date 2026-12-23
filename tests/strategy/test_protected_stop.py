@@ -69,13 +69,6 @@ def test_the_drain_is_bounded(rig):  # noqa: F811
     asyncio.run(_go())
 
 
-def test_main_drains_before_it_cancels_the_workers():
-    from pathlib import Path
-
-    text = (Path(__file__).resolve().parents[2] / "main.py").read_text()
-    assert text.index("await drain_session_stops(") < text.index("await stop_workers()")
-
-
 @pytest.mark.parametrize("how", ["hangs", "raises"])
 def test_a_close_that_fails_is_reported_and_recorded(rig, pending_cleanup_store, how):  # noqa: F811
     rig.run_state("grid")

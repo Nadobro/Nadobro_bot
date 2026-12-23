@@ -1759,6 +1759,17 @@ def _write_matches(
                     touched_sessions.add(int(session_id))
                 continue
 
+        if digest and source == "manual" and intent_found and _is_first_fill_of_reduce_only(table, user_id, digest):
+            # A take profit rests without a row of its own, so its size is not known.
+            booked_session = _session_of_close(
+                user_id, network, insert_pid, digest, order_base=None, filled_base=base_amount,
+                tagged_session=session_id, source=source, intent_found=intent_found,
+                ts=_timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
+            )
+            if booked_session is not None:
+                session_id, source = booked_session, "strategy"
+                touched_sessions.add(booked_session)
+
         if not _store_fill(
             f"""
             INSERT INTO {table} (
@@ -1858,8 +1869,22 @@ def _store_fill(sql: str, params: tuple) -> bool:
         return False
 
 
+def _is_first_fill_of_reduce_only(table: str, user_id: int, digest: str) -> bool:
+    """Whether an order can only close and none of its fills is stored yet: the first
+    one decides whose close it is, and the others follow it."""
+    return bool(query_one(
+        f"""
+        SELECT 1 AS hit FROM order_intents oi
+         WHERE oi.order_digest = %s AND oi.value->>'reduce_only' = 'true'
+           AND NOT EXISTS (SELECT 1 FROM {table} t WHERE t.order_digest = oi.order_digest AND t.user_id = %s)
+         LIMIT 1
+        """,
+        (digest, int(user_id)),
+    ))
+
+
 def _session_of_close(
-    user_id: int, network: str, product_id: int, digest: str, *, order_base: Decimal,
+    user_id: int, network: str, product_id: int, digest: str, *, order_base: Decimal | None,
     filled_base: Decimal | None = None, tagged_session: int | None, source: str, intent_found: bool,
     ts: Any, subaccount: str | None,
 ) -> int | None:
@@ -1869,6 +1894,10 @@ def _session_of_close(
     user closing by hand what a live run holds: that loss is the run's, and
     without it the SL rail hands the run its whole loss budget back and prices
     every later fill against inventory that is gone.
+
+    ``order_base``: the size of the whole order, ``None`` when it is not known. What
+    the user holds of their own comes from the order tags, as in ``live_session``:
+    were the two to disagree, the run's position would pass for the user's.
     """
     from src.nadobro.models.database import FILL_TIME_SKEW_SECONDS, get_run_and_other_base_at
 
@@ -1884,10 +1913,15 @@ def _session_of_close(
     # the close can carry a later time, so look again with that slack.
     moments = [ts + timedelta(seconds=s) for s in (1, FILL_TIME_SKEW_SECONDS)] if by_hand else [None]
     try:
+        lot = Decimal(0)
+        if by_hand:
+            from src.nadobro.trading.live_session import foreign_base_before
+
+            lot = Decimal(str(foreign_base_before(session_id, user_id, network, product_id, digest, at=ts)))
         theirs = any(
             _close_is_the_runs(
                 *get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=at),
-                order_base, filled_base=filled_base, by_hand=by_hand,
+                order_base, filled_base=filled_base, by_hand=by_hand, lot=lot,
             ) for at in moments
         )
     except Exception:  # policy: degrade-ok(unknown holding: the close stays manual, as recorded)
@@ -1906,13 +1940,15 @@ def _session_of_close(
 
 
 def _close_is_the_runs(
-    run: Decimal, other: Decimal, order_base: Decimal, *, filled_base: Decimal | None, by_hand: bool,
+    run: Decimal, other: Decimal, order_base: Decimal | None, *, filled_base: Decimal | None, by_hand: bool,
+    lot: Decimal = Decimal(0),
 ) -> bool:
     """Whether a signed close reduces the ``run``'s own position (1% tolerance).
 
     Never when it is larger: a whole-account flatten must not land on a run that
     held a fraction of it. A close by hand is ambiguous while the account holds
-    more on the same side (``other``), so there it must equal the run's position.
+    more on the same side (``other``), so there it must equal the run's position, and
+    be more than the user's own orders opened there (``lot``): a close goes to those first.
     With nothing beside the run every reducing close is the run's, in parts too.
     ``other`` on the opposite side is closes that were left manual: the run's
     recorded position is already smaller by that much.
@@ -1922,12 +1958,18 @@ def _close_is_the_runs(
         return -close / held if held and (held > 0) == (run > 0) and (close > 0) != (held > 0) else Decimal(0)
 
     most = Decimal("1.01")
+    closed = order_base if filled_base is None else filled_base
+    if closed is None:
+        return False
     if not by_hand:
-        return 0 < share(order_base, run) <= most
-    if Decimal("0.99") <= share(order_base, run) <= most:
-        return True
-    alone = abs(other) <= abs(run) / 100 or (other > 0) != (run > 0)
-    return alone and 0 < share(order_base if filled_base is None else filled_base, run + other) <= most
+        return 0 < share(order_base or closed, run) <= most
+    if order_base is not None and share(order_base, run) >= Decimal("0.99"):
+        if abs(order_base) <= abs(lot) * most and (lot > 0) == (run > 0):
+            return False
+        if share(order_base, run) <= most:
+            return True
+    alone = all(abs(held) <= abs(run) / 100 or (held > 0) != (run > 0) for held in (other, lot))
+    return alone and 0 < share(closed, run + other) <= most
 
 
 def _stamp_fill_wallet(user_id: int, network: str, matches: list[dict[str, Any]], subaccount: str) -> None:

@@ -179,6 +179,121 @@ def test_a_tagged_limit_close_reduces_the_users_position(book):
     assert (foreign, own) == (pytest.approx(-0.04), pytest.approx(0.005))
 
 
+# -- a close through the bot, beside the user's own position -------------------------
+def _close_by_hand(book, name, base, price=60000.0):
+    """What close_position(source='manual') leaves (a synthetic row and a tag), then its fill."""
+    from src.nadobro.db import execute
+
+    digest, side = f"0xclosed_{name}", "long" if base > 0 else "short"
+    execute("INSERT INTO trades_mainnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+            "fill_price, status, order_digest, source, filled_at, created_at) VALUES "
+            "(%s, 2, 'BTC-PERP', 'MARKET_CLOSE', %s, %s, %s, %s, %s, 'filled', %s, 'manual', now(), now())",
+            (UID, side, abs(base), abs(base), price, price, digest))
+    book.fill(name, base, price, source="manual", product_id=PID)
+
+
+def _owner(name):
+    """The session each fill of an order is counted in (None: the user's own)."""
+    from src.nadobro.db import query_all
+
+    return [r["strategy_session_id"] if r["source"] != "manual" else None for r in query_all(
+        "SELECT source, strategy_session_id FROM trades_mainnet WHERE order_digest = %s ORDER BY id",
+        (f"0xclosed_{name}",))]
+
+
+def _snapshot(book, venue, mark=60000.0):
+    venue.get_market_price = lambda *_a, **_k: {"mid": mark}
+    return ls.get_live_session_snapshot(UID, NET, book.session, state={"notional_usd": 100.0}, client=venue)
+
+
+@needs_db
+@pytest.mark.parametrize("run,user", [(0.1, 0.1), (0.1, 0.5), (-0.1, -0.1)])
+def test_closing_your_own_position_never_gives_the_runs_to_you(book, monkeypatch, run, user):
+    """The close is as large as the run's position, but the user holds enough to cover it."""
+    book.run(run)
+    book.user(user)
+    _close_by_hand(book, "hand", -run)
+    assert _owner("hand") == [None]
+    venue = _Venue(user)                                   # run + user - run
+    snap = _snapshot(book, venue, mark=57000.0)
+    assert snap["net_base"] == pytest.approx(run) and snap["has_position"]
+    assert snap["foreign_size"] == pytest.approx(user - run)
+    assert snap["session_pnl_net"] == pytest.approx(-3000.0 * run)
+    _stop(book, venue, monkeypatch)
+    assert venue.pos == pytest.approx(user - run)
+
+
+@needs_db
+def test_a_close_the_users_own_position_cannot_explain_is_the_runs(book):
+    book.run(0.1)
+    book.user(0.005)
+    _close_by_hand(book, "hand", -0.1, 59000.0)
+    assert _owner("hand") == [book.id]
+    snap = _snapshot(book, _Venue(0.005))
+    assert snap["net_base"] == pytest.approx(0.0) and snap["session_pnl_net"] == pytest.approx(-100.0)
+
+
+@needs_db
+def test_a_position_opened_after_the_close_does_not_claim_it(book):
+    """Both fills arrive in one sync, the later one first."""
+    from src.nadobro.db import execute
+
+    book.run(0.1)
+    book.user(0.1)
+    execute("UPDATE trades_mainnet SET filled_at = now() + interval '30 seconds' "
+            "WHERE user_id = %s AND order_digest = '0xclosed_user'", (UID,))
+    _close_by_hand(book, "hand", -0.1, 59000.0)
+    assert _owner("hand") == [book.id]
+
+
+TP = {"source": "manual", "product_id": PID, "reduce_only": True}
+
+
+@needs_db
+def test_a_take_profit_on_the_runs_position_counts_in_the_run(book):
+    """A take profit rests and leaves no row until it fills. 0.01 bought at 60000 and
+    sold at 58000 is -20 for the run; left manual, the stop loss never saw it."""
+    book.run(0.01)
+    book.fill("tp", -0.004, 58000.0, **TP)
+    book.fill("tp", -0.006, 58000.0)
+    assert _owner("tp") == [book.id, book.id]
+    assert _snapshot(book, _Venue(0.0))["session_pnl_net"] == pytest.approx(-20.0)
+    book.fill("again", 0.01, 58000.0, source="strategy", strategy_session_id=book.id)
+    venue = _Venue(0.01)
+    venue.get_all_positions = lambda **_k: [{"product_id": PID, "amount": 0.01, "signed_amount": 0.01,
+                                             "price": 58000.0, "v_quote_balance": -580.0}]
+    assert _snapshot(book, venue, mark=57000.0)["session_pnl_net"] == pytest.approx(-30.0)
+
+
+@needs_db
+@pytest.mark.parametrize("user,parts", [
+    (0.1, (-0.1,)),              # on the user's own position
+    (0.1, (-0.06, -0.04)),
+    (0.05, (-0.1, -0.05)),       # on both: the first part is as large as the run's own
+    (0.1, (-0.15, -0.05)),       # on both: what is left for the last part is only the run's
+])
+def test_a_take_profit_that_covers_the_users_own_position_stays_manual(book, user, parts):
+    book.run(0.1)
+    book.user(user)
+    book.fill("tp", parts[0], 61000.0, **TP)
+    for part in parts[1:]:
+        book.fill("tp", part, 61000.0)
+    assert set(_owner("tp")) == {None}
+    left = 0.1 + user + sum(parts)
+    snap = _snapshot(book, _Venue(left))
+    assert snap["net_base"] == pytest.approx(left) and snap["foreign_size"] == pytest.approx(0.0)
+
+
+@needs_db
+def test_an_opening_order_by_hand_is_never_booked_to_the_run(book):
+    """A sell that is not reduce-only opens the user's own short beside the run's long."""
+    book.run(0.1)
+    book.fill("short", -0.04, source="manual", product_id=PID)
+    assert _owner("short") == [None]
+    foreign, _entry, own = ls.foreign_ledger(UID, NET, book.session)
+    assert (foreign, own) == (pytest.approx(-0.04), pytest.approx(0.1))
+
+
 # -- every order the bot places leaves a tag ----------------------------------------
 @pytest.fixture
 def tags(monkeypatch):

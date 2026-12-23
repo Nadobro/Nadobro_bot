@@ -2025,23 +2025,25 @@ def test_a_loss_closed_by_hand_is_booked_to_the_run_that_held_it(monkeypatch):
     """sameproductcontention-8: the user closes a live run's position by hand. That
     close was tagged 'manual' and left out of the session, so the SL rail gave the
     run its whole loss budget back. It is the run's, in parts too, and never when it
-    is a larger, whole-account close or may be the user's own position."""
+    is a larger, whole-account close or may be the user's own position: booked to the
+    run, a close of that hands the run's position to the user, out of the SL's sight."""
     pytest.importorskip("psycopg2")
     from datetime import datetime, timezone
     from decimal import Decimal as D
 
     from src.nadobro.models import database as dbm
-    from src.nadobro.trading import order_intents
+    from src.nadobro.trading import live_session, order_intents
     from src.nadobro.venue import nado_sync as ns
 
     account = {}
+    monkeypatch.setattr(live_session, "foreign_base_before", lambda *_a, **_k: float(account["lot"]))
     monkeypatch.setattr(ns, "_resolve_session_by_window", lambda *_a, **_k: 77)
     monkeypatch.setattr(order_intents, "link_digest_intent", lambda *_a, **_k: True)
     monkeypatch.setattr(dbm, "get_run_and_other_base_at", lambda *_a, **_k: (account["run"], account["other"]))
 
-    def booked(order, *, run="0.01", other="0", filled=None, tagged=None, source="manual"):
-        account.update(run=D(run), other=D(other))
-        return ns._session_of_close(1, "mainnet", 2, "0xd", order_base=D(order), filled_base=filled and D(filled),
+    def booked(order, *, run="0.01", other="0", lot="0", filled=None, tagged=None, source="manual"):
+        account.update(run=D(run), other=D(other), lot=D(lot))
+        return ns._session_of_close(1, "mainnet", 2, "0xd", order_base=order and D(order), filled_base=filled and D(filled),
                                     tagged_session=tagged, source=source, intent_found=True,
                                     ts=datetime.now(timezone.utc), subaccount=None)
 
@@ -2051,10 +2053,17 @@ def test_a_loss_closed_by_hand_is_booked_to_the_run_that_held_it(monkeypatch):
     assert booked("0.01") is None                                  # not a close of a long
     assert booked("-0.01", run="0") is None
     assert booked("-0.02785", run="0.0032") is None                # whole-account flatten
-    # The user holds 0.01 of their own beside the run: only the run's exact size is the run's.
-    assert booked("-0.004", other="0.01") is None
-    assert booked("-0.02", other="0.01") is None
+    # The user opened 0.01 of their own beside the run: a close goes to that first.
+    assert booked("-0.004", other="0.01", lot="0.01") is None
+    assert booked("-0.02", other="0.01", lot="0.01") is None
+    assert booked("-0.01", other="0.01", lot="0.01") is None
+    assert booked("-0.01", lot="0.01") is None                     # ... its own fill not synced yet
+    # Too small to explain the close, or a position from before the run (its baseline).
+    assert booked("-0.01", other="0.004", lot="0.004") == 77
     assert booked("-0.01", other="0.01") == 77
+    # A take profit: the size of the whole order is not known.
+    assert booked(None, filled="-0.01") == 77
+    assert booked(None, filled="-0.01", other="0.004", lot="0.004") is None
     # A larger close left manual took the run's first 0.01 too; it bought 0.01 again.
     assert booked("-0.01", run="0.02", other="-0.01") == 77
     assert booked("-0.015", run="0.02", other="-0.01") is None
