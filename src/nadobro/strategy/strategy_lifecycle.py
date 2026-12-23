@@ -94,7 +94,7 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
 
     The product's resting orders are cancelled first, as on every stop. The result
     carries ``left_open`` (signed size) so the user is told what was not closed."""
-    from src.nadobro.models.database import get_session_live_metrics, get_strategy_session_by_id
+    from src.nadobro.models.database import get_strategy_session_by_id
     from src.nadobro.trading import live_session
     from src.nadobro.trading.trade_service import get_user_nado_client
 
@@ -108,7 +108,6 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
         ledger = live_session.foreign_ledger(telegram_id, network, session)
         if not ledger[0]:
             return None
-        own_fills = (get_session_live_metrics(session_id, network, user_id=int(telegram_id)) or {}).get("net_base")
     except Exception:  # noqa: BLE001 - whose position it is cannot be told: the whole product, as before
         logger.warning("close: ownership of %s unreadable user=%s session=%s", product, telegram_id, session_id,
                        exc_info=True)
@@ -127,7 +126,7 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
     orders = cancel_resting_orders_for_user(telegram_id, network, only_pid=int(product_id))
     try:
         start = net = _net()
-        foreign = live_session.foreign_part(net, ledger, own_fills)
+        foreign = live_session.foreign_part(net, ledger)
         if not foreign:
             return None                       # closed by its owner meanwhile
         for _round in range(_OWN_CLOSE_ROUNDS):

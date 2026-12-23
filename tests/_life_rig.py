@@ -88,6 +88,7 @@ class Rig:
         self.paused = False
         self.desk_plans: list[dict] = []
         self.foreign_fills: list[dict] = []
+        self.own = 0.0          # the run's own tagged net, read only beside foreign fills
         self.venue = FakeVenue()
         self.user = SimpleNamespace(
             network_mode=SimpleNamespace(value=NET), main_address=WALLET, language="en",
@@ -137,6 +138,7 @@ class Rig:
         p(ts, "_record_close_in_db", lambda *a, **k: None)
         p(oi, "link_digest_intent", lambda *a, **k: True)
         p(ls, "_load_foreign_fills", lambda *a, **k: [dict(f) for f in self.foreign_fills])
+        p(ls, "_load_own_base", lambda *a, **k: self.own)
         self.real_snapshot = ls.get_live_session_snapshot
         p(ls, "get_live_session_snapshot", lambda *a, **k: dict(self.snap))
         p(br, "_sweep_bot_trigger_orders_sync", lambda *a, **k: {"success": True, "cancelled": 0})

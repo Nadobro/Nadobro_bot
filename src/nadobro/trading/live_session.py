@@ -267,8 +267,11 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     return query_all(
         f"""
-        SELECT t.order_digest, LOWER(t.side) AS side, i.reduce_only,
+        SELECT t.order_digest, i.reduce_only,
+               -- A hand limit close stores BUY/SELL.
+               CASE WHEN LOWER(t.side) IN ('long', 'buy') THEN 'long' ELSE 'short' END AS side,
                COALESCE(t.order_type, '') ILIKE '%%close%%' AS close_row,
+               t.submission_idx IS NOT NULL AS synced,
                ABS(COALESCE(NULLIF(t.base_filled_x18, 0) / 1e18, NULLIF(t.fill_size, 0), t.size, 0)) AS base,
                COALESCE(NULLIF(t.fill_price, 0), t.price, 0) AS price
           FROM {table} t
@@ -284,7 +287,7 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
                ) i ON TRUE
          WHERE t.user_id = %s
            AND t.order_digest IS NOT NULL
-           AND t.status IN ('filled', 'closed', 'partially_filled')
+           AND (t.status IN ('filled', 'closed', 'partially_filled') OR t.submission_idx IS NOT NULL)
            AND COALESCE(t.filled_at, t.created_at) >= %s
            AND COALESCE(t.strategy_session_id, 0) <> %s
            AND (t.product_id = %s OR (COALESCE(t.product_id, 0) = 0 AND i.product_id = %s))
@@ -296,6 +299,46 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
     ) or []
 
 
+def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: int) -> float:
+    """Signed base of the fills whose ORDER is tagged with this run. The row's own
+    session is no proof: the sync also gives a run the untagged fills that merely fell
+    into its time window, such as a close made on the Nado site. RAISES when unreadable."""
+    from src.nadobro.db import query_one
+
+    table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
+    row = query_one(
+        f"""
+        SELECT COALESCE(SUM(COALESCE(o.filled, o.recorded)), 0) AS base
+          FROM (
+                -- Until the venue's fill arrives a close is one synthetic row; with
+                -- it, the same digest must not count twice.
+                SELECT SUM(f.signed) FILTER (WHERE NOT f.synthetic) AS filled,
+                       SUM(f.signed) FILTER (WHERE f.synthetic) AS recorded
+                  FROM (
+                        SELECT t.order_digest,
+                               t.submission_idx IS NULL
+                                 AND COALESCE(t.order_type, '') ILIKE '%%close%%' AS synthetic,
+                               CASE WHEN LOWER(t.side) IN ('long', 'buy') THEN 1 ELSE -1 END
+                                 * ABS(COALESCE(NULLIF(t.base_filled_x18, 0) / 1e18,
+                                                NULLIF(t.fill_size, 0), t.size, 0)) AS signed
+                          FROM {table} t
+                         WHERE t.user_id = %s
+                           AND (t.status IN ('filled', 'closed', 'partially_filled')
+                                OR t.submission_idx IS NOT NULL)
+                           AND COALESCE(t.product_id, 0) IN (0, %s)
+                           AND EXISTS (
+                                SELECT 1 FROM order_intents oi
+                                 WHERE oi.order_digest = t.order_digest
+                                   AND oi.value->>'strategy_session_id' = %s)
+                       ) f
+                 GROUP BY f.order_digest
+               ) o
+        """,
+        (int(telegram_id), int(product_id), str(session_id)),
+    )
+    return _f((row or {}).get("base"))
+
+
 def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
     """``(net, average entry, taken)`` of the tagged foreign position. A close only
     ever reduces it; what a hand close takes beyond it (``taken``, signed) came out
@@ -303,8 +346,8 @@ def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
     orders: dict[str, dict] = {}
     for r in rows:
         o = orders.setdefault(str(r.get("order_digest")).lower(), {"fills": [], "closes": [], "close": False})
-        # A close leaves a synthetic row AND its venue fill under one digest.
-        o["closes" if r.get("close_row") else "fills"].append(r)
+        # A close leaves a synthetic row, until its first venue fill takes that row over.
+        o["closes" if r.get("close_row") and not r.get("synced") else "fills"].append(r)
         o["close"] = o["close"] or bool(r.get("close_row")) or bool(r.get("reduce_only"))
     net = cost = taken = 0.0
     for o in orders.values():
@@ -335,34 +378,35 @@ def _same_base(a: float, b: float) -> bool:
 
 
 def foreign_ledger(telegram_id: int, network: str, session: Optional[dict]) -> tuple[float, float, float]:
-    """What this bot's own records say other owners opened on the run's product since
-    it started: ``(net, average entry, taken)``, all zero when nothing (or when the
-    strategy sizes its close from its own fills anyway). RAISES when unreadable."""
+    """What the order tags say about the run's product since it started: ``(net,
+    average entry)`` of what other owners hold there, and the run's own net. All zero
+    when nobody else holds any (or when the strategy sizes its close from its own fills
+    anyway). RAISES when unreadable."""
     session = session or {}
     if (
         str(session.get("strategy") or "").lower() not in SINGLE_PERP_STRATEGIES
         or session.get("product_id") is None or not session.get("id") or not session.get("started_at")
     ):
         return 0.0, 0.0, 0.0
-    return _replay_foreign_fills(_load_foreign_fills(
-        int(session["id"]), telegram_id, network, int(session["product_id"]), session["started_at"],
-    ))
+    sid, pid = int(session["id"]), int(session["product_id"])
+    foreign, entry, taken = _replay_foreign_fills(
+        _load_foreign_fills(sid, telegram_id, network, pid, session["started_at"]))
+    if not foreign:
+        return 0.0, 0.0, 0.0
+    return foreign, entry, _load_own_base(sid, telegram_id, network, pid) + taken
 
 
-def foreign_part(net: float, ledger: tuple[float, float, float], own: Optional[float]) -> float:
+def foreign_part(net: float, ledger: tuple[float, float, float]) -> float:
     """The signed part of the product's ``net`` venue position that is provably NOT
     this run's (sameproductcontention-1); 0 when none is.
 
-    Needs both proofs: the tagged foreign fills, AND venue size the run's own fills
-    (``own``, None when unread) do not explain. So a position closed outside the bot,
-    or a run fill that is not recorded yet, never hides the run's own exposure."""
-    foreign, _entry, taken = ledger
-    if not foreign or abs(net) <= _BASE_EPS:
-        return 0.0
-    if _same_base(net, foreign):
-        return foreign
-    rest = net - (_f(own) + taken) if own is not None else net
-    if rest * foreign <= 0:
+    It is what the run's own tagged orders do not explain, and never more than the
+    tagged foreign fills do. So a position its owner closed with an order the bot knows
+    nothing about, or a run fill that is not recorded yet, never hides the run's own
+    exposure, and the run's close never takes more than the run's own size."""
+    foreign, _entry, own = ledger
+    rest = net - own
+    if rest * foreign <= 0 or _same_base(net, own):
         return 0.0
     size = min(abs(rest), abs(foreign))
     return size if foreign > 0 else -size
@@ -489,7 +533,7 @@ def get_live_session_snapshot(
     if not position_unknown:
         try:
             ledger = foreign_ledger(telegram_id, network, session)
-            foreign_size, foreign_entry = foreign_part(run_size, ledger, metrics.get("net_base")), ledger[1]
+            foreign_size, foreign_entry = foreign_part(run_size, ledger), ledger[1]
             if foreign_size and mark_f <= 0:
                 raise RuntimeError("no mark to value the foreign position at")
             if foreign_size:

@@ -26,7 +26,7 @@ def shared(rig):  # noqa: F811
     rig.own = RUN
     p = rig.mp.setattr
     p(ls, "get_live_session_snapshot", rig.real_snapshot)
-    p(rig.mdb, "get_session_live_metrics", lambda *_a, **_k: {"net_base": rig.own})
+    p(rig.mdb, "get_session_live_metrics", lambda *_a, **_k: {})
     p(rig.mdb, "get_session_turnover", lambda *_a, **_k: {})
     p(rig.mdb, "count_open_orders_for_product", lambda *_a, **_k: 0)
 
@@ -156,16 +156,17 @@ def test_replay(fills, net, entry, taken):
 @pytest.mark.parametrize("net,foreign,taken,own,part", [
     (0.105, 0.1, 0.0, 0.005, 0.1),
     (0.105, 0.1, 0.0, 0.0, 0.1),          # the run's fill is not recorded yet
-    (0.1, 0.1, 0.0, 0.005, 0.1),          # nor its close: the net IS the user's
+    (0.1, 0.1, 0.0, 0.005, 0.095),        # nor its close: at most the run's own size
+    (0.1, 0.1, 0.0, 0.0, 0.1),            # the run closed: all that is left is the user's
+    (0.1, 0.1, 0.0, 0.1, 0.0),            # the user's was closed outside the bot
     (0.005, 0.1, 0.0, 0.005, 0.0),        # closed outside the bot
     (0.045, 0.1, 0.0, 0.005, 0.04),       # partly closed outside the bot
     (-0.095, -0.1, 0.0, 0.005, -0.1),
     (0.105, 0.1, -0.005, 0.010, 0.1),     # a hand close took half of the run's 0.010
     (0.105, 0.0, 0.0, 0.005, 0.0),
-    (0.105, 0.1, 0.0, None, 0.1),
 ])
-def test_foreign_part_needs_both_proofs(net, foreign, taken, own, part):
-    assert ls.foreign_part(net, (foreign, 60000.0, taken), own) == pytest.approx(part)
+def test_foreign_part_is_what_the_run_does_not_explain(net, foreign, taken, own, part):
+    assert ls.foreign_part(net, (foreign, 60000.0, own + taken)) == pytest.approx(part)
 
 
 # -- the query, against Postgres ---------------------------------------------------

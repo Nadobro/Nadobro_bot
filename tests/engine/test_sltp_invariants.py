@@ -1993,12 +1993,20 @@ def test_a_foreign_position_is_neither_judged_nor_closed_by_the_rail():
 
     from src.nadobro.trading import live_session as ls
 
-    ledger = ls._replay_foreign_fills([{"order_digest": "0x1", "side": "long", "base": 0.1, "price": 60000.0}])
-    assert abs(ls.foreign_part(0.105, ledger, 0.005) - 0.1) < 1e-12
-    # Never on one proof alone: the run's own exposure always stays the rail's.
-    assert ls.foreign_part(0.005, ledger, 0.005) == 0.0
-    assert ls.foreign_part(0.105, (0.0, 0.0, 0.0), 0.005) == 0.0
+    foreign, entry, _taken = ls._replay_foreign_fills(
+        [{"order_digest": "0x1", "side": "long", "base": 0.1, "price": 60000.0}])
+    assert abs(ls.foreign_part(0.105, (foreign, entry, 0.005)) - 0.1) < 1e-12
+    # The run's own exposure always stays the rail's, also when the user's position was
+    # closed by an order the bot has no tag for and only the run's size is left. That
+    # held for every size but one: a run as large as the user's position.
+    assert ls.foreign_part(0.005, (foreign, entry, 0.005)) == 0.0
+    assert ls.foreign_part(0.1, (foreign, entry, 0.1)) == 0.0
+    assert ls.foreign_part(0.105, (0.0, 0.0, 0.0)) == 0.0
     assert "foreign_part(" in inspect.getsource(ls.get_live_session_snapshot)
+    # What the run holds comes from its order tags, never from the session's rows:
+    # an untagged fill lands there by time window.
+    assert "order_intents" in inspect.getsource(ls._load_own_base)
+    assert "net_base" not in inspect.getsource(ls.foreign_ledger)
 
     root = Path("src/nadobro/strategy")
     for name, func, whole in (

@@ -251,6 +251,7 @@ def link_digest_intent(
     strategy_session_id: int | None = None,
     product_id: int | None = None,
     product_name: str | None = None,
+    reduce_only: bool = False,
 ) -> bool:
     """Tag an order digest with its ``source`` (and session, when known) so the
     venue match-sync (``nado_sync._back_link_intent``) attributes the fill
@@ -281,6 +282,8 @@ def link_digest_intent(
         value["product_id"] = int(product_id)
     if product_name:
         value["product_name"] = str(product_name)
+    if reduce_only:
+        value["reduce_only"] = True
     intent_id = f"close:{network}:{digest}"
     try:
         execute(
