@@ -16,12 +16,13 @@ from decimal import Decimal as D
 
 import pytest
 
-from src.nadobro.engine.adapter import base
+from src.nadobro.engine.adapter import base, nado
 from src.nadobro.engine.adapter.base import AdapterError, OrderState
 from src.nadobro.engine.adapter.nado import NadoAdapter, ProductMeta
 from src.nadobro.engine.controllers.reverse_grid import ReverseGridController
 from src.nadobro.engine.executor_base import Executor
 from src.nadobro.engine.executors.order_executor import OrderExecutor, OrderExecutorConfig
+from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.orchestrator import ExecutorOrchestrator
 from src.nadobro.engine.types import ExecutionStrategy, OrderType, TradeType
 
@@ -311,4 +312,89 @@ def test_missing_stop_is_not_hidden_by_the_grace_window():
         with pytest.raises(base.AdapterOutcomeUnknown):
             await a.place_stop_order(PAIR, D(1), D(95), True)
         assert await a.list_trigger_orders(PAIR) == []
+    asyncio.run(body())
+
+
+def _landed_filled_and_unreadable(v):
+    """The order lands and fills at once; the reply and the archive both miss it."""
+    row = next(iter(v.book.values()))
+    v.book.clear()
+    return {"digest": row["digest"], "base_filled": str(row["amount"]),
+            "quote_filled": str(row["amount"] * row["price"]), "fee": "0"}
+
+
+def test_cancel_does_not_write_off_a_lost_order_that_filled(monkeypatch):
+    """Stop, a requote or a recenter cancels it before the archive lists the fill:
+    it was finalised CANCELLED(0), for good."""
+    async def body():
+        v = LossyVenue(readable=False)
+        a, inv = NadoAdapter(v, META), InventoryRepository()
+        ex = _limit_executor(a)
+        ex.inventory = inv
+        await ex.on_create()
+        v.readable = True
+        late = _landed_filled_and_unreadable(v)
+
+        async def listed_a_second_later(_s):
+            v.matches.append(late)
+        monkeypatch.setattr(nado, "_late_fill_pause", listed_a_second_later)
+        a.begin_cycle()
+        await ex.on_stop()
+        assert ex.order.state is OrderState.FILLED
+        assert inv.get(1, PAIR, "c").net_amount_base == D("0.01")
+    asyncio.run(body())
+
+
+def test_cancelled_lost_order_stays_open_until_the_archive_had_its_time(monkeypatch):
+    now = [time.time()]
+    monkeypatch.setattr(nado.time, "time", lambda: now[0])
+    monkeypatch.setattr(nado, "_LATE_FILL_WAIT_S", 0.0)
+
+    async def body(fills):
+        v = LossyVenue(readable=False)
+        a = NadoAdapter(v, META)
+        with pytest.raises(base.AdapterOutcomeUnknown) as err:
+            await a.place_order(PAIR, TradeType.BUY, OrderType.LIMIT_MAKER, D("0.01"), D(90))
+        oid = err.value.digest
+        v.readable = True
+        late = _landed_filled_and_unreadable(v)
+        assert await a.cancel_order(oid)
+        now[0] += nado._FILL_INDEX_LAG_S - 1
+        a.begin_cycle()
+        assert not (await a.order_status(oid)).state.is_terminal
+        if fills:
+            v.matches.append(late)
+        now[0] += 2                       # not the 90s the venue might have taken it for
+        a.begin_cycle()
+        return (await a.order_status(oid)).state
+    assert asyncio.run(body(True)) is OrderState.FILLED
+    assert asyncio.run(body(False)) is OrderState.CANCELLED
+
+
+def test_denied_book_never_finalises_a_cancelled_lost_order(monkeypatch):
+    """It may have landed after the cancel looked for it."""
+    now = [time.time()]
+    monkeypatch.setattr(nado.time, "time", lambda: now[0])
+    monkeypatch.setattr(nado, "_LATE_FILL_WAIT_S", 0.0)
+
+    async def body():
+        v = LossyVenue(lands=False)
+        a = NadoAdapter(v, META)
+        with pytest.raises(base.AdapterOutcomeUnknown) as err:
+            await a.place_order(PAIR, TradeType.BUY, OrderType.LIMIT_MAKER, D("0.01"), D(90))
+        oid = err.value.digest
+        assert await a.cancel_order(oid)
+        v.book[oid] = {"digest": oid, "amount": 0.01, "price": 90, "is_buy": True}
+        v.readable = False
+
+        async def nothing_listed(**_k):
+            return []
+        v.get_matches = nothing_listed    # the archive has its own budget and answers
+        now[0] += 60
+        a.begin_cycle()
+        assert not (await a.order_status(oid)).state.is_terminal
+        v.readable = True
+        a.begin_cycle()
+        assert (await a.order_status(oid)).state is OrderState.OPEN
+        assert await a.cancel_order(oid) and v.book == {}
     asyncio.run(body())

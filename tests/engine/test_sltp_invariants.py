@@ -1800,6 +1800,45 @@ def test_a_fill_the_archive_has_not_listed_never_escapes_the_stop():
     asyncio.run(run())
 
 
+def test_the_grid_stop_never_ends_with_an_unlisted_fill_open():
+    """gridengine-10: price falls through the ladder and the stop at once. The stop
+    must stay active until every rung's fill is known, then close all of it, once."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+
+    from src.nadobro.engine.adapter import nado
+    from src.nadobro.engine.adapter.nado import NadoAdapter
+    from tests.engine.test_adapter_fill_index_lag import FINE, LotVenue, _fine_grid
+
+    venue = LotVenue()
+    adapter = NadoAdapter(venue, FINE)
+    grid = _fine_grid(adapter, None, limit_price=Decimal(97500))
+
+    async def run():
+        async def no_wait(_s):
+            return None
+        saved, nado._late_fill_pause = nado._late_fill_pause, no_wait
+        try:
+            await grid.on_create()
+            for digest in list(venue.book):
+                venue.fill(digest)
+            venue.mid = 97000.0
+            await grid.on_tick()
+            assert not grid.is_terminated, "stopped out with the position open and no close sent"
+            venue.index()
+            for _ in range(2):
+                adapter.begin_cycle()
+                await grid.on_tick()
+                for digest in list(venue.book):
+                    venue.fill(digest)
+                venue.index()
+            assert grid.is_terminated and abs(venue.position) < 1e-9
+        finally:
+            nado._late_fill_pause = saved
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("failure", ["throttled", "rejected"])
 def test_an_interrupted_ladder_leaves_no_rung_outside_the_stop(failure):
     """gridengine-3: every resting rung must belong to a live executor. A ladder cut
