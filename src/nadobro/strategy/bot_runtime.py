@@ -3900,18 +3900,29 @@ async def _run_sltp_safety_rails(
     return rail if rail is not None else (True, _SAFETY_NOOP)
 
 
-async def _run_cycle(
-    telegram_id: int, network: str, state: dict, *, nudge: bool = False,
-    safety_only: bool = False,
-) -> tuple[bool, str | None]:
-    try:
-        from src.nadobro.strategy.strategy_fsm import PHASE_SCANNING, apply_phase
+_VOL_MARGIN_KEYS = ("session_margin_usd", "fixed_margin_usd", "notional_usd")
 
-        apply_phase(state, PHASE_SCANNING, "Strategy cycle started.")
-    except Exception:  # policy: degrade-ok(phase indicator is display-only)
-        pass
-    # Apply latest saved strategy parameters (margin, spreads, etc.) every cycle so edits
-    # in the UI take effect without restarting the loop.
+
+def _vol_run_margin(state: dict) -> float | None:
+    """The margin a Volume run was started with (None for other strategies)."""
+    if _normalize_strategy_id(str(state.get("strategy") or "")) != "vol":
+        return None
+    from src.nadobro.quant.vol_fee_estimator import clamp_margin_usd
+
+    for key in _VOL_MARGIN_KEYS:
+        try:
+            margin = float(state.get(key) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if margin > 0:
+            return float(clamp_margin_usd(margin))
+    return None
+
+
+def _merge_saved_settings(telegram_id: int, state: dict) -> None:
+    """Apply the latest saved strategy parameters (spreads, SL/TP, etc.) every
+    cycle, so edits in the UI take effect without restarting the loop."""
+    vol_margin = _vol_run_margin(state)
     try:
         strategy_key = str(state.get("strategy") or "").lower()
         if strategy_key:
@@ -3925,6 +3936,25 @@ async def _run_cycle(
                     state[k] = v
     except Exception:
         logger.warning("Failed to merge strategy settings into runtime state for user %s", telegram_id, exc_info=True)
+    if vol_margin is not None:
+        # A Volume run keeps the size it started with, so its SL/TP basis stays
+        # with it. The merge above puts the settings DEFAULT ($100) back into the
+        # keys live_session._resolve_margin reads first, which stopped a $500 run
+        # at a fifth of its configured loss (config-vol-rail-margin-100).
+        state.update(dict.fromkeys(_VOL_MARGIN_KEYS, vol_margin))
+
+
+async def _run_cycle(
+    telegram_id: int, network: str, state: dict, *, nudge: bool = False,
+    safety_only: bool = False,
+) -> tuple[bool, str | None]:
+    try:
+        from src.nadobro.strategy.strategy_fsm import PHASE_SCANNING, apply_phase
+
+        apply_phase(state, PHASE_SCANNING, "Strategy cycle started.")
+    except Exception:  # policy: degrade-ok(phase indicator is display-only)
+        pass
+    await run_blocking_db(_merge_saved_settings, telegram_id, state)
 
     if is_trading_paused():
         state["last_action"] = "maintenance_pause"

@@ -1797,3 +1797,21 @@ def test_a_position_closed_before_start_is_never_the_runs_pnl(monkeypatch):
     venue.denied = True
     unread = live_session._venue_position(1, "mainnet", 2, venue, started_ts=now)
     assert unread["upnl"] == 0.0 and unread["unknown"] is True
+
+
+def test_the_volume_rail_is_measured_against_the_users_margin(monkeypatch):
+    """config-vol-rail-margin-100: the per-cycle settings merge puts the $100
+    defaults back into the keys the rail reads first; a $500 run must still be
+    judged against $500."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.trading.live_session import _resolve_margin
+    from src.nadobro.users import settings_service
+
+    cfg = dict(bot_runtime._strategy_defaults("vol"), session_margin_usd=500.0)
+    assert cfg["notional_usd"] == cfg["fixed_margin_usd"] == 100.0  # why this can go wrong
+    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", cfg))
+    state = {"strategy": "vol", "session_margin_usd": 500.0, "fixed_margin_usd": 500.0,
+             "notional_usd": 500.0}
+    bot_runtime._merge_saved_settings(1, state)
+    assert _resolve_margin(state, None) == 500.0
