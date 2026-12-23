@@ -390,6 +390,7 @@ _EVENT_TEXT = {
     ),
     # Added to plan_parked_running, as far as the checkpoint tells.
     "parked_position": "Open from this plan: {filled_base} {product} at ~{vwap}, with no take profit or stop loss.",
+    "parked_closed": "It had already closed {closed_base} {product}.",
     "parked_no_fill": "It had filled nothing when it was last checked.",
     "parked_order": "Its resting order is being cancelled. You get a message when Nado confirms it.",
     "parked_fills": "What its last orders filled is still being read. You get a message when it is known.",
@@ -604,7 +605,11 @@ def _parked_details(plan: Any, state: Dict[str, Any]) -> Dict[str, Any]:
         also.append("parked_position")
         out["filled_base"] = str(base)
         out["vwap"] = f"{Decimal(str(state.get('filled_quote') or 0)) / base:.6g}"
-    else:
+    closed = Decimal(str(state.get("closed_base") or 0))
+    if closed > 0:
+        also.append("parked_closed")
+        out["closed_base"] = str(closed)
+    elif base <= 0:
         also.append("parked_no_fill")
     orders = state.get("open_orders") or []
     legs = {o.get("leg") for o in orders}
@@ -655,22 +660,26 @@ async def _stand_down_on_boot() -> Optional[int]:
                 if not plan_id:
                     continue
                 state = dict(rec.get("state") or {})
-                lost = unidentified_entry(plan, state) if prior_status == ST_RUNNING else None
+                # Over before the redeploy, only its status was not written. The user
+                # already heard how it ended.
+                final = state.get("final")
+                status, note = final or ("cancelled", _STANDDOWN_NOTE)
+                lost = (unidentified_entry(plan, state)
+                        if prior_status == ST_RUNNING and not final else None)
                 try:
                     if lost is not None:
                         # On record before the plan ends: the sweep reads ended plans.
                         state["open_orders"] = [lost]
                         await run_blocking(desk_store.update_state, str(plan_id), network, state)
                     won = await run_blocking(
-                        desk_store.finish_plan, str(plan_id), network, "cancelled",
-                        error=_STANDDOWN_NOTE,
+                        desk_store.finish_plan, str(plan_id), network, status, error=note,
                     )
                 except Exception:  # noqa: BLE001
                     logger.warning("desk: boot stand-down failed for plan %s user=%s %s",
                                    plan_id, uid, network, exc_info=True)
                     return None
-                if not won:
-                    continue  # someone else already finished it
+                if not won or final:
+                    continue  # someone else already finished it, or it was over
                 parked += 1
                 logger.info(
                     "desk: plan %s (user=%s network=%s status=%s) stood down on "

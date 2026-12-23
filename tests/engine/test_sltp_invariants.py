@@ -2427,9 +2427,11 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
 
 def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
     """Fill a 1 ETH Desk buy at 100 with a 5% stop, then trade at 94 for one tick
-    and at 99 after it. Returns (sells as (size, reduce_only), statuses written)."""
+    and at 99 after it. ``refuse``: what the next closes meet, an exception (an
+    unknown outcome lands first) or "empty" for a book with no bids. Returns (sells as (size, reduce_only), statuses written)."""
     import asyncio
 
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, NadoOrder, OrderState
     from src.nadobro.engine.controllers.desk import DeskController
     from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan
     from src.nadobro.engine.inventory import InventoryRepository
@@ -2443,9 +2445,15 @@ def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
     class Venue(MockNadoAdapter):
         async def place_order(self, pair, side, order_type, amount, price=None, leverage=1, reduce_only=False):
             if side is TradeType.SELL:
-                if refuse:
-                    raise refuse.pop(0)
+                bad = refuse.pop(0) if refuse else None
+                if bad == "empty":
+                    return NadoOrder("e", pair, side, order_type, amount, state=OrderState.CANCELLED)
+                if bad is not None and not isinstance(bad, AdapterOutcomeUnknown):
+                    raise bad
                 sells.append((amount, reduce_only))
+                if bad is not None:
+                    await super().place_order(pair, side, order_type, amount, price, leverage, reduce_only)
+                    raise bad
             return await super().place_order(pair, side, order_type, amount, price, leverage, reduce_only)
 
     async def body():
@@ -2485,7 +2493,9 @@ def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
         venue.set_mid(94)
         await orch.tick_controller(desk.id)
         venue.set_mid(99)
-        for _ in range(4):
+        for _ in range(4 + 2 * len(refuse)):
+            for run in desk._runs.values():
+                run.next_exit_ts = 0.0
             await orch.tick_controller(desk.id)
 
     asyncio.run(body())
@@ -2498,6 +2508,21 @@ def test_a_desk_stop_that_was_throttled_still_fires():
     from src.nadobro.engine.adapter.base import AdapterThrottled
 
     assert _desk_stop(refuse=[AdapterThrottled("budget")]) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_stop_outlasts_an_empty_book():
+    """copydesk-09-desk-exit-abandoned-on-throttle: closes that found nothing to trade
+    against were counted like refusals, and after 20 the stop was gone for good."""
+    assert _desk_stop(refuse=["empty"] * 60) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_close_whose_reply_was_lost_does_not_sell_the_users_own_position():
+    """copydesk-09-desk-exit-abandoned-on-throttle: the user holds 5, 1 of them from the
+    plan. The close landed without a reply and was sent again."""
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown
+
+    assert _desk_stop(refuse=[AdapterOutcomeUnknown("lost")], held=Decimal(5)) == (
+        [(Decimal(1), True)], ["completed"])
 
 
 def test_a_desk_spot_exit_reduces():

@@ -25,7 +25,10 @@ Venue contract (nothing is assumed that the venue did not confirm):
   plan that ends with one left keeps it there, and the desk runner goes on
   cancelling it by digest;
 - a triggered exit stays triggered (``exit_reason``) until it is done: a
-  throttled or refused close is sent again, whatever the price does meanwhile;
+  throttled or refused close, or one that found an empty book, is sent again,
+  whatever the price does meanwhile;
+- a close whose reply was lost is not sent again before the position shows what
+  it did (``_exit_outcome``);
 - an exit sells at most what the plan filled AND the venue still holds.
 
 Spot market hours (tokenized stocks): when ``spot_open`` reports the market
@@ -74,11 +77,15 @@ PH_FINISHING = "finishing"      # outcome settled; only the DB write is missing
 
 _PROGRESS_MARKS = (25, 50, 75)
 
-# A close the venue refuses is tried this often, 5s apart at first and then up
-# to EXIT_BACKOFF_CAP_S, before the plan gives up and tells the user to close by
-# hand. A THROTTLED close does not count: it never reached the venue.
+# A close the venue refuses this often in a row ends the plan, and the user is told
+# to close by hand. Nothing else counts: a throttled close never reached the venue,
+# and one that found nothing to trade against works once there is a book again.
 EXIT_MAX_TRIES = 20
+# Between two attempts: 5s at first, then up to this.
 EXIT_BACKOFF_CAP_S = 30.0
+# A close whose reply was lost and that has no digest may still land this long (the
+# venue's accept window, plus some lag of the position read).
+EXIT_UNKNOWN_S = 120.0
 # Tell the user once when a triggered exit has been throttled this long.
 EXIT_LATE_S = 60.0
 # How long an entry may wait out a throttle. Past it the price the user confirmed
@@ -133,7 +140,11 @@ class _PlanRun:
     fills_unknown: int = 0
     # exit leg
     exit_sent: bool = False              # a close may be at the venue
-    exit_tries: int = 0
+    exit_amount: Decimal = Decimal(0)    # of that close
+    exit_ts: float = 0.0                 # when it was sent
+    exit_held: Optional[Decimal] = None  # held just before it (None = not known)
+    exit_tries: int = 0                  # refusals in a row
+    exit_delay: float = 0.0
     next_exit_ts: float = 0.0
     exit_wait_since: float = 0.0         # close throttled since
     told_late: bool = False
@@ -149,6 +160,7 @@ class _PlanRun:
     hwm: Optional[Decimal] = None        # trailing high-water (long)
     lwm: Optional[Decimal] = None        # trailing low-water (short)
     notified: set = dc_field(default_factory=set)
+    cancelled: bool = False              # by the user; only its orders are still handled
     dirty: bool = True                   # needs checkpoint
 
     def executor_totals(self, orch) -> tuple[Decimal, Decimal, Decimal]:
@@ -328,6 +340,9 @@ class DeskController(Controller):
             "lwm": str(run.lwm) if run.lwm is not None else None,
             "exit_reason": run.exit_reason,
             "exit_sent": run.exit_sent,
+            "exit_amount": str(run.exit_amount),
+            "exit_ts": run.exit_ts,
+            "exit_held": str(run.exit_held) if run.exit_held is not None else None,
             "closed_base": str(run.closed_base),
             "closed_cost": str(run.closed_cost),
             "exit_quote": str(run.exit_quote),
@@ -391,6 +406,8 @@ class DeskController(Controller):
             await self.orchestrator.tick(ex.id)
 
         for run in list(self._runs.values()):
+            if run.cancelled:
+                continue
             try:
                 await self._advance(run)
             except Exception:  # noqa: BLE001 - one plan must not stall the rest
@@ -448,6 +465,7 @@ class DeskController(Controller):
 
     async def _drop_cancelled(self, run: _PlanRun) -> None:
         plan_id = run.plan.plan_id
+        run.cancelled = True             # may take several ticks; it trades no more
         pulled = not run.carry
         for exec_id in (run.entry_exec_id, run.exit_exec_id):
             if exec_id and not await self._pull(self.orchestrator.get(exec_id)):
@@ -478,6 +496,10 @@ class DeskController(Controller):
         run.hwm = _dec(hwm) if hwm else None
         run.lwm = _dec(lwm) if lwm else None
         run.exit_sent = bool(state.get("exit_sent"))
+        run.exit_amount = _dec(state.get("exit_amount") or 0)
+        run.exit_ts = float(state.get("exit_ts") or 0)
+        exit_held = state.get("exit_held")
+        run.exit_held = _dec(exit_held) if exit_held is not None else None
         run.closed_base = _dec(state.get("closed_base") or 0)
         run.closed_cost = _dec(state.get("closed_cost") or 0)
         run.exit_quote = _dec(state.get("exit_quote") or 0)
@@ -496,14 +518,11 @@ class DeskController(Controller):
             run.pending_failure = "it was started on another wallet"
             self._runs[plan.plan_id] = run
             return
-        if run.exit_sent and not any(o.get("leg") == "exit" for o in run.carry):
-            if plan.market == "spot":
-                # Not reduce-only at the venue: a second sell could take the
-                # user's own tokens.
-                run.pending_failure = "its close was interrupted and the outcome is unknown"
-                self._runs[plan.plan_id] = run
-                return
-            run.exit_sent = False
+        if (run.exit_sent and plan.market == "spot"
+                and not any(o.get("leg") == "exit" for o in run.carry)):
+            run.pending_failure = "its close was interrupted and the outcome is unknown"
+            self._runs[plan.plan_id] = run
+            return
 
         if run.entry_done:
             # Entry leg already finished before the restart. Route through
@@ -993,23 +1012,53 @@ class DeskController(Controller):
         await self._end(run, "cancelled", ENDED_ELSEWHERE, "position_closed")
         return True
 
+    async def _exit_outcome(self, run: _PlanRun) -> bool:
+        """A close was sent, but its reply was lost and there is no digest to ask
+        the venue by. True once its effect is booked and the rest may be closed.
+        Sending it again blind could sell what the user holds besides the plan:
+        reduce-only does not tell the two apart."""
+        before = run.exit_held if run.plan.market == "perp" else None
+        if before is not None:
+            held = await self._held(run)
+            if held is None:
+                self._exit_wait(run, "the position could not be read to see what the last close did")
+                return False
+            slack = self.adapter.lot_size(run.plan.venue_pair()) / 2
+            gone = before - held
+            if -slack <= gone <= run.exit_amount + slack:     # else others traded it too
+                if gone >= run.exit_amount - slack:
+                    gone = run.exit_amount
+                elif before > run.exit_amount + slack and time.time() < run.exit_ts + EXIT_UNKNOWN_S:
+                    # It may still land. (Without other holdings a second close is
+                    # harmless, and a stop does not wait.)
+                    self._exit_wait(run, "Nado has not confirmed what the last close did")
+                    return False
+                run.exit_sent = False
+                gone = max(gone, Decimal(0))
+                mid = await self._mid(run.plan.venue_pair())
+                self._shrink(run, gone, gone * (mid or Decimal(0)))
+                return True
+        await self._fail(run, f"exit ({run.exit_reason}): sending the close was interrupted "
+                              "and its outcome is unknown. Check Portfolio")
+        return False
+
     async def _spawn_exit(self, run: _PlanRun) -> None:
         plan = run.plan
+        if time.time() < run.next_exit_ts:
+            return
+        if run.exit_sent and not await self._exit_outcome(run):
+            return
         amount = run.prior_base
         if amount <= 0 or not plan.product:
             await self._complete(run)
             return
-        if time.time() < run.next_exit_ts:
-            return
-        if run.exit_sent and plan.market == "spot":
-            # The tick that sent the close was cut short. It may have sold, and
-            # nothing at the venue stops a second sell from taking other tokens.
-            await self._fail(run, f"exit ({run.exit_reason}): sending the close was interrupted "
-                                  "and its outcome is unknown. Check Portfolio")
+        if not await self._market_open(plan):
+            self._exit_wait(run, "the market is closed")
             return
         product = plan.venue_pair()
         # A spot close is clamped to the balance by the adapter, so that read is
         # needed here only once something was closed or refused.
+        before: Optional[Decimal] = None
         if plan.market == "perp" or run.exit_tries or run.closed_base > 0:
             held = await self._held(run)
             gone = self._note_held(run, held)
@@ -1022,7 +1071,7 @@ class DeskController(Controller):
             if held is not None and run.flat_reads:
                 return                   # flat once: the next tick confirms it
             if gone is False and held is not None:
-                amount = min(amount, held)
+                amount, before = min(amount, held), held
         close_side = TradeType.SELL if plan.side == "buy" else TradeType.BUY
         cfg = OrderExecutorConfig(
             product, close_side, amount, ExecutionStrategy.MARKET,
@@ -1035,13 +1084,15 @@ class DeskController(Controller):
         ex = OrderExecutor(cfg, user_id=self.user_id, controller_id=self.id,
                            adapter=self.adapter, inventory=self.inventory)
         notional = amount * (self._mid_cache.get(product) or Decimal(1))
-        run.exit_sent = True
+        run.exit_sent, run.exit_amount, run.exit_held = True, amount, before
+        run.exit_ts = time.time()
         await self._save(run)            # best effort: a stop never waits for the DB
         ok = await self.spawn_executor(ex, ExecutorRequest(order_amount_quote=notional))
         if not ok:
             await self._exit_refused(run, ex)
             return
         run.exit_wait_since = 0.0
+        run.exit_tries = 0
         run.exit_exec_id = ex.id
         run.phase = PH_EXITING
         await self._save(run)
@@ -1050,11 +1101,8 @@ class DeskController(Controller):
         kind, text = self._refusal(ex)
         now = time.time()
         run.dirty = True
-        if kind == "unknown" and run.plan.market == "spot":
-            # It may have sold. Nothing at the venue stops a second sell from
-            # taking the user's other tokens, so this one is theirs to check.
-            await self._fail(run, f"exit ({run.exit_reason}): {text}")
-            return
+        if kind == "unknown":
+            return                       # exit_sent stays: see _exit_outcome
         run.exit_sent = False
         if kind == "stopped":
             return
@@ -1064,18 +1112,21 @@ class DeskController(Controller):
                 run.told_late = True
                 self._emit("exit_retry", run.plan, reason=run.exit_reason, error=text)
             return
-        await self._exit_missed(run, text)
-
-    async def _exit_missed(self, run: _PlanRun, error: str) -> None:
-        """One close came to nothing: back off, and give up loudly in the end."""
         run.exit_tries += 1
         if run.exit_tries >= EXIT_MAX_TRIES:
-            await self._fail(run, f"exit ({run.exit_reason}) could not be executed: {error}. "
+            await self._fail(run, f"exit ({run.exit_reason}) could not be executed: {text}. "
                                   "Close manually from Portfolio")
             return
-        run.next_exit_ts = time.time() + min(EXIT_BACKOFF_CAP_S, 5.0 * 2 ** (run.exit_tries - 1))
-        if run.exit_tries == 1:
-            self._emit("exit_retry", run.plan, reason=run.exit_reason, error=error)
+        self._exit_wait(run, text)
+
+    def _exit_wait(self, run: _PlanRun, why: str) -> None:
+        """Nothing was closed this time. Try again after a pause; the user hears of
+        it once."""
+        run.exit_delay = min(EXIT_BACKOFF_CAP_S, run.exit_delay * 2 or 5.0)
+        run.next_exit_ts = time.time() + run.exit_delay
+        if not run.told_late:
+            run.told_late = True
+            self._emit("exit_retry", run.plan, reason=run.exit_reason, error=why)
 
     @staticmethod
     def _shrink(run: _PlanRun, base: Decimal, proceeds: Decimal) -> None:
@@ -1122,9 +1173,9 @@ class DeskController(Controller):
         run.phase = PH_EXIT_WATCH        # still triggered: the rest goes next tick
         closed = _exec_filled_base(ex)
         if closed <= 0:
-            await self._exit_missed(run, "the order found nothing to trade against")
+            self._exit_wait(run, "the order found nothing to trade against")
             return
-        run.exit_tries = 0
+        run.exit_delay, run.told_late = 0.0, False
         self._emit("exit_partial", run.plan, closed_base=str(closed))
 
     # -- terminal -------------------------------------------------------------------

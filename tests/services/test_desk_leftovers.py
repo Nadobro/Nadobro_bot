@@ -263,6 +263,28 @@ def test_an_entry_from_before_the_upgrade_is_found_in_the_book(desk, monkeypatch
     asyncio.run(body())
 
 
+def test_a_plan_that_was_over_before_the_redeploy_only_gets_its_status_written(desk, monkeypatch):
+    async def body():
+        monkeypatch.setattr(desk_runtime, "_boot_standdown_done", False)
+        done = {"entry_started": True, "entry_done": True, "filled_base": "0", "closed_base": "1",
+                "exit_quote": "95", "final": ["completed", None]}
+        sold = desk.add(limit(), "running", done)
+        failed = desk.add(limit(), "running", {**done, "final": ["failed", "no margin"]})
+        await desk.run()
+        assert (sold["status"], sold["error"]) == ("completed", None)
+        assert (failed["status"], failed["error"]) == ("failed", "no margin")
+        assert desk.types() == [] and desk.adapter.placed == []
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("left,also", [("0", ["parked_closed"]), ("0.6", ["parked_position", "parked_closed"])])
+def test_a_parked_plan_says_what_it_had_already_closed(left, also):
+    out = desk_runtime._parked_details(limit(), {
+        "entry_started": True, "entry_done": True, "filled_base": left, "filled_quote": "57", "closed_base": "0.4"})
+    assert out["also"] == also and out["closed_base"] == "0.4"
+
+
 def test_an_unreadable_book_is_not_an_empty_one(desk):
     async def body():
         order = await rest(desk)

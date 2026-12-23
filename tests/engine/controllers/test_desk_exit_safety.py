@@ -11,7 +11,13 @@ from decimal import Decimal
 
 import pytest
 
-from src.nadobro.engine.adapter.base import AdapterError, AdapterOutcomeUnknown, AdapterThrottled
+from src.nadobro.engine.adapter.base import (
+    AdapterError,
+    AdapterOutcomeUnknown,
+    AdapterThrottled,
+    NadoOrder,
+    OrderState,
+)
 from src.nadobro.engine.controllers import desk as desk_mod
 from src.nadobro.engine.controllers.desk import PH_EXIT_WATCH
 from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan
@@ -28,6 +34,9 @@ class Venue(MockNadoAdapter):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.refuse: list = []          # exceptions raised by the next placements
+        self.empty_book = False         # an IOC is accepted and matches nothing
+        self.zero_fills = 0
+        self.lose_reply = 0             # placements that land, their reply lost, no digest
         self.reduce_only: list = []
         self.held_reads = 0
 
@@ -35,7 +44,14 @@ class Venue(MockNadoAdapter):
         if self.refuse:
             raise self.refuse.pop(0)
         self.reduce_only.append(reduce_only)
-        return await super().place_order(pair, side, order_type, amount_base, price, leverage, reduce_only)
+        if self.empty_book:
+            self.zero_fills += 1
+            return NadoOrder("empty", pair, side, order_type, amount_base, state=OrderState.CANCELLED)
+        order = await super().place_order(pair, side, order_type, amount_base, price, leverage, reduce_only)
+        if self.lose_reply:
+            self.lose_reply -= 1
+            raise AdapterOutcomeUnknown("reply lost")
+        return order
 
     async def held_base(self, pair):
         self.held_reads += 1
@@ -158,6 +174,128 @@ def test_an_entry_throttled_for_minutes_is_given_up_not_filled_at_any_later_pric
         c._runs[plan.plan_id].entry_wait_since -= desk_mod.ENTRY_WAIT_S + 1
         await ticks(orch, c, 1)
         assert store["finished"][0][1] == "failed" and v.placed == []
+
+    asyncio.run(body())
+
+
+def test_a_stop_that_finds_an_empty_book_keeps_trying_until_there_is_one():
+    async def body():
+        v, orch, c, store, run = await armed(perp())
+        v.set_mid(94)
+        v.empty_book = True
+        for _ in range(3 * desk_mod.EXIT_MAX_TRIES):
+            due(c)
+            await ticks(orch, c, 1)
+        assert store["finished"] == [] and v.zero_fills > desk_mod.EXIT_MAX_TRIES
+        assert [e["type"] for e in c.consume_desk_events()] == ["exit_triggered", "exit_retry"]
+        assert run.exit_delay == desk_mod.EXIT_BACKOFF_CAP_S
+        v.empty_book = False
+        due(c)
+        await ticks(orch, c, 2)
+        assert sells(v) == [D(1)] and store["finished"][0][1] == "completed"
+
+    asyncio.run(body())
+
+
+def test_a_stop_waits_for_a_closed_spot_market_without_using_up_its_tries():
+    async def body():
+        gate = {"open": True}
+        v, plan = Venue(mid=D(100)), spot_market_plan(exits=ExitPlan(sl_pct=5.0))
+        orch, c, store = make_desk(v, [record(plan)], spot_open=lambda: gate["open"])
+        await orch.spawn_controller(c)
+        await ticks(orch, c, 3)
+        c.consume_desk_events()
+        gate["open"] = False
+        v.set_mid(94)
+        v.refuse = [AdapterError("market closed")] * 1000
+        for _ in range(2 * desk_mod.EXIT_MAX_TRIES):
+            due(c)
+            await ticks(orch, c, 1)
+        assert store["finished"] == [] and len(v.refuse) == 1000
+        assert [e["type"] for e in c.consume_desk_events()] == ["exit_triggered", "exit_retry"]
+        gate["open"], v.refuse = True, []
+        due(c)
+        await ticks(orch, c, 2)
+        assert sells(v) == [D(1)] and store["finished"][0][1] == "completed"
+
+    asyncio.run(body())
+
+
+# -- a perp close whose reply was lost, with no digest to ask by ----------------
+
+async def lost_close(*, landed, held=5):
+    """The user holds ``held`` ETH long, 1 of it from the plan. The stop's close is
+    sent, and its reply is lost."""
+    v, orch, c, store, run = await armed(perp(), venue_held={"ETH-PERP": 0})
+    v.venue_held["ETH-PERP"] = D(held)
+    v.set_mid(94)
+    if landed:
+        v.lose_reply = 1
+    else:
+        v.refuse = [AdapterOutcomeUnknown("reply lost")]
+    await ticks(orch, c, 1)
+    due(c)
+    return v, orch, c, store, run
+
+
+def test_a_perp_close_that_landed_without_a_reply_is_not_sent_again():
+    async def body():
+        v, orch, c, store, _ = await lost_close(landed=True)
+        await ticks(orch, c, 3)
+        assert sells(v) == [D(1)] and v.venue_held["ETH-PERP"] == D(4)
+        assert store["finished"][0][1] == "completed"
+
+    asyncio.run(body())
+
+
+def test_a_perp_close_that_never_landed_is_sent_once_that_is_certain():
+    async def body():
+        v, orch, c, store, run = await lost_close(landed=False)
+        for _ in range(3):
+            due(c)
+            await ticks(orch, c, 1)
+        assert sells(v) == [] and store["finished"] == []     # it may still land
+        run.exit_ts -= desk_mod.EXIT_UNKNOWN_S
+        due(c)
+        await ticks(orch, c, 2)
+        assert sells(v) == [D(1)] and v.venue_held["ETH-PERP"] == D(4)
+        assert store["finished"][0][1] == "completed"
+
+        # Nothing but the plan's own coins there: a second close cannot hurt, so
+        # the stop does not wait.
+        v, orch, c, store, _ = await lost_close(landed=False, held=1)
+        await ticks(orch, c, 2)
+        assert sells(v) == [D(1)] and store["finished"][0][1] == "completed"
+
+    asyncio.run(body())
+
+
+def test_a_lost_perp_close_that_cannot_be_checked_is_not_sent_again():
+    async def body():
+        v, orch, c, store, _ = await lost_close(landed=True)
+        del v.venue_held["ETH-PERP"]                   # unreadable, which is not "flat"
+        for _ in range(5):
+            due(c)
+            await ticks(orch, c, 1)
+        assert sells(v) == [D(1)] and store["finished"] == []
+        assert "exit_retry" in [e["type"] for e in c.consume_desk_events()]
+        v.venue_held["ETH-PERP"] = D(7)                # the user bought more meanwhile
+        due(c)
+        await ticks(orch, c, 1)
+        assert sells(v) == [D(1)]
+        assert store["finished"][0][1] == "failed" and "unknown" in store["finished"][0][2]
+
+    asyncio.run(body())
+
+
+def test_a_lost_perp_close_is_checked_by_a_rebuilt_session_too():
+    async def body():
+        v, orch, c, store, run = await lost_close(landed=True)
+        rec = record(run.plan, status="running", state=store["checkpoints"][run.plan.plan_id])
+        orch2, c2, store2 = make_desk(v, [rec])
+        await orch2.spawn_controller(c2)
+        await ticks(orch2, c2, 4)
+        assert sells(v) == [D(1)] and store2["finished"][0][1] == "completed"
 
     asyncio.run(body())
 
@@ -309,6 +447,37 @@ def test_a_confirmed_cancel_clears_the_record():
         assert v.cancelled == ["ord-1"]
         assert [e["type"] for e in c.consume_desk_events()] == ["plan_cancelled"]
         assert store["checkpoints"][plan.plan_id]["open_orders"] == []
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("filled", [D(0), D("0.4")])
+def test_a_cancelled_plan_trades_no_more_while_its_record_cannot_be_written(filled):
+    async def body():
+        v, plan = Venue(mid=D(100)), limit()
+        orch, c, store = make_desk(v, [record(plan)])
+        await orch.spawn_controller(c)
+        await ticks(orch, c, 1)
+        if filled:
+            v.fill_order("ord-1", amount=filled, partial=True)
+        c.consume_desk_events()
+        real = c._checkpoint
+
+        async def down(*_a):
+            raise RuntimeError("db down")
+
+        c._checkpoint = down
+        store["records"] = []
+        v.set_mid(80)                                  # below the stop
+        await ticks(orch, c, 4)
+        assert v.cancelled == ["ord-1"] and sells(v) == [] and store["finished"] == []
+        assert c.consume_desk_events() == []
+        c._checkpoint = real
+        await ticks(orch, c, 2)
+        assert [e["type"] for e in c.consume_desk_events()] == ["plan_cancelled"]
+        assert sells(v) == [] and store["finished"] == [] and not c.has_runs
+        saved = store["checkpoints"][plan.plan_id]
+        assert saved["open_orders"] == [] and D(saved["filled_base"]) == filled
 
     asyncio.run(body())
 
