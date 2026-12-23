@@ -115,7 +115,9 @@ class HLClient:
 
 def get_candles_sync(coin: str, interval: str = "1h", lookback_ms: int = 7 * 24 * 3600 * 1000) -> list[dict]:
     """Blocking HL candleSnapshot. Oldest-first. Empty on any failure."""
-    symbol = (coin or "").strip().upper()
+    from src.nadobro.market_data.hl_ws import wire_name
+
+    symbol = wire_name(coin)
     if not symbol:
         return []
     end_ms = int(time.time() * 1000)

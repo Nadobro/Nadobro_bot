@@ -77,8 +77,11 @@ def basis_alpha_enabled() -> bool:
 
 # --- process-wide state (one HL feed, one set of rings) ---------------------
 _mids: Dict[str, Deque[tuple]] = {}          # coin -> [(ts, mid), ...]
-_last_book: Dict[str, dict] = {}             # coin -> previous l2 snapshot
-_side_check: Dict[str, Deque[tuple]] = {}    # coin -> [(signed_vol, return), ...]
+# coin -> (the last l2 snapshot read, its order-flow imbalance)
+_last_book: Dict[str, tuple[dict, Optional[float]]] = {}
+# coin -> [(signed_vol, return), ...], only the windows in which both moved
+_side_check: Dict[str, Deque[tuple]] = {}
+_side_sampled: Dict[str, float] = {}         # coin -> time of the last window read
 _side_disabled: set = set()
 _registered = False
 
@@ -138,6 +141,7 @@ def reset_state() -> None:
     _mids.clear()
     _last_book.clear()
     _side_check.clear()
+    _side_sampled.clear()
     _side_disabled.clear()
     _registered = False
 
@@ -186,11 +190,18 @@ def _ofi(coin: str, book: dict) -> Optional[float]:
     Named ``ofi`` and not ``poll_ofi`` precisely because the source is pushed:
     consecutive snapshots really are consecutive book states. Computing the same
     formula off a poll would be a different, much weaker statistic.
+
+    The state is shared by every session on the coin, so all of them that read the
+    same book get the same value: the second reader must not see "no change".
     """
-    prev = _last_book.get(coin)
-    _last_book[coin] = book
-    if not prev:
-        return None
+    prev, value = _last_book.get(coin) or (None, None)
+    if prev is not book:
+        value = _ofi_between(prev, book) if prev else None
+        _last_book[coin] = (book, value)
+    return value
+
+
+def _ofi_between(prev: dict, book: dict) -> Optional[float]:
     delta = _flow.ofi(prev, book)
     if delta is None:
         return None
@@ -210,19 +221,25 @@ def _record_side_check(coin: str, signed_vol: Optional[float]) -> None:
     mapping rather than a test of whether the tape predicts anything — the
     second question is the calibration phase's, and conflating them would
     disable a correct convention on a market that simply mean-reverts.
+
+    A window counts once, however many sessions read it, and only when both the
+    flow and the price moved: a quiet market is no evidence either way.
     """
     ring = _mids.get(coin)
     if signed_vol is None or not ring or len(ring) < 2:
         return
-    hist = _side_check.setdefault(coin, deque(maxlen=500))
     ret = None
     now, last = ring[-1]
+    if now - _side_sampled.get(coin, 0.0) < _TRADE_WINDOW_S:
+        return
+    _side_sampled[coin] = now
     for ts, px in ring:
         if ts >= now - _TRADE_WINDOW_S and px > 0:
             ret = (last - px) / px
             break
-    if ret is None:
+    if not ret or not signed_vol:
         return
+    hist = _side_check.setdefault(coin, deque(maxlen=500))
     hist.append((signed_vol, ret))
     if coin in _side_disabled or len(hist) < _SIDE_CHECK_MIN_SAMPLES:
         return
