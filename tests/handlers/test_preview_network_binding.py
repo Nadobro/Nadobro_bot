@@ -1089,6 +1089,48 @@ async def _build_copy_leaderboard_follow(h: Harness):
     return await _copy_wizard_steps(h)
 
 
+async def _copy_wizard(h: Harness, *steps: str) -> None:
+    for data in steps:
+        await h.tap(data)
+
+
+# authz-stale-copy-confirm: the setup slot is single, so an older card on the
+# SAME network used to start whatever the newer wizard held.
+@pytest.mark.parametrize(
+    "newer",
+    [
+        ("copy:start:7", "copy:budget:1000", "copy:risk:2", "copy:lev:20", "copy:csl:0", "copy:ctp:0"),
+        ("copy:start:7",),
+        ("copy:start:7", "copy:budget:1000"),
+        # No new wizard: older step buttons edited the one this card showed.
+        ("copy:budget:1000", "copy:risk:2", "copy:lev:20", "copy:csl:0", "copy:ctp:0"),
+        ("copy:budget:1000",),
+    ],
+    ids=["finished_wizard", "new_wizard", "partial_wizard", "edited_setup", "partly_edited_setup"],
+)
+def test_an_older_copy_confirm_never_starts_a_newer_setup(h, newer):
+    async def scenario():
+        await _copy_wizard(h, "copy:start:7", "copy:budget:100", "copy:risk:0.5", "copy:lev:5", "copy:csl:10", "copy:ctp:10")
+        old_confirm = h.button("copy:confirm")
+        await _copy_wizard(h, *newer)
+        slot = dict(h.ctx.user_data["copy_setup"])
+        mark = h.screen.mark()
+        await h.tap(old_confirm)
+        return mark, slot
+
+    mark, slot = asyncio.run(scenario())
+    _assert_nothing_executed(h)
+    _assert_expired_notice(h, mark, names=False)
+    assert h.ctx.user_data["copy_setup"] == slot, "the newer setup must survive"
+
+
+@pytest.mark.parametrize("step", ["copy:risk:1", "copy:lev:5", "copy:csl:10", "copy:ctp:10"])
+def test_an_old_step_button_does_not_crash_a_newer_empty_wizard(h, step):
+    asyncio.run(_copy_wizard(h, "copy:start:7", step))
+    assert h.ctx.user_data["copy_setup"]["step"] == "budget"
+    assert "No setup in progress" in h.screen.texts()[-1]
+
+
 async def _open_legacy_custom_size(h: Harness) -> str:
     await h.tap("trade:long")
     await h.tap(h.button("product:long:BTC"))

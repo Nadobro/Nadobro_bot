@@ -1310,12 +1310,12 @@ def copy_cumulative_tp_kb():
     ])
 
 
-def copy_confirm_kb(*, network: str):
+def copy_confirm_kb(*, network: str, setup_id: str):
     """``network``: the network the ``copy_setup`` wizard was run on. Confirm
-    carries it (PREVIEW-NETWORK-BIND): the slot is single, so a newer wizard on
-    another network may have replaced the one this card showed."""
+    carries it (PREVIEW-NETWORK-BIND). ``setup_id``: names the exact settings
+    this card shows; the slot is single, so a newer wizard may replace them."""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Confirm & Start", callback_data=bind_cb("copy:confirm", network))],
+        [InlineKeyboardButton("✅ Confirm & Start", callback_data=bind_cb(f"copy:confirm:{setup_id}", network))],
         [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
     ])
 

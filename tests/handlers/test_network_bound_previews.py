@@ -157,7 +157,7 @@ def _est():
         lambda: vault_handler._withdraw_confirm_card(1.0, {}, nonce="0a1b2c3d"),
         lambda: strategy_handler._vol_fee_quote_key(_est(), 0.0),
         lambda: keyboards.trade_confirm_kb(),
-        lambda: keyboards.copy_confirm_kb(),
+        lambda: keyboards.copy_confirm_kb(setup_id="0a1b2c3d"),
         lambda: portfolio_deck.portfolio_deck_kb(True, True),
     ],
     ids=[
@@ -187,7 +187,7 @@ def test_executing_buttons_are_tagged_with_the_network_they_were_rendered_on():
     assert "pos:close_all:testnet" in callbacks
     assert "pos:close_all" not in callbacks
     assert _callbacks(keyboards.trade_confirm_kb(network="testnet"))[1] == "exec_trade:pending:testnet"
-    assert _callbacks(keyboards.copy_confirm_kb(network="testnet"))[0] == "copy:confirm:testnet"
+    assert _callbacks(keyboards.copy_confirm_kb(network="testnet", setup_id="0a1b2c3d"))[0] == "copy:confirm:0a1b2c3d:testnet"
     assert keyboards.confirm_close_all_kb(network="mainnet").inline_keyboard[0][0].callback_data == (
         "pos:confirm_close_all:mainnet"
     )
