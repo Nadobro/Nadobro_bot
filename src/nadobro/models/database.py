@@ -2691,6 +2691,7 @@ def get_signal_outcomes(
 def insert_fill_sync(data: dict) -> Optional[int]:
     cols = ["trade_id", "network", "user_id", "subaccount_hex", "order_digest", "product_id", "placed_at_ts"]
     filtered = {k: v for k, v in data.items() if k in cols and v is not None}
+    filtered["credited_fill_size"] = 0
     col_names = list(filtered.keys())
     vals = [filtered[c] for c in col_names]
     query = pgsql.SQL("INSERT INTO fill_sync_queue ({}) VALUES ({}) RETURNING id").format(
@@ -2758,6 +2759,26 @@ def resolve_fill_sync(sync_id: int):
         "UPDATE fill_sync_queue SET status = 'resolved', claimed_at = NULL, resolved_at = %s WHERE id = %s",
         (datetime.now(timezone.utc).isoformat(), sync_id),
     )
+
+
+def claim_fill_sync_credit(sync_id: int, filled_size: float, *, legacy_credited: float = 0.0) -> float:
+    """Base size of this order not yet credited to the user's volume; marks it
+    credited in the same statement, so no fill is ever credited twice. The
+    amount lives on the queue row because nado_sync writes the trade row's
+    ``fill_size`` too. ``legacy_credited`` stands in for a row queued before the
+    column existed."""
+    row = execute_returning(
+        """
+        UPDATE fill_sync_queue q
+           SET credited_fill_size = GREATEST(p.credited, %s)
+          FROM (SELECT id, COALESCE(credited_fill_size, %s) AS credited
+                  FROM fill_sync_queue WHERE id = %s FOR UPDATE) p
+         WHERE q.id = p.id
+        RETURNING GREATEST(%s - p.credited, 0) AS uncredited
+        """,
+        (float(filled_size), float(legacy_credited), int(sync_id), float(filled_size)),
+    )
+    return float((row or {}).get("uncredited") or 0.0)
 
 
 def expire_fill_sync(sync_id: int):

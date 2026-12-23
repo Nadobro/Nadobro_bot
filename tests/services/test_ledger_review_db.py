@@ -621,3 +621,132 @@ def test_a_strategy_stops_own_close_is_counted_in_its_session():
     assert m["realized_pnl"] == pytest.approx(-4.0) and m["net_base"] == pytest.approx(0.0)
     assert float(_one("SELECT total_volume_usd AS v FROM strategy_sessions WHERE id = %s", sid)["v"]
                  ) == pytest.approx(1196)
+
+
+# --- the fill queue's volume credit ------------------------------------------
+# accounting-testnet-fill-counted-mainnet, accounting-limit-close-volume-double,
+# accounting-limit-order-expired-after-2h (status promotion, sync-first credit)
+
+@pytest.fixture
+def referred():
+    """U1 was referred by U2. Returns U1's (total, mainnet, testnet) volume and referral events."""
+    _exec("DELETE FROM fill_sync_queue")
+    _exec("UPDATE users SET total_trades = 0, total_volume_usd = 0, mainnet_volume_usd = 0, testnet_volume_usd = 0 "
+          "WHERE telegram_id = %s", U1)
+    code = _one("INSERT INTO invite_codes (code_hash, public_code, code_type, code_prefix, created_by, "
+                "referrer_user_id, network) VALUES ('ledgerhash','LEDGERX','referral','LED',%s,%s,'mainnet') "
+                "RETURNING id", U2, U2)["id"]
+    _exec("INSERT INTO referrals (referrer_user_id, referred_user_id, invite_code_id) VALUES (%s,%s,%s)", U2, U1, code)
+
+    def read():
+        u = _one("SELECT total_volume_usd t, mainnet_volume_usd m, testnet_volume_usd te, total_trades n "
+                 "FROM users WHERE telegram_id = %s", U1)
+        events = _all("SELECT network, volume_usd, trade_count_delta FROM referral_volume_events "
+                      "WHERE referred_user_id = %s ORDER BY id", U1)
+        return (tuple(round(float(u[k] or 0), 6) for k in ("t", "m", "te")), int(u["n"] or 0),
+                [(e["network"], round(float(e["volume_usd"]), 6), int(e["trade_count_delta"])) for e in events])
+
+    yield read
+    _exec("DELETE FROM referral_volume_events WHERE referred_user_id = %s", U1)
+    _exec("DELETE FROM referrals WHERE referred_user_id = %s", U1)
+    _exec("DELETE FROM invite_codes WHERE code_hash = 'ledgerhash'")
+
+
+def _order(digest, *, network="testnet", order_type="LIMIT", side="long", size=0.1, status="pending"):
+    """A resting order as execute_limit_order / limit_close_position leave it."""
+    from src.nadobro.models.database import insert_trade
+    from src.nadobro.trading.trade_service import _enqueue_fill_sync
+
+    tid = insert_trade({"user_id": U1, "product_id": 2, "product_name": "BTC-PERP", "order_type": order_type,
+                        "side": side, "size": size, "price": 60000, "status": status, "order_digest": digest,
+                        "source": "manual"}, network=network)
+    _enqueue_fill_sync(tid, network, U1, SimpleNamespace(subaccount_hex=SUB_A), digest, 2)
+    return tid
+
+
+def _fill_tick(digest, filled, price=60000.0):
+    """One real sync_pending_fills tick; the archive reports ``filled`` base."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.nadobro.runtime import scheduler
+    from src.nadobro.trading import trade_service
+    from src.nadobro.users import user_service
+    from src.nadobro.venue import nado_archive
+
+    order = {"digest": digest, "is_filled": filled > 0, "fill_price": price, "fill_size": filled, "fee": 0.0,
+             "builder_fee": 0.0, "realized_pnl": 0, "first_fill_ts": int(time.time())}
+    client = MagicMock(subaccount_hex=SUB_A)
+    client.get_open_orders.return_value = [{"digest": digest}]
+    _exec("UPDATE fill_sync_queue SET last_attempt_at = NULL")
+    with (
+        patch.object(nado_archive, "query_orders_by_digests", return_value={digest: order}),
+        patch.object(nado_archive, "query_order_by_digest", return_value=order if filled else None),
+        patch.object(nado_archive, "is_archive_rate_limited", return_value=False),
+        patch.object(user_service, "get_user_nado_client", return_value=client),
+        patch.object(trade_service, "get_user_nado_client", return_value=client),
+        patch.object(scheduler, "_notify_limit_order_filled_once", new=AsyncMock()),
+    ):
+        asyncio.run(scheduler.sync_pending_fills())
+
+
+def test_a_testnet_fill_is_credited_to_testnet(referred):
+    _order("0xledgerq1")
+    _fill_tick("0xledgerq1", 0.1)
+    assert referred() == ((6000.0, 0.0, 6000.0), 0, [("testnet", 6000.0, 0)])
+
+
+def test_a_limit_close_is_credited_once(referred):
+    _order("0xledgerq2", network="mainnet", order_type="LIMIT_CLOSE", side="SELL")
+    _fill_tick("0xledgerq2", 0.1)
+    assert referred() == ((6000.0, 6000.0, 0.0), 1, [("mainnet", 6000.0, 1)])
+
+
+def test_a_limit_close_filled_in_two_halves_is_credited_once(referred):
+    _order("0xledgerq3", network="mainnet", order_type="LIMIT_CLOSE", side="SELL")
+    _fill_tick("0xledgerq3", 0.05)
+    _fill_tick("0xledgerq3", 0.1)
+    assert referred() == ((6000.0, 6000.0, 0.0), 1, [("mainnet", 3000.0, 0), ("mainnet", 3000.0, 1)])
+
+
+@pytest.mark.parametrize("order_type,side", [("LIMIT", "long"), ("LIMIT_CLOSE", "SELL")])
+def test_a_fill_the_venue_sync_saw_first_is_still_credited(referred, order_type, side):
+    """The credit was derived from the trade row's fill_size, which the sync writes too."""
+    tid = _order("0xledgerq4", order_type=order_type, side=side)
+    sign = 1 if side == "long" else -1
+    _write(U1, [_match(9101, base=sign * 0.04, price=60000, digest="0xledgerq4")])
+    row = _one("SELECT status, submission_idx, filled_at FROM trades_testnet WHERE id = %s", tid)
+    assert row["status"] == "partially_filled" and int(row["submission_idx"]) == 9101 and row["filled_at"]
+    _fill_tick("0xledgerq4", 0.04)
+    _write(U1, [_match(9102, base=sign * 0.06, price=60000, digest="0xledgerq4")])
+    _fill_tick("0xledgerq4", 0.1)
+    assert referred()[0] == (6000.0, 0.0, 6000.0)
+    assert _one("SELECT status FROM fill_sync_queue WHERE trade_id = %s", tid)["status"] == "resolved"
+
+
+def test_a_queue_row_from_before_the_deploy_is_neither_lost_nor_credited_twice(referred):
+    half = _order("0xledgerq5")                        # the old code credited the first half
+    _exec("UPDATE trades_testnet SET status = 'partially_filled', fill_size = 0.05 WHERE id = %s", half)
+    _exec("UPDATE fill_sync_queue SET credited_fill_size = NULL")
+    _fill_tick("0xledgerq5", 0.1)
+    assert referred()[0][2] == 3000.0
+    synced = _order("0xledgerq6")                      # the old sync wrote fill_size, nobody credited it
+    _exec("UPDATE trades_testnet SET fill_size = 0.1 WHERE id = %s", synced)
+    _exec("UPDATE fill_sync_queue SET credited_fill_size = NULL")
+    _fill_tick("0xledgerq6", 0.1)
+    assert referred()[0][2] == 9000.0
+
+
+@pytest.mark.parametrize("order_type,side,before,after", [
+    ("LIMIT", "long", "pending", "filled"),
+    ("LIMIT", "long", "cancelled", "filled"),           # a false cancel of the old code
+    ("LIMIT_CLOSE", "SELL", "pending", "closed"),
+])
+def test_a_venue_match_promotes_the_status_of_its_order(order_type, side, before, after):
+    """accounting-limit-order-expired-after-2h: with nobody polling the order any
+    more, the synced fill stayed on a 'pending' row that no total counts."""
+    from src.nadobro.models.database import get_analytics_fills
+
+    tid = _order("0xledgerq7", order_type=order_type, side=side, status=before)
+    _write(U1, [_match(9103, base=0.1 if side == "long" else -0.1, price=60000, digest="0xledgerq7")])
+    assert _one("SELECT status FROM trades_testnet WHERE id = %s", tid)["status"] == after
+    assert len(get_analytics_fills(U1, "testnet")) == 1

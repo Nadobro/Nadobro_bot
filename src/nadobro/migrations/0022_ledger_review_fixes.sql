@@ -5,6 +5,10 @@
 -- recently tried), so resting limit orders cannot starve newer fills.
 ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
 
+-- Base size already credited to the user's volume and referrer. It used to be
+-- read off the trade row's fill_size, which the venue sync writes as well.
+ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS credited_fill_size DOUBLE PRECISION;
+
 -- Fill dedupe key: one match_orders transaction settles both sides under one
 -- submission_idx, so a globally unique submission_idx dropped the second side's
 -- fill. Every row the old index allowed satisfies the new one.

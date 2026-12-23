@@ -1634,7 +1634,13 @@ def _write_matches(
                       fill_size = CASE WHEN %s > 0 THEN %s ELSE fill_size END,
                       fill_price = CASE WHEN %s > 0 THEN %s ELSE fill_price END,
                       price = CASE WHEN %s > 0 THEN %s ELSE price END,
-                      fill_fee = CASE WHEN %s > 0 THEN %s ELSE fill_fee END
+                      fill_fee = CASE WHEN %s > 0 THEN %s ELSE fill_fee END,
+                      -- A venue match proves the order filled. With nobody
+                      -- polling the order any more the row stayed 'pending'
+                      -- (or falsely 'cancelled'), which no total counts.
+                      status = CASE WHEN COALESCE(status, 'pending') NOT IN ('pending', 'cancelled') THEN status
+                                    WHEN %s >= ABS(size) * 0.999999 THEN 'filled' ELSE 'partially_filled' END,
+                      filled_at = COALESCE(filled_at, %s)
                     WHERE id = %s
                     """,
                     (
@@ -1644,6 +1650,7 @@ def _write_matches(
                         float(price_h), float(price_h),
                         float(price_h), float(price_h),
                         float(fee_h), float(fee_h),
+                        float(base_h), _timestamp_or_now(match.get("timestamp")),
                         recorder_row["id"],
                     ),
                 )
@@ -1719,6 +1726,9 @@ def _write_matches(
                         fill_size = CASE WHEN %s > 0 THEN %s ELSE fill_size END,
                         fill_price = CASE WHEN %s > 0 THEN %s ELSE fill_price END,
                         source = COALESCE(%s, source),
+                        -- As above: a limit close can still say 'pending' here.
+                        status = CASE WHEN COALESCE(status, 'pending') NOT IN ('pending', 'cancelled') THEN status
+                                      WHEN %s >= ABS(size) * 0.999999 THEN 'closed' ELSE 'partially_filled' END,
                         product_id = COALESCE(NULLIF(product_id, 0), %s),
                         product_name = COALESCE(NULLIF(product_name, ''), %s),
                         strategy_session_id = COALESCE(strategy_session_id, %s)
@@ -1726,7 +1736,7 @@ def _write_matches(
                     """,
                     (submission_idx, f"{fee_h:f}", fee_x18, base_x18, quote_x18,
                      float(base_h), float(base_h), float(price_h), float(price_h), booked_source,
-                     insert_pid, insert_pname, session_id, _placeholder["id"]),
+                     float(base_h), insert_pid, insert_pname, session_id, _placeholder["id"]),
                 )
                 _stamp_venue_fields_on_row(network, int(_placeholder["id"]), match, insert_pid)
                 if session_id:

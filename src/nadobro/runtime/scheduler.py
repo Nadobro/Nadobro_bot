@@ -648,7 +648,7 @@ async def sync_pending_fills():
             claim_pending_fill_syncs, update_trade, resolve_fill_sync,
             expire_fill_sync, release_fill_sync,
             increment_session_metrics,
-            get_trade_by_id,
+            get_trade_by_id, claim_fill_sync_credit,
         )
         from src.nadobro.venue.nado_archive import (
             ArchiveReadUnavailable,
@@ -799,16 +799,29 @@ async def sync_pending_fills():
                     previous_fill_size = abs(float((trade_row or {}).get("fill_size") or 0.0))
                     current_fill_size = abs(float(fill_data.get("fill_size") or 0.0))
                     delta_fill_size = max(0.0, current_fill_size - previous_fill_size)
-                    if delta_fill_size > 0:
+                    # The only place a queued order's volume is credited (a limit
+                    # close included). An entry queued by the old code has no
+                    # credited size: only the fills it had itself recorded, the
+                    # partial ones, were credited.
+                    recorded_partial = str((trade_row or {}).get("status") or "") == "partially_filled"
+                    uncredited = await run_blocking(
+                        claim_fill_sync_credit, sync_id, current_fill_size,
+                        legacy_credited=previous_fill_size if recorded_partial else 0.0,
+                    )
+                    if uncredited > 1e-12:
                         try:
                             await run_blocking(
                                 update_trade_stats,
                                 int(entry["user_id"]),
-                                delta_fill_size * float(fill_data.get("fill_price") or 0.0),
-                                False,
+                                uncredited * float(fill_data.get("fill_price") or 0.0),
+                                is_close_trade and not is_partial,
+                                network=network,
                             )
                         except Exception:
-                            pass
+                            logger.warning(
+                                "volume not credited for trade %s user=%s", trade_id, entry["user_id"], exc_info=True,
+                            )
+                    if delta_fill_size > 0:
                         session_id = int((trade_row or {}).get("strategy_session_id") or 0)
                         if session_id > 0:
                             try:
