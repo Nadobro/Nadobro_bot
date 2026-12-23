@@ -169,6 +169,47 @@ NATURAL_LANGUAGE_STRATEGY_PHRASES: tuple[StrategyPhrase, ...] = (
 # never saved a value; an explicit user SL is never overridden.
 GRID_FAMILY_DEFAULT_SL_PCT = 5.0
 
+# Mid's default session stop-loss follows the same 5% (owner go-ahead 2026-12-23,
+# MID-DEFAULT-SL-BELOW-FEES). The old 0.5% of margin was $0.50 on $100 against a
+# first order whose own round-trip fee is larger at any leverage above ~6x, so a
+# default Mid session stopped out on fees from its first fill.
+MID_DEFAULT_SL_PCT = GRID_FAMILY_DEFAULT_SL_PCT
+
+# Default leverage for the grid / market-maker family when the user has not
+# picked one (owner go-ahead 2026-12-23). It used to be the PAIR MAXIMUM (50x on
+# BTC): a $100 margin deployed $5,000, one fill's fee was most of a small stop,
+# and liquidation sat a ~2% move away. An explicit leverage choice is untouched.
+DEFAULT_MM_LEVERAGE = 5.0
+
+
+def default_mm_leverage(pair_max: float | None) -> float:
+    """Session leverage for grid/rgrid/dgrid/mid when none was chosen: 5x,
+    never above the pair's own maximum, never below 1x."""
+    try:
+        cap = float(pair_max) if pair_max is not None else DEFAULT_MM_LEVERAGE
+    except (TypeError, ValueError):
+        cap = DEFAULT_MM_LEVERAGE
+    if cap <= 0:
+        cap = DEFAULT_MM_LEVERAGE
+    return max(1.0, min(DEFAULT_MM_LEVERAGE, cap))
+
+
+def resolve_mm_session_leverage(conf: Mapping | None, pair_max: float | None) -> float:
+    """THE session leverage for grid/rgrid/dgrid/mid — one rule for the start
+    path, the preview and every card: the user's own ``mm_leverage_override``
+    when set (never above the pair maximum), else ``default_mm_leverage``."""
+    try:
+        selected = float((conf or {}).get("mm_leverage_override") or 0.0)
+    except (TypeError, ValueError):
+        selected = 0.0
+    if selected <= 0:
+        return default_mm_leverage(pair_max)
+    try:
+        cap = float(pair_max) if pair_max is not None else selected
+    except (TypeError, ValueError):
+        cap = selected
+    return max(1.0, min(selected, cap) if cap > 0 else selected)
+
 SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
     "grid": {
         "notional_usd": 75.0, "spread_bp": 4.0, "interval_seconds": 45, "tp_pct": 0.6,
@@ -224,7 +265,7 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "spread_bp": 5.0,
         "interval_seconds": 60,
         "tp_pct": 0.6,
-        "sl_pct": 0.5,
+        "sl_pct": MID_DEFAULT_SL_PCT,
         "levels": 2,
         "min_spread_bp": -10.0,
         "max_spread_bp": 100.0,
@@ -237,9 +278,14 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         # Mid Mode accepts directional_bias as a float in [-1.0, +1.0] (Tread spec).
         # 0.0 == neutral; ±1.0 maxes the side tilt and triggers the +20% margin uplift.
         "directional_bias": 0.0,
-        "inventory_soft_limit_usd": 60.0,
-        "inventory_hard_limit_usd": 75.0,
-        "expected_budget_usd": 10.0,
+        # MID-FIXED-DOLLAR-LIMITS (2026-12-23): 0 = AUTO. These were fixed
+        # dollars ($60 / $75 / $10) regardless of size, so a $500 quote filled
+        # once and the $75 cap muted that side for good, and the $10 budget
+        # latched a large session silently. Auto scales with the deployed size
+        # (engine_runtime mid mapping); the session stop-loss is the loss limit.
+        "inventory_soft_limit_usd": 0.0,
+        "inventory_hard_limit_usd": 0.0,
+        "expected_budget_usd": 0.0,
         "mid_execution_mode": "normal",
     },
     "dn": {
@@ -365,7 +411,7 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "interval_seconds": 60,
         "levels": 2,
         "tp_pct": 0.6,
-        "sl_pct": 0.5,
+        "sl_pct": MID_DEFAULT_SL_PCT,
         "min_spread_bp": -10.0,
         "max_spread_bp": 100.0,
         "reference_mode": "mid",
@@ -375,9 +421,14 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "vol_sensitivity": 0.0,
         "quote_ttl_seconds": 90,
         "directional_bias": 0.0,
-        "inventory_soft_limit_usd": 60.0,
-        "inventory_hard_limit_usd": 75.0,
-        "expected_budget_usd": 10.0,
+        # MID-FIXED-DOLLAR-LIMITS (2026-12-23): 0 = AUTO. These were fixed
+        # dollars ($60 / $75 / $10) regardless of size, so a $500 quote filled
+        # once and the $75 cap muted that side for good, and the $10 budget
+        # latched a large session silently. Auto scales with the deployed size
+        # (engine_runtime mid mapping); the session stop-loss is the loss limit.
+        "inventory_soft_limit_usd": 0.0,
+        "inventory_hard_limit_usd": 0.0,
+        "expected_budget_usd": 0.0,
         "mid_execution_mode": "normal",
     },
     "dn": {

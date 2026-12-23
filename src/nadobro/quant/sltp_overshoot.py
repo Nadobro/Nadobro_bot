@@ -147,6 +147,17 @@ def close_cost_pct(
     return pv * r / mg * 100.0
 
 
+def min_sl_pct_for_fees(
+    order_notional: object, margin: object, rate: Optional[float] = None
+) -> float:
+    """Smallest session stop-loss (%-of-``margin``) that ONE order's own fees
+    cannot reach: the entry fill plus the flatten the rail reserves for, both at
+    the taker rate. A stop at or below this fires on fees from the first fill,
+    before price has moved at all (SL-BELOW-FIRST-FILL-FEES). ``0`` when either
+    input is unknown."""
+    return 2.0 * close_cost_pct(order_notional, margin, rate)
+
+
 def move_bp(prev_mark: float, mark: float) -> float:
     """Absolute price move between two marks, in basis points. ``0`` when either
     mark is missing/non-positive (no usable volatility estimate → no buffer)."""

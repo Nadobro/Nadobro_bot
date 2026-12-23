@@ -33,7 +33,7 @@ def _isolate(monkeypatch):
     er._OVERLAY_FUNDING_CACHE.clear()
 
 
-def test_overlay_steers_mid_bias_and_size():
+def test_overlay_steers_mid_bias_and_leaves_size_alone():
     cfg = {
         "order_amount_quote": Decimal("500"),
         "spread_bid_pct": Decimal("0.0005"),
@@ -44,9 +44,10 @@ def test_overlay_steers_mid_bias_and_size():
     asyncio.run(er._maybe_apply_overlay(
         7, "mainnet", "mid", "BTC", 2, cfg, state, client=_FakeClient(), mid=131.6,
     ))
-    # Uptrend -> long bias applied, size scaled up, spread widened.
+    # Uptrend -> long bias applied, spread widened; the user's size is untouched
+    # (OVERLAY-REWRITES-LADDER: the overlay no longer resizes orders).
     assert cfg["directional_bias"] > 0.2
-    assert Decimal(str(cfg["order_amount_quote"])) > Decimal("500")
+    assert Decimal(str(cfg["order_amount_quote"])) == Decimal("500")
 
 
 def test_overlay_never_overwrites_user_set_bias():

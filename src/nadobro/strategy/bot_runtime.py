@@ -1176,6 +1176,21 @@ def _run_mm_start_guard(telegram_id: int, network: str, product: str, leverage: 
         except Exception:  # noqa: BLE001 - never block start on a resolver hiccup
             logger.debug("liquidation-safety start guard skipped", exc_info=True)
 
+    # --- Fee-floor guard (SL-BELOW-FIRST-FILL-FEES) -------------------------
+    # Refuse a stop-loss that ONE order's own fees would trip. Best-effort on the
+    # price read only: no mid -> no verdict, the live rail still applies.
+    try:
+        mid_px = float((client.get_market_price(product_id) or {}).get("mid") or 0.0)
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(no price -> skip this advisory gate)
+        mid_px = 0.0
+    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+
+    fee_ok, fee_msg = sl_fee_floor_verdict(
+        _lev_strategy, state, mid=mid_px, product=product, leverage=eff_lev, network=network,
+    )
+    if not fee_ok:
+        return False, fee_msg
+
     return True, ""
 
 
@@ -1399,6 +1414,9 @@ def start_user_bot(
             "mm_gate_since_ts": 0.0,
         }
     )
+    # The engine clamps its effective leverage to this every cycle, so a stored
+    # leverage chosen for another market can never exceed this pair's ceiling.
+    state["pair_max_leverage"] = float(max_leverage)
     if strategy == "mid" and mid_override_selected:
         # The engine resolves this field before session leverage. Persist the
         # capped value into this session state so an old cross-asset setting

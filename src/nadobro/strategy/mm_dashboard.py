@@ -909,7 +909,14 @@ def render_fills_lines(state: dict, limit: int = 10, db_fills: Optional[list] = 
 
 def _resolve_leverage_for_card(strategy_id: str, conf: dict, network: str, product: str) -> float:
     """Helper: same leverage source the engine uses, so cards don't drift."""
+    from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
+
     try:
-        return float(get_product_max_leverage(product, network=network))
+        pair_max: float | None = float(get_product_max_leverage(product, network=network))
     except Exception:
-        return max(1.0, _safe_float(conf.get("leverage"), 3.0))
+        pair_max = None
+    session_lev = _safe_float(conf.get("leverage"), 0.0)
+    if session_lev > 0 and _safe_float(conf.get("mm_leverage_override"), 0.0) <= 0:
+        # A running session's own leverage is the truth for its card.
+        return max(1.0, session_lev)
+    return resolve_mm_session_leverage(conf, pair_max)

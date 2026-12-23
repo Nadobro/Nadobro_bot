@@ -52,8 +52,9 @@ def test_old_defaults_move_to_five_percent(store):
     for sid in ("rgrid", "dgrid"):
         assert st[sid]["sl_pct"] == GRID_FAMILY_DEFAULT_SL_PCT
         assert st[sid]["rgrid_stop_loss_pct"] == GRID_FAMILY_DEFAULT_SL_PCT
-    # Everything else untouched, incl. Mid's own 0.5% and the TPs.
-    assert st["mid"]["sl_pct"] == 0.5
+    # Mid's old 0.5% default moves too (its own marker); the TPs are untouched.
+    assert st["mid"]["sl_pct"] == 5.0
+    assert ss.MID_SL_MIGRATION in settings["migrations"]
     assert st["grid"]["tp_pct"] == 0.6 and st["rgrid"]["rgrid_take_profit_pct"] == 1.2
     assert ss.GRID_FAMILY_SL_MIGRATION in settings["migrations"]
 
@@ -118,3 +119,37 @@ def test_new_user_is_born_migrated(store):
 
     ss.update_user_settings(1, lambda s: s["strategies"]["grid"].__setitem__("sl_pct", 0.5))
     assert ss.get_user_settings(1)[1]["strategies"]["grid"]["sl_pct"] == 0.5
+
+
+def test_mid_custom_stop_is_kept_and_a_later_half_percent_survives(store):
+    """MID-DEFAULT-SL-BELOW-FEES: only a stored value that exactly equals the old
+    0.5% default moves; a custom Mid stop is the user's, and a 0.5% chosen AFTER
+    the migration is recorded is kept."""
+    blob = _saved_blob()
+    blob["strategies"]["mid"]["sl_pct"] = 1.5
+    store["user_settings:1:mainnet"] = json.dumps(blob)
+    assert ss.get_user_settings(1)[1]["strategies"]["mid"]["sl_pct"] == 1.5
+
+    blob = _saved_blob(migrations=[ss.GRID_FAMILY_SL_MIGRATION, ss.MID_SL_MIGRATION])
+    store["user_settings:1:mainnet"] = json.dumps(blob)
+    assert ss.get_user_settings(1)[1]["strategies"]["mid"]["sl_pct"] == 0.5
+
+
+def test_mid_fixed_dollar_limits_move_to_auto_once(store):
+    """MID-FIXED-DOLLAR-LIMITS: the old $60 / $75 / $10 defaults were saved into
+    every blob. Exactly those values become 0 (= auto, scales with size); a
+    custom limit is kept, and a $60 chosen after the migration is kept too."""
+    blob = _saved_blob()
+    blob["strategies"]["mid"].update({
+        "inventory_soft_limit_usd": 60.0, "inventory_hard_limit_usd": 300.0,
+        "expected_budget_usd": 10.0,
+    })
+    store["user_settings:1:mainnet"] = json.dumps(blob)
+    mid = ss.get_user_settings(1)[1]["strategies"]["mid"]
+    assert mid["inventory_soft_limit_usd"] == 0.0
+    assert mid["inventory_hard_limit_usd"] == 300.0       # custom — kept
+    assert mid["expected_budget_usd"] == 0.0
+
+    blob["migrations"] = [ss.MID_LIMITS_MIGRATION]
+    store["user_settings:1:mainnet"] = json.dumps(blob)
+    assert ss.get_user_settings(1)[1]["strategies"]["mid"]["inventory_soft_limit_usd"] == 60.0

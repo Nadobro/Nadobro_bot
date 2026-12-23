@@ -289,23 +289,23 @@ def test_the_engine_and_the_card_agree_on_the_step():
 
 def test_the_card_reads_the_leverage_the_run_will_deploy_at():
     """The stored per-strategy config has no ``leverage`` — the session value is
-    resolved at START from the pair max — so _conf_for_card must inject it or every
-    size on the card is computed at the wrong leverage (CARD-LEV-DIVERGE)."""
+    resolved at START (the user's own choice, else the 5x default) — so
+    _conf_for_card must inject it or every size on the card is computed at the
+    wrong leverage (CARD-LEV-DIVERGE)."""
     from types import SimpleNamespace
 
     from src.nadobro.handlers.strategy_handler import (
         _conf_for_card, _mm_effective_leverage,
     )
-    from src.nadobro.config import get_product_max_leverage
+    from src.nadobro.strategy.strategy_registry import DEFAULT_MM_LEVERAGE
 
     ctx = SimpleNamespace(user_data={"strategy_pair:rgrid": "BTC"})
     conf = _conf_for_card(
         {"strategies": {"rgrid": {"notional_usd": 100.0, "levels": 4}}},
         "rgrid", ctx, "mainnet",
     )
-    pair_max = float(get_product_max_leverage("BTC", network="mainnet"))
-    assert conf["leverage"] == pair_max, "the card must use the pair max, not 3x"
-    assert _mm_effective_leverage(conf) == pair_max
+    assert conf["leverage"] == DEFAULT_MM_LEVERAGE, "the card must use the start default"
+    assert _mm_effective_leverage(conf) == DEFAULT_MM_LEVERAGE
 
     # An explicit override still wins, in the card exactly as in the engine.
     conf_ov = _conf_for_card(
@@ -321,15 +321,14 @@ def test_the_card_reads_the_leverage_the_run_will_deploy_at():
         {"strategies": {"dn": {}}, "default_leverage": 20}, "dn", ctx, "mainnet",
     )["leverage"] == 5.0
 
-    # mid now deploys at the PAIR MAX too (product-owner directive 2026-08),
-    # fixing the old card/engine divergence where the card advertised pair-max
-    # while the run used default_leverage.
+    # mid follows the same rule as the grids: 5x default (owner go-ahead
+    # 2026-12-23, replacing the 2026-08 pair-max directive), never default_leverage.
     ctx_mid = SimpleNamespace(user_data={"strategy_pair:mid": "BTC"})
     conf_mid = _conf_for_card(
         {"strategies": {"mid": {"notional_usd": 100.0}}, "default_leverage": 3},
         "mid", ctx_mid, "mainnet",
     )
-    assert conf_mid["leverage"] == pair_max, "mid must use the pair max, not default_leverage"
+    assert conf_mid["leverage"] == DEFAULT_MM_LEVERAGE, "mid must use the 5x default, not default_leverage"
 
 
 def test_rgrid_risk_card_explains_the_cap_and_its_failure_modes():

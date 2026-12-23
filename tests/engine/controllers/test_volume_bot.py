@@ -8,6 +8,7 @@ from tests.engine._mock_nado import MockNadoAdapter
 from src.nadobro.engine.controllers.volume_bot import VolumeBotController
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+from src.nadobro.engine.types import TradeType
 
 
 def _vb_kwargs(configs, *, adapter=None):
@@ -531,40 +532,141 @@ def test_buy_crosses_with_marketable_limit_after_deadline():
     asyncio.run(body())
 
 
+def _held_bag(configs):
+    """A controller that has bought at 100 and is resting its first sell."""
+    adapter = MockNadoAdapter(mid=Decimal(100))
+    orch = ExecutorOrchestrator()
+    c = VolumeBotController(
+        user_id=1, orchestrator=orch, adapter=adapter, inventory=InventoryRepository(),
+        configs={
+            "vol_taker_mode": 0, "trading_pair": "KBTC", "total_amount_quote": "100",
+            "spot_maker_fee_rate": "0", "vol_chase_interval_seconds": 0, **configs,
+        },
+        controller_id="VB",
+    )
+    return adapter, orch, c
+
+
 def test_sell_cross_respects_loss_floor():
-    """A cross that would blow the per-cycle loss budget is skipped: the
-    remainder re-rests as a maker sell at max(ask, floor) instead."""
+    """A cross that would blow the per-cycle loss budget is held: the resting
+    sell is left exactly as it was — and the leg is NOT latched as crossed, so
+    the cross is taken as soon as the bid is back inside the budget.
+
+    VOL-STUCK-BAG: the old code latched ``leg_crossed`` and cancelled the sell
+    before checking the floor, which disabled every later cross for the leg."""
     async def body():
-        adapter = MockNadoAdapter(mid=Decimal(100))
-        orch = ExecutorOrchestrator()
-        c = VolumeBotController(
-            user_id=1,
-            orchestrator=orch,
-            adapter=adapter,
-            inventory=InventoryRepository(),
-            configs={
-                "vol_taker_mode": 0,
-                "trading_pair": "KBTC",
-                "total_amount_quote": "100",
-                "spot_maker_fee_rate": "0",
-                "vol_max_cycle_loss_bp": 5,       # floor 99.95 > bid*(1-15bp)=99.85
-            },
-            controller_id="VB",
-        )
+        adapter, orch, c = _held_bag({"vol_max_cycle_loss_bp": 5})  # floor 99.95 > 99.85
         await orch.spawn_controller(c)
-        buy = orch.get(c.buy_id)
-        adapter.fill_order(buy.order.id, price=Decimal("100"))
+        adapter.fill_order(orch.get(c.buy_id).order.id, price=Decimal("100"))
         await orch.tick_controller(c.id)
         first_sell = orch.get(c.sell_id)
-        assert first_sell is not None
 
         c.leg_started_ts -= 80
         await orch.tick_controller(c.id)
 
-        assert c.crosses == 1                       # attempt counted...
-        replacement = orch.get(c.sell_id)
-        assert replacement.id != first_sell.id
-        assert replacement.order.price == Decimal("100.00")   # ...but re-rested at the ask, not crossed
+        assert c.crosses == 0
+        assert c.leg_crossed is False
+        assert orch.get(c.sell_id).id == first_sell.id      # untouched, still resting
+        assert first_sell.order.id not in adapter.cancelled
+
+        adapter.set_mid(Decimal("100.20"))                  # cross px 100.0497 >= floor
+        await orch.tick_controller(c.id)
+        assert c.crosses == 1
+        assert orch.get(c.sell_id).id != first_sell.id
+
+    asyncio.run(body())
+
+
+def test_session_loss_limit_fires_on_a_held_losing_bag():
+    """VOL-STUCK-BAG: the price falls after the buy. The sell is pinned at the
+    loss floor, no round trip ever completes, and the realized-only limit could
+    never fire. Judged WITH the bag it does: flatten through the floor, stop."""
+    async def body():
+        adapter, orch, c = _held_bag({
+            "vol_max_cycle_loss_bp": 5, "vol_session_loss_limit_usd": "2",
+        })
+        await orch.spawn_controller(c)
+        adapter.fill_order(orch.get(c.buy_id).order.id, price=Decimal("100"))
+        await orch.tick_controller(c.id)
+        first_sell = orch.get(c.sell_id)
+
+        adapter.set_mid(Decimal("99"))                      # -1%: inside the $2 limit
+        c._last_bag_check_ts = 0.0
+        await orch.tick_controller(c.id)
+        assert c._emergency_exit_reason == ""
+        assert c.completed is False
+
+        adapter.set_mid(Decimal("97"))                      # -3%: past the $2 limit
+        c._last_bag_check_ts = 0.0
+        await orch.tick_controller(c.id)
+        assert c._emergency_exit_reason == "session_loss_limit"
+        exit_sell = orch.get(c.sell_id)
+        assert exit_sell.id != first_sell.id
+        assert exit_sell.order.price < c._sell_floor()      # priced through the floor
+
+        adapter.fill_order(exit_sell.order.id, price=Decimal("97"))
+        await orch.tick_controller(c.id)
+        assert c.completed is True
+        assert c.stop_reason == "session_loss_limit"
+        assert c.entry_base - c.sold_base == 0              # nothing left held
+        assert c.session_realized_pnl_usd < Decimal("-2")
+
+    asyncio.run(body())
+
+
+def test_a_partly_filled_resting_sell_is_not_marked_as_a_full_bag():
+    """VOL-STUCK-BAG review: fills on the LIVE sell are booked only when it
+    terminates. Marking the whole buy at the bid turned 0.6 already sold at 100
+    into a phantom -$5 and fired the $3 stop on a true loss of about -$2."""
+    async def body():
+        adapter, orch, c = _held_bag({
+            "vol_max_cycle_loss_bp": 5, "vol_session_loss_limit_usd": "3",
+        })
+        await orch.spawn_controller(c)
+        adapter.fill_order(orch.get(c.buy_id).order.id, price=Decimal("100"))
+        await orch.tick_controller(c.id)
+        sell = orch.get(c.sell_id)
+        adapter.fill_order(
+            sell.order.id, amount=sell.order.amount_base * Decimal("0.6"),
+            price=Decimal("100"), partial=True,
+        )
+        adapter.set_mid(Decimal("95"))
+        c._last_bag_check_ts = 0.0
+        await orch.tick_controller(c.id)
+
+        assert c._open_cycle_pnl(Decimal("95")) > Decimal("-2.1")
+        assert c._emergency_exit_reason == ""
+        assert c.completed is False
+
+    asyncio.run(body())
+
+
+def test_an_unreadable_book_during_a_cross_never_places_a_second_sell():
+    """VOL-CROSS-ORPHANS-SELL: a failed book read inside the cross flipped the
+    controller to market_closed with the sell still LIVE; the next tick placed a
+    second sell for the same base — two fills against one buy."""
+    async def body():
+        adapter, orch, c = _held_bag({
+            "vol_max_cycle_loss_bp": 5, "vol_session_loss_limit_usd": "2",
+        })
+        await orch.spawn_controller(c)
+        adapter.fill_order(orch.get(c.buy_id).order.id, price=Decimal("100"))
+        await orch.tick_controller(c.id)
+        first_sell = orch.get(c.sell_id)
+
+        adapter.fail_on = {"order_book"}
+        adapter.fail_remaining = 1
+        assert await c._cross_leg(first_sell, TradeType.SELL) is False
+        assert c.phase == "pending_close_fill"
+        assert c.sell_id == first_sell.id
+        assert first_sell.order.id not in adapter.cancelled
+
+        await orch.tick_controller(c.id)
+        live_sells = [
+            o for o in adapter._orders.values()
+            if o.side is TradeType.SELL and o.id not in adapter.cancelled
+        ]
+        assert len(live_sells) == 1
 
     asyncio.run(body())
 
