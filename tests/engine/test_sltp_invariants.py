@@ -2419,3 +2419,44 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
     # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
     assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
     assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
+
+
+@pytest.mark.parametrize("failure", ["throttled", "refused"])
+def test_a_filled_rung_is_never_left_without_an_owner_or_an_exit(failure):
+    """gridengine-2/-4/-5: a close that could not be placed was never tried again, or
+    ended the executor with the position open. Behaviour:
+    tests/engine/controllers/test_grid_close_leg.py, tests/strategy/test_grid_recovery.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError, AdapterThrottled
+    from src.nadobro.engine.executors.grid_executor import (
+        GridExecutor, GridExecutorConfig, GridLevelState,
+    )
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        broken = True
+
+        async def place_order(self, pair, side, *a, **k):
+            if side is TradeType.SELL and self.broken:
+                raise (AdapterThrottled if failure == "throttled" else AdapterError)("no")
+            return await super().place_order(pair, side, *a, **k)
+
+    async def run():
+        adapter = Adapter(mid=MID, auto_fill_market=False)
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        await ex.on_create()
+        level = ex.levels[-1]
+        adapter.fill_order(level.open_order_id)
+        await ex.on_tick()
+        assert ex.is_active and level.state is GridLevelState.OPEN_ORDER_FILLED
+        adapter.broken = False
+        await ex.on_tick()
+        assert level.state is GridLevelState.CLOSE_ORDER_PLACED and level.close_order_id
+
+    asyncio.run(run())

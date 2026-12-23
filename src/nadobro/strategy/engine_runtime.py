@@ -306,6 +306,34 @@ class EngineRuntime:
         c = self._controllers.get(self._key(user_id, network, strategy))
         return c is not None and c.state is ControllerState.FAILED
 
+    async def wind_down_failed(self, user_id: int, network: str, strategy: str) -> bool:
+        """Close what a FAILED grid controller still holds; True once nothing is left.
+
+        gridengine-5: ``start`` drops the old executors and clears the run's
+        inventory, and a stop-out needs more than one pass (the venue does not say
+        in its reply what the flatten filled). Rebuilding after one pass laid a new
+        ladder next to a position with no exit. Each executor closes only the base
+        of its own rungs, so a position of the user's is never touched."""
+        from src.nadobro.engine.executors.grid_executor import GridExecutor
+
+        key = self._key(user_id, network, strategy)
+        controller, orch = self._controllers.get(key), self._orchestrators.get(key)
+        if controller is None or orch is None:
+            return True
+        left = [ex for ex in orch.list(controller.id, active_only=True) if isinstance(ex, GridExecutor)]
+        if not left:
+            return True
+        begin_cycle = getattr(controller.adapter, "begin_cycle", None)
+        if callable(begin_cycle):
+            begin_cycle()
+        for ex in left:
+            try:
+                await orch.stop(ex.id)
+            except Exception as exc:  # noqa: BLE001 - the next cycle tries again
+                logger.warning("recovery stop-out of %s not finished (retried next cycle): %s", ex.id, exc)
+        await self._persist_executors(orch, key)
+        return all(ex.is_terminated for ex in left)
+
     async def start(
         self,
         user_id: int,
@@ -3305,6 +3333,13 @@ async def _run_engine_cycle_locked(
             "rebuilding (BUG-TICK-1 recovery)",
             telegram_id, network, strategy,
         )
+        if (strategy in ("grid", "rgrid", "dgrid")
+                and not await RUNTIME.wind_down_failed(telegram_id, network, strategy)):
+            return {
+                "success": True, "action": "engine_winding_down", "strategy": strategy,
+                "engine_diag": {"controller": "recovery", "gate_verdict": "PAUSE",
+                                "gate_reason": "venue_residual", "gate_paused": True},
+            }
     # Build decision. RUNTIME.tick only works on a LOCAL controller, so the
     # process running this cycle must own one. A worker that runs cycles ADOPTS
     # (builds) when it has no local active controller — even if a dead process
