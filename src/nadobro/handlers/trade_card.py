@@ -9,6 +9,7 @@ from telegram.error import BadRequest
 from telegram.ext import CallbackContext
 
 from src.nadobro.config import DUAL_MODE_CARD_FLOW, get_product_id, get_product_max_leverage
+from src.nadobro.core.async_utils import run_blocking_sdk
 from src.nadobro.i18n import localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.formatters import escape_md, fmt_trade_preview, fmt_trade_result
 from src.nadobro.handlers.render_utils import plain_text_fallback
@@ -216,6 +217,15 @@ def _back_state(current_state: str, order_type: str | None = None) -> str:
     return back_map.get(current_state, "direction")
 
 
+def _preview_mid(telegram_id: int, product: str, network: str | None) -> float:
+    """Blocking: the market price a trade preview shows (0 when it cannot be read)."""
+    client = get_user_readonly_client(telegram_id, network=network)
+    pid = get_product_id(product, network=network, client=client) if client else None
+    if pid is None:
+        return 0.0
+    return float((client.get_market_price(pid) or {}).get("mid", 0) or 0)
+
+
 async def _load_preview_fields(session: dict, telegram_id: int) -> None:
     product = session.get("product", "BTC")
     size = float(session.get("size", 0) or 0)
@@ -229,12 +239,7 @@ async def _load_preview_fields(session: dict, telegram_id: int) -> None:
         if order_type == "limit":
             price = float(session.get("limit_price", 0) or 0)
         else:
-            client = get_user_readonly_client(telegram_id, network=network)
-            if client:
-                pid = get_product_id(product, network=network, client=client)
-                if pid is not None:
-                    mp = client.get_market_price(pid)
-                    price = float(mp.get("mid", 0) or 0)
+            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
     except Exception:
         price = 0.0
     est_margin = (size * price) / leverage if leverage > 0 and price > 0 else None
@@ -463,13 +468,13 @@ async def _execute_card_trade(query, context: CallbackContext, telegram_id: int,
         await _edit_message_safely(query, "⏸ Trading is temporarily paused by admin\\.", home_card_kb())
         _clear_trade_card_session(context)
         return
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    # Cleared before the first wait: a second tap on Confirm must find nothing to place.
+    _clear_trade_card_session(context)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _edit_message_safely(query, f"⚠️ {escape_md(wallet_msg)}", home_card_kb())
-        _clear_trade_card_session(context)
         return
 
-    _clear_trade_card_session(context)
     from src.nadobro.handlers.messages import execute_action_directly
     await execute_action_directly(query, context, telegram_id, {
         "type": "trade_card",
@@ -572,7 +577,7 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
             _set_trade_card_session(context, session)
             await _edit_message_safely(query, _build_trade_card_text(session), _card_keyboard(session))
             return True
-        wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+        wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
         if not wallet_ready:
             session["error"] = wallet_msg
             _set_trade_card_session(context, session)
@@ -587,7 +592,8 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
         session["product"] = value
         session["state"] = "leverage"
     elif action == "lev":
-        max_leverage = get_product_max_leverage(session.get("product", "BTC"), network=card_network)
+        max_leverage = await run_blocking_sdk(
+            get_product_max_leverage, session.get("product", "BTC"), network=card_network)
         try:
             selected = int(value)
         except (TypeError, ValueError):

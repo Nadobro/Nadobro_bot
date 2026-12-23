@@ -897,7 +897,7 @@ async def _handle_trade_flow_button(update, context, telegram_id, callback_data)
             )
             _clear_trade_flow(context)
             return
-        wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+        wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
         if not wallet_ready:
             await _reply_loc(update.message, 
                 f"⚠️ {escape_md(wallet_msg)}",
@@ -961,7 +961,7 @@ async def _handle_trade_flow_button(update, context, telegram_id, callback_data)
         product = flow.get("product", "BTC")
         user = get_user(telegram_id)
         network = user.network_mode.value if user else "mainnet"
-        max_leverage = get_product_max_leverage(product, network=network)
+        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
         if leverage > max_leverage:
             await _reply_loc(update.message, 
                 f"⚠️ Max leverage for {escape_md(product)} is {escape_md(str(max_leverage))}x\\.",
@@ -1132,6 +1132,15 @@ async def _refuse_stale_trade_flow(update, context, telegram_id, built, current)
     )
 
 
+def _preview_mid(telegram_id: int, product: str, network: str | None) -> float:
+    """Blocking: the market price a trade preview shows (0 when it cannot be read)."""
+    client = get_user_readonly_client(telegram_id, network=network)
+    pid = get_product_id(product, network=network, client=client) if client else None
+    if pid is None:
+        return 0.0
+    return float((client.get_market_price(pid) or {}).get("mid", 0) or 0)
+
+
 async def _move_to_confirm(update, context, telegram_id, flow):
     # PREVIEW-NETWORK-BIND: only preview (and later confirm) on the network the
     # flow started on.
@@ -1160,12 +1169,7 @@ async def _move_to_confirm(update, context, telegram_id, flow):
         if order_type == "limit":
             price = flow.get("limit_price", 0)
         else:
-            client = get_user_readonly_client(telegram_id, network=network)
-            if client:
-                pid = get_product_id(product, network=network, client=client)
-                if pid is not None:
-                    mp = client.get_market_price(pid)
-                    price = mp.get("mid", 0)
+            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
     except Exception:
         # Preview falls through with price=0 and est_margin=None below — safe
         # for the user, but we want a log line so a broken price endpoint
@@ -1225,7 +1229,7 @@ async def _execute_trade_flow(update, context, telegram_id, flow):
         )
         return
 
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _reply_loc(update.message, 
             f"⚠️ {escape_md(wallet_msg)}",
@@ -1403,7 +1407,7 @@ async def _handle_pending_trade(update, context, telegram_id, text):
 
         action = pending["action"]
         product = pending["product"]
-        max_leverage = get_product_max_leverage(product, network=network)
+        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
         if leverage > max_leverage:
             if explicit_leverage:
                 await _reply_loc(update.message, 
@@ -1415,12 +1419,7 @@ async def _handle_pending_trade(update, context, telegram_id, text):
 
         price = 0
         try:
-            client = get_user_readonly_client(telegram_id, network=network)
-            if client:
-                pid = get_product_id(product, network=network, client=client)
-                if pid is not None:
-                    mp = client.get_market_price(pid)
-                    price = mp.get("mid", 0)
+            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
         except Exception:
             # Same fallback as the other preview branch — est_margin=None is
             # safe; we only need the log line for visibility. (Audit 2026-05.)
@@ -1465,7 +1464,7 @@ async def _handle_pending_trade(update, context, telegram_id, text):
         action = pending["action"]
         product = pending["product"]
         leverage = _get_user_settings(telegram_id, context).get("default_leverage", 3)
-        max_leverage = get_product_max_leverage(product, network=network)
+        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
         if leverage > max_leverage:
             leverage = max_leverage
 
@@ -1697,7 +1696,7 @@ async def _handle_pending_alert(update, context, telegram_id, text):
     # "I can't create alerts" bug — any DB failure crashed the handler with
     # no user-visible reply. (Audit 2026-05.)
     try:
-        result = create_alert(telegram_id, product, condition, target)
+        result = await run_blocking(create_alert, telegram_id, product, condition, target)
     except Exception:
         logger.exception(
             "alert create failed user=%s product=%s condition=%s",

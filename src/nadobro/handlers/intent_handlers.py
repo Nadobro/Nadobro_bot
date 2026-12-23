@@ -43,7 +43,7 @@ from src.nadobro.trading.trade_service import (
 from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_readonly_client, get_user
 from src.nadobro.config import get_product_id, get_product_max_leverage
 from src.nadobro.venue.nado_tooling_service import tooling_enabled
-from src.nadobro.core.async_utils import run_blocking
+from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk
 from src.nadobro.trading.text_trade_pending import (
     TEXT_TRADE_PENDING_TTL_SECONDS,
     clear_text_trade_pending,
@@ -249,13 +249,15 @@ async def handle_pending_text_trade_confirmation(update, context: CallbackContex
     if is_trading_paused():
         await _reply_md_safe(update.message, localize_text("⏸ Trading is temporarily paused by admin\\.", lang))
         return True
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    # Taken before the first wait: a second "confirm" must find nothing to place.
+    context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
+    await run_blocking(clear_text_trade_pending, int(telegram_id))
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
+        context.user_data[PENDING_TEXT_TRADE_KEY] = pending
         await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
         return True
 
-    context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
-    await run_blocking(clear_text_trade_pending, int(telegram_id))
     from src.nadobro.handlers.messages import execute_action_directly
     payload = {k: v for k, v in pending.items() if k != "_ts"}
     await execute_action_directly(update, context, telegram_id, {"type": "execute_trade", "payload": payload})
@@ -316,7 +318,7 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
         )
         return True
 
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
         return True
@@ -337,7 +339,8 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
     settings = _settings_for_user(telegram_id)
     # Stamped with the network the intent was parsed on (one read for the whole
     # preview), never re-read and never guessed (PREVIEW-NETWORK-BIND).
-    payload = _enrich_trade_payload(telegram_id, intent, settings, network=network_of(user))
+    payload = await run_blocking_sdk(
+        _enrich_trade_payload, telegram_id, intent, settings, network=network_of(user))
     if payload.get("network") is None:
         # No network could be read: neither preview nor auto-execute a trade
         # that would have to be bound to a guess.
@@ -361,8 +364,8 @@ async def handle_position_management_intent(update, context: CallbackContext, te
     """NL: TP/SL, market close, limit close, close all — must run before trade intents."""
     user = get_user(telegram_id)
     network = user.network_mode.value if user else "mainnet"
-    client = get_user_readonly_client(telegram_id)
-    intent = parse_position_management_intent(text, network=network, client=client)
+    intent = await run_blocking_sdk(lambda: parse_position_management_intent(
+        text, network=network, client=get_user_readonly_client(telegram_id)))
     if not intent:
         return False
 
@@ -382,7 +385,7 @@ async def handle_position_management_intent(update, context: CallbackContext, te
         )
         return True
 
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
         return True
