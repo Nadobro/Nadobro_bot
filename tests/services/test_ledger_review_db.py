@@ -94,6 +94,7 @@ class VenueClient:
         self.summary = summary
         self.match_calls: list = []
         self.deny_matches = False
+        self.deny_older = False             # the newest page reads, older ones are throttled
 
     async def calculate_account_summary(self, ts=None):
         if self.summary is None:
@@ -111,7 +112,7 @@ class VenueClient:
 
     async def get_matches(self, limit=200, idx=None):
         self.match_calls.append(idx)
-        if self.deny_matches:
+        if self.deny_matches or (self.deny_older and idx is not None):
             return None
         pool = [m for m in self.matches if idx is None or int(m["submission_idx"]) <= int(idx)]
         return [dict(m) for m in pool[:limit]]
@@ -357,16 +358,11 @@ def test_a_gap_survives_a_denied_page_and_a_restart():
     _sync(client)
     client.matches = [_match(i) for i in range(1200, 0, -1)]
     _sync(client)                                   # sees 1001..1200: the gap is recorded
-    real = client.get_matches
-
-    async def deny_older(limit=200, idx=None):
-        return None if idx is not None else await real(limit=limit, idx=idx)
-
-    client.get_matches = deny_older
+    client.deny_older = True
     for _ in range(4):
         _sync(client)
     assert _count("trades_testnet") == 250
-    client.get_matches = real
+    client.deny_older = False
     nado_sync.clear_cache()
     for _ in range(4):
         _sync(client)
