@@ -11,6 +11,7 @@ from src.nadobro.i18n import localize_text, get_active_language
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.network_guard import (
     active_network,
+    bind_cb,
     network_of,
     network_unknown_message,
     normalize_network,
@@ -403,7 +404,8 @@ async def handle_position_management_intent(update, context: CallbackContext, te
 
     if action in ("limit_close", "close_market"):
         await prompt_text_close_confirmation(
-            update.message, context,
+            update.message, context, telegram_id,
+            network=network_of(user),
             product=str(intent.get("product") or ""),
             size=intent.get("size"),
             limit_price=intent.get("limit_price") if action == "limit_close" else None,
@@ -417,22 +419,29 @@ PENDING_TEXT_CLOSE_KEY = "pending_text_close"
 PENDING_TEXT_CLOSE_TTL_SECONDS = 600
 
 
-def text_close_confirm_kb() -> InlineKeyboardMarkup:
+def text_close_confirm_kb(*, network: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Yes, close", callback_data="pos:confirm_text_close"),
+        InlineKeyboardButton("✅ Yes, close", callback_data=bind_cb("pos:confirm_text_close", network)),
         InlineKeyboardButton("✖️ Cancel", callback_data="pos:cancel_text_close"),
     ]])
 
 
 async def prompt_text_close_confirmation(
-    message, context, *, product: str, size=None, limit_price=None,
+    message, context, telegram_id: int, *, network: str | None, product: str,
+    size=None, limit_price=None,
 ) -> None:
     """A typed close is confirmed with a button before anything is sent to the
-    venue (QUESTION-TRADES): text is easy to mis-read and a close is not undoable."""
+    venue (QUESTION-TRADES): text is easy to mis-read and a close is not undoable.
+    The prompt and its button are bound to ``network`` (PREVIEW-NETWORK-BIND)."""
     import time as _time
 
+    network = normalize_network(network)
+    if network is None:
+        await network_unknown_message(message, kind="text_close", telegram_id=telegram_id)
+        return
     context.user_data[PENDING_TEXT_CLOSE_KEY] = {
-        "product": product, "size": size, "limit_price": limit_price, "ts": _time.time(),
+        "product": product, "size": size, "limit_price": limit_price,
+        "network": network, "ts": _time.time(),
     }
     what = f"{size:g} {product}" if size else f"your whole {product} position"
     how = f"with a limit order at {limit_price:g}" if limit_price else "at market"
@@ -440,7 +449,7 @@ async def prompt_text_close_confirmation(
         message,
         f"⚠️ *Close {escape_md(what)} {escape_md(how)}?*\n\n"
         "Nothing is sent until you confirm\\.",
-        reply_markup=text_close_confirm_kb(),
+        reply_markup=text_close_confirm_kb(network=network),
     )
 
 
@@ -461,7 +470,9 @@ async def execute_pending_text_close(context, telegram_id: int) -> tuple[bool, s
             limit_close_position, telegram_id, product, pending["limit_price"], size
         )
         return True, fmt_limit_close_result(result)
-    result = await run_blocking(close_position, telegram_id, product, size)
+    result = await run_blocking(
+        close_position, telegram_id, product, size, network=pending.get("network"),
+    )
     if result.get("success"):
         return True, (
             f"✅ *Market close*\n\n"

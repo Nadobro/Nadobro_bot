@@ -926,8 +926,22 @@ async def _handle_positions(query, data, telegram_id, context):
         await execute_action_directly(query, context, telegram_id, {"type": "close_all", "network": built_network})
 
     elif action == "confirm_text_close":
-        from src.nadobro.handlers.intent_handlers import execute_pending_text_close
+        from src.nadobro.handlers.intent_handlers import (
+            PENDING_TEXT_CLOSE_KEY, execute_pending_text_close,
+        )
 
+        # Both the tapped button AND the stored request must belong to the
+        # network the user is on now (an older card may outlive a newer prompt).
+        pending = context.user_data.get(PENDING_TEXT_CLOSE_KEY)
+        current_network = await active_network(telegram_id)
+        stamped = pending.get("network") if isinstance(pending, dict) else built_network
+        if not same_network(built_network, current_network) or not same_network(stamped, current_network):
+            context.user_data.pop(PENDING_TEXT_CLOSE_KEY, None)
+            await refuse_query(
+                query, kind="text_close", built=built_network, current=current_network,
+                telegram_id=telegram_id, reply_markup=back_kb(),
+            )
+            return
         _found, msg = await execute_pending_text_close(context, telegram_id)
         await _edit_loc(query, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb())
 

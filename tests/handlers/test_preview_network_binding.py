@@ -1340,8 +1340,12 @@ def test_text_trade_auto_execute_never_runs_on_a_guessed_network(h, monkeypatch)
     monkeypatch.setattr(intent_handlers, "get_user", _FlakyUserReads(h))
     text = "long 0.01 BTC 5x market now"
     handled = asyncio.run(intent_handlers.handle_trade_intent_message(_text_trade_update(h, text), h.ctx, UID, text))
-    assert handled, "the auto-execute text trade was not handled"
-    _assert_executed_on_testnet(h, "execute_market_order")
+    assert handled, "the text trade was not handled"
+    # QUESTION-TRADES: "now" no longer skips the confirmation. Nothing executes,
+    # and the preview is stamped with the network it was parsed on.
+    _assert_nothing_executed(h)
+    pending = h.ctx.user_data.get(intent_handlers.PENDING_TEXT_TRADE_KEY)
+    assert pending and pending.get("network") == TESTNET
 
 
 def test_text_trade_preview_stamp_is_the_parsed_network_not_a_guess(h, monkeypatch):
@@ -1796,3 +1800,17 @@ def test_the_retired_alpha_agent_can_never_start(monkeypatch):
     monkeypatch.setattr(bot_runtime, "get_user", lambda _tid: UserRow({"telegram_id": UID, "network_mode": MAINNET}))
     ok, msg = bot_runtime.start_user_bot(UID, "bro", "BTC")
     assert ok is False, msg
+
+
+async def _typed_close(h: Harness):
+    await h.say("close BTC")
+    yes = h.button("pos:confirm_text_close")
+    return lambda: h.tap(yes)
+
+
+@pytest.mark.parametrize("cross_network", _same_and_cross("pos:confirm_text_close"))
+def test_typed_close_confirm_is_bound_to_the_network_it_was_built_on(h, cross_network):
+    """A typed "close BTC" asks first (QUESTION-TRADES). Its button must refuse
+    once the user is on the other network, like every other confirm."""
+    mark = _drive(h, _typed_close, cross_network=cross_network)
+    _verdict(h, mark, cross_network, "close_position")

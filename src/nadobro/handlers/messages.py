@@ -2271,7 +2271,10 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
             return False
         from src.nadobro.handlers.intent_handlers import prompt_text_close_confirmation
 
-        await prompt_text_close_confirmation(update.message, context, product=str(product))
+        await prompt_text_close_confirmation(
+            update.message, context, telegram_id,
+            network=await active_network(telegram_id), product=str(product),
+        )
         return True
 
     return False
