@@ -2299,6 +2299,13 @@ _TEXTS = {
         "ru": "план Desk {name}",
         "ko": "Desk 플랜 {name}",
     },
+    "⚠️ Desk: {reason} is hit on {product}, but a strategy or copy of yours holds the opposite side there, so your account has no position left to reduce. The plan stays on and closes its part as soon as there is one. Cancel it from the Desk if you do not want that.": {
+        "zh": "⚠️ Desk：{product} 已触发 {reason}，但您的策略或跟单在该市场持有相反方向，账户没有可减少的仓位。计划继续有效，一旦有仓位可平，就会平掉它的部分。如不需要，请在 Desk 中取消。",
+        "fr": "⚠️ Desk : {reason} est atteint sur {product}, mais une de vos stratégies ou copies y tient le sens opposé, donc votre compte n'a plus de position à réduire. Le plan reste actif et fermera sa part dès qu'il y en aura une. Annulez-le depuis le Desk si vous ne le souhaitez pas.",
+        "ar": "⚠️ Desk: تم بلوغ {reason} على {product}، لكن إحدى استراتيجياتك أو نسخك تحمل الاتجاه المعاكس هناك، لذلك لا يوجد في حسابك مركز يمكن تقليصه. تبقى الخطة فعّالة وستغلق حصتها فور توفر مركز. ألغِها من Desk إذا كنت لا تريد ذلك.",
+        "ru": "⚠️ Desk: сработал {reason} по {product}, но ваша стратегия или копия держит там противоположную сторону, поэтому на счёте нет позиции, которую можно уменьшить. План остаётся активным и закроет свою часть, как только она появится. Если это не нужно, отмените его в Desk.",
+        "ko": "⚠️ Desk: {product}에서 {reason} 조건에 도달했지만, 회원님의 전략 또는 카피가 반대 방향을 보유하고 있어 계정에 줄일 포지션이 없습니다. 플랜은 계속 유지되며, 줄일 포지션이 생기는 즉시 해당 몫을 청산합니다. 원하지 않으면 Desk에서 취소하세요.",
+    },
     "copy of {trader}": {
         "zh": "跟单 {trader}",
         "fr": "copie de {trader}",

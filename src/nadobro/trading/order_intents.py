@@ -254,6 +254,7 @@ def link_digest_intent(
     product_name: str | None = None,
     reduce_only: bool = False,
     kind: str | None = None,
+    keep_existing: bool = False,
 ) -> bool:
     """Tag an order digest with its ``source`` (and session, when known) so the
     venue match-sync (``nado_sync._back_link_intent``) attributes the fill
@@ -263,9 +264,10 @@ def link_digest_intent(
     (``DbTradeRecorder._link_intent``): every bot-originated order — opens AND
     closes, manual AND strategy — must leave a digest tag, because an untagged
     fill is indistinguishable from external venue activity. Best-effort: a link
-    failure must never fail the order that produced the digest.
+    failure must never fail the order that produced the digest. ``keep_existing``:
+    a tag the order got when it was placed stays as it is.
 
-    Returns True when the row was written, False otherwise.
+    Returns True when the order is tagged, False otherwise.
     """
     import json
 
@@ -289,15 +291,14 @@ def link_digest_intent(
     if kind:
         value["kind"] = str(kind)
     intent_id = f"close:{network}:{digest}"
+    on_conflict = "DO NOTHING" if keep_existing else (
+        "DO UPDATE SET order_digest = EXCLUDED.order_digest, value = EXCLUDED.value, updated_at = now()")
     try:
         execute(
-            """
+            f"""
             INSERT INTO order_intents (intent_id, status, value, order_digest, updated_at)
             VALUES (%s, 'filled', %s::jsonb, %s, now())
-            ON CONFLICT (intent_id) DO UPDATE SET
-              order_digest = EXCLUDED.order_digest,
-              value = EXCLUDED.value,
-              updated_at = now()
+            ON CONFLICT (intent_id) {on_conflict}
             """,
             (intent_id, json.dumps(value), str(digest)),
         )

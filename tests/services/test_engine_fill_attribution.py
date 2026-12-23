@@ -152,9 +152,10 @@ def test_recorder_records_sessionless_desk_fill_as_manual():
     assert data["order_digest"] == "0xdesk"
     assert data["side"] == "short"
     assert data["product_id"] == 2
-    # Digest also tagged manual (+product) so the venue match stays
-    # attributable even if the recorder row is ever lost.
-    assert tagged and tagged[0].get("source") == "manual"
+    # The digest is tagged as the Desk's (+product), so that the venue match stays
+    # attributable even if the recorder row is ever lost. The tag its placement got,
+    # which knows whether the order closes, is not overwritten (ownership-P4).
+    assert tagged and tagged[0].get("source") == "desk" and tagged[0].get("keep_existing") is True
     assert tagged[0].get("product_id") == 2
     # Desk volume feeds the user volume counters -> referral stats
     # (update_trade_stats calls record_referred_volume). Platform-placed

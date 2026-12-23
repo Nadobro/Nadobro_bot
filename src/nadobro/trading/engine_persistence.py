@@ -494,16 +494,17 @@ class DbTradeRecorder:
             if session_id is not None:
                 self._link_intent(str(order_id), int(session_id), network)
             else:
-                # Sessionless desk fill: tag the digest manual (+ product) so
-                # the venue match stays attributable even if the row above is
-                # ever lost — mirrors the manual close paths.
+                # Sessionless desk fill: the order was tagged when it was placed
+                # (desk_runtime). This is for the one whose tag was lost.
                 try:
+                    from src.nadobro.engine.controllers.desk import DESK_EXIT
                     from src.nadobro.trading.order_intents import link_digest_intent
 
                     link_digest_intent(
-                        str(order_id), network, source="manual",
+                        str(order_id), network, source="desk", reduce_only=DESK_EXIT.get(),
                         product_id=int(data.get("product_id") or 0) or None,
                         product_name=str(data.get("product_name") or "") or None,
+                        keep_existing=True,
                     )
                 except Exception:  # noqa: BLE001 - tag is best-effort; the row is primary
                     pass

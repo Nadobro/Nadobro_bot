@@ -147,15 +147,30 @@ def cancel_plan(plan_id: str, telegram_id: int, network: str) -> bool:
 def end_plans_for_closed_position(telegram_id: int, network: str, products) -> int:
     """The user (or a stop) flattened these perps: end the Desk plans that were
     watching an exit on them. Left armed, their stop would later close whatever
-    position the user opens there next. Plans still entering are not touched."""
+    position the user opens there next. Plans still entering are not touched, nor
+    one whose lot a running strategy or a copy may only have netted to zero."""
     bases = {str(p or "").upper().removesuffix("-PERP") for p in products}
     ended = 0
     for rec in list_active_plans(telegram_id, network):
         plan, state = rec["plan"], rec.get("state") or {}
         if (plan.market == "perp" and str(plan.product or "").upper() in bases
-                and state.get("entry_done")):
+                and state.get("entry_done") and not _may_be_netted(telegram_id, network, plan)):
             ended += finish_plan(plan.plan_id, network, ST_CANCELLED, error=POSITION_CLOSED_NOTE)
     return ended
+
+
+def _may_be_netted(telegram_id: int, network: str, plan: ExecutionPlan) -> bool:
+    """Whether somebody else's position on the other side can be why the account is
+    flat. Also True when that cannot be read: the runner then judges it."""
+    from src.nadobro.config import get_product_id
+    from src.nadobro.trading.live_session import others_base
+
+    try:
+        others = others_base(telegram_id, network, int(get_product_id(plan.product, network=network)))
+    except Exception:  # noqa: BLE001 - unknown is not "gone"
+        logger.warning("desk: owners of %s unreadable user=%s", plan.product, telegram_id, exc_info=True)
+        return True
+    return others < 0 if plan.side == "buy" else others > 0
 
 
 def discard_draft(plan_id: str, telegram_id: int, network: str) -> bool:
