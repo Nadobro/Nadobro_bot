@@ -24,7 +24,7 @@ from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
 from src.nadobro.handlers.formatters import (
     escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
-    fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
+    order_failure_text, fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
     fmt_alert_menu_intro, fmt_close_all_confirm, fmt_mode_view, fmt_strategy_hub_intro,
     fmt_bro_answer_card, fmt_referral_dashboard,
 )
@@ -259,7 +259,7 @@ async def _execute_authorized_action(message, context, telegram_id: int, action_
         if result.get("success"):
             msg = f"✅ Closed {escape_md(str(result.get('cancelled', 0)))} {escape_md(result.get('product', product))} position size\\."
         else:
-            msg = f"❌ Close failed: {escape_md(result.get('error', 'unknown error'))}"
+            msg = order_failure_text(result, "❌ Close failed:")
         await _reply_loc(message, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=persistent_menu_kb())
         return bool(result.get("success")), str(result.get("error", ""))
 
@@ -272,7 +272,7 @@ async def _execute_authorized_action(message, context, telegram_id: int, action_
             products = ", ".join(result.get("products", []))
             msg = f"✅ Closed total size {escape_md(str(result.get('cancelled', 0)))} across {escape_md(products)}\\."
         else:
-            msg = f"❌ Close failed: {escape_md(result.get('error', 'unknown error'))}"
+            msg = order_failure_text(result, "❌ Close failed:")
         await _reply_loc(message, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=persistent_menu_kb())
         return bool(result.get("success")), str(result.get("error", ""))
 
@@ -1078,6 +1078,8 @@ async def _go_back(update, context, flow, state, telegram_id):
         "confirm": ("tpsl", trade_tpsl_kb, "Set TP/SL or skip:"),
     }
 
+    if state == "confirm" and flow.get("order_type") == "limit":
+        state = "tpsl"  # a limit order has no TP/SL step to go back to
     if state in back_map:
         prev_state, kb_fn, prompt = back_map[state]
         flow["state"] = prev_state
@@ -1147,6 +1149,9 @@ async def _move_to_confirm(update, context, telegram_id, flow):
 
     if order_type == "limit":
         action = "limit_long" if direction == "long" else "limit_short"
+        # Left over from a market draft: a limit order cannot carry them.
+        flow.pop("tp", None)
+        flow.pop("sl", None)
     else:
         action = direction
 
@@ -1295,13 +1300,7 @@ async def _handle_trade_flow_free_text(update, context, telegram_id, text):
             context.user_data["trade_flow_limit_price_input"] = True
             return True
         flow["limit_price"] = price
-        flow["state"] = "tpsl"
-        _set_trade_flow(context, flow)
-        await _reply_loc(update.message, 
-            f"💲 Limit price: {escape_md(str(price))} → Set TP/SL or skip:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_tpsl_kb(),
-        )
+        await _move_to_confirm(update, context, telegram_id, flow)
         return True
 
     if context.user_data.get("trade_flow_tp_input"):

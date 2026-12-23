@@ -25,7 +25,7 @@ from src.nadobro.handlers.formatters import (
     fmt_close_all_confirm,
     fmt_bracket_result,
     fmt_limit_close_result,
-    humanize_exchange_error,
+    order_failure_text,
 )
 from src.nadobro.handlers.intent_parser import parse_trade_intent, parse_position_management_intent
 from src.nadobro.users.admin_service import is_trading_paused
@@ -38,6 +38,7 @@ from src.nadobro.trading.trade_service import (
     execute_limit_order,
     get_account_and_performance_snapshot,
     limit_close_position,
+    LIMIT_TPSL_REFUSED,
 )
 from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_readonly_client, get_user
 from src.nadobro.config import get_product_id, get_product_max_leverage
@@ -329,6 +330,9 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
             "Example: `buy 0\\.01 BTC 5x market` or `sell 0\\.2 ETH limit 3200`",
         )
         return True
+    if intent.get("order_type") == "limit" and (intent.get("tp") or intent.get("sl")):
+        await _reply_md_safe(update.message, f"⚠️ {escape_md(localize_text(LIMIT_TPSL_REFUSED, lang))}")
+        return True
 
     settings = _settings_for_user(telegram_id)
     # Stamped with the network the intent was parsed on (one read for the whole
@@ -504,5 +508,4 @@ async def execute_pending_text_close(context, telegram_id: int) -> tuple[bool, s
             f"Closed {escape_md(str(result.get('cancelled', 0)))} "
             f"{escape_md(str(result.get('product', product)))}\\."
         )
-    err = humanize_exchange_error(result.get("error", "unknown"))
-    return True, f"❌ *Close failed*\n\n{escape_md(err)}"
+    return True, order_failure_text(result, "❌ *Close failed*")

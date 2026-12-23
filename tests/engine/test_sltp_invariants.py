@@ -2419,3 +2419,36 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
     # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
     assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
     assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
+
+
+def test_a_stop_that_cannot_name_its_market_closes_nothing(monkeypatch):
+    """orders-unresolved-product-closes-all: a rail handing over a name the catalog could
+    not resolve market-closed the whole account. Behaviour of the other close paths:
+    tests/services/test_orders_close_paths.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import trade_service as ts
+
+    class _NoTouch:
+        def __getattr__(self, name):
+            raise AssertionError(f"touched the venue: {name}")
+
+    monkeypatch.setattr(ts, "get_user", lambda _u: None)
+    monkeypatch.setattr(ts, "get_user_nado_client", lambda *a, **k: _NoTouch())
+    monkeypatch.setattr(ts, "get_product_id", lambda *a, **k: None)
+    for name in ("HYPE", ""):
+        assert ts.close_all_positions(1, "mainnet", only_product=name)["success"] is False
+
+
+def test_a_level_that_would_fire_at_once_is_refused():
+    """orders-tpsl-side-not-validated: a stop above a long's market price closed the new
+    position on the next scan, a take profit below it rested as an immediate close."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading.trade_service import _tp_sl_error
+
+    for is_long, tp, sl, ok in (
+        (True, 65.0, 55.0, True), (True, 55.0, None, False), (True, None, 65.0, False),
+        (False, 55.0, 65.0, True), (False, 65.0, None, False), (False, None, 55.0, False),
+        (True, None, 60.0, False), (True, None, None, True),
+    ):
+        assert (_tp_sl_error(is_long, 60.0, tp, sl) is None) is ok, (is_long, tp, sl)
+    assert _tp_sl_error(True, 0.0, None, 55.0) is not None      # an unread price judges nothing

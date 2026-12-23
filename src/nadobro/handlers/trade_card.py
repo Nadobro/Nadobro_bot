@@ -197,7 +197,9 @@ def _card_keyboard(session: dict):
     return trade_card_confirm_kb(session_id)
 
 
-def _back_state(current_state: str) -> str:
+def _back_state(current_state: str, order_type: str | None = None) -> str:
+    if current_state == "confirm" and order_type == "limit":
+        return "limit_price"  # a limit order has no TP/SL step
     back_map = {
         "order_type": "direction",
         "product": "order_type",
@@ -558,7 +560,7 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
     state = session.get("state", "direction")
 
     if action == "back":
-        session["state"] = _back_state(state)
+        session["state"] = _back_state(state, session.get("order_type"))
         _set_trade_card_session(context, session)
         await _edit_message_safely(query, _build_trade_card_text(session), _card_keyboard(session))
         return True
@@ -704,7 +706,11 @@ async def handle_trade_card_text_input(update: Update, context: CallbackContext,
         session["state"] = "limit_price" if session.get("order_type") == "limit" else "tpsl"
     elif state == "limit_price":
         session["limit_price"] = value
-        session["state"] = "tpsl"
+        # A limit order cannot carry TP/SL; drop any left over from a market draft.
+        session.pop("tp", None)
+        session.pop("sl", None)
+        await _load_preview_fields(session, telegram_id)
+        session["state"] = "confirm"
     elif state == "tp_input":
         session["tp"] = value
         session["state"] = "tpsl_edit"
@@ -714,11 +720,12 @@ async def handle_trade_card_text_input(update: Update, context: CallbackContext,
 
     _set_trade_card_session(context, session)
     lang = get_active_language()
+    card = _build_confirm_preview(session) if session["state"] == "confirm" else _build_trade_card_text(session)
     try:
         await context.bot.edit_message_text(
             chat_id=session["origin_chat_id"],
             message_id=session["origin_message_id"],
-            text=localize_text(_build_trade_card_text(session), lang),
+            text=localize_text(card, lang),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(_card_keyboard(session), lang),
         )
