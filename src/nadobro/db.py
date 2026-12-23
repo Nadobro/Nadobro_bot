@@ -1547,6 +1547,9 @@ def init_db():
                     resolved_at TIMESTAMPTZ
                 );
                 ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+                -- Rotation key for claim_pending_fill_syncs (survives release,
+                -- unlike claimed_at): NULL = never tried yet, claimed first.
+                ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
                 CREATE INDEX IF NOT EXISTS idx_fill_sync_pending
                     ON fill_sync_queue (status) WHERE status = 'pending';
                 CREATE INDEX IF NOT EXISTS idx_fill_sync_processing

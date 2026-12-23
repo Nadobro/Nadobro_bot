@@ -195,3 +195,58 @@ def test_a_successful_empty_summary_still_closes_the_rows():
     _open_row()
     _sync(VenueClient(summary={"cross_positions": [], "isolated_positions": []}), reason="poll")
     assert _one("SELECT status FROM positions WHERE user_id = %s", U1)["status"] == "closed"
+
+
+# --- accounting-fill-queue-starvation / infra-08 -----------------------------
+
+def _queue_row(trade_id, *, user=U1, age_min=5, attempts=0, last_attempt_min=None):
+    _exec(
+        "INSERT INTO fill_sync_queue (trade_id, network, user_id, subaccount_hex, order_digest, product_id, "
+        "attempts, created_at) VALUES (%s,'testnet',%s,'0xsub',%s,2,%s, now() - (%s * interval '1 minute'))",
+        trade_id, user, f"0xledgerq{trade_id}", attempts, age_min,
+    )
+    if last_attempt_min is not None:
+        _exec("UPDATE fill_sync_queue SET last_attempt_at = now() - (%s * interval '1 minute') WHERE trade_id = %s "
+              "AND network = 'testnet'", last_attempt_min, trade_id)
+
+
+def test_ten_resting_orders_do_not_starve_a_newer_users_fill():
+    """accounting-fill-queue-starvation / infra-08: the claim must rotate."""
+    from src.nadobro.models import database as dbm
+
+    _exec("DELETE FROM fill_sync_queue")
+    for i in range(10):
+        _queue_row(9_901_000 + i, age_min=60 - i)
+    _queue_row(9_902_000, user=U2, age_min=1)
+    seen: list[int] = []
+    for _ in range(2):
+        rows = dbm.claim_pending_fill_syncs(10)
+        seen += [r["trade_id"] for r in rows]
+        for r in rows:
+            dbm.release_fill_sync(r["id"])
+    assert 9_902_000 in seen
+
+
+def test_a_long_resting_order_is_rechecked_at_a_slower_pace():
+    """infra-08: entries now live for the order's lifetime, so a known-resting
+    one must not be polled on every 30s tick. A new row is never delayed."""
+    from src.nadobro.models import database as dbm
+
+    _exec("DELETE FROM fill_sync_queue")
+    _queue_row(9_903_000, age_min=600, attempts=40, last_attempt_min=1)     # checked a minute ago
+    _queue_row(9_903_001, age_min=600, attempts=40, last_attempt_min=3)
+    _queue_row(9_903_002, age_min=2, attempts=3, last_attempt_min=0.4)      # young: every tick
+    assert {r["trade_id"] for r in dbm.claim_pending_fill_syncs(10)} == {9_903_001, 9_903_002}
+
+
+def test_init_db_upgrades_an_old_fill_queue_in_place():
+    from src.nadobro.db import init_db
+    from src.nadobro.models import database as dbm
+
+    _exec("DELETE FROM fill_sync_queue")
+    _exec("ALTER TABLE fill_sync_queue DROP COLUMN last_attempt_at")
+    _exec("INSERT INTO fill_sync_queue (trade_id, network, user_id, subaccount_hex, order_digest, product_id) "
+          "VALUES (9904000,'testnet',%s,'0xsub','0xledgerold',2)", U1)
+    init_db()
+    init_db()
+    assert [r["trade_id"] for r in dbm.claim_pending_fill_syncs(10)] == [9_904_000]

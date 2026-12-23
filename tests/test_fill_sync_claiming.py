@@ -162,3 +162,98 @@ def test_get_market_snapshot_returns_cached_prices_without_nameerror():
         result = asyncio.run(scheduler._get_market_snapshot())
 
     assert result == cached
+
+
+def _run_fill_sync(entry, trade_row, *, client, digest_poll=None):
+    """One real sync_pending_fills tick over ``entry``. Returns what it did."""
+    from src.nadobro.runtime import scheduler
+    from src.nadobro.users import user_service
+    from src.nadobro.venue import nado_archive
+
+    done = {"released": [], "expired": [], "resolved": [], "updates": []}
+    poll = MagicMock(return_value=digest_poll)
+    with (
+        patch.object(database, "claim_pending_fill_syncs", return_value=[entry]),
+        patch.object(database, "get_trade_by_id", return_value=trade_row),
+        patch.object(database, "release_fill_sync", side_effect=done["released"].append),
+        patch.object(database, "resolve_fill_sync", side_effect=done["resolved"].append),
+        patch.object(database, "expire_fill_sync", side_effect=done["expired"].append),
+        patch.object(database, "update_trade", side_effect=lambda _tid, data, *_a: done["updates"].append(data)),
+        patch.object(database, "increment_session_metrics"),
+        patch.object(nado_archive, "is_archive_rate_limited", return_value=False),
+        patch.object(nado_archive, "query_orders_by_digests", return_value={}),
+        patch.object(nado_archive, "query_order_by_digest", poll),
+        patch.object(nado_archive, "query_orders_by_subaccount", return_value=[]),
+        patch.object(user_service, "get_user_nado_client", return_value=client),
+        patch.object(user_service, "update_trade_stats"),
+        patch.object(scheduler, "run_blocking", new=_inline_run_blocking),
+        patch.object(scheduler, "_notify_limit_order_cancelled_once", new=AsyncMock()) as cancelled,
+        patch.object(scheduler, "_notify_limit_order_filled_once", new=AsyncMock()) as filled,
+    ):
+        asyncio.run(scheduler.sync_pending_fills())
+    done.update(cancelled=cancelled.await_count, filled=filled.await_count, poll=poll)
+    return done
+
+
+def _aged_entry(hours, attempts=200):
+    from datetime import datetime, timedelta, timezone
+
+    return {
+        "id": 9, "trade_id": 44, "network": "mainnet", "order_digest": "0xrest", "attempts": attempts,
+        "user_id": 1001, "product_id": 2, "subaccount_hex": "0xsub",
+        "created_at": datetime.now(timezone.utc) - timedelta(hours=hours),
+    }
+
+
+def _book(orders):
+    client = MagicMock()
+    client.get_open_orders.return_value = orders
+    return client
+
+
+def test_a_limit_order_that_fills_after_three_hours_is_still_reported():
+    """infra-08: the entry was expired at 2h although the order rests 7 days."""
+    fill = {"is_filled": True, "fill_price": 100.0, "fill_size": 1.0, "fee": 0.0}
+    done = _run_fill_sync(
+        _aged_entry(3), {"id": 44, "status": "pending", "size": 1, "order_type": "limit"},
+        client=_book([]), digest_poll=fill,
+    )
+    assert done["expired"] == [] and done["resolved"] == [9] and done["filled"] == 1
+
+
+def test_a_partially_filled_limit_order_keeps_its_entry_past_two_hours():
+    done = _run_fill_sync(
+        _aged_entry(3), {"id": 44, "status": "partially_filled", "size": 2, "fill_size": 1, "order_type": "limit"},
+        client=_book([{"digest": "0xrest"}]),
+    )
+    assert done["expired"] == [] and done["released"] == [9]
+
+
+def test_entries_still_expire_once_the_order_cannot_be_live():
+    market = {"id": 44, "status": "pending", "size": 1, "order_type": "market"}
+    limit = {"id": 44, "status": "pending", "size": 1, "order_type": "limit"}
+    assert _run_fill_sync(_aged_entry(3), market, client=_book([]))["expired"] == [9]
+    assert _run_fill_sync(_aged_entry(24 * 8), limit, client=_book([]))["expired"] == [9]
+
+
+def test_an_unreadable_book_never_marks_a_resting_order_cancelled():
+    """infra-08 sibling (DENIED-vs-EMPTY): get_open_orders(refresh=True) returns
+    None when it could not read; that is not an empty book."""
+    limit = {"id": 44, "status": "pending", "size": 1, "order_type": "limit"}
+    done = _run_fill_sync(_aged_entry(1), limit, client=_book(None))
+    assert done["cancelled"] == 0 and done["updates"] == [] and done["released"] == [9]
+    # a partial fill whose book cannot be read keeps its entry too
+    partial = {"is_filled": True, "fill_price": 100.0, "fill_size": 0.5, "fee": 0.0}
+    done = _run_fill_sync(_aged_entry(1), limit, client=_book(None), digest_poll=partial)
+    assert done["resolved"] == [] and done["released"] == [9]
+    # positive control: a successful read without the order IS a cancel
+    done = _run_fill_sync(_aged_entry(1), limit, client=_book([]))
+    assert done["cancelled"] == 1 and done["resolved"] == [9]
+
+
+def test_a_known_resting_order_does_not_hold_a_worker_for_the_archive_wait():
+    limit = {"id": 44, "status": "pending", "size": 1, "order_type": "limit"}
+    done = _run_fill_sync(_aged_entry(1), limit, client=_book([{"digest": "0xrest"}]))
+    assert done["poll"].call_args.args[2] == 0
+    young = _run_fill_sync(_aged_entry(0, attempts=1), limit, client=_book([]))
+    assert young["poll"].call_args.args[2] > 0

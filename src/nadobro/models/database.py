@@ -2614,21 +2614,31 @@ def get_pending_fill_syncs(limit: int = 100) -> list:
 
 
 def claim_pending_fill_syncs(limit: int = 100, stale_after_minutes: int = 10) -> list:
-    """Atomically claim pending fill-sync rows for one worker/process."""
+    """Atomically claim pending fill-sync rows for one worker/process.
+
+    Rows ROTATE: never-tried first, then least recently tried. Ordering by age
+    alone handed every tick the same oldest rows, so ten resting limit orders
+    blocked every other user's fill. A row is re-tried no sooner than 1/30 of
+    its age, capped at 2 minutes: a young order is checked on every tick, one
+    that has been resting for hours costs a venue read every couple of minutes.
+    """
     return query_all(
         """
         WITH claim AS (
             SELECT id
             FROM fill_sync_queue
-            WHERE status = 'pending'
+            WHERE (status = 'pending'
+                   AND (last_attempt_at IS NULL
+                        OR last_attempt_at <= now() - LEAST((now() - created_at) / 30, interval '2 minutes')))
                OR (status = 'processing' AND claimed_at < now() - (%s * interval '1 minute'))
-            ORDER BY created_at ASC
+            ORDER BY last_attempt_at ASC NULLS FIRST, created_at ASC
             FOR UPDATE SKIP LOCKED
             LIMIT %s
         )
         UPDATE fill_sync_queue q
         SET status = 'processing',
             claimed_at = now(),
+            last_attempt_at = now(),
             attempts = attempts + 1
         FROM claim
         WHERE q.id = claim.id

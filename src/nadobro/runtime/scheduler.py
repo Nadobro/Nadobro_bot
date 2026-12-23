@@ -21,6 +21,12 @@ _ALERT_SCAN_SECONDS = env_int("ALERT_SCAN_SECONDS", 5)
 # Archive indexer can lag behind fills; allow longer polling than inline trade resolution.
 _FILL_SYNC_DIGEST_WAIT = env_float("NADO_FILL_SYNC_DIGEST_WAIT_SECONDS", 8.0)
 _FILL_SYNC_DIGEST_POLL = env_float("NADO_FILL_SYNC_DIGEST_POLL_SECONDS", 1.0)
+# Archive indexing allowance: how long after an order can no longer fill its
+# queue entry keeps being checked.
+_FILL_SYNC_ARCHIVE_LAG_SECONDS = 7200.0
+# From this attempt on an unfilled order is treated as resting: one archive look
+# per check instead of holding a worker for the whole digest wait.
+_FILL_SYNC_PATIENT_ATTEMPTS = 3
 _MARKET_SNAPSHOT_TTL_SECONDS = env_float("NADO_MARKET_SNAPSHOT_TTL_SECONDS", 3.0)
 _last_market_snapshot: dict = {"ts": 0.0, "prices": {}}
 # AUDIT-FIX-SCH-2: serialize cache fetches so two coroutines don't both miss
@@ -64,6 +70,23 @@ def _trade_has_recorded_fill(trade_row: dict | None) -> bool:
         return abs(float(trade_row.get("fill_size") or 0.0)) > 0.0
     except Exception:
         return False
+
+
+def _fill_sync_max_age_seconds(trade_row: dict | None) -> float:
+    """How long a fill-queue entry may wait for its fill.
+
+    A resting order can fill until it expires on the venue (7 days by default),
+    so its entry lives that long plus the archive-lag allowance. A market order,
+    or a trade whose full fill is already recorded, only ever needed the
+    allowance."""
+    order_type = str((trade_row or {}).get("order_type") or "").upper()
+    status = str((trade_row or {}).get("status") or "").lower()
+    rests = bool(order_type) and "MARKET" not in order_type and order_type != "MATCH"
+    if not rests or (status != "partially_filled" and _trade_has_recorded_fill(trade_row)):
+        return _FILL_SYNC_ARCHIVE_LAG_SECONDS
+    from src.nadobro.venue.nado_client import _limit_order_expiration_seconds
+
+    return _limit_order_expiration_seconds() + _FILL_SYNC_ARCHIVE_LAG_SECONDS
 
 
 def _format_alert_metric_value(condition: str, value: float) -> str:
@@ -637,7 +660,7 @@ async def sync_pending_fills():
                         if created_dt.tzinfo is None:
                             created_dt = created_dt.replace(tzinfo=timezone.utc)
                         age_seconds = (dt.now(timezone.utc) - created_dt.astimezone(timezone.utc)).total_seconds()
-                        if age_seconds > 7200:  # 2 hours
+                        if age_seconds > _fill_sync_max_age_seconds(trade_row):
                             await run_blocking(expire_fill_sync, sync_id)
                             return False
 
@@ -650,7 +673,7 @@ async def sync_pending_fills():
                             query_order_by_digest,
                             network,
                             digest,
-                            _FILL_SYNC_DIGEST_WAIT,
+                            _FILL_SYNC_DIGEST_WAIT if attempts <= _FILL_SYNC_PATIENT_ATTEMPTS else 0,
                             _FILL_SYNC_DIGEST_POLL,
                         )
                     if not fill_data or not fill_data.get("is_filled"):
@@ -666,7 +689,11 @@ async def sync_pending_fills():
                                 product_id = entry["product_id"]
                                 client = await run_blocking(get_user_nado_client, int(user_id), network=network)
                                 if client:
-                                    open_orders = await run_blocking(client.get_open_orders, product_id, refresh=True) or []
+                                    open_orders = await run_blocking(client.get_open_orders, product_id, refresh=True)
+                                    if open_orders is None:
+                                        # Book unreadable = unknown, never "gone from the book".
+                                        await run_blocking(release_fill_sync, sync_id)
+                                        return False
                                     digest_still_open = any(
                                         str(o.get("digest")) == digest for o in open_orders
                                     )
@@ -687,7 +714,7 @@ async def sync_pending_fills():
                                             fill_data = archive_hit
                                             digest_still_open = True
                                     if not digest_still_open:
-                                        if attempts < 20:
+                                        if attempts < 20 or is_archive_rate_limited():
                                             await run_blocking(release_fill_sync, sync_id)
                                             return False
                                         await run_blocking(
@@ -793,8 +820,11 @@ async def sync_pending_fills():
                             product_id = entry["product_id"]
                             client = await run_blocking(get_user_nado_client, int(user_id), network=network)
                             if client:
-                                open_orders = await run_blocking(client.get_open_orders, product_id, refresh=True) or []
-                                digest_still_open = any(str(o.get("digest")) == digest for o in open_orders)
+                                open_orders = await run_blocking(client.get_open_orders, product_id, refresh=True)
+                                # None = book unreadable: keep the entry, the rest may still fill.
+                                digest_still_open = open_orders is None or any(
+                                    str(o.get("digest")) == digest for o in open_orders
+                                )
                         except Exception:
                             digest_still_open = True
                         resolved_partial = False
