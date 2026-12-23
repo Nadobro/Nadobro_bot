@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 import time
 import asyncio
@@ -48,7 +49,7 @@ from src.nadobro.handlers.home_card import (
     open_home_card_view_from_message,
 )
 from src.nadobro.handlers.render_utils import plain_text_fallback
-from src.nadobro.handlers.state_reset import clear_pending_user_state
+from src.nadobro.handlers.state_reset import clear_pending_user_state, leave_strategy_prompt
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
 from src.nadobro.handlers.wallet_view import (
     build_wallet_view_payload,
@@ -117,7 +118,7 @@ from src.nadobro.handlers.intent_handlers import (
     pending_expired,
 )
 from src.nadobro.trading.text_trade_pending import TEXT_CLOSE_ALL_PENDING_TTL_SECONDS
-from src.nadobro.handlers.intent_parser import parse_interaction_intent
+from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
 from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk, run_blocking_sdk_capped
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
@@ -634,6 +635,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
 
 async def _dispatch_reply_button(update, context, telegram_id, callback_data, text):
     lang = get_active_language()
+    await leave_strategy_prompt(context, telegram_id)
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
 
@@ -1668,6 +1670,8 @@ async def _handle_pending_alert(update, context, telegram_id, text):
         condition = pre_selected_condition
         try:
             target = float(text.strip())
+            if not math.isfinite(target):
+                raise ValueError(text)
         except ValueError:
             await _reply_loc(update.message,
                 "⚠️ Invalid value\\. Please enter a number\\.",
@@ -1680,6 +1684,8 @@ async def _handle_pending_alert(update, context, telegram_id, text):
             parts = text.lower().split()
             condition = parts[0]
             target = float(parts[1])
+            if not math.isfinite(target):
+                raise ValueError(text)
         except (ValueError, IndexError):
             await _reply_loc(update.message,
                 "⚠️ Invalid format\\. Use: `above 100000` or `below 90000`",
@@ -1731,6 +1737,23 @@ async def _handle_pending_alert(update, context, telegram_id, text):
             reply_markup=persistent_menu_kb(),
         )
     return True
+
+
+def _is_chat_command(text: str, network: str) -> bool:
+    """Is this a request to the bot, not a failed attempt at the number asked for?
+
+    Deliberately narrow: whatever is not recognised is asked for again. Nothing
+    that starts like a number passes, and neither does "sl 1.5", which the chat
+    would apply to a live position without a confirmation."""
+    words = text.split()
+    if not words or not words[0][0].isalpha():
+        return False
+    if not any(ch.isdigit() for ch in text):
+        return len(words) >= 2 or text.lower() == "stop"
+    managed = parse_position_management_intent(text, network=network)
+    if managed:
+        return managed.get("action") in ("close_all", "limit_close", "close_market")
+    return bool(parse_interaction_intent(text, network=network))
 
 
 async def _handle_pending_strategy_input(update, context, telegram_id, text):
@@ -1788,12 +1811,19 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     # directional_bias is only a numeric field for Mid Mode; other strategies
     # use the discrete neutral/long/short string set via set_text.
     if field == "directional_bias" and strategy != "mid":
-        context.user_data.pop("pending_strategy_input", None)
+        await leave_strategy_prompt(context, telegram_id)
         return False
 
     try:
         value = float(text.strip())
+        if not math.isfinite(value):     # "nan" passes every range check below
+            raise ValueError(text)
     except (TypeError, ValueError):
+        _cmd_user = await run_blocking(get_user, telegram_id)
+        _cmd_net = _cmd_user.network_mode.value if _cmd_user else "mainnet"
+        if await run_blocking(_is_chat_command, str(text or "").strip(), _cmd_net):
+            await leave_strategy_prompt(context, telegram_id)
+            return False
         await _reply_loc(update.message,
             "⚠️ Invalid value\\. Please enter a number\\. Example: `1\\.2`",
             parse_mode=ParseMode.MARKDOWN_V2,

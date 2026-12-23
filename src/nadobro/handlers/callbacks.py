@@ -38,7 +38,9 @@ from src.nadobro.handlers.home_card import (
     build_positions_view,
 )
 from src.nadobro.handlers.commands import build_status_dashboard_parts
-from src.nadobro.handlers.state_reset import clear_pending_user_state, clear_state_after_network_switch
+from src.nadobro.handlers.state_reset import (
+    clear_pending_user_state, clear_state_after_network_switch, leave_strategy_prompt,
+)
 from src.nadobro.handlers.network_guard import active_network, network_of, refuse_query, same_network, unbind_cb
 from src.nadobro.users.user_service import (
     get_or_create_user, get_user_nado_client, get_user_readonly_client, get_user_wallet_info,
@@ -232,6 +234,7 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
         # The typing indicator is cosmetic and costs another round-trip: fire it
         # and move on. Awaiting it added ~1 RTT to every single tap.
         fire_and_forget(_send_typing(query))
+        await leave_strategy_prompt(context, telegram_id)
 
         if data.startswith("onb:"):
             await _handle_onb_new(query, data, telegram_id, context)

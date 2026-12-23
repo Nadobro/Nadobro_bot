@@ -71,6 +71,32 @@ def _clear_persisted_pending(telegram_user_id: int) -> None:
             logger.debug("state_reset: %s failed for uid=%s", getattr(clearer, "__name__", clearer), uid, exc_info=True)
 
 
+# Set once this process has cleared the bot_state copy of a strategy prompt, so a
+# prompt armed before a restart is still ended by the first tap after it, and an
+# ordinary tap costs no database round trip.
+_STRATEGY_PROMPT_SYNCED = "_strategy_prompt_synced"
+
+
+async def leave_strategy_prompt(context: CallbackContext | None, telegram_user_id: int) -> None:
+    """End a "type a number" strategy prompt: the user went somewhere else.
+
+    Called for every button. The prompt used to live an hour and take the next
+    number typed anywhere: a price typed for an alert became the strategy's margin
+    (ui-strategy-input-survives-back). ``strategy:input`` arms its own prompt after
+    this ran, so the prompt in memory is always the newest one."""
+    if context is None:
+        return
+    armed = context.user_data.pop("pending_strategy_input", None)
+    if not armed and context.user_data.get(_STRATEGY_PROMPT_SYNCED):
+        return
+    try:
+        await run_blocking_db(clear_strategy_pending_input, int(telegram_user_id))
+        context.user_data[_STRATEGY_PROMPT_SYNCED] = True
+    except Exception:  # policy: degrade-ok(retried on the next tap; the copy expires by TTL)
+        context.user_data.pop(_STRATEGY_PROMPT_SYNCED, None)
+        logger.warning("could not clear the strategy prompt for uid=%s", telegram_user_id, exc_info=True)
+
+
 def clear_pending_user_state(context: CallbackContext | None, telegram_user_id: int | None = None) -> None:
     if context is None:
         return
