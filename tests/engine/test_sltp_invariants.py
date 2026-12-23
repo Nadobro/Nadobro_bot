@@ -2649,3 +2649,53 @@ def test_no_trend_phase_where_the_exchange_takes_no_triggers(monkeypatch):
         "dgrid", {**settings, **kw}, MID, product=PRODUCT)["dgrid_trend_follow"]
     assert follow(triggers_refused=True) is False
     assert follow(triggers_refused=False) is True and follow() is True
+
+
+def test_a_grid_stop_out_ends_when_its_position_is_already_gone():
+    """gridengine-2/-4/-5 (review): a position closed by hand left the stop asking for a
+    reduce-only close for ever, and the next position the user opened was sold by it.
+    Behaviour: tests/engine/controllers/test_grid_closed_outside.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError
+    from src.nadobro.engine.executors import grid_executor as ge
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        held, closes = Decimal(0), 0
+
+        async def held_base(self, _pair):
+            return self.held
+
+        async def place_order(self, pair, side, *a, **k):
+            if side is TradeType.SELL:
+                self.closes += 1
+                if self.held <= 0:
+                    raise AdapterError("reduce only")
+            return await super().place_order(pair, side, *a, **k)
+
+    async def run():
+        adapter = Adapter(mid=MID, auto_fill_market=False)
+        ex = ge.GridExecutor(
+            ge.GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                                  Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        await ex.on_create()
+        adapter.fill_order(ex.levels[-1].open_order_id)
+        await ex.on_tick()                                  # the venue is flat: refused
+        ex.config.limit_price = MID
+        for _ in range(4):
+            if getattr(ex, "_missing", None) is not None:   # the two reads are seconds apart
+                ex._missing = (ex._missing[0] - 60, ex._missing[1])
+            try:
+                await ex.on_tick()
+            except ge.ExecutorFailed:
+                pass
+        assert ex.is_terminated and ex._net_base() == 0
+        sent, adapter.held = adapter.closes, Decimal(50)    # the user's next position
+        await ex.on_tick()
+        assert adapter.closes == sent
+
+    asyncio.run(run())

@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,12 @@ _EXIT_CROSS_BP = Decimal("30")
 # Rungs one pass may have refused (each after its own retries) before it gives up
 # until the next tick: the rest would only drain the execute budget.
 _MAX_REJECTED_RUNGS = 2
+
+# A refused close is tried again on the next tick, then after 30s, 60s, ... up to this.
+_CLOSE_RETRY_MAX_S = 300.0
+
+# A position smaller than the book is believed once two reads this far apart say so.
+_GONE_CONFIRM_S = 5.0
 
 
 def _untracked(exc: ExecutorFailed) -> bool:
@@ -102,6 +108,9 @@ class GridLevel:
     _close_booked_base: Decimal = Decimal(0)
     filled_base: Decimal = Decimal(0)
     filled_quote: Decimal = Decimal(0)
+    # Refusals in a row of this level's close, and when it may be sent again.
+    _close_refusals: int = 0
+    _close_retry_at: float = 0.0
 
 
 @dataclass
@@ -229,6 +238,12 @@ class GridExecutor(Executor):
         # ``_untracked``). Sending more next to it could double it, so this
         # executor only works what it already has.
         self.lost_order = False
+        # The same for the stop-out's own flatten: never sent a second time.
+        self._flatten_lost = False
+        # Closes refused in this pass, and (when, how much) of the book the venue was
+        # first seen not to hold. See ``_write_off_missing``.
+        self._refused_closes = 0
+        self._missing: Optional[Tuple[float, Decimal]] = None
 
     def _owns_anything(self) -> bool:
         """An order on the venue, or inventory nobody else would close."""
@@ -302,6 +317,8 @@ class GridExecutor(Executor):
             return
         if self.lost_order or self.adapter.executes_throttled_this_cycle():
             return      # a drained budget is not asked again once per rung
+        if self._refused_closes >= _MAX_REJECTED_RUNGS or time.time() < level._close_retry_at:
+            return
         price = await self._passive_close_price(level.close_price)
         try:
             order = await self._guard(
@@ -312,11 +329,20 @@ class GridExecutor(Executor):
                 label="grid_close", fatal=False,
             )
         except (AdapterThrottled, ExecutorFailed) as exc:
-            if isinstance(exc, ExecutorFailed) and _untracked(exc):
-                self._note_lost_order(exc)
-            logger.warning("grid %s: close for the rung at %s not placed (retried next tick): %s",
+            if isinstance(exc, ExecutorFailed):
+                if _untracked(exc):
+                    self._note_lost_order(exc)
+                else:
+                    self._refused_closes += 1
+                    level._close_refusals += 1
+                    if level._close_refusals > 1:
+                        level._close_retry_at = time.time() + min(
+                            _CLOSE_RETRY_MAX_S, 30.0 * 2 ** min(level._close_refusals - 2, 10))
+            logger.warning("grid %s: close for the rung at %s not placed (will be retried): %s",
                            self.id, level.open_price, exc)
             return
+        level._close_refusals, level._close_retry_at = 0, 0.0
+        self._missing = None            # the venue does hold something to close
         # The venue counts this order's fills from zero, so what an earlier close
         # leg of this level filled moves out of the per-order counters.
         level._close_booked_base += level._close_recorded
@@ -324,6 +350,59 @@ class GridExecutor(Executor):
         level.close_order_id = order.id
         level.state = GridLevelState.CLOSE_ORDER_PLACED
         self.orders_placed += 1
+
+    async def _write_off_missing(self) -> None:
+        """The venue refused a reduce-only close: drop from the book what the account
+        no longer holds.
+
+        gridengine-4: a position closed by hand, by a TP/SL or by a liquidation left
+        its rungs asking for a close that can never be accepted, so the ladder never
+        ended, and the retry sold into the next position the user opened. Two reads
+        must agree, since one can be older than our last fill; a failed read decides
+        nothing. Base under a close order of ours is left out: that order may be what
+        closed it, and its own poll books it."""
+        if self._exit_id is not None:
+            return
+        try:
+            held = await self.adapter.held_base(self.trading_pair)
+        except Exception as exc:  # noqa: BLE001 - unknown, not flat
+            logger.warning("grid %s: position read failed: %s", self.id, exc)
+            held = None
+        if held is None:
+            return
+        ours = max(Decimal(0), _dec(held) if self.open_side is TradeType.BUY else -_dec(held))
+        loose = [(lv, lv.filled_base - lv._close_recorded - lv._close_booked_base)
+                 for lv in self.levels if lv.close_order_id is None]
+        gone = sum((base for _lv, base in loose), Decimal(0)) - ours
+        if gone <= 0:
+            self._missing = None
+            return
+        now = time.time()
+        if self._missing is None:
+            self._missing = (now, gone)
+            return
+        since, first = self._missing
+        if now - since < _GONE_CONFIRM_S:
+            return
+        self._missing, gone = None, min(gone, first)
+        logger.warning("grid %s: %s of %s was closed outside this run (the account holds %s); "
+                       "taken off the book", self.id, gone, self.trading_pair, held)
+        if self.inventory is not None:
+            # At the average entry, so the write-off itself books no profit or loss.
+            # Not a fill of ours: the trade recorder never sees it.
+            hold = self.inventory.get(self.user_id, self.trading_pair, self.controller_id)
+            entry = hold.avg_buy_price if self.open_side is TradeType.BUY else hold.avg_sell_price
+            self.inventory.apply_fill(self.user_id, self.trading_pair, self.controller_id,
+                                      self.close_side, gone, gone * (entry or Decimal(0)))
+        for lv, base in loose:
+            take = min(base, gone)
+            if take <= 0:
+                continue
+            gone -= take
+            lv._close_booked_base += take
+            lv._close_refusals, lv._close_retry_at = 0, 0.0
+            if self._stopping is None:
+                await self._maybe_complete_level(lv)
 
     def _note_lost_order(self, exc: Exception) -> None:
         self.lost_order = True
@@ -834,7 +913,12 @@ class GridExecutor(Executor):
                 logger.warning("grid %s: rung at %s not managed this tick: %s",
                                self.id, level.open_price, exc)
                 if failed >= _MAX_REJECTED_RUNGS:
-                    return
+                    break
+        refused, self._refused_closes = self._refused_closes, 0
+        if failed >= _MAX_REJECTED_RUNGS:
+            return
+        if refused:
+            await self._write_off_missing()
         if self.config.recycle_levels:
             # Continuous grid: re-arm round-tripped levels so the band keeps
             # working. New entries still pass through _maybe_place_opens, which
@@ -1050,7 +1134,9 @@ class GridExecutor(Executor):
             await self._stop_cancel(self._exit_id)
             await self._book_exit(await self._stop_poll(self._exit_id))
         net = self._net_base() - closing
-        if not self.config.keep_position and net > 0 and self._exit_id is None:
+        if self._flatten_lost:
+            await self._write_off_missing()     # all that can still tell what it did
+        elif not self.config.keep_position and net > 0 and self._exit_id is None:
             stop_mid = await self._guard(
                 lambda: self.adapter.mid_price(self.trading_pair), label="grid_stop_mid",
             )
@@ -1065,10 +1151,15 @@ class GridExecutor(Executor):
                 )
             except ExecutorFailed as exc:
                 if _untracked(exc):         # a second flatten could sell the base twice
-                    super()._terminate(CloseType.FAILED)
-                raise
-            self._track_exit(flat)
-            await self._book_exit(flat)
+                    self._note_lost_order(exc)
+                    self._flatten_lost = True
+                    raise
+                await self._write_off_missing()
+                if self._net_base() > closing:
+                    raise
+            else:
+                self._track_exit(flat)
+                await self._book_exit(flat)
         remaining = Decimal(0) if self.config.keep_position else self._net_base()
         if unknown or self._exit_id is not None or remaining > Decimal("1e-12"):
             logger.warning(

@@ -76,3 +76,37 @@ def test_a_controller_that_failed_flat_is_rebuilt_at_once(cycles):  # noqa: F811
         assert rig.controller is not failed and rig.controller.is_active
         assert rig.v.resting("BUY")
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
+def test_recovery_ends_when_the_position_was_closed_by_hand(cycles, strategy):  # noqa: F811
+    async def body():
+        rig = cycles.run(strategy)
+        await _hold_then_fail(rig)
+        failed = rig.controller
+        rig.v.pos = D(0)
+        for dg in [d for d, o in rig.v.orders.items() if o["ro"]]:
+            rig.v.orders.pop(dg)
+        await rig.cycle(4)
+        assert rig.controller is not failed and rig.controller.is_active
+        assert sum(1 for r in rig.v.refused if r[3] == "reduce-only") <= 6 and rig.v.pos == 0
+    asyncio.run(body())
+
+
+def test_recovery_does_not_rebuild_over_a_close_nobody_can_track(cycles):  # noqa: F811
+    async def body():
+        rig = cycles.run("grid")
+        await _hold_then_fail(rig)
+        failed, held, real, sent = rig.controller, rig.v.pos, rig.v.place_limit_order, []
+
+        def lost(pid, size, price, is_buy, **k):
+            if k.get("reduce_only") and not k.get("post_only"):
+                sent.append(size)
+                return {"success": False, "outcome_unknown": True, "error": "timeout"}
+            return real(pid, size, price, is_buy, **k)
+        rig.v.place_limit_order = lost
+        for _ in range(4):
+            out = await rig.cycle()
+            assert out["action"] == "engine_winding_down" and rig.controller is failed
+        assert rig.v.pos == held == rig.net and len(sent) == 1 and not rig.v.resting("BUY")
+    asyncio.run(body())
