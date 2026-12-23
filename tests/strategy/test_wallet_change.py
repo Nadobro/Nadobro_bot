@@ -266,3 +266,12 @@ def test_relinking_the_runs_own_wallet_is_allowed(w):
     w.user.main_address = None
     replies = _paste_address(w, WALLET)
     assert w.user.main_address == WALLET and "1CT linked" in replies[-1]
+
+
+def test_removing_the_wallet_says_which_stop_losses_stop_working(w):
+    """secrets-revoke-orphans-live-run: a stop-loss rule closes through the bot, so
+    without the key it protects nothing."""
+    w.mp.setattr("src.nadobro.trading.stop_loss_service.list_active_stop_loss_rules",
+                 lambda _u, net: [{"product": "ETH"}] if net == NET else [])
+    ok, msg = w.us.remove_user_private_key(UID, NET)
+    assert ok and "stop-loss on ETH (mainnet) no longer protects" in msg and WALLET[-4:] in msg

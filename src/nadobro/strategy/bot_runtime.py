@@ -553,8 +553,18 @@ def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> s
 def prepare_wallet_removal(telegram_id: int) -> str:
     """Last chance to clean up while the key still works: retry the unconfirmed
     stops (cancel-only). Returns a warning naming what may still be live, or ''."""
+    from src.nadobro.trading import stop_loss_service
+
     labels: list[str] = []
+    unprotected: list[str] = []
     for network in ("mainnet", "testnet"):
+        try:
+            unprotected.extend(
+                f"{str(rule.get('product') or '').upper().removesuffix('-PERP')} ({network})"
+                for rule in stop_loss_service.list_active_stop_loss_rules(telegram_id, network) or []
+            )
+        except Exception:  # policy: degrade-ok(a warning only; the user is still allowed to drop the key)
+            logger.warning("wallet removal: stop-loss rules unreadable user=%s", telegram_id, exc_info=True)
         try:
             results = retry_pending_cleanups(telegram_id, network)
         except Exception:  # policy: degrade-ok(the records stay; the user is still allowed to drop the key)
@@ -564,12 +574,21 @@ def prepare_wallet_removal(telegram_id: int) -> str:
             f"{_strategy_display_name(r['strategy'])} {r['product']} ({network})"
             for r in results if not r["ok"] or r["flatten_unconfirmed"]
         )
-    if not labels:
-        return ""
-    return _user_text(
-        "Orders or a position of {runs} may still be live on wallet {wallet}. Check it on Nado.",
-        runs=", ".join(dict.fromkeys(labels)), wallet=_short_wallet(_linked_wallet(telegram_id)),
-    )
+    notes: list[str] = []
+    wallet = _short_wallet(_linked_wallet(telegram_id))
+    if labels:
+        notes.append(_user_text(
+            "Orders or a position of {runs} may still be live on wallet {wallet}. Check it on Nado.",
+            runs=", ".join(dict.fromkeys(labels)), wallet=wallet,
+        ))
+    if unprotected:
+        # These rules close through the bot, which needs the key that is being removed.
+        notes.append(_user_text(
+            "Your stop-loss on {markets} no longer protects wallet {wallet}. Close the position or set "
+            "a stop on Nado.",
+            markets=", ".join(dict.fromkeys(unprotected)), wallet=wallet,
+        ))
+    return " ".join(notes)
 
 
 class _RunNoLongerLive(Exception):
