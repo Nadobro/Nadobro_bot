@@ -413,6 +413,7 @@ def test_desk_draft_is_armed_only_on_its_own_network(monkeypatch, current):
 
     monkeypatch.setattr(desk_handler, "_edit_loc", _edit)
     monkeypatch.setattr(desk_handler, "_network_of", lambda _tid: current)
+    monkeypatch.setattr(desk_handler, "is_trading_paused", lambda: False)
     monkeypatch.setattr(desk_handler.desk_store, "get_plan", lambda pid, net: tables[net].get(pid))
     monkeypatch.setattr(desk_handler.desk_store, "count_confirmed_today", lambda *_a: 0)
     monkeypatch.setattr(desk_handler.desk_store, "confirm_plan", lambda *a: confirmed.append(a) or True)

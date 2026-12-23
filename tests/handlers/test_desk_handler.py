@@ -96,7 +96,7 @@ def _patch_store(**overrides):
     return patches
 
 
-def run_callback(data, telegram_id=42, store=None):
+def run_callback(data, telegram_id=42, store=None, paused=False):
     edits = []
 
     async def fake_edit(query, text, **kw):
@@ -104,7 +104,8 @@ def run_callback(data, telegram_id=42, store=None):
 
     async def body():
         with patch.object(desk_handler, "_edit_loc", fake_edit), \
-             patch.object(desk_handler, "_network_of", lambda _tid: "mainnet"):
+             patch.object(desk_handler, "_network_of", lambda _tid: "mainnet"), \
+             patch.object(desk_handler, "is_trading_paused", lambda: paused):
             ps = _patch_store(**(store or {}))
             for p in ps:
                 p.start()
@@ -154,6 +155,17 @@ def test_confirm_arms_within_cap():
                                 "count_confirmed_today": 2})
     assert edits and "Plan armed" in edits[0][0]
     assert "3/5" in edits[0][0]
+
+
+def test_confirm_arms_nothing_while_trading_is_paused():
+    """authz-desk-ignores-admin-pause."""
+    plan = make_plan()
+    edits = run_callback(f"desk:confirm:{plan.plan_id}", paused=True,
+                         store={"get_plan": draft_record(plan)})
+    assert "Plan armed" not in edits[0][0] and "paused" in edits[0][0]
+    # The draft survives, so Confirm still works once trading resumes.
+    callbacks = [b.callback_data for row in edits[0][1]["reply_markup"].inline_keyboard for b in row]
+    assert f"desk:confirm:{plan.plan_id}" in callbacks
 
 
 def test_confirm_is_idempotent_after_arming():

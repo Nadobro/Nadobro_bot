@@ -36,6 +36,7 @@ from src.nadobro.trading.desk_plans import (
     resolve_trigger,
     validate_plan,
 )
+from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.users.onboarding_service import get_resume_step
 from src.nadobro.users.user_service import (
     ensure_active_wallet_ready,
@@ -380,6 +381,13 @@ async def handle_desk_callback(query, data: str, telegram_id: int, context) -> N
         if time.time() - float(plan.created_ts or 0) > DRAFT_TTL_SECONDS:
             await _edit_loc(query, localize_text(
                 "This preview expired (prices moved). Send the instruction again.", lang))
+            return
+        if await run_blocking(is_trading_paused):
+            # The draft stays, so the same card can be confirmed after the pause.
+            await _edit_loc(query, localize_text(
+                "⏸ Trading is temporarily paused by admin. Nothing was armed. "
+                "Confirm again when trading resumes.", lang),
+                reply_markup=_preview_kb(plan_id))
             return
         cap = daily_plan_cap()
         used = await run_blocking(desk_store.count_confirmed_today, telegram_id, network)
