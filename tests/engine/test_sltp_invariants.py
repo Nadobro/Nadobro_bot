@@ -1831,3 +1831,40 @@ def test_an_interrupted_ladder_leaves_no_rung_outside_the_stop(failure):
         assert {lv.open_order_id for lv in ex.levels} - {None} == set(adapter._orders)
 
     asyncio.run(run())
+
+
+def test_nothing_opens_after_stop_and_exits_still_pass():
+    """lifecycle-tick-places-after-stop: once a strategy is stopping no rail watches
+    it, so no entry may reach the venue from the tick in progress; an exit must."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterThrottled
+    from src.nadobro.engine.controllers.grid_trading import GridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import OrderType, TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Slow(MockNadoAdapter):
+        async def place_order(self, *a, **k):
+            await asyncio.sleep(0.01)
+            return await super().place_order(*a, **k)
+
+    async def run():
+        adapter, orch = Slow(mid=MID, auto_fill_market=False), ExecutorOrchestrator()
+        controller = GridController(
+            user_id=1, orchestrator=orch, adapter=adapter, inventory=InventoryRepository(),
+            configs=dict(trading_pair=PRODUCT, start_price=95, end_price=99, limit_price=0,
+                         total_amount_quote=600, min_spread_between_orders="0.005",
+                         step_pct="0.005", levels_count=6, max_open_orders=6, side="BUY"))
+        start = asyncio.create_task(orch.spawn_controller(controller))
+        while not adapter.placed:
+            await asyncio.sleep(0.001)
+        await orch.stop_controller(controller.id)
+        await start
+        assert [o for o in adapter._orders.values() if not o.state.is_terminal] == []
+        with pytest.raises(AdapterThrottled):
+            await adapter.place_order(PRODUCT, TradeType.BUY, OrderType.MARKET, Decimal(1))
+        await adapter.place_order(PRODUCT, TradeType.SELL, OrderType.MARKET, Decimal(1), None, 1, True)
+
+    asyncio.run(run())

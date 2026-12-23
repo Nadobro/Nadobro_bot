@@ -26,7 +26,7 @@ import logging
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, Iterable, List, Optional, Sequence
 
 from src.nadobro.utils.env import env_float
 from src.nadobro.engine.adapter.base import (
@@ -130,6 +130,32 @@ _WS_FILL_HOLD_S = 600.0
 # How long the cancels of ONE cycle may wait, in total, for the fills that beat them.
 _LATE_FILL_WAIT_S = 3.0
 _late_fill_pause = asyncio.sleep
+
+# Placements still being sent or tracked, for every adapter in the process. Each is
+# its own task, so cancelling the caller (SIGTERM, a cycle timeout) cannot stop an
+# order that is already on its way from being tracked and linked to its run.
+_inflight_placements: set["asyncio.Task[Any]"] = set()
+
+
+def _track_inflight(step: Coroutine[Any, Any, Any]) -> "asyncio.Task[Any]":
+    task = asyncio.ensure_future(step)
+    _inflight_placements.add(task)
+    task.add_done_callback(_inflight_placements.discard)
+    return task
+
+
+async def drain_placements(timeout: float) -> int:
+    """Wait for the placements in flight on this loop. Shutdown must call this after
+    cancelling the workers: an order that lands unlinked is one the boot sweep
+    leaves armed as "not ours" (bootshutdownwindow-05). Returns how many are left."""
+    loop, deadline = asyncio.get_running_loop(), time.monotonic() + timeout
+    while True:
+        pending = [t for t in list(_inflight_placements) if t.get_loop() is loop and not t.done()]
+        left = deadline - time.monotonic()
+        if not pending or left <= 0:
+            return len(pending)
+        await asyncio.wait(pending, timeout=left)
+
 
 # AUDIT-FIX-3: warn once per process per non-unit leverage so we don't spam logs.
 _warned_leverage_set: set[int] = set()
@@ -441,6 +467,8 @@ class NadoAdapter(NadoAdapterBase):
         leverage: int = 1,
         reduce_only: bool = False,
     ) -> NadoOrder:
+        if not reduce_only:
+            self._refuse_if_closed("place_order")
         meta = self._meta(trading_pair)
         is_buy = side is TradeType.BUY
         amount = float(amount_base)
@@ -563,6 +591,65 @@ class NadoAdapter(NadoAdapterBase):
                 leverage,
             )
 
+        return await self._finish_placement(self._send_order(
+            meta, _OrderRef(trading_pair, meta.product_id, side, order_type, amount_base, price),
+            amount=amount, is_buy=is_buy, leverage=leverage, reduce_only=reduce_only,
+            never_grow=never_grow, isolated_only=isolated_only, isolated_margin=isolated_margin,
+        ), cancel=self.cancel_order, opening=not never_grow)
+
+    async def _finish_placement(
+        self, step: Coroutine[Any, Any, NadoOrder], *,
+        cancel: Optional[Callable[[str], Awaitable[bool]]], opening: bool,
+    ) -> NadoOrder:
+        """Run a send-and-track step to its end even if the caller is cancelled. An
+        order whose caller is gone has no owner: ``cancel`` takes it off the venue
+        again (``None`` for a protective stop, which must stay armed)."""
+        task: "asyncio.Task[NadoOrder]" = _track_inflight(step)
+        try:
+            order = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            _track_inflight(self._drop_unowned(task, cancel))
+            raise
+        except AdapterOutcomeUnknown as exc:
+            if opening and exc.order is not None and getattr(self, "_late_openings_disowned", False):
+                await self._drop_unowned(task, cancel)
+            raise
+        if opening and getattr(self, "_late_openings_disowned", False):
+            await self._drop_unowned(task, cancel)
+        return order
+
+    async def _drop_unowned(
+        self, task: "asyncio.Task[NadoOrder]", cancel: Optional[Callable[[str], Awaitable[bool]]],
+    ) -> None:
+        try:
+            order: Optional[NadoOrder] = await task
+        except AdapterOutcomeUnknown as exc:
+            order = exc.order
+        except Exception:  # noqa: BLE001 - nothing was placed
+            return
+        if (order is None or cancel is None or order.state.is_terminal
+                or order.order_type is OrderType.MARKET):
+            return
+        for _ in range(3):
+            try:
+                await cancel(order.id)
+                logger.warning("cancelled %s on %s: its placement outlived the strategy "
+                               "cycle that asked for it", order.id, order.trading_pair)
+                return
+            except AdapterError as exc:
+                logger.debug("cancel of unowned %s failed: %s", order.id, exc)
+                await asyncio.sleep(1.0)
+        logger.error("%s on %s has no owner and could not be cancelled; it stays linked "
+                     "to its session for the stop sweep", order.id, order.trading_pair)
+
+    async def _send_order(
+        self, meta: ProductMeta, ref: _OrderRef, *, amount: float, is_buy: bool, leverage: int,
+        reduce_only: bool, never_grow: bool, isolated_only: bool, isolated_margin: Optional[float],
+    ) -> NadoOrder:
+        trading_pair, side, order_type = ref.trading_pair, ref.side, ref.order_type
+        amount_base, price = ref.amount_base, ref.price
+        if not never_grow:
+            self._refuse_if_closed("place_order")       # Stop may have landed since
         # Phase B: tag every engine order with a unique 20-bit client_id so the
         # WS v2 order_update / fill streams (which echo it back as ``id``) can be
         # correlated to this controller / executor / grid level. The adapter is
@@ -614,7 +701,6 @@ class NadoAdapter(NadoAdapterBase):
         # AUDIT-FIX-1: also fail loudly when the client returned a non-raising
         # error dict. Placing an order and silently getting a no-op back is a
         # fund-safety risk because the caller assumes the order is live.
-        ref = _OrderRef(trading_pair, meta.product_id, side, order_type, amount_base, price)
         ok, err = _client_call_succeeded(resp)
         if not ok:
             if resp.get("outcome_unknown"):
@@ -776,6 +862,7 @@ class NadoAdapter(NadoAdapterBase):
             raise AdapterError("cancel_and_place requires the resting order id")
         if price is None:
             raise AdapterError("cancel_and_place requires a price (resting order)")
+        self._refuse_if_closed("cancel_and_place")      # the old order is swept by Stop
         meta = self._meta(trading_pair)
         is_buy = side is TradeType.BUY
         amount = float(amount_base)
@@ -796,6 +883,21 @@ class NadoAdapter(NadoAdapterBase):
                     f"(amount={amount}, price={price}, leverage={leverage})"
                 )
 
+        return await self._finish_placement(self._send_replace(
+            cancel_order_id, meta,
+            _OrderRef(trading_pair, meta.product_id, side, order_type, amount_base, price),
+            amount=amount, is_buy=is_buy, reduce_only=reduce_only, never_grow=never_grow,
+            isolated_only=isolated_only, isolated_margin=isolated_margin,
+        ), cancel=self.cancel_order, opening=True)
+
+    async def _send_replace(
+        self, cancel_order_id: str, meta: ProductMeta, ref: _OrderRef, *, amount: float,
+        is_buy: bool, reduce_only: bool, never_grow: bool, isolated_only: bool,
+        isolated_margin: Optional[float],
+    ) -> NadoOrder:
+        trading_pair, side, order_type = ref.trading_pair, ref.side, ref.order_type
+        amount_base, price = ref.amount_base, ref.price
+        assert price is not None                        # cancel_and_place checked it
         tag = order_tags.allocate_tag()
         order_tags.register(
             tag,
@@ -832,7 +934,6 @@ class NadoAdapter(NadoAdapterBase):
             order_tags.forget(tag=tag)
             raise AdapterError(f"cancel_and_place failed: {exc}") from exc
 
-        ref = _OrderRef(trading_pair, meta.product_id, side, order_type, amount_base, price)
         ok, err = _client_call_succeeded(resp)
         if not ok:
             if resp.get("outcome_unknown"):
@@ -928,6 +1029,7 @@ class NadoAdapter(NadoAdapterBase):
             raise AdapterError("place_trigger_order requires a positive amount")
         if trig <= 0:
             raise AdapterError("place_trigger_order requires a positive trigger price")
+        self._refuse_if_closed("place_trigger_order")
 
         logger.info(
             "engine place_trigger_order pair=%s pid=%s side=%s amount_base=%s "
@@ -938,20 +1040,16 @@ class NadoAdapter(NadoAdapterBase):
         # The client method is ``async`` and offloads the blocking SDK call to the
         # execution pool itself (like place_reduce_only_stop / cancel_trigger_orders),
         # so AWAIT it directly — do NOT wrap it in _exec (which expects a sync fn).
-        try:
-            resp = await self._client.place_entry_trigger_order(
-                product_id=meta.product_id,
-                size=amount,
-                trigger_price=trig,
-                direction_is_buy=is_buy,
-                slippage_pct=float(slippage_pct),
-                isolated=bool(meta.isolated_only),
-                dependency=dependency,
-                order_type=str(order_type or "ioc"),
-            )
-        except Exception as exc:  # noqa: BLE001 - normalize venue errors
-            raise AdapterError(f"place_trigger_order failed: {exc}") from exc
-
+        send = self._client.place_entry_trigger_order(
+            product_id=meta.product_id,
+            size=amount,
+            trigger_price=trig,
+            direction_is_buy=is_buy,
+            slippage_pct=float(slippage_pct),
+            isolated=bool(meta.isolated_only),
+            dependency=dependency,
+            order_type=str(order_type or "ioc"),
+        )
         ref = _OrderRef(
             trading_pair, meta.product_id, side, OrderType.LIMIT,
             abs(_dec(amount_base)), _dec(trigger_price),
@@ -959,13 +1057,19 @@ class NadoAdapter(NadoAdapterBase):
         # A Reverse-Grid entry rung is an exposure-growing opening (base.py contract:
         # place_trigger_order OPENS/GROWS, never reduces), so it counts against the
         # per-cycle opening budget.
-        return await self._track_trigger("place_trigger_order", resp, ref, opening=True)
+        return await self._finish_placement(
+            self._track_trigger("place_trigger_order", send, ref, opening=True),
+            cancel=self.cancel_trigger_order, opening=True)
 
     async def _track_trigger(
-        self, op: str, resp: Any, ref: _OrderRef, *, opening: bool,
+        self, op: str, send: Awaitable[Any], ref: _OrderRef, *, opening: bool,
     ) -> NadoOrder:
-        """Turn a trigger-placement reply into a tracked order: raise on a
+        """Send a trigger and turn the reply into a tracked order: raise on a
         rejection, and track-then-raise when the reply was lost."""
+        try:
+            resp = await send
+        except Exception as exc:  # noqa: BLE001 - normalize venue errors
+            raise AdapterError(f"{op} failed: {exc}") from exc
         ok, err = _client_call_succeeded(resp)
         unknown = not ok and bool(resp.get("outcome_unknown"))
         if not ok and not unknown:
@@ -1146,25 +1250,23 @@ class NadoAdapter(NadoAdapterBase):
             position_is_long, meta.isolated_only,
         )
         # Async client method (offloads to the exec pool itself) — await directly.
-        try:
-            resp = await self._client.place_reduce_only_stop(
-                product_id=meta.product_id,
-                close_size=size,
-                stop_price=stop,
-                position_is_long=bool(position_is_long),
-                slippage_pct=float(slippage_pct),
-                isolated=bool(meta.isolated_only),
-            )
-        except Exception as exc:  # noqa: BLE001 - normalize venue errors
-            raise AdapterError(f"place_stop_order failed: {exc}") from exc
-
+        send = self._client.place_reduce_only_stop(
+            product_id=meta.product_id,
+            close_size=size,
+            stop_price=stop,
+            position_is_long=bool(position_is_long),
+            slippage_pct=float(slippage_pct),
+            isolated=bool(meta.isolated_only),
+        )
         ref = _OrderRef(
             trading_pair, meta.product_id, close_side, OrderType.LIMIT,
             abs(_dec(close_size)), _dec(stop_price),
         )
         # A reduce-only stop that fires books a CLOSE fill — it is linked like an
         # entry so the run's realized PnL and turnover include the exit.
-        return await self._track_trigger("place_stop_order", resp, ref, opening=False)
+        return await self._finish_placement(
+            self._track_trigger("place_stop_order", send, ref, opening=False),
+            cancel=None, opening=False)
 
     async def _link_placement(self, digest: str) -> None:
         """Best-effort placement→session link (off the event loop) for a trigger /

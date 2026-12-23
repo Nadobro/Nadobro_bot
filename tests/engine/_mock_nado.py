@@ -144,6 +144,8 @@ class MockNadoAdapter(NadoAdapterBase):
         leverage: int = 1,
         reduce_only: bool = False,
     ) -> NadoOrder:
+        if not reduce_only:
+            self._refuse_if_closed("place_order")
         self._maybe_fail("place_order")
         self.place_leverages.append(int(leverage))
         self._counter += 1
@@ -221,6 +223,7 @@ class MockNadoAdapter(NadoAdapterBase):
         dependency: Optional[str] = None,
         order_type: str = "ioc",
     ) -> NadoOrder:
+        self._refuse_if_closed("place_trigger_order")
         self._maybe_fail("place_trigger_order")
         if _dec(amount_base) <= 0:
             raise AdapterError("place_trigger_order requires a positive amount")
@@ -379,6 +382,7 @@ class MockNadoAdapter(NadoAdapterBase):
     ) -> NadoOrder:
         # ATOMIC like the venue: _maybe_fail raises BEFORE any state change, so a
         # failure leaves the OLD order resting and nothing new placed.
+        self._refuse_if_closed("cancel_and_place")
         self._maybe_fail("cancel_and_place")
         self.cap_leverages.append(int(leverage))
         old = self._orders.get(cancel_order_id)

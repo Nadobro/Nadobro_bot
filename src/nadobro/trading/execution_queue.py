@@ -70,6 +70,8 @@ _strategy_worker_target: int = 1
 _alert_worker_target: int = 1
 _dedupe_seen: dict[str, float] = {}
 _DEDUP_TTL_SECONDS = 20.0
+# Longest wait at shutdown for orders already sent; Fly kills the VM after 60s.
+_PLACEMENT_DRAIN_S = 20.0
 _stats: dict[str, int] = {
     "strategy_enqueued": 0,
     "strategy_deduped": 0,
@@ -257,6 +259,13 @@ async def stop_workers():
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    # A cancelled worker does not recall an order already on its way: let it land
+    # and be linked to its session, or nothing can ever cancel it.
+    from src.nadobro.engine.adapter.nado import drain_placements
+
+    left = await drain_placements(_PLACEMENT_DRAIN_S)
+    if left:
+        logger.error("Shutdown: %d placement step(s) still unfinished after %.0fs", left, _PLACEMENT_DRAIN_S)
     logger.info("Execution queues stopped")
 
 
