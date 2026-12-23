@@ -2419,3 +2419,39 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
     # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
     assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
     assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
+
+
+def test_a_lost_requote_reply_never_leaves_an_unowned_quote():
+    """unknownoutcomesiblings-05: Mid read a timed-out cancel_and_place as "nothing
+    happened" and placed again over a quote that had landed.
+    Behaviour: tests/engine/controllers/test_mm_cancel_and_place.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+
+    src = inspect.getsource(MM._replace_quote)
+    unknown = src.index("except AdapterOutcomeUnknown")
+    assert unknown < src.index("except Exception")
+    assert "return True" in src[unknown:src.index("except Exception")]
+
+
+def test_reweighting_the_ladder_never_pulls_a_quote_or_adds_size():
+    """midhlsignalpath-sr-shaping-cancels-quotes: a rung planned larger was judged
+    against the other rungs' old sizes and cancelled. It takes what is left instead,
+    and filled inventory over the cap still refuses it."""
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+    from src.nadobro.engine.types import TradeType
+
+    def rung(inventory):
+        c = SimpleNamespace(
+            order_amount_quote=Decimal(500), trading_pair="P",
+            adapter=SimpleNamespace(min_notional=lambda _p: Decimal(10)),
+            _quoting_cap_quote=lambda _m: Decimal(500), _base_value=lambda _m: Decimal(inventory),
+            _resting_side_notional=lambda *_a: Decimal(250), _slot_order_live=lambda _s: True)
+        return MM._clamped_rung_quote(
+            c, TradeType.BUY, Decimal(100), Decimal(259), SimpleNamespace(size_quote=Decimal(250)), 0)
+
+    assert rung(0) == Decimal(250)
+    assert rung(400) == 0

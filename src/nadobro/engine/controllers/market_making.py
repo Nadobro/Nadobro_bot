@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
-from src.nadobro.engine.adapter.base import AdapterThrottled
+from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, AdapterThrottled
 from src.nadobro.engine.controllers.controller_base import Controller
 from src.nadobro.engine.executors.order_executor import OrderExecutor, OrderExecutorConfig
 from src.nadobro.engine.risk import ExecutorRequest
@@ -58,6 +58,11 @@ logger = logging.getLogger(__name__)
 # a profile WITHOUT a TTL is bounded by this instead, so a held quote is always
 # refreshed within a known horizon even under sustained throttling.
 _THROTTLE_HOLD_MAX_S = env_float("NADO_THROTTLE_HOLD_MAX_SECONDS", 120.0)
+
+# Slots at and above this index hold an order we no longer want but could not
+# confirm gone (see _own_unknown_replacement). No plan reaches it, so the retire
+# pass retries their cancel every tick.
+_RETIRING_LEVEL_BASE = 1000
 
 
 def _safe_levels(value: object) -> int:
@@ -1032,41 +1037,34 @@ class MarketMakingController(Controller):
         for (slot_is_bid, level), slot in self._slots.items():
             if slot_is_bid is not is_bid or level == exclude_level or slot.ex_id is None:
                 continue
-            ex = self.orchestrator.get(slot.ex_id)
-            if ex is None or ex.is_terminated:
+            if not self._slot_order_live(slot):
                 continue
             total += slot.size_quote
         return total
 
-    def _projected_order_within_exposure(
-        self, side: TradeType, mid: Decimal,
-        order_quote: Optional[Decimal] = None, level: int = 0,
-    ) -> bool:
-        """Whether another full quote fits the margin-relative exposure cap.
+    def _slot_order_live(self, slot: _QuoteSlot) -> bool:
+        """May this slot's order still rest on the venue? A stop that ended FAILED
+        terminates the executor but leaves the order there, so it still counts."""
+        ex = self.orchestrator.get(slot.ex_id) if slot.ex_id is not None else None
+        if ex is None:
+            return False
+        return not ex.is_terminated or self._failed_stop_left_order_resting(ex)
 
-        The existing gate observes filled inventory only. Turbo Mid quotes one
-        full deployed notional per side, so inventory just below the cap after
-        an adverse mark could otherwise admit a second full-size order and jump
-        to almost 2x the promised limit. Reducing orders are always allowed,
-        even when they cannot bring an already-oversized position below the cap
-        in one fill.
-
-        With a ladder the projection is per LEVEL plus whatever is already
-        resting on that side, so N levels cannot each be waved through on the
-        strength of the same headroom.
-        """
+    def _quoting_cap_quote(self, mid: Decimal) -> Optional[Decimal]:
+        """The net-exposure cap that quoting is judged against (floored at one side
+        deployment), or None when no cap applies."""
         if self.inventory is None or mid <= 0:
-            return True
+            return None
         cap_pct = self.cfg("max_net_exposure_pct")
         margin = self.cfg("margin_quote")
         if cap_pct is None or margin is None:
-            return True
+            return None
         try:
             cap_quote = _dec(margin) * _dec(cap_pct) / Decimal(100)
         except Exception:  # noqa: BLE001 - malformed/unset cap keeps legacy behavior
-            return True
+            return None
         if cap_quote <= 0:
-            return True
+            return None
         # MID-FLAT-DEADLOCK (2026-07-30): plain Mid maps order_amount_quote ==
         # margin_quote (one full-size quote per side) while the default
         # net-exposure cap is 30% of margin — so a FLAT book projected one
@@ -1092,7 +1090,28 @@ class MarketMakingController(Controller):
         # the ladder sums to exactly), not one level. Flooring at a single level
         # would admit L0 and refuse the rest, silently quoting a fraction of the
         # size the user deployed.
-        cap_quote = max(cap_quote, self.order_amount_quote)
+        return max(cap_quote, self.order_amount_quote)
+
+    def _projected_order_within_exposure(
+        self, side: TradeType, mid: Decimal,
+        order_quote: Optional[Decimal] = None, level: int = 0,
+    ) -> bool:
+        """Whether another full quote fits the margin-relative exposure cap.
+
+        The existing gate observes filled inventory only. Turbo Mid quotes one
+        full deployed notional per side, so inventory just below the cap after
+        an adverse mark could otherwise admit a second full-size order and jump
+        to almost 2x the promised limit. Reducing orders are always allowed,
+        even when they cannot bring an already-oversized position below the cap
+        in one fill.
+
+        With a ladder the projection is per LEVEL plus whatever is already
+        resting on that side, so N levels cannot each be waved through on the
+        strength of the same headroom.
+        """
+        cap_quote = self._quoting_cap_quote(mid)
+        if cap_quote is None:
+            return True
         current_quote = self._base_value(mid)
         pending = (
             self.order_amount_quote if order_quote is None else order_quote
@@ -1104,6 +1123,37 @@ class MarketMakingController(Controller):
         # full-size quote exactly at the configured cap.
         worsens = abs(projected_quote) > abs(current_quote)
         return not (worsens and abs(projected_quote) > cap_quote)
+
+    def _clamped_rung_quote(
+        self, side: TradeType, mid: Decimal, planned: Decimal, slot: _QuoteSlot, level: int,
+    ) -> Decimal:
+        """Size for a rung whose PLANNED size does not fit the cap (0 = refuse it).
+
+        SR-SHAPING-CANCEL (midhlsignalpath-sr-shaping-cancels-quotes): a plan that
+        only moves size between rungs (level weights, a changed level count) is
+        checked against the other rungs' OLD sizes, so the rung that grew always
+        looked over the cap and a good resting quote was cancelled for it. The
+        rung takes what the cap leaves instead — never more than planned, and the
+        side never sums past the cap. Exposure that really is over the cap (filled
+        inventory) is still refused, which cancels the quote as before.
+        """
+        cap_quote = self._quoting_cap_quote(mid)
+        if cap_quote is None:
+            return planned
+        is_bid = side is TradeType.BUY
+        current = self._base_value(mid) if is_bid else -self._base_value(mid)
+        room = max(cap_quote, abs(current)) - current
+        headroom = room - self._resting_side_notional(is_bid, level)
+        if self._slot_order_live(slot) and 0 < slot.size_quote <= headroom:
+            return min(planned, headroom)          # what rests already fits
+        if room < self.order_amount_quote:
+            return Decimal(0)                      # inventory, not old rung sizes
+        try:
+            min_notional = self.adapter.min_notional(self.trading_pair)
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(no product meta -> refuse the rung, as before)
+            return Decimal(0)
+        size = min(planned, headroom)
+        return size if size >= max(min_notional, Decimal(0)) else Decimal(0)
 
     async def _reconcile(
         self, side: TradeType, target: Decimal, allowed: bool, mid: Decimal,
@@ -1137,9 +1187,9 @@ class MarketMakingController(Controller):
         # Include the next order in the exposure decision, not only inventory
         # that has already filled. This also cancels a partially filled resting
         # quote once its remaining direction would breach the cap.
-        allowed = allowed and self._projected_order_within_exposure(
-            side, mid, order_quote, level
-        )
+        if allowed and not self._projected_order_within_exposure(side, mid, order_quote, level):
+            order_quote = self._clamped_rung_quote(side, mid, order_quote, slot, level)
+            allowed = order_quote > 0
 
         # BUG-MM-2 fix: if the recorded quote already terminated (filled or
         # cancelled by the venue), forget it so we don't skip re-spawning a
@@ -1280,7 +1330,6 @@ class MarketMakingController(Controller):
         caller falls back, and the old order is cancelled and re-placed the
         classic way with no double-order risk.
         """
-        is_bid = side is TradeType.BUY
         amount_base = order_quote / target
         try:
             new_order = await self.adapter.cancel_and_place(
@@ -1297,6 +1346,10 @@ class MarketMakingController(Controller):
             # are already deferred by execute_budget_exhausted().
             logger.debug("cancel_and_place throttled %s; holding the resting quote", self.trading_pair)
             return True
+        except AdapterOutcomeUnknown as exc:
+            await self._own_unknown_replacement(
+                side, target, order_quote, old_ex_id, exc, level=level)
+            return True
         except Exception:  # noqa: BLE001 - atomic failure: OLD order untouched
             logger.debug(
                 "cancel_and_place failed %s; falling back to stop+spawn",
@@ -1312,19 +1365,7 @@ class MarketMakingController(Controller):
         # no risk gate) and always registers, so from here the new order is
         # owned and the controller's teardown/tick can see it. Only THEN settle
         # the old executor and point the slot at the new one.
-        new_ex = OrderExecutor(
-            OrderExecutorConfig(
-                self.trading_pair, side, amount_base,
-                ExecutionStrategy.LIMIT_MAKER, price=target,
-                leverage=int(self.leverage_hint),
-            ),
-            user_id=self.user_id, controller_id=self.id, adapter=self.adapter,
-            inventory=self.inventory,
-        )
-        await self.orchestrator.adopt(new_ex, new_order)
-        # Repoint the slot to the new executor immediately after it is tracked,
-        # so no later failure can leave the slot on the stale executor.
-        self._set_quote(is_bid, new_ex.id, target, level=level, size_quote=order_quote)
+        await self._adopt_quote(side, target, order_quote, new_order, level=level)
         self._replace_count += 1
         # Settle the OLD executor: capture any fill that raced the cancel, with
         # NO second venue cancel (the fused request already cancelled it), then
@@ -1340,6 +1381,54 @@ class MarketMakingController(Controller):
                 "its next tick", old_digest, exc_info=True,
             )
         return True
+
+    async def _adopt_quote(
+        self, side: TradeType, target: Decimal, order_quote: Decimal, order: object, *, level: int,
+    ) -> None:
+        """Track an order the venue already has (or may have) and point the slot at
+        it at once, so no later failure can leave the slot on the stale executor."""
+        new_ex = OrderExecutor(
+            OrderExecutorConfig(
+                self.trading_pair, side, order_quote / target,
+                ExecutionStrategy.LIMIT_MAKER, price=target,
+                leverage=int(self.leverage_hint),
+            ),
+            user_id=self.user_id, controller_id=self.id, adapter=self.adapter,
+            inventory=self.inventory,
+        )
+        await self.orchestrator.adopt(new_ex, order)
+        self._set_quote(
+            side is TradeType.BUY, new_ex.id, target, level=level, size_quote=order_quote)
+
+    async def _own_unknown_replacement(
+        self, side: TradeType, target: Decimal, order_quote: Decimal, old_ex_id: str,
+        exc: AdapterOutcomeUnknown, *, level: int,
+    ) -> None:
+        """A fused requote whose reply was lost (unknownoutcomesiblings-05): the
+        new quote may be live and the old one may be gone, or neither happened.
+
+        Falling back to stop-then-spawn here left the landed quote owned by nobody.
+        Own the new order instead (its status poll says whether it landed) and stop
+        the old one for real. An old order that cannot be confirmed gone moves to a
+        spare slot, where the retire pass retries its cancel every tick and the
+        exposure check keeps counting it.
+        """
+        is_bid = side is TradeType.BUY
+        if exc.order is None:
+            # Nothing to track it by. Hold the slot: placing again could double it.
+            logger.error("MM %s: lost reply to a requote that cannot be tracked (%s); "
+                         "holding the slot", self.trading_pair, exc)
+            return
+        logger.warning("MM %s: lost reply to a requote; tracking %s as the live quote",
+                       self.trading_pair, exc.digest)
+        old_slot = self._slot(is_bid, level)
+        old_price, old_size = old_slot.price, old_slot.size_quote
+        await self._adopt_quote(side, target, order_quote, exc.order, level=level)
+        spare = _RETIRING_LEVEL_BASE
+        while self._slot(is_bid, spare).ex_id is not None:
+            spare += 1
+        self._set_quote(is_bid, old_ex_id, old_price, level=spare, size_quote=old_size)
+        await self._stop_and_release(is_bid, spare, old_ex_id)
 
     # -- Phase 6: self-trade prevention ----------------------------------------
     def _would_self_trade(self, is_bid: bool, target: Decimal) -> bool:
@@ -1369,8 +1458,7 @@ class MarketMakingController(Controller):
         for (slot_is_bid, _lvl), slot in self._slots.items():
             if slot_is_bid is is_bid or slot.ex_id is None or slot.price is None:
                 continue
-            ex = self.orchestrator.get(slot.ex_id)
-            if ex is None or ex.is_terminated:
+            if not self._slot_order_live(slot):
                 continue
             crosses = target >= slot.price if is_bid else target <= slot.price
             if crosses:
