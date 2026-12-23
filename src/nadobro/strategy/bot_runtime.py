@@ -2064,6 +2064,17 @@ def start_user_bot(
         mm_ok, mm_msg = _run_mm_start_guard(telegram_id, network, product.upper(), float(state.get("leverage") or leverage or 1.0), state, strategy)
         if not mm_ok:
             return False, mm_msg
+        if strategy in ("rgrid", "dgrid"):
+            from src.nadobro.strategy.venue_triggers import triggers_refused_on
+
+            state["triggers_refused"] = triggers_refused_on(product.upper(), network)
+            if strategy == "rgrid" and state["triggers_refused"]:
+                return False, _user_text(
+                    "{product} trades on isolated margin only, and trigger orders are not available there. "
+                    "{strategy} is built from trigger orders, so it cannot run on this market. "
+                    "Pick another market, or use GRID here.",
+                    product=f"{product.upper()}-PERP", strategy=_strategy_display_name(strategy),
+                )
         # Participation/Duration (TWAP): resolve the enforced run duration AND
         # the per-cycle order chunk once at start from the participation preset
         # (or a custom mm_duration_minutes) against the pair's 24h volume.
@@ -2384,6 +2395,11 @@ def start_user_bot(
             f"{_strategy_display_name(strategy)} bot started on {product.upper()}-PERP ({network}) "
             f"| Maker-only quotes | Margin ${margin_usd:,.0f} | Notional ${cycle_notional:,.0f} / cycle | Spread {spread_bp:.0f}bp"
         )
+        if strategy == "dgrid" and state.get("triggers_refused"):
+            msg += "\n" + _user_text(
+                "The trend phase is off on this market: it needs trigger orders, which are not available on "
+                "isolated margin. The ranging ladder runs throughout."
+            )
         budget_note = _venue_requote_budget_note(strategy, state)
         if budget_note:
             logger.warning("start %s user=%s: %s", strategy, telegram_id, budget_note)

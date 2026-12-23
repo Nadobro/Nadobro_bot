@@ -2637,3 +2637,15 @@ def test_grid_min_spread_raises_the_step_like_dgrids_does():
     assert default["step_pct"] == MIXED_ROUND_TRIP_RATE
     wide = map_strategy_config("grid", {**base, "spread_bp": 50.0, "max_spread_bp": 10.0}, MID, product=PRODUCT)
     assert wide["step_pct"] == Decimal("0.005")
+
+
+def test_no_trend_phase_where_the_exchange_takes_no_triggers(monkeypatch):
+    """Handover (a): the trend phase is a trigger ladder with a trigger stop. On an
+    isolated-margin-only market all of it is refused, so D-Grid sat in a phase that could
+    neither open nor protect anything. Starts: tests/strategy/test_isolated_only_triggers.py."""
+    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
+    settings = {"notional_usd": 100.0, "levels": 4, "dgrid_trend_follow": 1}
+    follow = lambda **kw: map_strategy_config(  # noqa: E731
+        "dgrid", {**settings, **kw}, MID, product=PRODUCT)["dgrid_trend_follow"]
+    assert follow(triggers_refused=True) is False
+    assert follow(triggers_refused=False) is True and follow() is True

@@ -1683,6 +1683,22 @@ def _strategy_config_default_section(strategy: str) -> str:
 _REMOVED_FIELDS = {("grid", "max_spread_bp"): "execution", ("dgrid", "dgrid_max_spread_bp"): "regime"}
 
 
+_NO_TREND_NOTE = (
+    "⚠️ No trend phase on this market: it needs trigger orders, which are not available on "
+    "isolated margin\\. The ranging ladder runs throughout\\.\n"
+)
+
+
+def _dgrid_no_triggers(conf: dict, network: str) -> bool:
+    """The rule the start applies (bot_runtime records it on the run)."""
+    from src.nadobro.strategy.venue_triggers import triggers_refused_on
+
+    try:
+        return bool(conf.get("product")) and triggers_refused_on(str(conf["product"]), network)
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(no catalog -> the start says it)
+        return False
+
+
 def _ladder_step_bp(strategy: str, conf: dict) -> float:
     """The spacing the run uses, from the engine's own rule."""
     from decimal import Decimal as _D
@@ -2464,7 +2480,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         _dg_spread_key = "rgrid_spread_bp" if float(conf.get("rgrid_spread_bp", 0) or 0) > 0 else "dgrid_spread_bp"
         _trend_plan = rgrid_trigger_plan(conf, _dg_sl, spread_key=_dg_spread_key)
         _trend_step_bp = float(_trend_plan.step_pct) * 10000.0
-        _auto_switch = float(conf.get("dgrid_trend_follow", 1) or 0) >= 0.5
+        _no_triggers = _dgrid_no_triggers(conf, network)
+        _auto_switch = float(conf.get("dgrid_trend_follow", 1) or 0) >= 0.5 and not _no_triggers
         if section == "regime":
             trend_on = float(conf.get("dgrid_trend_on_variance_ratio", 1.25))
             range_on = float(conf.get("dgrid_range_on_variance_ratio", 1.15))
@@ -2486,8 +2503,10 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
                 f"Confirm: *{escape_md(str(confirm))}* ticks\n"
                 f"Min spread: *{escape_md(f'{min_spread:.1f} bp')}* \\| "
                 f"Ranging ladder runs at: *{escape_md(_step_txt)}*\n"
-                f"Trend phase: *{escape_md(f'{_trend_plan.levels} rungs/side x {_trend_step_bp:.0f} bp')}* "
-                f"trigger ladder\n\n"
+                + (_NO_TREND_NOTE if _no_triggers else
+                   f"Trend phase: *{escape_md(f'{_trend_plan.levels} rungs/side x {_trend_step_bp:.0f} bp')}* "
+                   f"trigger ladder\n")
+                + "\n"
                 "The variance ratio compares long\\- vs short\\-horizon moves: above the "
                 "RGRID threshold \\(or a sustained drift past the trend drift %\\) the "
                 "trend\\-following trigger ladder runs; back below the GRID threshold "
@@ -2521,7 +2540,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             f"{_band_cap_note(conf, network, int(levels))}\n"
             f"Mode: *{escape_md(_mode)}* \\| POV: *{escape_md(pov_label)}*\n"
             f"{_mm_sizing_line(conf)}\n"
-            f"{_run_duration_line(conf, 'dgrid')}\n\n"
+            f"{_run_duration_line(conf, 'dgrid')}\n"
+            f"{_NO_TREND_NOTE if _no_triggers else ''}\n"
             "In ranges DGRID rests a maker ladder below the mid and sells each fill "
             "one step up; when the regime turns to a trend it flips to the Reverse "
             "GRID trigger ladder \\(buys above / sells below the mid, pyramiding with "
@@ -3632,7 +3652,8 @@ def _build_strategy_preview_text(
         _dg_plan = rgrid_trigger_plan(conf, _dg_sl, spread_key=_dg_spread_key)
         _dg_trend_lbl = (
             f"{_dg_plan.levels} rungs/side x {float(_dg_plan.step_pct) * 10000.0:.0f}bp"
-            if float(conf.get("dgrid_trend_follow", 1) or 0) >= 0.5 else "off (Grid only)"
+            if float(conf.get("dgrid_trend_follow", 1) or 0) >= 0.5
+            and not _dgrid_no_triggers({**conf, "product": product}, network) else "off (Grid only)"
         )
         phase = str(bot_status.get("dgrid_phase") or "grid").upper()
         variance = float(bot_status.get("dgrid_variance_ratio") or 0.0)

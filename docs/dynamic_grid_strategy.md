@@ -59,6 +59,10 @@ somebody else's: D-Grid closes nothing and holds with the same message until it 
 gone. Trading by hand on a market where D-Grid runs therefore pauses it at the next
 phase change; in the trend phase it pauses at once (see `reverse_grid_strategy.md`).
 
+On an isolated-margin-only market the exchange takes no trigger orders, so there is no
+trend phase: the ranging ladder runs throughout, and the start message and the card say
+so. The Reverse Grid refuses to start there.
+
 ## Settings (Core / Regime / Risk tabs, all wired end-to-end)
 
 | Setting | Key |

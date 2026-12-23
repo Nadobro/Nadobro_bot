@@ -30,6 +30,15 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 
+def triggers_refused_on(product: str, network: str) -> bool:
+    """True where the Reverse Grid cannot trade: it is made of trigger orders, and none
+    is accepted on an isolated-margin-only market. The older maker version still runs."""
+    from src.nadobro.strategy.engine_runtime import revgrid_trigger_enabled
+    from src.nadobro.venue.product_catalog import is_product_isolated_only
+
+    return revgrid_trigger_enabled() and is_product_isolated_only(product, network=network)
+
+
 def _pending_digest(row: object) -> Optional[str]:
     """Digest of a still-PENDING ``get_trigger_orders`` row (shared parser with
     the engine adapter so both read the venue's row shape the same way)."""

@@ -2392,6 +2392,11 @@ def map_strategy_config(
         cfg["dgrid_trend_follow"] = _as_bool(
             settings.get("dgrid_trend_follow"), _dgrid_trend_uses_trigger
         )
+        # Recorded at start (bot_runtime), like the pair's leverage ceiling: the exchange
+        # refuses triggers on this market, so the trend phase would arm nothing. The
+        # ranging ladder runs throughout; the start message and the card say so.
+        if _dgrid_trend_uses_trigger and _as_bool(settings.get("triggers_refused"), False):
+            cfg["dgrid_trend_follow"] = False
         # (recycle_levels is set for the whole GridExecutor family above.)
         cfg["dgrid_short_window"] = int(max(2, _f(settings, "dgrid_short_window_points", 4)))
         cfg["dgrid_long_window"] = int(max(4, _f(settings, "dgrid_long_window_points", 12)))
