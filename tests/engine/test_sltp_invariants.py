@@ -1766,3 +1766,35 @@ def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypa
     assert res["success"] is True, res
     assert sent["reduce_only"] is True
     assert abs(int(sent["amount_x18"])) == 10 ** 15, "a protective stop never changes size"
+
+
+def test_a_fill_the_archive_has_not_listed_never_escapes_the_stop():
+    """gridengine-10 / mmengine-offbook-unindexed-fill-cancelled: SL/TP can only act
+    on a position the engine knows. A filled entry that left the book before the
+    archive listed it must stay tracked, never be booked CANCELLED with zero."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.adapter.nado import NadoAdapter, ProductMeta
+    from src.nadobro.engine.types import OrderType, TradeType
+
+    listed: list = []
+
+    async def get_matches(**_k):
+        return list(listed)
+
+    client = SimpleNamespace(
+        place_limit_order=lambda *_a, **_k: {"success": True, "digest": "0xsltp-lag"},
+        get_open_orders=lambda *_a, **_k: [], get_matches=get_matches)
+    adapter = NadoAdapter(client, {PRODUCT: ProductMeta(2, Decimal(1), Decimal("0.001"), Decimal(1), True)})
+
+    async def run():
+        order = await adapter.place_order(
+            PRODUCT, TradeType.BUY, OrderType.LIMIT_MAKER, Decimal(1), Decimal(99))
+        first = await adapter.order_status(order.id)
+        assert not first.state.is_terminal, "the position was written off"
+        listed.append({"digest": order.id, "base_filled": "1", "quote_filled": "99", "fee": "0"})
+        assert (await adapter.order_status(order.id)).filled_base == Decimal(1)
+
+    asyncio.run(run())

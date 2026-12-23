@@ -399,6 +399,11 @@ class GridExecutor(Executor):
                     )
                     kept.append(lv)
                     continue
+                if not refreshed.state.is_terminal:
+                    # Off the book, but how much of it filled is not known yet:
+                    # keep the level, on_tick books the fill (gridengine-10).
+                    kept.append(lv)
+                    continue
                 lv.open_order_id = None
                 if lv.filled_base > 0:
                     # Partial inventory now held — book its close leg and keep it.
@@ -746,6 +751,10 @@ class GridExecutor(Executor):
                         lambda: self.adapter.order_status(oid), label="grid_open_post_cancel",
                     )
                     self._ingest(level, post_cancel, self.open_side, opening=True)
+                    if not post_cancel.state.is_terminal:
+                        # Still resting, or gone with its fill not listed yet
+                        # (gridengine-10): keep polling the same order.
+                        return
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "grid %s: post-cancel status probe failed for %s — last fills may be unbooked: %s",

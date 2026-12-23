@@ -118,11 +118,18 @@ _FILLED_STATES = ("filled", "matched", "complete", "completed")
 _OPEN_ORDERS_SNAP_TTL_S = env_float("NADO_OPEN_ORDERS_SNAP_TTL_SECONDS", 2.0)
 
 # Unknown outcomes: how long one placement may spend looking for an order whose
-# reply was lost, how long the venue may still accept it when the client did not
-# say (the SDK's nonce window), and how far fills can lag behind the match.
+# reply was lost, and how long the venue may still accept it when the client did
+# not say (the SDK's nonce window).
 _RECONCILE_TIMEOUT_S = 5.0
 _DEFAULT_ACCEPT_WINDOW_S = 90.0
-_FILL_INDEX_LAG_S = 15.0
+# The fills archive trails the matching engine. An order that left the book without
+# a (full) fill listed is not CANCELLED until this long has passed; when the WS feed
+# reported a fill for it, not until the longer hold has (gridengine-10).
+_FILL_INDEX_LAG_S = env_float("NADO_FILL_INDEX_LAG_SECONDS", 15.0)
+_WS_FILL_HOLD_S = 600.0
+# How long the cancels of ONE cycle may wait, in total, for the fills that beat them.
+_LATE_FILL_WAIT_S = 3.0
+_late_fill_pause = asyncio.sleep
 
 # AUDIT-FIX-3: warn once per process per non-unit leverage so we don't spam logs.
 _warned_leverage_set: set[int] = set()
@@ -384,6 +391,14 @@ class NadoAdapter(NadoAdapterBase):
         # through to fill resolution, so a fill that raced the cancel is still
         # captured (the old poisoned-[] path recovered it by accident).
         self._cancel_acked: set[str] = set()
+        # Acked cancels whose reply also said how much was unfilled: final at once.
+        self._cancel_exact: set[str] = set()
+        # digest -> when we first knew the order was off the book, and the largest
+        # (base, quote, fee) anything has proven filled. See _order_status_rest.
+        self._off_book_since: Dict[str, float] = {}
+        self._proven_fills: Dict[str, tuple[Decimal, Decimal, Decimal]] = {}
+        # (status epoch, seconds of _LATE_FILL_WAIT_S used in it).
+        self._late_wait_used: tuple[int, float] = (-1, 0.0)
         # Per-product matches snapshot for the HELD-quote fill check, keyed by
         # status epoch: one ARCHIVE read serves every held quote on the product
         # this cycle (a denied book read must not fan out into N archive reads).
@@ -631,10 +646,14 @@ class NadoAdapter(NadoAdapterBase):
                 _fills = await self._fills_for(meta.product_id, order.id)
                 fb, fq, fee = _fills if _fills is not None else (Decimal(0), Decimal(0), Decimal(0))
                 if fb > 0:
+                    # Only part of the fill may be listed yet: FILLED would end the
+                    # polling and lose the rest.
+                    whole = _dec(amount_base) - fb <= meta.lot_size
                     order = NadoOrder(
                         id=order.id, trading_pair=trading_pair, side=side,
                         order_type=order_type, amount_base=amount_base, price=price,
-                        state=order.state, filled_base=fb, filled_quote=fq, fee_quote=fee,
+                        state=order.state if whole else OrderState.PARTIALLY_FILLED,
+                        filled_base=fb, filled_quote=fq, fee_quote=fee,
                     )
                 else:
                     order = NadoOrder(
@@ -669,6 +688,12 @@ class NadoAdapter(NadoAdapterBase):
         # Link the venue digest to the tag so stream events keyed by EITHER the
         # client id (tag) OR the digest resolve back to this order's metadata.
         order_tags.bind_digest(tag, order_id)
+        if ref.order_type is OrderType.MARKET:
+            # It never rests, and FILLED is only our assumption: seeded as such, the
+            # lifecycle could not tell an IOC that matched nothing from a real fill.
+            state = OrderState.OPEN
+            if order_id not in self._unresolved:
+                self._off_book_since[order_id] = time.time()
         order_lifecycle.seed(order_id, state=state, tag=tag)
         try:
             self._registry.record(order_id, ref)
@@ -835,6 +860,8 @@ class NadoAdapter(NadoAdapterBase):
         # REPLACE (Mid only) — never a reducing close (nado.py:618-619) — so it is
         # always a budgeted opening/requote here.
         await self._track_order(order.id, ref, state=order.state, tag=tag, opening=True)
+        # The venue cancelled the old order in the same write.
+        self._cancel_acked.add(cancel_order_id)
         return order
 
     def forget_cancelled(self, order_id: str) -> None:
@@ -845,6 +872,7 @@ class NadoAdapter(NadoAdapterBase):
         # The venue cancelled it inside the atomic replace: same invalidation
         # and acked-marking as an explicit cancel.
         self._status_cache.pop(order_id, None)
+        self._forget_evidence(order_id)
         self._cancel_acked.add(order_id)
         ref = self._orders.pop(order_id, None) or self._registry.lookup(order_id)
         order_tags.forget(digest=order_id)
@@ -1200,13 +1228,7 @@ class NadoAdapter(NadoAdapterBase):
         except Exception as exc:  # noqa: BLE001 - venue raised
             verified = await self._verify_no_longer_open(ref.product_id, order_id)
             if verified:
-                self._registry.forget(order_id)
-                self._orders.pop(order_id, None)
-                # A verified-gone cancel: drop any pre-cancel status snapshot so
-                # the WS short-circuit can't serve it (<=8s window), and mark
-                # the digest acked so a denied probe resolves fills, not holds.
-                self._status_cache.pop(order_id, None)
-                self._cancel_acked.add(order_id)
+                await self._note_gone(order_id, ref)
                 return True
             raise AdapterError(f"cancel_order failed for {order_id}: {exc}") from exc
 
@@ -1218,24 +1240,76 @@ class NadoAdapter(NadoAdapterBase):
             # as successful.
             verified = await self._verify_no_longer_open(ref.product_id, order_id)
             if verified:
-                self._registry.forget(order_id)
-                self._orders.pop(order_id, None)
-                # A verified-gone cancel: drop any pre-cancel status snapshot so
-                # the WS short-circuit can't serve it (<=8s window), and mark
-                # the digest acked so a denied probe resolves fills, not holds.
-                self._status_cache.pop(order_id, None)
-                self._cancel_acked.add(order_id)
+                await self._note_gone(order_id, ref)
                 return True
             raise AdapterError(
                 f"cancel_order rejected by venue for {order_id}: {err}"
             )
 
+        unfilled = self._cancelled_unfilled(resp, order_id)
+        if unfilled is None:
+            # The venue answered with what it cancelled, and this was not in it.
+            await self._note_gone(order_id, ref)
+            return True
         self._registry.forget(order_id)
         # Venue acked the cancel: invalidate the pre-cancel status snapshot and
         # mark the digest acked (see _cancel_acked / _order_status_rest).
         self._status_cache.pop(order_id, None)
         self._cancel_acked.add(order_id)
+        if unfilled >= 0 and ref.price is not None:
+            self._cancel_exact.add(order_id)
+            fb, fq, fee = self._best_fills(order_id)
+            more = ref.amount_base - unfilled - fb
+            if more > 0:                       # a resting order fills at its own price
+                self._best_fills(order_id, (fb + more, fq + more * ref.price, fee))
         return True
+
+    @staticmethod
+    def _cancelled_unfilled(resp: Any, order_id: str) -> Optional[Decimal]:
+        """What an accepted cancel left unfilled, from the venue's own reply.
+        ``-1`` = the reply does not say; ``None`` = it lists what it cancelled and
+        ``order_id`` is not there (it was already gone, so it probably filled)."""
+        rows: Any = resp
+        for key in ("response", "data"):
+            if isinstance(rows, dict) and isinstance(rows.get(key), dict):
+                rows = rows[key]
+        rows = rows.get("cancelled_orders") if isinstance(rows, dict) else None
+        if not isinstance(rows, list):
+            return Decimal(-1)
+        want = _norm_digest(order_id)
+        for row in rows:
+            if isinstance(row, dict) and _norm_digest(row.get("digest")) == want:
+                rest = row.get("unfilled_amount")
+                return Decimal(-1) if rest is None else abs(_match_dec(rest))
+        return None
+
+    async def _note_gone(self, order_id: str, ref: _OrderRef) -> None:
+        """A cancel found the order already off the book. We did not cancel it, so
+        it may have FILLED: keep the ref and let order_status settle it. Callers
+        place a replacement straight after a cancel, so give the archive a moment."""
+        self._registry.forget(order_id)
+        cached = self._status_cache.get(order_id)
+        if cached is not None and cached[0].state.is_terminal:
+            return                                # its outcome is already settled
+        # Drop any pre-cancel snapshot so the WS short-circuit can't serve it.
+        self._status_cache.pop(order_id, None)
+        if order_id in self._unresolved:
+            self._cancel_acked.add(order_id)      # its placement never landed, or is over
+            return
+        self._off_book_since.setdefault(order_id, time.time())
+        epoch, lot = int(getattr(self, "_status_epoch", 0)), self._meta(ref.trading_pair).lot_size
+        while True:
+            try:
+                fills = await self._fills_for(ref.product_id, order_id)
+            except AdapterError:
+                fills = None
+            if ref.amount_base - self._best_fills(order_id, fills)[0] <= lot:
+                return
+            used = self._late_wait_used[1] if self._late_wait_used[0] == epoch else 0.0
+            if used >= _LATE_FILL_WAIT_S:
+                return
+            self._late_wait_used = (epoch, used + 1.0)
+            await _late_fill_pause(1.0)
 
     async def _verify_no_longer_open(self, product_id: int, order_id: str) -> bool:
         try:
@@ -1341,13 +1415,14 @@ class NadoAdapter(NadoAdapterBase):
         except Exception as exc:  # noqa: BLE001
             raise AdapterError(f"order_status failed: {exc}") from exc
 
-        if open_orders is None and order_id not in self._cancel_acked:
+        if (open_orders is None and order_id not in self._cancel_acked
+                and order_id not in self._off_book_since):
             # DENIED-vs-EMPTY: the BOOK read could not be performed, so the book
             # state is unknown. Reporting CANCELLED here is what re-spawned
             # duplicates while the original still rested on the venue. (A cancel-
-            # ACKED digest is exempt: its book state is already known — gone — and
-            # falls through below to resolve fills, capturing a fill that raced
-            # the cancel.)
+            # ACKED digest is exempt, and so is one already seen off the book: its
+            # book state is known — gone — and it falls through below to resolve
+            # fills, capturing a fill that raced the cancel.)
             #
             # But never go BLIND: the fills feed charges the ARCHIVE bucket, a
             # separate budget that usually still answers. Positive fill evidence
@@ -1360,6 +1435,7 @@ class NadoAdapter(NadoAdapterBase):
             fb, fq, fee = await self._fills_for_held(ref.product_id, order_id)
             if fb > 0:
                 self._unresolved.pop(order_id, None)
+                fb, fq, fee = self._best_fills(order_id, (fb, fq, fee))
                 lot = self._meta(ref.trading_pair).lot_size
                 unfilled = ref.amount_base - fb
                 state = OrderState.FILLED if unfilled <= lot else OrderState.PARTIALLY_FILLED
@@ -1369,6 +1445,7 @@ class NadoAdapter(NadoAdapterBase):
         resting = self._find_open(open_orders, order_id)
         if resting is not None:
             self._unresolved.pop(order_id, None)       # it landed: an ordinary order now
+            self._off_book_since.pop(order_id, None)
             # x18-scaled on the gateway open-orders feed — convert to human so a
             # resting/partial fill isn't recorded 1e18× too large.
             filled_base = abs(_match_dec(_first(resting, _OPEN_FILLED_KEYS)))
@@ -1386,12 +1463,13 @@ class NadoAdapter(NadoAdapterBase):
                     # The matches feed should agree with what's in the book; if
                     # there's drift, trust the matches feed (it's the source of
                     # truth for realized quote/fee).
-                    filled_base = fb
-                    return self._mk_order(order_id, ref, state, filled_base, fq, fee)
+                    fb, fq, fee = self._best_fills(order_id, (fb, fq, fee))
+                    return self._mk_order(order_id, ref, state, fb, fq, fee)
                 # Fall back to the original (less-accurate) estimate only when
                 # the matches feed has no data yet.
                 px = ref.price if ref.price is not None else _match_dec(_first(resting, ("priceX18", "price_x18", *(_PRICE_KEYS))))
-                return self._mk_order(order_id, ref, state, filled_base, filled_base * px, Decimal(0))
+                fb, fq, fee = self._best_fills(order_id, (filled_base, filled_base * px, Decimal(0)))
+                return self._mk_order(order_id, ref, state, fb, fq, fee)
             return self._mk_order(order_id, ref, state, filled_base, Decimal(0), Decimal(0))
 
         # No longer resting -> aggregate fills for this digest.
@@ -1403,7 +1481,8 @@ class NadoAdapter(NadoAdapterBase):
             # blind and the level was re-entered on top of a filled rung
             # (audit AUDIT-DENY-2026-09-02-F3). HOLD until the feed answers.
             return self._held_status(order_id, ref)
-        filled_base, filled_quote, fee = _fills
+        filled_base, filled_quote, fee = self._best_fills(order_id, _fills)
+        lost_reply = order_id in self._unresolved
         if filled_base > 0:
             self._unresolved.pop(order_id, None)
         elif self._still_unresolved(order_id):
@@ -1411,18 +1490,57 @@ class NadoAdapter(NadoAdapterBase):
             # "not there" is not "gone", and CANCELLED would re-place it.
             return self._held_status(order_id, ref)
         lot = self._meta(ref.trading_pair).lot_size
-        unfilled = ref.amount_base - filled_base
-        if unfilled <= lot:
+        if ref.amount_base - filled_base <= lot:
             state = OrderState.FILLED
-        elif filled_base > 0:
-            # The order is no longer in the open book, so any unfilled
-            # remainder is terminal. Preserve the partial fill amounts while
-            # reporting CANCELLED so executors can manage the inventory.
-            state = OrderState.CANCELLED
         else:
+            # Off the book, so any unfilled remainder is terminal — once the archive
+            # has had time to list the fills. CANCELLED keeps the partial amounts so
+            # executors can manage the inventory. (An expired lost placement has
+            # already waited out its own, longer window.)
             state = OrderState.CANCELLED
+            settled = order_id in self._cancel_exact or (
+                lost_reply and filled_base <= 0
+            ) or not self._fills_may_be_late(order_id, filled_base)
+            if not settled:
+                if order_id not in self._cancel_acked:
+                    return self._held_status(order_id, ref)
+                # We cancelled it, so it IS over — but do not make the amounts
+                # permanent while a fill that raced the cancel may be unlisted.
+                self._last_status_held = True
+                return self._mk_order(order_id, ref, state, filled_base, filled_quote, fee)
         self._cancel_acked.discard(order_id)   # terminal: nothing left to resolve
+        self._forget_evidence(order_id)
         return self._mk_order(order_id, ref, state, filled_base, filled_quote, fee)
+
+    def _best_fills(
+        self, order_id: str, fills: Optional[tuple[Decimal, Decimal, Decimal]] = None,
+    ) -> tuple[Decimal, Decimal, Decimal]:
+        """The largest fill proven for ``order_id`` so far, counting ``fills``. The
+        archive can trail what the book or a cancel reply already showed; at equal
+        size it wins, because it carries the real quote and fee."""
+        best = self._proven_fills.get(order_id, (Decimal(0), Decimal(0), Decimal(0)))
+        if fills is not None and fills[0] > 0 and fills[0] >= best[0]:
+            best = self._proven_fills[order_id] = fills
+        return best
+
+    def _fills_may_be_late(self, order_id: str, filled_base: Decimal) -> bool:
+        """An off-book order is short of its size: could the archive just be behind?"""
+        now = time.time()
+        gone_for = now - self._off_book_since.setdefault(order_id, now)
+        if gone_for < _FILL_INDEX_LAG_S:
+            return True
+        if filled_base > 0 or gone_for >= _WS_FILL_HOLD_S:
+            return False
+        # The WS feed reported a fill (a real event, not our own seed) that the
+        # archive still does not list: booking zero would lose the position.
+        lc = order_lifecycle.get(order_id)
+        return (lc is not None and lc.last_ws_event_ts > 0
+                and lc.state in (OrderState.FILLED, OrderState.PARTIALLY_FILLED))
+
+    def _forget_evidence(self, order_id: str) -> None:
+        self._cancel_exact.discard(order_id)
+        self._off_book_since.pop(order_id, None)
+        self._proven_fills.pop(order_id, None)
 
     async def _reconcile_order(self, order_id: str) -> Optional[_OrderRef]:
         for pair, meta in self._products.items():
@@ -1485,12 +1603,16 @@ class NadoAdapter(NadoAdapterBase):
 
     def _held_status(self, order_id: str, ref: _OrderRef) -> NadoOrder:
         """The HOLD result for an order whose truth could not be read this call
-        (book read denied, or off-book with an unreadable fills feed): the last
-        TRUSTED non-terminal snapshot, else assume it still rests — we placed it
+        (book read denied, or off-book with fills unreadable or not listed yet): any
+        PROVEN fill, else the last TRUSTED non-terminal snapshot, else assume it
+        still rests — we placed it
         and have no evidence otherwise. Never CANCELLED: that re-spawned duplicates
         over still-resting quotes and booked unknown fills as zero. Flags the
         result as held so order_status never writes it into the status cache."""
         self._last_status_held = True
+        fb, fq, fee = self._best_fills(order_id)
+        if fb > 0:
+            return self._mk_order(order_id, ref, OrderState.PARTIALLY_FILLED, fb, fq, fee)
         cached = self._status_cache.get(order_id)
         if cached is not None and not cached[0].state.is_terminal:
             return cached[0]

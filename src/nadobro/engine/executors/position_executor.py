@@ -536,11 +536,14 @@ class PositionExecutor(Executor):
             # doesn't fill synchronously, leave CLOSING for subsequent polls.
             existing = self.close_order
             if existing is not None and existing.state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED):
+                # A MARKET close never rests; a cancelled one is off the book.
+                gone = existing.order_type is OrderType.MARKET
                 try:
                     await self._guard(
                         lambda: self.adapter.cancel_order(existing.id),
                         label="cancel_close_on_stop",
                     )
+                    gone = True
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "position %s: close-order cancel failed for %s — "
@@ -561,6 +564,11 @@ class PositionExecutor(Executor):
                         "exit fills may be unbooked before escalation: %s",
                         self.id, existing.id, exc,
                     )
+                if gone and self.close_order is not None and not self.close_order.state.is_terminal:
+                    # Off the book, but its fill is not listed yet. Another market
+                    # close now would sell the same position twice
+                    # (mmengine-offbook-unindexed-fill-cancelled): stay CLOSING.
+                    return
             if not self.is_terminated:
                 await self._escalate_close()
             return
