@@ -1866,3 +1866,17 @@ def test_a_run_from_an_older_process_is_refused_before_any_rail_or_trade():
     job = text[text.index("async def handle_strategy_job("):]
     assert job.index("_is_from_older_process(") < job.index("_run_cycle(")
     assert '"boot_id": BOOT_ID' in text[text.index("def start_user_bot("):]
+
+
+def test_a_run_never_acts_on_a_wallet_linked_after_it_started():
+    """walletrelinkstalestate-rail-flattens-new-wallet: the venue client is resolved
+    by user, so a cycle must compare the run's wallet with the linked one before
+    any rail reads a position or closes one. Behaviour:
+    tests/strategy/test_wallet_change.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    cycle = text[text.index("async def _run_cycle("):]
+    guard = cycle.index("_is_other_wallet")
+    for later in ("close_delta_neutral_legs", "get_user_nado_client", "_run_sltp_safety_rails("):
+        assert guard < cycle.index(later), later

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 # Keys that must never be overwritten from persisted strategy *settings* into live runtime state.
 _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST = frozenset({
-    "running", "boot_id", "strategy", "strategy_id_v2", "product", "last_run_ts", "runs", "started_at",
+    "running", "boot_id", "wallet_address", "strategy", "strategy_id_v2", "product", "last_run_ts", "runs", "started_at",
     "reference_price", "last_error", "error_streak", "last_action", "last_action_detail",
     "strategy_session_id", "bro_state", "mm_paused", "mm_pause_reason", "mm_last_metrics",
     "worker_group", "worker_last_heartbeat", "last_dispatch_ts", "last_cycle_ms",
@@ -473,6 +473,98 @@ def is_run_live(telegram_id: int, network: str, state: dict) -> bool:
     stored = json.loads(raw)
     return bool(stored.get("running")) and (
         str(stored.get("strategy_session_id") or "") == str(state.get("strategy_session_id") or "")
+    )
+
+
+# --- the wallet a run belongs to --------------------------------------------------
+# Every venue client is resolved by USER, so after a re-link the rails, Stop and
+# the cleanup retries of a run started on wallet A would act on wallet B.
+def _linked_wallet(telegram_id: int) -> str:
+    return str(getattr(get_user(telegram_id), "main_address", None) or "").lower()
+
+
+def _is_other_wallet(telegram_id: int, recorded) -> bool:
+    """Whether ``recorded`` (the wallet a run or cleanup belongs to) is not the one
+    linked now. Compares the main address, never the signer: a new key for the same
+    wallet is the same wallet. Nothing recorded (older rows) is unknown: False."""
+    return bool(recorded) and str(recorded).lower() != _linked_wallet(telegram_id)
+
+
+def _short_wallet(address) -> str:
+    text = str(address or "")
+    return f"{text[:6]}...{text[-4:]}" if len(text) > 12 else text
+
+
+def _other_wallet_error(state: dict) -> str:
+    return _user_text(
+        "it was started on wallet {wallet} and a different wallet is linked now, so nothing was "
+        "cancelled or closed. Check the orders and position of {wallet} on Nado",
+        wallet=_short_wallet(state.get("wallet_address")),
+    )
+
+
+def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> str | None:
+    """Why the linked wallet cannot be removed (or replaced by ``new_address``) right
+    now, or None. Same principle as the network switch: stop, then change. Linking
+    the wallet a run already belongs to is always fine. An unconfirmed cleanup does
+    NOT refuse - it stays recorded for its own wallet - or a signer the user already
+    disabled on Nado could never be removed. Blocking (DB)."""
+    from src.nadobro.trading import copy_service, desk_store
+
+    new = str(new_address or "").lower()
+    if new and new == _linked_wallet(telegram_id):
+        return None
+    running: list[str] = []
+    try:
+        if telegram_id in _starts_in_progress:
+            running.append(_user_text("a strategy that is starting"))
+        for network in ("mainnet", "testnet"):
+            state = _load_state(telegram_id, network)
+            if state.get("running"):
+                if not new or str(state.get("wallet_address") or "").lower() != new:
+                    running.append(
+                        f"{_strategy_display_name(str(state.get('strategy') or ''))} "
+                        f"{str(state.get('product') or '').upper()} ({network})"
+                    )
+            elif is_stop_in_progress(telegram_id, network):
+                running.append(_user_text("a strategy that is still being stopped ({network})", network=network))
+            plans = desk_store.list_active_plans(telegram_id, network) or []
+            if plans:
+                running.append(_user_text("{n} desk plan(s) ({network})", n=len(plans), network=network))
+        copies = [m for m in copy_service.get_user_copies(telegram_id) or [] if not m.get("stop_requested")]
+        if copies:
+            running.append(_user_text("{n} copied trader(s)", n=len(copies)))
+    except Exception:  # noqa: BLE001 - "could not read" is never "nothing running"
+        logger.warning("wallet change check failed user=%s", telegram_id, exc_info=True)
+        return _user_text("Could not check what is running on this wallet. Try again in a moment.")
+    if not running:
+        return None
+    return _user_text(
+        "This wallet is still in use by {items}. Stop it first (Stop, /stop_all or /desk), "
+        "then change the wallet.",
+        items=", ".join(running),
+    )
+
+
+def prepare_wallet_removal(telegram_id: int) -> str:
+    """Last chance to clean up while the key still works: retry the unconfirmed
+    stops (cancel-only). Returns a warning naming what may still be live, or ''."""
+    labels: list[str] = []
+    for network in ("mainnet", "testnet"):
+        try:
+            results = retry_pending_cleanups(telegram_id, network)
+        except Exception:  # policy: degrade-ok(the records stay; the user is still allowed to drop the key)
+            logger.warning("wallet removal: cleanup retry failed user=%s", telegram_id, exc_info=True)
+            continue
+        labels.extend(
+            f"{_strategy_display_name(r['strategy'])} {r['product']} ({network})"
+            for r in results if not r["ok"] or r["flatten_unconfirmed"]
+        )
+    if not labels:
+        return ""
+    return _user_text(
+        "Orders or a position of {runs} may still be live on wallet {wallet}. Check it on Nado.",
+        runs=", ".join(dict.fromkeys(labels)), wallet=_short_wallet(_linked_wallet(telegram_id)),
     )
 
 
@@ -1225,8 +1317,9 @@ async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, st
                 only_pid = get_product_id(_product, network=network)
         except Exception:  # policy: degrade-ok(unresolved product -> unscoped cancel; still cancel-only)
             only_pid = None
+    other_wallet = await _boot_db(_is_other_wallet, telegram_id, state.get("wallet_address"))
     try:
-        cancel = await run_blocking_sdk(
+        cancel = {"success": False} if other_wallet else await run_blocking_sdk(
             cancel_resting_orders_for_user, telegram_id, network, only_pid=only_pid
         )
         order_ok = bool(cancel.get("success"))
@@ -1246,7 +1339,7 @@ async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, st
     #     ones are reconciled by the next run.) Best-effort; an unconfirmed sweep
     #     is reported like an unconfirmed cancel.
     kept_stop = False
-    if strategy in ("grid", "rgrid", "dgrid", "mid") and only_pid is not None:
+    if strategy in ("grid", "rgrid", "dgrid", "mid") and only_pid is not None and not other_wallet:
         try:
             from src.nadobro.strategy.venue_triggers import cancel_session_trigger_orders_for_state
             from src.nadobro.trading.trade_service import get_user_nado_client
@@ -1776,6 +1869,7 @@ def start_user_bot(
         {
             "running": True,
             "boot_id": BOOT_ID,
+            "wallet_address": _linked_wallet(telegram_id),
             "strategy": strategy,
             "strategy_id_v2": 1,
             "product": (product if (strategy == "vol" and vol_market_kw == "spot") else str(product).upper()),
@@ -2210,6 +2304,8 @@ def _cancel_leftover_resting_orders(telegram_id: int, network: str, state: dict,
     Close-All) than cancel more than this strategy owns. Positions are never touched."""
     if strategy not in ("grid", "rgrid", "dgrid", "mid"):
         return None
+    if _is_other_wallet(telegram_id, state.get("wallet_address")):
+        return None
     try:
         product = str(state.get("product") or "").strip()
         only_pid = get_product_id(product, network=network) if (product and product.upper() != "MULTI") else None
@@ -2262,7 +2358,11 @@ def retry_pending_cleanups(telegram_id: int, network: str, only_key: str | None 
     strategies (its protective reduce-only stop is kept — a position may still
     be open). Never flattens. Each confirmed entry is deleted. RAISES when the
     entries cannot be listed. One result per entry: ``{"strategy", "product",
-    "ok", "error", "cancelled_orders", "flatten_unconfirmed"}``."""
+    "ok", "error", "cancelled_orders", "flatten_unconfirmed", "other_wallet"}``.
+
+    An entry of a wallet that is not linked now is left exactly as it is (it works
+    again when that wallet is linked): ``other_wallet`` names it and ``ok`` is True,
+    because it must not lock Stop or the network switch forever."""
     results: list[dict] = []
     stopping = is_stop_in_progress(telegram_id, network)
     for key, entry in pending_cleanup.list_entries(telegram_id, network):
@@ -2279,9 +2379,14 @@ def retry_pending_cleanups(telegram_id: int, network: str, only_key: str | None 
             # A record whose stop never reported back may have left the position open.
             "flatten_unconfirmed": bool(entry.get("flatten_unconfirmed"))
             or entry.get("status") == pending_cleanup.IN_PROGRESS,
+            "other_wallet": "",
         }
         if stopping and entry.get("status") == pending_cleanup.IN_PROGRESS:
             res["error"] = "still being stopped"      # its own stop will settle the record
+            results.append(res)
+            continue
+        if _is_other_wallet(telegram_id, entry.get("wallet_address")):
+            res.update(ok=True, other_wallet=str(entry["wallet_address"]), flatten_unconfirmed=True)
             results.append(res)
             continue
         if not pids:
@@ -2329,6 +2434,7 @@ def _retry_stop_leftovers(telegram_id: int, network: str, state: dict, strategy:
             "error": "; ".join(errors) or None,
             "positions_unconfirmed": [
                 f"{_strategy_display_name(r['strategy'])} {r['product']}"
+                + (f" (wallet {_short_wallet(r['other_wallet'])})" if r["other_wallet"] else "")
                 for r in results if r["flatten_unconfirmed"]
             ],
         }
@@ -2500,7 +2606,10 @@ async def _settle_stopped_cycle(
         return                      # its orders rest on the same book
     errors: list[str] = []
     position: float | None = 0.0
-    if strategy in ("grid", "rgrid", "dgrid", "mid", "vol"):
+    if await run_blocking_db(_is_other_wallet, telegram_id, state.get("wallet_address")):
+        errors.append(_other_wallet_error(state))
+        position = None
+    elif strategy in ("grid", "rgrid", "dgrid", "mid", "vol"):
         pids = pending_cleanup.product_ids_for(strategy, product, network)
         swept = await run_blocking_sdk(cancel_orders_on_products, telegram_id, network, pids)
         if not swept.get("success"):
@@ -2511,7 +2620,7 @@ async def _settle_stopped_cycle(
             position = await run_blocking_sdk(_active_position_size_for_product, client, pids[0])
             if not await _clear_stopped_run_triggers(client, network, state, flat=position == 0.0):
                 errors.append("venue triggers not confirmed cancelled")
-    if late_controller and strategy in ("vol", "dn"):
+    if not errors and late_controller and strategy in ("vol", "dn"):
         # Both are sized from what the run itself bought, so closing is safe here.
         res = await run_blocking(cleanup_strategy_positions, telegram_id, network, state)
         if not res.get("success"):
@@ -2639,7 +2748,9 @@ def _stop_running_strategy_steps(
 
     cleanup_ok, cleanup_error = True, None
     triggers_ok = True
-    if cancel_orders:
+    if cancel_orders and _is_other_wallet(telegram_id, state.get("wallet_address")):
+        cleanup_ok, cleanup_error = False, _other_wallet_error(state)
+    elif cancel_orders:
         try:
             close_res = cleanup_strategy_positions(telegram_id, network, state)
         except Exception as e:  # an unreadable position book (DENIED-vs-EMPTY) is a failed cleanup, retriable
@@ -4431,6 +4542,30 @@ def _merge_saved_settings(telegram_id: int, state: dict) -> None:
         state.update(dict.fromkeys(_VOL_MARGIN_KEYS, vol_margin))
 
 
+async def _stop_run_of_other_wallet(telegram_id: int, network: str, state: dict) -> None:
+    """End a run whose wallet is no longer the linked one. Only its own controller
+    is stopped (its adapter still holds the old wallet's client); nothing is sent
+    through the newly linked wallet."""
+    strategy = _normalize_strategy_id(state.get("strategy"))
+    error = _other_wallet_error(state)
+    state["last_error"] = f"Stopped: {error}."
+
+    async def _not_ours() -> dict:
+        return {"success": False, "error": error}
+
+    async def _report(_close_res: dict) -> None:
+        await _notify(
+            telegram_id,
+            "⚠️ {strategy} on {product} ({network}) was stopped: {error}.",
+            strategy=_strategy_display_name(strategy),
+            product=str(state.get("product") or "").upper(), network=network, error=error,
+        )
+
+    await _stop_session(
+        telegram_id, network, state, strategy, reason="wallet_changed", close=_not_ours, report=_report,
+    )
+
+
 def _settle_when_stopped(cycle):
     """End a cycle quietly when its run was stopped while it worked."""
     @functools.wraps(cycle)
@@ -4461,6 +4596,10 @@ async def _run_cycle(
     except Exception:  # policy: degrade-ok(phase indicator is display-only)
         pass
     await run_blocking_db(_merge_saved_settings, telegram_id, state)
+    if await run_blocking_db(_is_other_wallet, telegram_id, state.get("wallet_address")):
+        # Before anything that reads or closes: every client below is wallet B's.
+        await _stop_run_of_other_wallet(telegram_id, network, state)
+        return True, None
 
     if is_trading_paused():
         state["last_action"] = "maintenance_pause"

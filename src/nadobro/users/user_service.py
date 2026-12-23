@@ -284,6 +284,13 @@ def save_linked_signer(
     _invalidate_user_caches(main_address, telegram_id)
 
 
+def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> str | None:
+    """Why the linked wallet cannot be removed or replaced now, or None (blocking)."""
+    from src.nadobro.strategy.bot_runtime import wallet_change_refusal as _refusal
+
+    return _refusal(telegram_id, new_address)
+
+
 def has_mode_private_key(telegram_id: int, network: str) -> bool:
     user = get_user(telegram_id)
     if not user:
@@ -459,6 +466,15 @@ def get_active_users_count() -> int:
 
 
 def remove_user_private_key(telegram_id: int, network: str = "testnet") -> tuple[bool, str]:
+    """Unlink the wallet. Refused while anything still runs on it (stop first). The
+    message's second line, if any, names what may still be live on the old wallet.
+    Blocking (DB, and the venue when an earlier stop is still unconfirmed)."""
+    refusal = wallet_change_refusal(telegram_id)
+    if refusal:
+        return False, refusal
+    from src.nadobro.strategy.bot_runtime import prepare_wallet_removal
+
+    leftovers = prepare_wallet_removal(telegram_id)
     # Resolve the address BEFORE wiping the row so we can target this user's
     # entries in the global caches instead of nuking every other user's.
     prior_user = get_user(telegram_id)
@@ -475,7 +491,8 @@ def remove_user_private_key(telegram_id: int, network: str = "testnet") -> tuple
         record_audit_event(telegram_id, "wallet_unlinked", f"network={network}")
     except Exception:
         pass
-    return True, _loc("{network} wallet unlinked. You can link again via Wallet button.").format(network=network)
+    msg = _loc("{network} wallet unlinked. You can link again via Wallet button.").format(network=network)
+    return True, f"{msg}\n{leftovers}" if leftovers else msg
 
 
 def update_user_language(telegram_id: int, lang: str, *, source: str = "settings"):

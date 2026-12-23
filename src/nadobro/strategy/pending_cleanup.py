@@ -145,6 +145,8 @@ def _new(
         # Until the stop reports back nobody knows whether the position is closed.
         "flatten_unconfirmed": True,
         "boot_id": BOOT_ID,
+        # The leftovers rest on THIS wallet; a retry must never sweep another one.
+        "wallet_address": state.get("wallet_address") or None,
         "trigger_state": {k: state.get(k) for k in _TRIGGER_STATE_KEYS if state.get(k) is not None},
     }
     return Pending(f"{_prefix(telegram_id, network)}{strategy}:{product}:{rid}", entry)

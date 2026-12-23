@@ -193,7 +193,8 @@ def _retry_pending(telegram_id: int, network: str) -> list[SwitchItem]:
     return [
         SwitchItem(
             LEFTOVER_ORDERS,
-            STOPPED if r.get("ok") else FAILED,
+            # Leftovers of a wallet that is not linked any more were not touched.
+            KEPT if r.get("other_wallet") else STOPPED if r.get("ok") else FAILED,
             label=str(r.get("strategy") or ""),
             product=str(r.get("product") or ""),
             error=str(r.get("error") or "")[:240],
@@ -218,8 +219,9 @@ def _desk_items(plans: list[dict], outcome: str) -> list[SwitchItem]:
 
 def _begin_desk_cleanup(telegram_id: int, network: str, plan_id: str, product: str, market: str):
     pids = pending_cleanup.product_ids_for("desk", product, network, market=market) or []
+    wallet = str(getattr(user_service.get_user(telegram_id), "main_address", None) or "").lower()
     pending = pending_cleanup.begin(
-        telegram_id, network, {"strategy": "desk", "product": product}, "network_switch",
+        telegram_id, network, {"strategy": "desk", "product": product, "wallet_address": wallet}, "network_switch",
         market=market, run_id=plan_id, product_ids=pids,
     )
     return pending, pids

@@ -9,7 +9,7 @@ from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, resolve_reply_button_text
 from src.nadobro.users.user_service import (
     get_or_create_user, get_user_readonly_client, get_user_wallet_info, get_user,
-    ensure_active_wallet_ready, save_linked_signer, get_user_nado_client,
+    ensure_active_wallet_ready, save_linked_signer, wallet_change_refusal, get_user_nado_client,
 )
 from src.nadobro.trading.trade_service import execute_market_order, execute_limit_order
 from src.nadobro.trading.trade_service import close_position, close_all_positions, get_trade_analytics
@@ -1517,9 +1517,14 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
             await run_blocking(clear_wallet_pending_flow, int(telegram_id))
             await _reply_loc(update.message, "⚠️ Session expired. Tap the Wallet button to start again.")
             return True
+        refusal = await run_blocking(wallet_change_refusal, telegram_id, main_addr)
+        if refusal:
+            # The flow stays open: the same address can be sent again after stopping.
+            await _reply_loc(update.message, "❌ {msg}", msg=refusal)
+            return True
         pk_bytes = pk_hex.encode("utf-8")
         ciphertext = encrypt_with_server_key(pk_bytes)
-        save_linked_signer(telegram_id, main_addr, linked_addr, ciphertext)
+        await run_blocking(save_linked_signer, telegram_id, main_addr, linked_addr, ciphertext)
         # SECURITY: append-only audit trail for a sensitive key event.
         try:
             from src.nadobro.users.audit_log import record_audit_event
