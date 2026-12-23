@@ -1,3 +1,4 @@
+import json
 import logging
 import threading
 import time
@@ -468,6 +469,28 @@ def get_nado_client_cache_stats() -> dict:
             "size": len(_NADO_CLIENT_CACHE),
             "users_tracked": len(_NADO_CLIENT_CACHE_USER_INDEX),
         }
+
+
+def _nlp_outcome_unknown(exc: Exception) -> bool:
+    """True when a mint/burn may have reached the venue but no verdict came back.
+
+    A structured JSON answer is a definite rejection. A lost, unparseable or
+    non-200 reply is not: the vault action may have been applied.
+    """
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return False  # never connected, so nothing was sent
+    if isinstance(exc, requests.RequestException):
+        return True
+    if type(exc).__name__ not in ("ExecuteFailedException", "BadStatusCodeException"):
+        return False
+    text = str(exc)
+    try:
+        if isinstance(json.loads(text), dict):
+            return False
+    except (TypeError, ValueError):
+        pass
+    lowered = text.lower()
+    return not ("too many requests" in lowered or "rate limit" in lowered)
 
 
 class NadoClient:
@@ -4625,7 +4648,10 @@ class NadoClient:
             }
         except Exception as e:
             logger.error("mint_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
-            return {"success": False, "error": self._friendly_error(str(e))}
+            result = {"success": False, "error": self._friendly_error(str(e))}
+            if _nlp_outcome_unknown(e):
+                result["outcome_unknown"] = True
+            return result
 
     def burn_nlp(self, nlp_amount: float, *, amount_x18: int | None = None) -> dict:
         """Burn NLP tokens to withdraw USDT0 from the vault.
@@ -4666,7 +4692,10 @@ class NadoClient:
             }
         except Exception as e:
             logger.error("burn_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
-            return {"success": False, "error": self._friendly_error(str(e))}
+            result = {"success": False, "error": self._friendly_error(str(e))}
+            if _nlp_outcome_unknown(e):
+                result["outcome_unknown"] = True
+            return result
 
     @staticmethod
     def _x18_to_float(value) -> float:
@@ -4751,11 +4780,18 @@ class NadoClient:
         self._nlp_product_id = default
         return self._nlp_product_id
 
-    def _spot_balance_amount(self, product_id: int) -> float:
+    def _spot_balance_amount(self, product_id: int) -> float | None:
+        """Spot balance of ``product_id``; None when the read did not answer
+        (throttled, transport, venue error body). None is never "zero"."""
         try:
-            payload = self._query_rest("subaccount_info", {"subaccount": self.subaccount_hex}) or {}
+            payload = self._query_rest("subaccount_info", {"subaccount": self.subaccount_hex})
+            if not payload:
+                return None
             data = payload.get("data") or payload
-            for row in data.get("spot_balances") or data.get("spotBalances") or []:
+            rows = data.get("spot_balances", data.get("spotBalances"))
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
                 if not isinstance(row, dict):
                     continue
                 pid = row.get("product_id")
@@ -4763,11 +4799,13 @@ class NadoClient:
                     continue
                 bal = row.get("balance") or {}
                 return self._x18_to_float(bal.get("amount"))
+            return 0.0
         except Exception as e:
             logger.debug("spot_balance_amount failed pid=%s err=%s", product_id, e)
-        return 0.0
+        return None
 
-    def _nlp_oracle_price(self, nlp_product_id: int) -> float:
+    def _nlp_oracle_price(self, nlp_product_id: int) -> float | None:
+        """NLP oracle price; None when it could not be read (never a made-up 1.0)."""
         try:
             payload = self._query_rest("all_products") or {}
             data = payload.get("data") or payload
@@ -4781,10 +4819,10 @@ class NadoClient:
                     or (sp.get("risk") or {}).get("price_x18")
                 )
                 px = self._x18_to_float(price_x18)
-                return px if px > 0 else 1.0
+                return px if px > 0 else None
         except Exception as e:
             logger.debug("nlp_oracle_price failed err=%s", e)
-        return 1.0
+        return None
 
     def get_nlp_locked_balances(self) -> dict:
         """Return locked/unlocked NLP balances and per-lock unlock timestamps.
@@ -4817,7 +4855,11 @@ class NadoClient:
                 # Throttled / transport failure — UNKNOWN, never "zero".
                 return empty
             data = payload.get("data") or payload
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or not (
+                "balance_locked" in data or "balance_unlocked" in data
+            ):
+                # Includes the HTTP-200 rate-limit body, which carries no
+                # balances at all: UNKNOWN, never "zero".
                 return empty
             locked = data.get("balance_locked") or {}
             unlocked = data.get("balance_unlocked") or {}
@@ -4899,6 +4941,11 @@ class NadoClient:
             "lp_value_usdt0": 0.0,
             "last_mint_ts_ms": None,
             "nlp_product_id": None,
+            # False = the read did not answer, so the zeros here mean nothing.
+            # ``balance_known`` covers lp_balance; ``position_known`` also
+            # needs the price, so it covers lp_value_usdt0.
+            "balance_known": False,
+            "position_known": False,
             # Burnable truth. ``unlocked_known`` False means the locked-balance
             # query did not answer — callers must NOT treat lp_balance as
             # burnable (that is what produced venue error 2096).
@@ -4913,15 +4960,17 @@ class NadoClient:
                 return result
             locked_info = self.get_nlp_locked_balances()
             unlocked_known = bool(locked_info.get("ok"))
+            balance_known = unlocked_known
             lp_balance = locked_info["balance_locked"] + locked_info["balance_unlocked"]
             if lp_balance <= 0:
                 # Either the query failed (unknown) or the venue reports no
                 # lock rows for a balance the spot ledger still shows. Display
                 # the spot balance, but do NOT claim any of it is burnable.
                 spot_balance = self._spot_balance_amount(nlp_pid)
-                if spot_balance > 0:
+                balance_known = unlocked_known or spot_balance is not None
+                if spot_balance is not None and spot_balance > 0:
                     unlocked_known = False
-                lp_balance = spot_balance
+                lp_balance = spot_balance or 0.0
             result.update({
                 "unlocked_known": unlocked_known,
                 "lp_unlocked": float(locked_info["balance_unlocked"]) if unlocked_known else 0.0,
@@ -4929,7 +4978,7 @@ class NadoClient:
                 "lp_locked": float(locked_info["balance_locked"]) if unlocked_known else 0.0,
             })
             oracle = self._nlp_oracle_price(nlp_pid)
-            lp_value = max(0.0, lp_balance * oracle)
+            lp_value = max(0.0, lp_balance * (oracle or 0.0))
             last_mint_ts_ms = None
             if locked_info["locked_entries"]:
                 # Most recent lock → infer mint time (4-day lockup before burn).
@@ -4939,6 +4988,8 @@ class NadoClient:
             result.update({
                 "exists": lp_balance > 0 or lp_value > 0,
                 "lp_balance": lp_balance,
+                "balance_known": balance_known,
+                "position_known": balance_known and (lp_balance <= 0 or oracle is not None),
                 "lp_value_usdt0": lp_value,
                 "last_mint_ts_ms": last_mint_ts_ms,
                 "nlp_product_id": nlp_pid,

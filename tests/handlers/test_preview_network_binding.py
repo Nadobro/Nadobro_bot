@@ -1038,7 +1038,7 @@ def test_vault_confirm_is_bound_to_the_network_it_was_rendered_on(h, build, exec
     mark = _drive(h, build, cross_network=cross_network)
     _verdict(h, mark, cross_network, executed)
     if cross_network:
-        assert "vault_op_inflight" not in h.ctx.user_data, "a refused confirm must not hold the in-flight lock"
+        assert "vault_confirm" in h.ctx.user_data, "a refused confirm must not use up the card"
 
 
 # --------------------------------------------------------------------------- #

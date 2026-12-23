@@ -68,7 +68,7 @@ def _withdraw(amount, snap, locked_payload):
         svc, "get_user_nado_client", return_value=client
     ), patch.object(svc, "get_user_vault_snapshot", return_value=snap), patch.object(
         svc, "_log_vault_event", lambda *a, **k: None
-    ):
+    ), patch.object(svc, "set_bot_state", lambda *a, **k: None):
         return svc.withdraw_from_vault(1, amount), client
 
 
@@ -152,7 +152,7 @@ def test_venue_2096_is_translated_into_plain_language():
         svc, "get_user_nado_client", return_value=client
     ), patch.object(svc, "get_user_vault_snapshot", return_value=_snap(unlocked_known=False)), patch.object(
         svc, "_log_vault_event", lambda *a, **k: None
-    ):
+    ), patch.object(svc, "set_bot_state", lambda *a, **k: None):
         result = svc.withdraw_from_vault(1, 0.5)
     assert result["success"] is False
     assert "2096" not in result["error"]           # no raw venue JSON

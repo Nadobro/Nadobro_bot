@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import secrets
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import TelegramError
 from telegram.ext import CallbackContext
 
-from src.nadobro.core.async_utils import run_blocking
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db
 from src.nadobro.handlers.network_guard import (
     active_network,
     bind_cb,
@@ -18,12 +20,15 @@ from src.nadobro.handlers.network_guard import (
     same_network,
     unbind_cb,
 )
+from src.nadobro.i18n import get_active_language, localize_text
 from src.nadobro.vault.nlp_vault_service import (
     SEQUENCER_FEE_USDT0,
     VAULT_DEPOSIT_MAX_PCT,
     deposit_to_vault,
     estimate_withdraw_fee_usdt0,
     get_user_vault_snapshot,
+    pending_op_notice,
+    settle_pending_vault_op,
     withdraw_from_vault,
 )
 from src.nadobro.vault.vault_deposit_watch_service import (
@@ -34,10 +39,12 @@ from src.nadobro.vault.vault_deposit_watch_service import (
 logger = logging.getLogger(__name__)
 
 _DEPOSIT_PENDING_KEY = "vault_pending_amount"
-# Set while a mint/burn is round-tripping to the venue; a second Confirm tap
-# (or a Telegram callback redelivery) during that window is ignored instead of
-# double-executing a money movement.
-_OP_INFLIGHT_KEY = "vault_op_inflight"
+# The one vault confirm card that may still execute: {nonce, op, amount}. Its
+# button carries only the nonce, and the first tap consumes the slot. Updates
+# for one user run one after the other, so a double-tap arrives here only once
+# the first tap has finished: an "in flight" flag could never catch it.
+_CONFIRM_KEY = "vault_confirm"
+_CONFIRM_USED_KEY = "vault_confirm_used"
 
 DEPOSIT_PRESETS_USDT0 = (100.0, 500.0, 1_000.0, 5_000.0)
 WITHDRAW_PRESETS_PCT = (25, 50, 75, 100)
@@ -86,6 +93,11 @@ def _vault_home_card(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
     unrealized = float(snapshot.get("unrealized_pnl_usdt0") or 0.0)
     room = float(snapshot.get("deposit_room_usdt0") or 0.0)
     max_mintable = float(snapshot.get("max_mintable_usdt0") or 0.0)
+    # A throttled read is UNKNOWN, not an empty vault: showing its zeros told
+    # users their whole deposit was lost.
+    position_known = bool(snapshot.get("position_known", True))
+    lp_balance_known = bool(snapshot.get("lp_balance_known", True))
+    unavailable = "temporarily unavailable"
     lockup = int(snapshot.get("lockup_seconds_remaining") or 0)
     pool = snapshot.get("pool") or {}
     tvl = float(pool.get("tvl_usdt0") or 0.0)
@@ -97,10 +109,10 @@ def _vault_home_card(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
         f"TVL: `{_fmt_usd(tvl)}`    APR: `{_fmt_apr(snapshot)}`",
         "",
         "*Your Position*",
-        f"Position: `{_fmt_usd(position)}`",
-        f"Balance: `{lp_balance:.6f}` NLP",
-        f"All-time Earned: `{_fmt_signed_usd(all_time)}`",
-        f"Unrealized PnL: `{_fmt_signed_usd(unrealized)}`",
+        f"Position: `{_fmt_usd(position) if position_known else unavailable}`",
+        f"Balance: `{lp_balance:.6f}` NLP" if lp_balance_known else f"Balance: `{unavailable}`",
+        f"All-time Earned: `{_fmt_signed_usd(all_time) if position_known else unavailable}`",
+        f"Unrealized PnL: `{_fmt_signed_usd(unrealized) if position_known else unavailable}`",
         "",
         # "USDT0 balance", NOT "Idle": this is the raw spot balance from
         # subaccount_info, and on a cross-margin venue it simultaneously backs
@@ -123,7 +135,7 @@ def _vault_home_card(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
     # locked-balance query actually answered: a throttled read used to degrade
     # to zeros, which rendered the whole position as unlocked and made a 100%
     # withdraw fail at the venue with "Do not have enough unlocked NLP".
-    if lp_balance > 0 and not bool(snapshot.get("unlocked_known")):
+    if not lp_balance_known or (lp_balance > 0 and not bool(snapshot.get("unlocked_known"))):
         lines.append("Withdrawable: `checking…` (tap 🔄 Refresh in a moment)")
     elif lp_balance > 0:
         lp_unlocked = float(snapshot.get("lp_unlocked") or 0.0)
@@ -163,6 +175,9 @@ def _vault_home_card(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
             )
         else:
             lines.append("Vault capacity is currently *closed* for new deposits.")
+    pending_note = pending_op_notice(snapshot.get("pending_op"))
+    if pending_note:
+        lines += ["", f"⏳ {pending_note}"]
     text = "\n".join(lines)
 
     deposit_btn = InlineKeyboardButton("⬇️ Deposit", callback_data="vault:deposit")
@@ -227,15 +242,16 @@ def _withdraw_picker(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
     unlocked_known = bool(snapshot.get("unlocked_known"))
     lp_unlocked = float(snapshot.get("lp_unlocked") or 0.0)
     lp_locked = float(snapshot.get("lp_locked") or 0.0)
+    lp_balance_known = bool(snapshot.get("lp_balance_known", True))
     lines = [
         "⬆️ *Withdraw NLP → USDT0*",
         "",
-        f"NLP balance: `{lp_balance:.6f}`",
+        f"NLP balance: `{lp_balance:.6f}`" if lp_balance_known else "NLP balance: `temporarily unavailable`",
     ]
     # Percentages are of the WITHDRAWABLE (unlocked) balance, not the total —
     # burning the total when part is still locked is exactly what the venue
     # rejects with "Do not have enough unlocked NLP".
-    if lp_balance > 0 and not unlocked_known:
+    if not lp_balance_known or (lp_balance > 0 and not unlocked_known):
         lines.append("Withdrawable: `checking…`")
         lines.append("")
         lines.append("⏳ Couldn't confirm your unlocked balance just now. Tap 🔄 Refresh.")
@@ -268,8 +284,28 @@ def _withdraw_picker(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(rows)
 
 
+def _arm_confirm(context: CallbackContext, op: str, amount: float) -> str:
+    """Make a new card the only one that may execute; returns its nonce."""
+    nonce = secrets.token_hex(4)
+    context.user_data[_CONFIRM_KEY] = {"nonce": nonce, "op": op, "amount": float(amount)}
+    return nonce
+
+
+def _consume_confirm(context: CallbackContext, op: str, nonce: str) -> tuple[float | None, bool]:
+    """``(amount, repeat)``: the armed amount, taken exactly once.
+
+    ``repeat`` is True when this very card was already used (a double-tap).
+    There is no await between the check and the pop."""
+    armed = context.user_data.get(_CONFIRM_KEY) or {}
+    if nonce and armed.get("nonce") == nonce and armed.get("op") == op:
+        context.user_data.pop(_CONFIRM_KEY, None)
+        context.user_data[_CONFIRM_USED_KEY] = nonce
+        return float(armed["amount"]), False
+    return None, bool(nonce) and context.user_data.get(_CONFIRM_USED_KEY) == nonce
+
+
 def _deposit_confirm_card(
-    amount_usdt0: float, snapshot: dict | None = None, *, network: str,
+    amount_usdt0: float, snapshot: dict | None = None, *, network: str, nonce: str,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """``network``: the network this card was quoted on; Confirm is bound to it."""
     # Parity with the Nado UI's deposit modal: show the $1 sequencer fee and
@@ -291,7 +327,7 @@ def _deposit_confirm_card(
     )
     kb = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ Confirm", callback_data=bind_cb(f"vault:deposit:confirm:{amount_usdt0}", network)),
+            InlineKeyboardButton("✅ Confirm", callback_data=bind_cb(f"vault:deposit:confirm:{nonce}", network)),
             InlineKeyboardButton("❌ Cancel", callback_data="vault:home"),
         ],
     ])
@@ -299,21 +335,32 @@ def _deposit_confirm_card(
 
 
 def _withdraw_confirm_card(
-    nlp_amount: float, usdt0_estimate: float, fee_estimate: float, *, network: str,
+    nlp_amount: float, snapshot: dict, *, network: str, nonce: str,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """``network``: the network this card was quoted on; Confirm is bound to it."""
-    net = max(0.0, usdt0_estimate - fee_estimate)
+    lp_balance = float(snapshot.get("lp_balance") or 0.0)
+    lp_value = float(snapshot.get("lp_value_usdt0") or 0.0)
+    if snapshot.get("position_known", True):
+        usdt0_estimate = nlp_amount * (lp_value / lp_balance) if lp_balance > 0 else 0.0
+        fee_estimate = estimate_withdraw_fee_usdt0(usdt0_estimate)
+        net = max(0.0, usdt0_estimate - fee_estimate)
+        est_lines = (
+            f"Estimated USDT0 out (pre-fees): `{_fmt_usd(usdt0_estimate)}`\n"
+            f"Estimated fees: `{_fmt_usd(fee_estimate)}`\n"
+            f"Net to your account (approx.): `{_fmt_usd(net)}`\n\n"
+        )
+    else:
+        # No NLP price right now: say so instead of quoting $0.00.
+        est_lines = "Estimated USDT0 out: `temporarily unavailable`\n\n"
     text = (
         "⬆️ *Confirm Withdraw*\n\n"
         f"Burn `{nlp_amount:.6f}` NLP.\n"
-        f"Estimated USDT0 out (pre-fees): `{_fmt_usd(usdt0_estimate)}`\n"
-        f"Estimated fees: `{_fmt_usd(fee_estimate)}`\n"
-        f"Net to your account (approx.): `{_fmt_usd(net)}`\n\n"
+        + est_lines +
         "Final amount is settled at the vault's NAV at burn time."
     )
     kb = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ Confirm", callback_data=bind_cb(f"vault:withdraw:confirm:{nlp_amount}", network)),
+            InlineKeyboardButton("✅ Confirm", callback_data=bind_cb(f"vault:withdraw:confirm:{nonce}", network)),
             InlineKeyboardButton("❌ Cancel", callback_data="vault:home"),
         ],
     ])
@@ -336,6 +383,13 @@ async def _show_home(query, telegram_id: int, *, flash: str | None = None) -> No
     if flash:
         text = f"{flash}\n\n{text}"
     await _edit_markdown_safe(query, text, kb)
+    pending = snapshot.get("pending_op")
+    if pending and pending.get("status") != "unconfirmed":
+        # The card above just told the user how it ended.
+        try:
+            await run_blocking_db(settle_pending_vault_op, telegram_id, pending)
+        except Exception:  # policy: degrade-ok(the record stays and is judged again next time)
+            logger.warning("vault pending record settle failed user=%s", telegram_id, exc_info=True)
 
 
 async def handle_vault_callback(query, context: CallbackContext) -> bool:
@@ -355,7 +409,7 @@ async def handle_vault_callback(query, context: CallbackContext) -> bool:
     back_to_vault = InlineKeyboardMarkup([[InlineKeyboardButton("◀ Back", callback_data="vault:home")]])
 
     # PREVIEW-NETWORK-BIND: a mint/burn confirm only executes on the network its
-    # card was quoted on. Checked before the in-flight lock is taken and before
+    # card was quoted on. Checked before the card's nonce is consumed and before
     # anything is read, so a stale (or untagged legacy) confirm does nothing.
     if action in ("deposit", "withdraw") and len(parts) >= 4 and parts[2] == "confirm":
         if not same_network(built_network, current_network):
@@ -368,12 +422,15 @@ async def handle_vault_callback(query, context: CallbackContext) -> bool:
                 reply_markup=back_to_vault,
             )
             return True
+        await _execute_confirm(query, context, telegram_id, action, parts[3], back_to_vault)
+        return True
 
     if action in ("home", "refresh"):
         # Universal cancel: leaving a custom-amount prompt via ❌/◀ must also
         # forget it, or the next number typed in ordinary chat would summon a
         # deposit/withdraw confirm card out of nowhere.
         context.user_data.pop(_DEPOSIT_PENDING_KEY, None)
+        context.user_data.pop(_CONFIRM_KEY, None)
         await _show_home(query, telegram_id)
         return True
 
@@ -431,7 +488,9 @@ async def handle_vault_callback(query, context: CallbackContext) -> bool:
                 amount = float(parts[3])
             except ValueError:
                 amount = 0.0
-            text, kb = _deposit_confirm_card(amount, snapshot, network=network)
+            text, kb = _deposit_confirm_card(
+                amount, snapshot, network=network, nonce=_arm_confirm(context, "deposit", amount),
+            )
             await _edit_markdown_safe(query, text, kb)
             return True
         if sub == "custom":
@@ -442,29 +501,6 @@ async def handle_vault_callback(query, context: CallbackContext) -> bool:
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("❌ Cancel", callback_data="vault:home")],
                 ]),
-            )
-            return True
-        if sub == "confirm" and len(parts) >= 4:
-            try:
-                amount = float(parts[3])
-            except ValueError:
-                amount = 0.0
-            # In-flight guard: a double-tap (or Telegram redelivering the
-            # callback) during the mint's round-trip must not mint twice.
-            if context.user_data.get(_OP_INFLIGHT_KEY):
-                await query.answer("⏳ Still processing your previous vault action…")
-                return True
-            context.user_data[_OP_INFLIGHT_KEY] = "deposit"
-            try:
-                result = await run_blocking(deposit_to_vault, telegram_id, amount)
-            finally:
-                context.user_data.pop(_OP_INFLIGHT_KEY, None)
-            await _show_result(
-                query, telegram_id, result,
-                default_success=(
-                    f"Deposited ${amount:,.2f} USDT0. Note: burns unlock after "
-                    "the 4-day post-mint lockup."
-                ),
             )
             return True
 
@@ -486,7 +522,6 @@ async def handle_vault_callback(query, context: CallbackContext) -> bool:
             except ValueError:
                 pct = 0
             lp_balance = float(snapshot.get("lp_balance") or 0.0)
-            lp_value = float(snapshot.get("lp_value_usdt0") or 0.0)
             # % of the WITHDRAWABLE balance. Using the total (locked+unlocked)
             # is what produced venue error 2096 on a 100% withdraw.
             withdrawable = (
@@ -494,10 +529,15 @@ async def handle_vault_callback(query, context: CallbackContext) -> bool:
                 if snapshot.get("unlocked_known") else lp_balance
             )
             nlp_amount = withdrawable * (pct / 100.0)
-            nav_per_nlp = (lp_value / lp_balance) if lp_balance > 0 else 0.0
-            est_usdt0 = nlp_amount * nav_per_nlp
-            est_fee = estimate_withdraw_fee_usdt0(est_usdt0)
-            text, kb = _withdraw_confirm_card(nlp_amount, est_usdt0, est_fee, network=network)
+            if nlp_amount <= 0:
+                # Nothing withdrawable, or the balance could not be read.
+                text, kb = _withdraw_picker(snapshot)
+                await _edit_markdown_safe(query, text, kb)
+                return True
+            text, kb = _withdraw_confirm_card(
+                nlp_amount, snapshot,
+                network=network, nonce=_arm_confirm(context, "withdraw", nlp_amount),
+            )
             await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
             return True
         if sub == "custom":
@@ -510,30 +550,44 @@ async def handle_vault_callback(query, context: CallbackContext) -> bool:
                 ]),
             )
             return True
-        if sub == "confirm" and len(parts) >= 4:
-            try:
-                nlp_amount = float(parts[3])
-            except ValueError:
-                nlp_amount = 0.0
-            if context.user_data.get(_OP_INFLIGHT_KEY):
-                await query.answer("⏳ Still processing your previous vault action…")
-                return True
-            context.user_data[_OP_INFLIGHT_KEY] = "withdraw"
-            try:
-                result = await run_blocking(withdraw_from_vault, telegram_id, nlp_amount)
-            finally:
-                context.user_data.pop(_OP_INFLIGHT_KEY, None)
-            await _show_result(
-                query, telegram_id, result,
-                default_success=(
-                    f"Burned {nlp_amount:.6f} NLP. USDT0 settles at the vault's "
-                    "NAV and lands in your trading balance."
-                ),
-            )
-            return True
 
     await _show_home(query, telegram_id)
     return True
+
+
+async def _execute_confirm(
+    query, context: CallbackContext, telegram_id: int, op: str, nonce: str, back_to_vault,
+) -> None:
+    """Run a confirmed deposit/withdraw. Each card executes at most once."""
+    amount, repeat = _consume_confirm(context, op, nonce)
+    if amount is None:
+        if repeat:
+            # A double-tap: leave the first tap's result on screen.
+            try:
+                await query.answer(
+                    localize_text("Already submitted. This tap did nothing.", get_active_language())
+                )
+            except TelegramError:  # policy: degrade-ok(toast only; the query was pre-acked)
+                logger.debug("vault repeat-tap toast failed", exc_info=True)
+        else:
+            await refuse_query(
+                query, kind=f"vault_{op}", built=None, current=None,
+                telegram_id=telegram_id, reply_markup=back_to_vault,
+            )
+        return
+    if op == "deposit":
+        result = await run_blocking(deposit_to_vault, telegram_id, amount)
+        success = (
+            f"Deposited ${amount:,.2f} USDT0. Note: burns unlock after "
+            "the 4-day post-mint lockup."
+        )
+    else:
+        result = await run_blocking(withdraw_from_vault, telegram_id, amount)
+        success = (
+            f"Burned {amount:.6f} NLP. USDT0 settles at the vault's "
+            "NAV and lands in your trading balance."
+        )
+    await _show_result(query, telegram_id, result, default_success=success)
 
 
 async def _show_result(query, telegram_id: int, result: dict, *, default_success: str) -> None:
@@ -543,7 +597,8 @@ async def _show_result(query, telegram_id: int, result: dict, *, default_success
         if digest:
             flash += f"\nDigest: `{str(digest)[:18]}…`"
     else:
-        flash = f"⚠️ {result.get('error') or 'Operation failed.'}"
+        error = str(result.get("error") or "Operation failed.")
+        flash = f"⚠️ {localize_text(error, get_active_language())}"
     await _show_home(query, telegram_id, flash=flash)
 
 
@@ -577,16 +632,24 @@ async def handle_vault_text(update: Update, context: CallbackContext) -> bool:
         return True
     if pending == "deposit":
         snapshot = await run_blocking(get_user_vault_snapshot, telegram_id)
-        text, kb = _deposit_confirm_card(amount, snapshot, network=network)
+        text, kb = _deposit_confirm_card(
+            amount, snapshot, network=network, nonce=_arm_confirm(context, "deposit", amount),
+        )
     else:
         snapshot = await run_blocking(get_user_vault_snapshot, telegram_id)
         lp_balance = float(snapshot.get("lp_balance") or 0.0)
-        lp_value = float(snapshot.get("lp_value_usdt0") or 0.0)
+        if not snapshot.get("lp_balance_known", True):
+            await update.message.reply_text(localize_text(
+                "Couldn't read your NLP balance just now. Your funds are not affected. Try again in a moment.",
+                get_active_language(),
+            ))
+            return True
         if lp_balance <= 0:
             await update.message.reply_text("You don't have any NLP to burn yet.")
             return True
-        est_usdt0 = lp_value * (amount / lp_balance) if lp_balance > 0 else 0.0
-        est_fee = estimate_withdraw_fee_usdt0(est_usdt0)
-        text, kb = _withdraw_confirm_card(amount, est_usdt0, est_fee, network=network)
+        text, kb = _withdraw_confirm_card(
+            amount, snapshot,
+            network=network, nonce=_arm_confirm(context, "withdraw", amount),
+        )
     await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
     return True

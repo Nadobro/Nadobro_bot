@@ -41,6 +41,9 @@ class FakeVaultClient:
         lockup_ms=None,
         reject_mint=None,
         locked_query_ok=True,
+        position_ok=True,
+        older_unlocked=0.0,
+        lose_reply=None,
     ):
         self.usdt0 = usdt0
         self.lp_balance = lp_balance
@@ -53,6 +56,9 @@ class FakeVaultClient:
         self.lockup_ms = lockup_ms
         self.reject_mint = reject_mint
         self.locked_query_ok = locked_query_ok
+        self.position_ok = position_ok
+        self.older_unlocked = older_unlocked  # part of lp_balance past its own lock
+        self.lose_reply = lose_reply          # "landed" | "lost": the venue reply never arrives
         self.mints = []
         self.burns = []
         self.burn_x18 = []
@@ -77,7 +83,7 @@ class FakeVaultClient:
         rest is unlocked (and only the unlocked part is burnable)."""
         import time as _t
 
-        locked = self.lp_balance if (
+        locked = self.lp_balance - self.older_unlocked if (
             self.lockup_ms and (_t.time() - self.lockup_ms / 1000.0) < 4 * 24 * 3600
         ) else 0.0
         return locked, self.lp_balance - locked
@@ -101,6 +107,11 @@ class FakeVaultClient:
         }
 
     def get_nlp_position(self):
+        if not self.position_ok:  # every NLP read throttled
+            return {"exists": False, "lp_balance": 0.0, "lp_value_usdt0": 0.0,
+                    "last_mint_ts_ms": None, "nlp_product_id": 11, "nav_usdt0": 0.0,
+                    "balance_known": False, "position_known": False,
+                    "unlocked_known": False, "lp_unlocked": 0.0, "lp_locked": 0.0}
         locked, unlocked = self._locked_split()
         known = self.locked_query_ok is not False
         return {
@@ -110,6 +121,8 @@ class FakeVaultClient:
             "last_mint_ts_ms": self.lockup_ms,
             "nlp_product_id": 11,
             "nav_usdt0": self.nav,
+            "balance_known": True,
+            "position_known": True,
             "unlocked_known": known,
             "lp_unlocked": unlocked if known else 0.0,
             "lp_unlocked_x18": int(round(unlocked * 1e18)) if known else 0,
@@ -119,10 +132,20 @@ class FakeVaultClient:
     def mint_nlp(self, amount, *, spot_leverage=False):
         if self.reject_mint:
             return {"success": False, "error": self.reject_mint}
+        if self.lose_reply:
+            if self.lose_reply == "landed":
+                self.mints.append((float(amount), bool(spot_leverage)))
+                self.lp_balance += (float(amount) - 1.0) / self.nav
+            return {"success": False, "outcome_unknown": True, "error": "Read timed out."}
         self.mints.append((float(amount), bool(spot_leverage)))
         return {"success": True, "digest": "0x" + "1" * 64, "quote_amount_usdt0": amount}
 
     def burn_nlp(self, amount, *, amount_x18=None):
+        if self.lose_reply:
+            if self.lose_reply == "landed":
+                self.burns.append(float(amount))
+                self.lp_balance -= float(amount)
+            return {"success": False, "outcome_unknown": True, "error": "Read timed out."}
         self.burn_x18.append(amount_x18)
         self.burns.append(float(amount))
         return {"success": True, "digest": "0x" + "2" * 64, "nlp_amount": amount}
@@ -190,7 +213,22 @@ def env(monkeypatch):
     monkeypatch.setattr(svc, "_ledger_rows_for_pnl", lambda *_a, **_k: [])
     monkeypatch.setattr(svc, "get_vault_deposit_watch", lambda *_a, **_k: None)
     monkeypatch.setattr(svc, "_log_vault_event", lambda *_a, **_k: None)
+    holder["bot_state"] = {}
+    monkeypatch.setattr(svc, "get_bot_state", lambda key: holder["bot_state"].get(key))
+    monkeypatch.setattr(svc, "set_bot_state", lambda key, value: holder["bot_state"].__setitem__(key, value))
     return holder
+
+
+def _confirm_from_card(ctx, op, amount):
+    """The Confirm button of a REAL card for ``amount`` (typed as a custom amount)."""
+    _drive(vh.handle_vault_callback(FakeQuery(f"vault:{op}:custom"), ctx))
+    reply = FakeUpdate(str(amount))
+    assert _drive(vh.handle_vault_text(reply, ctx)) is True
+    return _confirm_cb({"kb": reply.message.replies[-1]["kb"]}, op)
+
+
+def _confirm_cb(edit, op):
+    return next(cb for cb in _callbacks(edit) if cb.startswith(f"vault:{op}:confirm:"))
 
 
 def _buttons(edit):
@@ -229,9 +267,9 @@ def test_deposit_happy_path_home_to_mint(env):
     assert "95.192308" in confirm["text"]
     assert "4 days" in confirm["text"]
     # PREVIEW-NETWORK-BIND: Confirm is bound to the network it was quoted on.
-    assert "vault:deposit:confirm:100.0:mainnet" in _callbacks(confirm)
+    assert _confirm_cb(confirm, "deposit").endswith(":mainnet")
 
-    q = FakeQuery("vault:deposit:confirm:100.0:mainnet")
+    q = FakeQuery(_confirm_cb(confirm, "deposit"))
     _drive(vh.handle_vault_callback(q, ctx))
     assert env["client"].mints == [(100.0, False)]  # exactly one, never borrows
     done = q.edits[-1]
@@ -270,37 +308,82 @@ def test_deposit_unknown_capacity_reaches_picker_and_mints(env):
     _drive(vh.handle_vault_callback(q, ctx))
     assert "Max you can deposit now" in q.edits[-1]["text"]
 
-    q = FakeQuery("vault:deposit:confirm:100.0:mainnet")
+    q = FakeQuery(_confirm_from_card(ctx, "deposit", 100.0))
     _drive(vh.handle_vault_callback(q, ctx))
     assert env["client"].mints == [(100.0, False)]
 
 
 def test_deposit_over_70pct_rejected_end_to_end(env):
     ctx = FakeContext()
-    q = FakeQuery("vault:deposit:confirm:120.0:mainnet")  # > 101.45 ceiling
+    q = FakeQuery(_confirm_from_card(ctx, "deposit", 120.0))  # > 101.45 ceiling
     _drive(vh.handle_vault_callback(q, ctx))
     assert env["client"].mints == []
     assert "70%" in q.edits[-1]["text"]
 
 
+def _double_tap(data, ctx):
+    """Two taps on one button, wired exactly as main.py wires callbacks."""
+    from src.nadobro.handlers import update_serialization as ser
+
+    async def _handler(update, context):
+        await vh.handle_vault_callback(update.callback_query, context)
+
+    wired = ser.with_callback_ack(ser.with_user_serialized(_handler))
+    queries = [FakeQuery(data), FakeQuery(data)]
+
+    async def _run():
+        await asyncio.gather(*(
+            wired(
+                type("Up", (), {"callback_query": q, "effective_user": q.from_user, "effective_message": None})(),
+                ctx,
+            )
+            for q in queries
+        ))
+
+    # Each asyncio.run is a new loop; the module-level locks belong to an old one.
+    with patch.multiple(ser, _user_locks={}, _registry_guard=asyncio.Lock()):
+        _drive(_run())
+    return queries
+
+
 def test_deposit_double_tap_mints_once(env):
+    """authz-vault-double-tap: the second tap waits on the per-user lock and runs
+    after the first one finished, so only a single-use card can stop it."""
+    env["client"] = FakeVaultClient(usdt0=1_000.0, mintable_no_borrow=1_000.0)
     ctx = FakeContext()
-    ctx.user_data[vh._OP_INFLIGHT_KEY] = "deposit"  # first tap still in flight
-    q = FakeQuery("vault:deposit:confirm:100.0:mainnet")
-    _drive(vh.handle_vault_callback(q, ctx))
-    assert env["client"].mints == []
-    assert any("processing" in (a or "") for a in q.answers)
-    # guard clears with the first operation, later taps work again
-    ctx.user_data.pop(vh._OP_INFLIGHT_KEY)
-    q2 = FakeQuery("vault:deposit:confirm:100.0:mainnet")
-    _drive(vh.handle_vault_callback(q2, ctx))
+    first, second = _double_tap(_confirm_from_card(ctx, "deposit", 100.0), ctx)
     assert env["client"].mints == [(100.0, False)]
+    assert "Deposited $100.00" in first.edits[-1]["text"]
+    assert second.edits == []  # the first tap's result stays on screen
+    assert any("Already submitted" in (a or "") for a in second.answers)
+
+
+def test_withdraw_double_tap_burns_once(env):
+    env["client"] = FakeVaultClient(lp_balance=1_000.0)
+    ctx = FakeContext()
+    _double_tap(_confirm_from_card(ctx, "withdraw", 250.0), ctx)
+    assert env["client"].burns == [250.0]
+
+
+def test_replaced_or_pre_deploy_confirm_card_sends_nothing(env):
+    """Only the newest card may execute; a card from before the deploy carries
+    an amount instead of a nonce and is out of date."""
+    ctx = FakeContext()
+    old = _confirm_from_card(ctx, "deposit", 50.0)
+    new = _confirm_from_card(ctx, "deposit", 20.0)
+    for stale in (old, "vault:deposit:confirm:100.0:mainnet"):
+        q = FakeQuery(stale)
+        _drive(vh.handle_vault_callback(q, ctx))
+        assert env["client"].mints == []
+        assert "Nothing was sent" in q.edits[-1]["text"]
+    _drive(vh.handle_vault_callback(FakeQuery(new), ctx))
+    assert env["client"].mints == [(20.0, False)]
 
 
 def test_deposit_venue_rejection_surfaces_error(env):
     env["client"] = FakeVaultClient(reject_mint="Mint would cause a borrow on the subaccount")
     ctx = FakeContext()
-    q = FakeQuery("vault:deposit:confirm:100.0:mainnet")
+    q = FakeQuery(_confirm_from_card(ctx, "deposit", 100.0))
     _drive(vh.handle_vault_callback(q, ctx))
     assert "borrow" in q.edits[-1]["text"]
     assert env["client"].mints == []
@@ -317,13 +400,14 @@ def test_deposit_venue_rejection_surfaces_error(env):
 )
 def test_confirm_from_another_network_or_untagged_mints_and_burns_nothing(env, data):
     """PREVIEW-NETWORK-BIND: the user is on MAINNET. A confirm quoted on testnet,
-    or a legacy untagged one, must neither mint/burn nor take the in-flight lock."""
+    or a legacy untagged one, must neither mint/burn nor use up the open card."""
     env["client"] = FakeVaultClient(lp_balance=100.0, nav=1.04)
     ctx = FakeContext()
+    _confirm_from_card(ctx, "deposit", 20.0)
     q = FakeQuery(data)
     _drive(vh.handle_vault_callback(q, ctx))
     assert env["client"].mints == [] and env["client"].burns == []
-    assert vh._OP_INFLIGHT_KEY not in ctx.user_data
+    assert ctx.user_data[vh._CONFIRM_KEY]["amount"] == 20.0
     assert "Nothing was sent" in q.edits[-1]["text"]
 
 
@@ -340,7 +424,7 @@ def test_deposit_custom_amount_text_flow(env):
     good = FakeUpdate("$1,00")  # "$1,00" -> "100"
     assert _drive(vh.handle_vault_text(good, ctx)) is True
     assert "Confirm Deposit" in good.message.replies[-1]["text"]
-    assert "vault:deposit:confirm:100.0:mainnet" in _callbacks({"kb": good.message.replies[-1]["kb"]})
+    assert _confirm_cb({"kb": good.message.replies[-1]["kb"]}, "deposit").endswith(":mainnet")
     assert vh._DEPOSIT_PENDING_KEY not in ctx.user_data
 
 
@@ -376,9 +460,9 @@ def test_withdraw_happy_path_pct_to_burn(env):
     assert "Estimated USDT0 out (pre-fees): `$52.00`" in confirm["text"]
     assert "Estimated fees: `$2.00`" in confirm["text"]
 
-    assert "vault:withdraw:confirm:50.0:mainnet" in _callbacks(confirm)
+    assert _confirm_cb(confirm, "withdraw").endswith(":mainnet")
 
-    q = FakeQuery("vault:withdraw:confirm:50.0:mainnet")
+    q = FakeQuery(_confirm_cb(confirm, "withdraw"))
     _drive(vh.handle_vault_callback(q, ctx))
     assert env["client"].burns == [50.0]
     assert "Burned 50.000000 NLP" in q.edits[-1]["text"]
@@ -399,7 +483,7 @@ def test_withdraw_lockup_blocks_even_from_stale_keyboard(env):
     assert not any(cb.startswith("vault:withdraw:pct:") for cb in _callbacks(picker))
 
     # A stale confirm button (pre-lockup keyboard) must still be rejected
-    q = FakeQuery("vault:withdraw:confirm:50.0:mainnet")
+    q = FakeQuery(_confirm_from_card(ctx, "withdraw", 50.0))
     _drive(vh.handle_vault_callback(q, ctx))
     assert env["client"].burns == []
     assert "Lockup active" in q.edits[-1]["text"]
@@ -408,7 +492,7 @@ def test_withdraw_lockup_blocks_even_from_stale_keyboard(env):
 def test_withdraw_over_balance_rejected(env):
     env["client"] = FakeVaultClient(lp_balance=10.0)
     ctx = FakeContext()
-    q = FakeQuery("vault:withdraw:confirm:11.0:mainnet")
+    q = FakeQuery(_confirm_from_card(ctx, "withdraw", 11.0))
     _drive(vh.handle_vault_callback(q, ctx))
     assert env["client"].burns == []
     assert "only have" in q.edits[-1]["text"]
@@ -483,6 +567,149 @@ def test_withdraw_100pct_burns_only_the_unlocked_tranche(env):
     assert not any(cb.startswith("vault:withdraw:pct:") for cb in _callbacks(picker))
     assert "locked" in picker["text"].lower()
     # And a stale-keyboard confirm cannot sneak a burn through.
-    q = FakeQuery("vault:withdraw:confirm:2.0:mainnet")
+    q = FakeQuery(_confirm_from_card(ctx, "withdraw", 2.0))
     _drive(vh.handle_vault_callback(q, ctx))
     assert client.burns == []
+
+
+# ── one locked deposit must not hold back older unlocked NLP ─────────────
+
+def test_partly_locked_position_can_withdraw_its_unlocked_part(env):
+    """copydesk-14: the card offered 1000 withdrawable NLP and the service then
+    refused every burn because a newer $100 deposit was still locked."""
+    import time as _t
+
+    env["client"] = FakeVaultClient(
+        lp_balance=1_100.0, older_unlocked=1_000.0,
+        lockup_ms=int((_t.time() - 24 * 3600) * 1000),
+    )
+    ctx = FakeContext()
+    q = FakeQuery("vault:withdraw:pct:25")
+    _drive(vh.handle_vault_callback(q, ctx))
+    q2 = FakeQuery(_confirm_cb(q.edits[-1], "withdraw"))
+    _drive(vh.handle_vault_callback(q2, ctx))
+    assert env["client"].burns == [250.0], q2.edits[-1]["text"]
+
+    # More than the unlocked part is still refused, naming the real number.
+    q = FakeQuery(_confirm_from_card(ctx, "withdraw", 1_050.0))
+    _drive(vh.handle_vault_callback(q, ctx))
+    assert env["client"].burns == [250.0]
+    assert "Only 1000.000000" in q.edits[-1]["text"]
+
+
+# ── lost venue replies ───────────────────────────────────────────────────
+
+def _tap_confirm(ctx, op, amount):
+    q = FakeQuery(_confirm_from_card(ctx, op, amount))
+    _drive(vh.handle_vault_callback(q, ctx))
+    return q.edits[-1]["text"]
+
+
+def test_deposit_with_a_lost_reply_is_not_repeated(env, monkeypatch):
+    """unknownoutcomesiblings-06: the mint landed but its reply timed out. The
+    user was told it failed and a retry locked a second amount."""
+    client = env["client"] = FakeVaultClient(
+        usdt0=1_000.0, mintable_no_borrow=1_000.0, lose_reply="landed",
+    )
+    ctx = FakeContext()
+    monkeypatch.setattr(client, "position_ok", True)
+    text = _tap_confirm(ctx, "deposit", 300.0)
+    assert client.mints == [(300.0, False)]
+    assert "may still go through" in text and "did go through" in text
+
+    # That card told the user it landed, so a new deposit is a deliberate one.
+    client.lose_reply = None
+    _tap_confirm(ctx, "deposit", 100.0)
+    assert client.mints == [(300.0, False), (100.0, False)]
+
+
+def test_unconfirmed_deposit_blocks_a_retry_until_it_settles(env, monkeypatch):
+    client = env["client"] = FakeVaultClient(
+        usdt0=1_000.0, mintable_no_borrow=1_000.0, lose_reply="lost",
+    )
+    ctx = FakeContext()
+    _tap_confirm(ctx, "deposit", 300.0)
+    client.lose_reply = None
+    assert "not confirmed yet" in _tap_confirm(ctx, "deposit", 300.0)
+    assert client.mints == []
+
+    # The balance never moved: after the settle window a retry is allowed.
+    now = svc.time.time()
+    monkeypatch.setattr(svc.time, "time", lambda: now + svc.PENDING_OP_SETTLE_SECONDS + 1)
+    _tap_confirm(ctx, "deposit", 300.0)
+    assert client.mints == [(300.0, False)]
+
+
+def test_retry_is_refused_once_when_the_lost_deposit_landed_late(env):
+    client = env["client"] = FakeVaultClient(
+        usdt0=1_000.0, mintable_no_borrow=1_000.0, lose_reply="lost",
+    )
+    ctx = FakeContext()
+    _tap_confirm(ctx, "deposit", 300.0)
+    client.lose_reply = None
+    client.lp_balance += 299.0 / client.nav  # lands after the first screen
+    text = _tap_confirm(ctx, "deposit", 300.0)
+    assert client.mints == []
+    assert "did go through" in text and "Nothing more was sent" in text
+
+
+def test_withdraw_with_a_lost_reply_is_not_repeated(env):
+    client = env["client"] = FakeVaultClient(lp_balance=100.0, lose_reply="lost")
+    ctx = FakeContext()
+    _tap_confirm(ctx, "withdraw", 40.0)
+    client.lose_reply = None
+    client.lp_balance = 60.0  # the first burn landed late
+    text = _tap_confirm(ctx, "withdraw", 40.0)
+    assert client.burns == []
+    assert "did go through" in text
+
+
+def test_nothing_is_sent_when_the_pending_record_cannot_be_written(env, monkeypatch):
+    def _down(*_a):
+        raise RuntimeError("db down")
+
+    ctx = FakeContext()
+    data = _confirm_from_card(ctx, "deposit", 50.0)
+    monkeypatch.setattr(svc, "set_bot_state", _down)
+    q = FakeQuery(data)
+    _drive(vh.handle_vault_callback(q, ctx))
+    assert env["client"].mints == []
+    assert "Nothing was sent" in q.edits[-1]["text"]
+
+
+# ── an unreadable position is not an empty one ───────────────────────────
+
+def test_throttled_position_read_never_shows_a_loss(env, monkeypatch):
+    """unknownoutcomesiblings-15: a throttled read showed 0 NLP and earnings of
+    minus the whole deposit."""
+    monkeypatch.setattr(svc, "_ledger_rows_for_pnl", lambda *_a, **_k: [
+        {"event_type": "mint", "quote_usdt0": 300.0, "nlp_amount": 288.0, "timestamp": 1, "submission_idx": "1"},
+    ])
+    env["client"] = FakeVaultClient(lp_balance=288.0, position_ok=False)
+    ctx = FakeContext()
+    q = FakeQuery("vault:home")
+    _drive(vh.handle_vault_callback(q, ctx))
+    text = q.edits[-1]["text"]
+    assert "300.00" not in text and "0.000000" not in text
+    assert text.count("temporarily unavailable") == 4
+
+    q = FakeQuery("vault:withdraw")
+    _drive(vh.handle_vault_callback(q, ctx))
+    assert "0.000000" not in q.edits[-1]["text"]
+
+    for result in (svc.withdraw_from_vault(7, 40.0), svc.deposit_to_vault(7, 50.0)):
+        assert "Couldn't read your vault position" in result["error"]
+    assert env["client"].burns == [] and env["client"].mints == []
+
+    _drive(vh.handle_vault_callback(FakeQuery("vault:withdraw:custom"), ctx))
+    reply = FakeUpdate("40")
+    _drive(vh.handle_vault_text(reply, ctx))
+    assert "don't have any" not in reply.message.replies[-1]["text"]
+
+
+def test_deposit_watch_skips_a_tick_when_the_position_is_unreadable(env, monkeypatch):
+    from src.nadobro.vault import vault_deposit_watch_service as watch
+
+    monkeypatch.setattr(watch, "get_user", lambda *_a: FakeUser())
+    monkeypatch.setattr(watch, "get_user_nado_client", lambda *_a, **_k: FakeVaultClient(position_ok=False))
+    assert watch._check_watch_sync({"user_id": 7}, "mainnet") is None
