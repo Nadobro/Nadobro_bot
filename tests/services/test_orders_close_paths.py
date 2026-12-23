@@ -246,11 +246,10 @@ def test_a_full_close_that_provably_fell_short_is_still_followed_up(wire):
     assert len(w.v.orders) == 2 and w.v.pos[BTC] == 0
 
 
-@pytest.mark.parametrize("again,sent", [(0.3333333, 1), (0.5, 2), (0.334, 2)])
-def test_a_lost_close_off_the_size_step_is_recognised_again(wire, monkeypatch, again, sent):
+@pytest.mark.parametrize("again,sent", [(0.3333333, 1), (0.5, 1), (0.2, 2)])
+def test_a_close_that_could_repeat_a_lost_one_waits(wire, monkeypatch, again, sent):
     w = wire(Venue({BTC: 2.0}, fills=[0.0], lost=[1]))
     real = w.v.place_market_order
-    monkeypatch.setattr(ts, "get_product_size_increment", lambda *a, **k: 0.001, raising=False)
 
     def _aligned(pid, size, **k):
         size = int(size * 1000 + 1e-6) / 1000
@@ -258,8 +257,8 @@ def test_a_lost_close_off_the_size_step_is_recognised_again(wire, monkeypatch, a
 
     monkeypatch.setattr(w.v, "place_market_order", _aligned)
     ts.close_position(1, "BTC", size=0.3333333)
-    ts.close_position(1, "BTC", size=again)
-    assert len(w.v.orders) == sent
+    res = ts.close_position(1, "BTC", size=again)
+    assert len(w.v.orders) == sent and (sent == 2 or "A close of 0.333 BTC-PERP was just sent" in res["error"])
 
 
 def test_a_close_off_the_size_step_is_complete_once_the_aligned_part_filled(wire, monkeypatch):

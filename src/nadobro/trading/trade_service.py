@@ -26,11 +26,7 @@ from src.nadobro.config import (
 from src.nadobro.trading.order_intents import TAKE_PROFIT_KIND, session_linked_digests, take_profit_digests
 from src.nadobro.users.user_service import get_user, get_user_nado_client, get_user_readonly_client, update_trade_stats, ensure_active_wallet_ready
 from src.nadobro.venue.nado_archive import query_order_by_digest
-from src.nadobro.venue.product_catalog import (
-    get_product_min_quote_notional_usd,
-    get_product_size_increment,
-    is_product_id_isolated_only,
-)
+from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd, is_product_id_isolated_only
 from src.nadobro.venue.nado_tooling_service import get_account_snapshot
 
 logger = logging.getLogger(__name__)
@@ -120,10 +116,11 @@ def _recent_unknown_submit(
     order_type: str = OrderTypeEnum.MARKET.value,
     price: float | None = None,
     window_s: float | None = None,
-    size_step=None,
+    or_smaller: bool = False,
 ) -> dict | None:
-    """Find a recent matching submit whose venue result is still ambiguous. ``size_step()``:
-    the market's size step, for rows that hold the size as sent (rounded down to it)."""
+    """Find a recent matching submit whose venue result is still ambiguous. ``or_smaller``
+    also matches a smaller one: a close is recorded at the size that was sent, rounded down
+    to the size step or what was left after a partial fill."""
     try:
         trades = get_trades_by_user(telegram_id, limit=25, network=network) or []
     except Exception:
@@ -144,8 +141,8 @@ def _recent_unknown_submit(
                 continue
             if not str(trade.get("error_message") or "").startswith(_SUBMIT_UNKNOWN_PREFIX):
                 continue
-            rounded_off = float(size) - float(trade.get("size") or 0)
-            if abs(rounded_off) > 1e-10 and not (size_step and 0 < rounded_off < float(size_step() or 0)):
+            smaller_by = float(size) - float(trade.get("size") or 0)
+            if abs(smaller_by) > 1e-10 and not (or_smaller and smaller_by > 0):
                 continue
             created_ts = _parse_trade_timestamp(trade.get("created_at"))
             if created_ts is None or now_ts - created_ts > window_s:
@@ -3171,13 +3168,14 @@ def _close_leg(
     close_side = OrderSide.SHORT.value if signed > 0 else OrderSide.LONG.value
     name = get_product_name(product_id, network=network)
     out: dict = {"filled": 0.0}
-    if not protective and target < open_now - 1e-12 and _recent_unknown_submit(
+    unconfirmed = None if protective or target >= open_now - 1e-12 else _recent_unknown_submit(
         telegram_id, network=network, product_id=product_id, side=close_side, size=target,
         order_type="MARKET_CLOSE", window_s=_LOST_CLOSE_WINDOW_SECONDS,
-        size_step=lambda: get_product_size_increment(name, network=network, client=client),
-    ):
+        or_smaller=True,
+    )
+    if unconfirmed:
         return {**out, "pending": {}, "error": (
-            f"A close of {_fmt_base(target)} {name} was just sent and is not confirmed yet. "
+            f"A close of {_fmt_base(float(unconfirmed['size']))} {name} was just sent and is not confirmed yet. "
             "Check Portfolio, then try again in a few seconds.")}
 
     for _attempt in range(3):
