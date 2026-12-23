@@ -1726,3 +1726,43 @@ def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
     cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=5)
     assert cfg["max_base_quote"] == Decimal("100.0")
     assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")
+
+
+@pytest.mark.parametrize("is_long", [True, False])
+def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypatch):
+    """gridengine-8: a long opened by one $100 rung has a stop worth ~$99. Our own
+    client applied the RESTING-order minimum to it and refused it on every tick,
+    so the position had no venue stop. It must be sent, at the size asked, and it
+    may not be grown to reach the minimum either."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.venue import nado_client as nc
+
+    sent: dict = {}
+
+    class _Triggers:
+        def place_price_trigger_order(self, **kw):
+            sent.update(kw)
+            return SimpleNamespace(digest="0xstop")
+
+    client = nc.NadoClient.from_address("0x" + "9f3c" * 10, "testnet")
+    client._initialized = True
+    client.client = SimpleNamespace(context=SimpleNamespace(trigger_client=_Triggers()))
+    monkeypatch.setattr(client, "_gateway_allowed", lambda **_k: True)
+    monkeypatch.setattr(client, "_warm_product_increment_cache", lambda _pid: None)
+    monkeypatch.setattr(nc, "get_nado_builder_routing_config", lambda _n: (1, 10))
+    for cache, value in (
+        (nc._size_increment_cache, 0.00005), (nc._size_increment_x18_cache, 5 * 10 ** 13),
+        (nc._price_increment_cache, 1.0), (nc._price_increment_x18_cache, 10 ** 18),
+        (nc._min_size_x18_cache, 100 * 10 ** 18),
+    ):
+        monkeypatch.setitem(cache, ("testnet", 2), value)
+
+    res = asyncio.run(client.place_reduce_only_stop(
+        product_id=2, close_size=0.001, stop_price=99200.0 if is_long else 100800.0,
+        position_is_long=is_long))
+    assert res["success"] is True, res
+    assert sent["reduce_only"] is True
+    assert abs(int(sent["amount_x18"])) == 10 ** 15, "a protective stop never changes size"

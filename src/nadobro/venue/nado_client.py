@@ -1989,7 +1989,7 @@ class NadoClient:
 
         Nado SDK 0.3.3 names the cursor ``max_idx`` on this endpoint.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_sdk(self._ensure_sdk_client):
             return []
         # Run the (potentially sleeping) token-bucket gate in the SDK pool.
         if not await run_blocking_sdk(
@@ -2036,7 +2036,7 @@ class NadoClient:
         In SDK 0.3.3 MarginManager.calculate_account_summary takes no args; the
         subaccount and optional snapshot timestamp are supplied through from_client.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_sdk(self._ensure_sdk_client):
             raise RuntimeError("SDK client unavailable for account summary")
         # Budget (2026-09-16): MarginManager.from_client issues subaccount_info
         # (IP weight 2) + isolated_positions (IP weight 10) on the gateway and a
@@ -2091,10 +2091,14 @@ class NadoClient:
         clean_digests = [str(d).strip() for d in (digests or []) if str(d).strip()]
         if not clean_digests:
             return {"success": True, "cancelled": 0, "digests": []}
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized", "digests": clean_digests}
         # Cancel with digests = wallet weight equal to the number of digests.
-        if not self._gateway_allowed(
+        # The budget gate can sleep up to 2s: like every blocking step in these
+        # async methods it runs on the execution pool, never on the loop, where
+        # it froze every user's taps and safety polls (infra-09).
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=len(clean_digests), kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True, "digests": clean_digests}
@@ -2137,7 +2141,7 @@ class NadoClient:
                 )
                 return {
                     "success": False,
-                    "error": self._friendly_error(str(response)),
+                    "error": await run_blocking_exec(self._friendly_error, str(response)),
                     "digests": clean_digests,
                     "response": self._to_plain(response),
                 }
@@ -2170,7 +2174,7 @@ class NadoClient:
         "every rung is gone" (re-arming a duplicate ladder on top of the live one)
         and the stop-path trigger sweep as "clear".
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_sdk(self._ensure_sdk_client):
             if strict:
                 raise RuntimeError("SDK client unavailable for trigger-order sync")
             return None
@@ -2223,12 +2227,13 @@ class NadoClient:
         clean_digests = [str(d).strip() for d in (digests or []) if str(d).strip()]
         if not clean_digests:
             return {"success": True, "cancelled": 0, "digests": []}
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized", "digests": clean_digests}
         trigger_client = getattr(getattr(self.client, "context", None), "trigger_client", None)
         if not trigger_client:
             return {"success": False, "error": "Trigger client not initialized", "digests": clean_digests}
-        if not self._gateway_allowed(
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=len(clean_digests), kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True, "digests": clean_digests}
@@ -2250,6 +2255,19 @@ class NadoClient:
         except Exception as e:
             logger.error("cancel_trigger_orders failed: %s", e)
             return {"success": False, "error": str(e), "digests": clean_digests}
+
+    @staticmethod
+    def _isolated_trigger_refusal(product_id: int) -> dict:
+        """gridengine-11: the SDK's price-trigger call cannot carry the isolated
+        flag or its margin, so the order went out as CROSS margin on a market that
+        only takes isolated orders. Refuse rather than sign something else."""
+        logger.warning("trigger order refused: product_id=%s is isolated-margin only", product_id)
+        return {
+            "success": False,
+            "isolated_unsupported": True,
+            "error": "Trigger orders are not supported on this market because it only "
+                     "allows isolated margin.",
+        }
 
     async def _send_price_trigger(self, trigger_client, order, *, product_id: int, **kwargs) -> dict:
         """Send one price-trigger order; the single home of its outcome handling.
@@ -2275,7 +2293,7 @@ class NadoClient:
                 trigger_type=OrderAppendixTriggerType.PRICE,
             ),
         )
-        digest = _order_digest(trigger_client, sent, product_id)
+        digest = await run_blocking_exec(_order_digest, trigger_client, sent, product_id)
         try:
             resp = await run_blocking_exec(
                 _send_execute, trigger_client.place_price_trigger_order,
@@ -2323,13 +2341,17 @@ class NadoClient:
 
         Returns ``{"success": bool, ...}``; never raises.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized"}
         trigger_client = getattr(getattr(self.client, "context", None), "trigger_client", None)
         if not trigger_client:
             return {"success": False, "error": "Trigger client not initialized"}
         if not (product_id and close_size and close_size > 0 and stop_price and stop_price > 0):
             return {"success": False, "error": "invalid stop parameters"}
+
+        if isolated:
+            return self._isolated_trigger_refusal(product_id)
+        from nado_protocol.utils.expiration import OrderType as SdkOrderType
 
         # Close direction: closing a long is a SELL, a short is a BUY. Price the
         # limit aggressively PAST the stop so it fills on trigger.
@@ -2341,19 +2363,30 @@ class NadoClient:
 
         # Reuse the single order-construction home for aligned, reduce-only x18
         # amount+price (increment alignment, min-notional, never-grow all applied).
-        params, _tag, _size, _price, err = self._prepare_place_order_params(
-            product_id=int(product_id),
-            size=float(close_size),
-            price=float(order_price),
-            order_type="default",
-            is_buy=close_is_buy,
-            isolated_only=bool(isolated),
-            isolated_margin=None,
-            reduce_only=True,
-            sender=None,
-            client_id=client_id,
-            never_grow=True,
-        )
+        def _prepare(order_type: str):
+            return self._prepare_place_order_params(
+                product_id=int(product_id),
+                size=float(close_size),
+                price=float(order_price),
+                order_type=order_type,
+                is_buy=close_is_buy,
+                isolated_only=False,
+                isolated_margin=None,
+                reduce_only=True,
+                sender=None,
+                client_id=client_id,
+                never_grow=True,
+            )
+
+        params, _tag, _size, _price, err = await run_blocking_exec(_prepare, "default")
+        sdk_type = SdkOrderType.DEFAULT
+        if err is not None and err.get("min_notional_block"):
+            # gridengine-8: the minimum applies to RESTING orders, and a stop priced
+            # under entry on a minimum-size long is always below it, so the position
+            # had no venue stop at all. Send it marketable instead (fill what it can
+            # when it fires); the size stays exactly what the caller asked to close.
+            params, _tag, _size, _price, err = await run_blocking_exec(_prepare, "ioc")
+            sdk_type = SdkOrderType.IOC
         if err is not None:
             return err
         trigger_price_x18 = self._to_x18_int(float(stop_price))
@@ -2362,7 +2395,8 @@ class NadoClient:
             trigger_price_x18 = self._align_x18_to_increment(trigger_price_x18, int(price_increment_x18))
         trigger_type = "mid_price_below" if position_is_long else "mid_price_above"
 
-        if not self._gateway_allowed(
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=5, kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
@@ -2373,6 +2407,7 @@ class NadoClient:
                 trigger_price_x18=str(trigger_price_x18),
                 trigger_type=trigger_type,
                 reduce_only=True,
+                order_type=sdk_type,
             )
             return {
                 **res,
@@ -2427,13 +2462,16 @@ class NadoClient:
 
         Returns ``{"success": bool, ...}``; never raises.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized"}
         trigger_client = getattr(getattr(self.client, "context", None), "trigger_client", None)
         if not trigger_client:
             return {"success": False, "error": "Trigger client not initialized"}
         if not (product_id and size and size > 0 and trigger_price and trigger_price > 0):
             return {"success": False, "error": "invalid trigger parameters"}
+
+        if isolated:
+            return self._isolated_trigger_refusal(product_id)
 
         # Price the limit THROUGH the level so the triggered order crosses and
         # fills: a buy rung rests a touch ABOVE its level, a sell rung a touch BELOW.
@@ -2448,18 +2486,20 @@ class NadoClient:
         _otype = str(order_type or "ioc").strip().lower()
         if _otype not in ("ioc", "default"):
             return {"success": False, "error": f"unsupported trigger order_type {order_type!r}"}
-        params, _tag, _size, _price, err = self._prepare_place_order_params(
-            product_id=int(product_id),
-            size=float(size),
-            price=float(order_price),
-            order_type=_otype,
-            is_buy=bool(direction_is_buy),
-            isolated_only=bool(isolated),
-            isolated_margin=None,
-            reduce_only=False,
-            sender=None,
-            client_id=client_id,
-            never_grow=False,
+        params, _tag, _size, _price, err = await run_blocking_exec(
+            lambda: self._prepare_place_order_params(
+                product_id=int(product_id),
+                size=float(size),
+                price=float(order_price),
+                order_type=_otype,
+                is_buy=bool(direction_is_buy),
+                isolated_only=False,
+                isolated_margin=None,
+                reduce_only=False,
+                sender=None,
+                client_id=client_id,
+                never_grow=False,
+            )
         )
         if err is not None:
             return err
@@ -2470,7 +2510,8 @@ class NadoClient:
         # BUY rung fires on a RISE (mid_price_above); SELL rung on a FALL (mid_price_below).
         trigger_type = "mid_price_above" if direction_is_buy else "mid_price_below"
 
-        if not self._gateway_allowed(
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=5, kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}

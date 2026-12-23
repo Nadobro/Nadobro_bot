@@ -19,6 +19,7 @@ import pytest
 from eth_account import Account
 from nado_protocol.engine_client import EngineClient
 
+from src.nadobro.venue import gateway_budget
 from src.nadobro.venue import nado_client as nc
 
 MAIN = "0x" + "11" * 20
@@ -27,6 +28,8 @@ CONTRACTS = SimpleNamespace(endpoint_addr="0x" + "22" * 20, chain_id="57073")
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
+    # The simulated 429s must not open the process-wide breaker for other tests.
+    monkeypatch.setattr(gateway_budget, "_gateway_rl", {})
     nc.clear_nado_client_cache()
     nc._client_cache.clear()
     contracts = getattr(nc, "_NETWORK_CONTRACTS", None)

@@ -270,3 +270,66 @@ def test_ws_v2_fault_then_rest_refusal(client, venue, monkeypatch, fault, unknow
     venue.reply = REFUSED["venue-rejection"]
     res = client.place_limit_order(PID, 0.01, 60000.0, True)
     assert res["success"] is False and bool(res.get("outcome_unknown")) is unknown
+
+
+# -- protective stops below the venue minimum (gridengine-8) -------------------
+def _order_type_on_the_wire(body: dict) -> str:
+    from nado_protocol.utils.order import order_execution_type
+
+    return order_execution_type(int(body["place_order"]["order"]["appendix"])).name
+
+
+@pytest.mark.parametrize("size,expected", [(0.00167, "IOC"), (0.01, "DEFAULT")])
+def test_long_stop_under_the_minimum_is_sent_marketable(client, venue, monkeypatch, size, expected):
+    """A $100 rung's stop is worth ~$99, so the resting-order minimum refused it on
+    every tick and the long had no venue stop. Sized as asked: a stop never grows."""
+    monkeypatch.setitem(nc._size_increment_cache, ("mainnet", PID), 0.00001)
+    monkeypatch.setitem(nc._size_increment_x18_cache, ("mainnet", PID), 10 ** 13)
+    monkeypatch.setitem(nc._min_size_x18_cache, ("mainnet", PID), 100 * 10 ** 18)
+    venue.reply = _response(200, '{"status":"success","data":{"digest":"0x' + "ab" * 32 + '"}}')
+    res = asyncio.run(client.place_reduce_only_stop(
+        product_id=PID, close_size=size, stop_price=59500.0, position_is_long=True))
+    assert res["success"] is True, res
+    assert _order_type_on_the_wire(venue.executes[0]) == expected
+    assert int(venue.executes[0]["place_order"]["order"]["amount"]) == -round(size * 1e5) * 10 ** 13
+
+
+@pytest.mark.parametrize("kind", ["entry", "stop"])
+def test_trigger_on_an_isolated_only_market_is_refused_clearly(client, venue, kind):
+    """gridengine-11: the isolated flag was dropped and a CROSS order was signed."""
+    if kind == "entry":
+        res = asyncio.run(client.place_entry_trigger_order(
+            product_id=PID, size=0.01, trigger_price=60000.0, direction_is_buy=True, isolated=True))
+    else:
+        res = asyncio.run(client.place_reduce_only_stop(
+            product_id=PID, close_size=0.01, stop_price=60000.0, position_is_long=True, isolated=True))
+    assert venue.executes == [], "a cross-margin order was sent for an isolated-only market"
+    assert res["success"] is False and "isolated" in res["error"].lower()
+
+
+# -- the event loop must not wait for the wallet budget (infra-09) -------------
+@pytest.mark.parametrize("call", ["cancel", "cancel_trigger", "stop", "entry"])
+def test_budget_waits_and_order_prep_run_off_the_loop(client, venue, monkeypatch, call):
+    import threading
+
+    blocking: dict[str, bool] = {}
+
+    def record(name, result):
+        def inner(*_a, **_k):
+            blocking[name] = threading.current_thread() is threading.main_thread()
+            return result
+        return inner
+
+    monkeypatch.setattr(client, "_gateway_allowed", record("budget", False))
+    monkeypatch.setattr(client, "_warm_product_increment_cache", record("prep", None))
+    ops = {
+        "cancel": lambda: client.cancel_orders(product_id=PID, digests=["0x1"]),
+        "cancel_trigger": lambda: client.cancel_trigger_orders(product_id=PID, digests=["0x1"]),
+        "stop": lambda: client.place_reduce_only_stop(
+            product_id=PID, close_size=0.01, stop_price=60000.0, position_is_long=True),
+        "entry": lambda: client.place_entry_trigger_order(
+            product_id=PID, size=0.01, trigger_price=60000.0, direction_is_buy=True),
+    }
+    res = asyncio.run(ops[call]())
+    assert res["rate_limited"] is True
+    assert "budget" in blocking and not any(blocking.values()), blocking
