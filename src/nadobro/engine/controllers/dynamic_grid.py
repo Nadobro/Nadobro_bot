@@ -50,6 +50,7 @@ from src.nadobro.engine.executors.grid_executor import GridExecutor
 from src.nadobro.engine.risk import ExecutorRequest
 from src.nadobro.engine.routines import variance_regime
 from src.nadobro.engine.types import OrderType, TradeType, _as_bool, _dec
+from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
 
 logger = logging.getLogger(__name__)
 
@@ -821,11 +822,20 @@ class DynamicGridController(Controller):
                 self._booked_tiers |= self._book_slice.tiers
                 self._book_slice = None
             return
-        upnl_pct = float(hold.unrealized_pnl(mid) / margin * Decimal(100))
+        upnl = hold.unrealized_pnl(mid)
+        upnl_pct = float(upnl / margin * Decimal(100))
+        # DGRID-TP-TIER-BELOW-FEES: a tier is a % of MARGIN, so at leverage it
+        # can sit only a few bp of PRICE away (default TP 1.2% -> first tier 0.4%
+        # of $100 = $0.40 on a $1,250 position = 3.2bp). The slice exits as a
+        # TAKER; resting in and crossing out costs ~6.8bp. Booking there locked
+        # in a LOSS and called it profit. A slice's profit and its fees are the
+        # same fraction of the position, so one test covers every slice: the
+        # position's unrealized profit must clear its own round-trip cost.
+        clears_fees = upnl >= abs(net) * mid * MIXED_ROUND_TRIP_RATE
         # Newly crossed, not-yet-booked tiers.
         crossed = [
             i for i, t in enumerate(tiers)
-            if upnl_pct >= t and i not in self._booked_tiers
+            if clears_fees and upnl_pct >= t and i not in self._booked_tiers
         ]
         if self._book_slice is None and not crossed:
             return

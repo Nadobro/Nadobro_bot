@@ -594,6 +594,37 @@ def test_tiered_tp_anchors_to_user_tp_not_deployed_basis():
     asyncio.run(body())
 
 
+def test_a_profit_tier_never_books_below_its_own_round_trip_fees():
+    """DGRID-TP-TIER-BELOW-FEES: default TP 1.2% of a $100 margin puts the first
+    tier at $0.40 of profit. On a $1,250 position that is a 3.2bp move, and the
+    slice exits as a taker (~6.8bp in and out) — a guaranteed loss booked as
+    "profit". The tier waits until the move clears the round trip."""
+    from src.nadobro.engine.types import TradeType
+
+    async def body():
+        adapter = MockNadoAdapter(venue_held={"P": Decimal(0)}, mid=Decimal(100))
+        orch = ExecutorOrchestrator()
+        inv = InventoryRepository()
+        c = DynamicGridController(user_id=1, orchestrator=orch, adapter=adapter,
+                                  inventory=inv, configs=_anchored_cfg(1.2))
+        # 12.5 @ 100 = $1,250 position against the $100 margin basis.
+        inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("12.5"), Decimal("1250"))
+        red = _attach_reducer(c, inv)
+
+        # +3.2bp -> +$0.40 = 0.4% of margin: the tier threshold IS met, but the
+        # move is under the 6.8bp round trip.
+        await c._maybe_book_profit(Decimal("100.032"))
+        assert red.requests == []
+        assert c._booked_tiers == set()
+
+        # +8bp -> +$1.00: clears the round trip (and tiers 0 and 1).
+        await c._maybe_book_profit(Decimal("100.08"))
+        assert len(red.requests) == 1
+        assert 0 in c._booked_tiers
+
+    asyncio.run(body())
+
+
 def test_tiered_tp_top_tier_lands_exactly_at_user_tp():
     """The final tier books at the user's TP (50% of margin), so the scale-out
     completes AT the user's setting."""
