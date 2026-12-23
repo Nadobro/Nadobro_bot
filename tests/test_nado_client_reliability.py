@@ -950,6 +950,36 @@ def test_vault_position_read_that_did_not_answer_is_unknown_not_zero():
     assert pos["position_known"] is True and pos["lp_balance"] == 0.0
 
 
+def test_zero_lock_rows_do_not_make_a_throttled_spot_read_a_known_zero():
+    """unknownoutcomesiblings-15: the venue can answer "nothing locked" for a
+    balance only the spot ledger still shows."""
+    from unittest.mock import patch
+
+    from src.nadobro.venue.nado_client import NadoClient
+
+    client = NadoClient.from_address("0x" + "1" * 40, "mainnet")
+    client._nlp_product_id = 11
+    zero = {"balance": {"amount": "0"}}
+    spot = None
+
+    def _query(_self, query_type, _params=None):
+        return {
+            "nlp_locked_balances": {"data": {"balance_locked": zero, "balance_unlocked": zero, "locked_balances": []}},
+            "subaccount_info": spot,
+            "all_products": {"data": {"spot_products": [{"product_id": 11, "oracle_price_x18": str(10**18)}]}},
+        }.get(query_type)
+
+    with patch.object(NadoClient, "_query_rest", _query):
+        pos = client.get_nlp_position()
+        assert pos["balance_known"] is False and pos["position_known"] is False
+        spot = {"data": {"spot_balances": [{"product_id": 11, "balance": {"amount": str(300 * 10**18)}}]}}
+        pos = client.get_nlp_position()
+        assert pos["position_known"] is True and pos["lp_balance"] == 300.0
+        spot = {"data": {"spot_balances": []}}
+        pos = client.get_nlp_position()
+        assert pos["position_known"] is True and pos["lp_balance"] == 0.0
+
+
 def test_vault_action_reports_a_lost_reply_as_unknown():
     """unknownoutcomesiblings-06."""
     import requests
@@ -967,12 +997,18 @@ def test_vault_action_reports_a_lost_reply_as_unknown():
         requests.exceptions.ConnectionError("Connection reset by peer"),
         ExecuteFailedException("<html>half a rep"),
         BadStatusCodeException("<html>502 Bad Gateway</html>"),
+        # JSON, but not a refusal: a gateway timeout, and a "success" body the
+        # SDK model could not parse.
+        BadStatusCodeException('{"message": "Endpoint request timed out"}'),
+        BadStatusCodeException('{"title": "Origin timeout", "status": 524, "error_code": 524}'),
+        ExecuteFailedException('{"status":"success","data":"0xdigest"}'),
     ):
         assert _nlp_outcome_unknown(lost) is True, lost
     for definite in (
         requests.exceptions.ConnectTimeout("connect timed out"),
         ExecuteFailedException('{"status":"failure","error_code":2096,"error":"no"}'),
         BadStatusCodeException("Too Many Requests"),
+        BadStatusCodeException('{"reason":"ip_query_only","blocked":true}'),
         ValueError("bad params"),
     ):
         assert _nlp_outcome_unknown(definite) is False, definite

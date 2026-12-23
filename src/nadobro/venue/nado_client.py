@@ -474,8 +474,9 @@ def get_nado_client_cache_stats() -> dict:
 def _nlp_outcome_unknown(exc: Exception) -> bool:
     """True when a mint/burn may have reached the venue but no verdict came back.
 
-    A structured JSON answer is a definite rejection. A lost, unparseable or
-    non-200 reply is not: the vault action may have been applied.
+    Only the venue's own ``"status": "failure"`` or a block at the edge is a
+    definite rejection. Any other reply is not, JSON included: a gateway timeout
+    can be JSON, and the SDK also raises on a "success" body it cannot parse.
     """
     if isinstance(exc, requests.exceptions.ConnectTimeout):
         return False  # never connected, so nothing was sent
@@ -485,12 +486,13 @@ def _nlp_outcome_unknown(exc: Exception) -> bool:
         return False
     text = str(exc)
     try:
-        if isinstance(json.loads(text), dict):
-            return False
+        body = json.loads(text)
     except (TypeError, ValueError):
-        pass
+        body = None
+    if isinstance(body, dict) and str(body.get("status")).lower() == "failure":
+        return False
     lowered = text.lower()
-    return not ("too many requests" in lowered or "rate limit" in lowered)
+    return not any(m in lowered for m in ("too many requests", "rate limit", "ip_query_only"))
 
 
 class NadoClient:
@@ -4966,8 +4968,9 @@ class NadoClient:
                 # Either the query failed (unknown) or the venue reports no
                 # lock rows for a balance the spot ledger still shows. Display
                 # the spot balance, but do NOT claim any of it is burnable.
+                # So only the spot read can say the holder really has nothing.
                 spot_balance = self._spot_balance_amount(nlp_pid)
-                balance_known = unlocked_known or spot_balance is not None
+                balance_known = spot_balance is not None
                 if spot_balance is not None and spot_balance > 0:
                     unlocked_known = False
                 lp_balance = spot_balance or 0.0
