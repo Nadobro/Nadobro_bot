@@ -16,6 +16,9 @@ from _life_rig import KEY, NET, OTHER_WALLET, UID, WALLET, FakeVenue, rig  # noq
 @pytest.fixture
 def w(rig):  # noqa: F811
     """The rig plus the wallet row of ``users`` and the other automation."""
+    # Imported before anything is patched: a module first loaded inside a test keeps
+    # that test's fakes for the rest of the process.
+    from src.nadobro.handlers import callbacks, wallet_handler  # noqa: F401
     from src.nadobro.trading import copy_service, desk_store
     from src.nadobro.users import user_service as us
 

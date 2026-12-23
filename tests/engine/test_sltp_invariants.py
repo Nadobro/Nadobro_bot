@@ -1923,3 +1923,27 @@ def test_the_start_guard_never_reads_a_denied_book_as_empty():
 
     with pytest.raises(RuntimeError):
         bot_runtime._open_orders_before_start(_Denied(), "mainnet", 2)
+
+
+def test_the_venue_stop_survives_an_unread_position_and_a_denied_cancel():
+    """unknownoutcomesiblings-13 / -14: the exchange-side stop is dropped only when
+    the position is KNOWN flat and the venue CONFIRMED the cancel."""
+    import asyncio
+    import os
+    from unittest import mock
+
+    from src.nadobro.strategy.venue_stop import sync_session_venue_stop
+
+    class _Denied:
+        async def cancel_trigger_orders(self, **_k):
+            return {"success": False, "rate_limited": True}
+
+        async def get_trigger_orders(self, **_k):
+            return None
+
+    flat = {"product_id": 2, "has_position": False, "position_size": 0.0}
+    with mock.patch.dict(os.environ, {"NADO_VENUE_STOP_ENABLED": "1"}):
+        for snap in (dict(flat, position_unknown=True), dict(flat, position_known=False), flat):
+            state = {"_venue_stop": {"product_id": 2, "digests": ["0x1"]}}
+            assert asyncio.run(sync_session_venue_stop(_Denied(), snap, 10.0, state)) is False
+            assert state["_venue_stop"]["digests"] == ["0x1"], snap

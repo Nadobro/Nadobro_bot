@@ -167,8 +167,13 @@ def begin(telegram_id: int, network: str, state: dict, reason: str, **kw: Any) -
     return pending
 
 
-def end(pending: Pending | None, *, ok: bool, error: str | None = None, flatten_unconfirmed: bool = False) -> None:
+def end(
+    pending: Pending | None, *, ok: bool, error: str | None = None, flatten_unconfirmed: bool = False,
+    stale_stop: dict | None = None,
+) -> None:
     """Confirmed -> delete the entry; otherwise keep it pending with the error.
+    ``stale_stop``: the rail's venue stop when the position is confirmed closed but
+    the stop is not confirmed cancelled, so the retry cancels that one too.
     Never raises (the caller already reports an unconfirmed stop)."""
     if pending is None:
         return
@@ -181,6 +186,7 @@ def end(pending: Pending | None, *, ok: bool, error: str | None = None, flatten_
             status=FAILED,
             error=str(error or "cleanup not confirmed")[:240],
             flatten_unconfirmed=bool(flatten_unconfirmed),
+            stale_stop=(stale_stop if not flatten_unconfirmed else None) or None,
             at=time.time(),
         )
         _STORE.put(pending.key, pending.entry)
@@ -191,11 +197,11 @@ def end(pending: Pending | None, *, ok: bool, error: str | None = None, flatten_
 
 def record_failed(
     telegram_id: int, network: str, state: dict, reason: str, error: str, *,
-    flatten_unconfirmed: bool = False, **kw: Any,
+    flatten_unconfirmed: bool = False, stale_stop: dict | None = None, **kw: Any,
 ) -> None:
     """Record a stop that learned its venue half failed after the fact."""
     end(_new(telegram_id, network, state, reason, **kw), ok=False, error=error,
-        flatten_unconfirmed=flatten_unconfirmed)
+        flatten_unconfirmed=flatten_unconfirmed, stale_stop=stale_stop)
 
 
 def list_entries(telegram_id: int, network: str) -> list[tuple[str, dict]]:

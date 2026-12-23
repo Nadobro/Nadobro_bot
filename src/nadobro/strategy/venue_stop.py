@@ -119,33 +119,52 @@ def _row_is_reduce_only_stop(row: dict) -> bool:
     return "mid_price_below" in blob or "mid_price_above" in blob
 
 
-async def _cancel_digests(client, product_id: int, digests: Iterable[str]) -> None:
+async def _list_triggers(client, product_id: int) -> Optional[list]:
+    """The product's pending triggers, or ``None`` when they could not be read."""
+    try:
+        return await client.get_trigger_orders(product_ids=[int(product_id)])
+    except Exception:  # noqa: BLE001 - unreadable is unknown, never empty
+        logger.debug("venue stop: trigger list failed pid=%s", product_id, exc_info=True)
+        return None
+
+
+async def _cancel_digests(client, product_id: int, digests: Iterable[str]) -> bool:
+    """Cancel our stops. True only when they are confirmed gone: the cancel was
+    accepted, or a readable list no longer holds them (a stop that already fired
+    cannot be cancelled). A denied cancel leaves them armed."""
     ds = [str(d) for d in (digests or []) if str(d).strip()]
     if product_id <= 0 or not ds:
-        return
+        return True
     try:
-        await client.cancel_trigger_orders(product_id=int(product_id), digests=ds)
-    except Exception:  # noqa: BLE001 - best-effort; a stale reduce-only stop can only reduce
+        res = await client.cancel_trigger_orders(product_id=int(product_id), digests=ds)
+        if isinstance(res, dict) and res.get("success"):
+            return True
+    except Exception:  # noqa: BLE001 - confirmed (or not) by the list below
         logger.debug("venue stop cancel failed pid=%s", product_id, exc_info=True)
+    rows = await _list_triggers(client, product_id)
+    if rows is None:
+        return False
+    pending = str(rows).lower()
+    return not any(d.strip().lower() in pending for d in ds)
 
 
 async def reconcile_venue_stops(
     client, product_id: int, *, keep_digests: Iterable[str] = ()
-) -> int:
+) -> Optional[int]:
     """Orphan sweep: cancel OUR resting reduce-only stop triggers for
     ``product_id`` (except ``keep_digests``). Call on session start to clear
     stops a prior run left behind (the in-``state`` tracker is wiped on start).
-    Best-effort; returns the count cancelled. No-op when disabled."""
+    Returns the count cancelled, or ``None`` when that is not confirmed (the list
+    or the registry could not be read, or the cancel was denied). No-op when
+    disabled."""
     if not venue_stop_enabled() or int(product_id or 0) <= 0:
         return 0
-    try:
-        rows = await client.get_trigger_orders(product_ids=[int(product_id)])
-    except Exception:  # noqa: BLE001
-        logger.debug("venue stop reconcile: list failed pid=%s", product_id, exc_info=True)
-        return 0
+    rows = await _list_triggers(client, int(product_id))
+    if rows is None:
+        return None
     keep = {str(d) for d in (keep_digests or [])}
     orphans: list[str] = []
-    for r in rows or []:
+    for r in rows:
         if not isinstance(r, dict):
             continue
         dig = str(r.get("digest") or r.get("order_digest") or "").strip()
@@ -168,33 +187,38 @@ async def reconcile_venue_stops(
                 orphans = [d for d in orphans if d.lower() not in linked]
         except Exception:  # noqa: BLE001 - registry unreadable: sweep nothing rather than the engine's stop
             logger.debug("venue stop reconcile: intent lookup failed pid=%s", product_id, exc_info=True)
-            return 0
-    if orphans:
-        await _cancel_digests(client, int(product_id), orphans)
+            return None
+    if not await _cancel_digests(client, int(product_id), orphans):
+        return None
     return len(orphans)
 
 
 async def cancel_session_venue_stop(
     client, state: dict, *, product_id: Optional[int] = None, reconcile: bool = True
 ) -> bool:
-    """Cancel and forget this session's tracked venue stop — call on EVERY
-    session-end path (SL/TP fired, duration cap, manual stop, stale-session) so
-    no reduce-only trigger lingers. Cancels the tracked digest and, when
-    ``reconcile``, also sweeps any of our reduce-only stops still resting on the
-    product (covers a lost/mis-extracted digest). Returns ``True`` if it changed
-    ``state``. No-op when disabled or nothing to do."""
-    if not venue_stop_enabled():
-        return False
+    """Cancel this session's tracked venue stop — call on EVERY session-end path
+    (SL/TP fired, duration cap, manual stop, stale-session) so no reduce-only
+    trigger lingers and clips the user's next position. Cancels the tracked digest
+    and, when ``reconcile``, also sweeps any of our reduce-only stops still resting
+    on the product (covers a lost/mis-extracted digest).
+
+    Returns ``True`` when the stop is confirmed gone (or there was none) and forgets
+    it. ``False``: the venue did not confirm; the tracker is KEPT so the caller can
+    retry by digest."""
     tracked = state.get(_STATE_KEY) or {}
+    if not venue_stop_enabled() and not tracked:
+        return True
     pid = int(tracked.get("product_id") or (product_id or 0))
-    tracked_digests = [str(d) for d in (tracked.get("digests") or []) if str(d).strip()]
-    await _cancel_digests(client, pid, tracked_digests)
+    if not await _cancel_digests(client, pid, tracked.get("digests") or []):
+        return False
     if reconcile and pid > 0:
-        # Sweep anything we couldn't target by digest (e.g. digest not extracted).
-        await reconcile_venue_stops(client, pid, keep_digests=())
-    changed = _STATE_KEY in state
+        # Sweep anything we couldn't target by digest. Only a stop whose digest was
+        # never learned depends on it; otherwise it is a best-effort extra.
+        swept = await reconcile_venue_stops(client, pid, keep_digests=())
+        if swept is None and tracked and not tracked.get("digests"):
+            return False
     state.pop(_STATE_KEY, None)
-    return changed
+    return True
 
 
 async def sync_session_venue_stop(
@@ -214,6 +238,11 @@ async def sync_session_venue_stop(
     """
     if not venue_stop_enabled():
         return False
+    # An unread position is unknown, not flat: leave whatever is armed armed
+    # (unknownoutcomesiblings-13).
+    if snap.get("position_unknown") or snap.get("position_known") is False:
+        return False
+    changed = False
     try:
         _now = time.time() if now is None else float(now)
         pid = int(snap.get("product_id") or 0)
@@ -222,21 +251,24 @@ async def sync_session_venue_stop(
 
         # Flat / disarmed / no product -> cancel any tracked stop and forget it.
         if pid <= 0 or sl_pct <= 0 or not has_pos:
-            if tracked:
-                await _cancel_digests(client, int(tracked.get("product_id") or pid), tracked.get("digests") or [])
+            if tracked and await _cancel_digests(
+                client, int(tracked.get("product_id") or pid), tracked.get("digests") or []
+            ):
                 state.pop(_STATE_KEY, None)
                 return True
-            return False
+            return False  # nothing armed, or not confirmed cancelled: next poll retries
 
         # One-time per-session orphan sweep: clear reduce-only stops a PRIOR run
         # left resting on this product (the in-state tracker is wiped on start, so
         # a stop left by a manual stop / duration cap / crash can't be cancelled by
         # digest later). Runs once, the first time we manage a stop this session.
         if not state.get("_venue_stop_reconciled"):
-            await reconcile_venue_stops(
+            swept = await reconcile_venue_stops(
                 client, pid, keep_digests=[str(d) for d in (tracked.get("digests") or [])]
             )
-            state["_venue_stop_reconciled"] = True
+            if swept is not None:       # an unread list proves nothing: sweep again
+                state["_venue_stop_reconciled"] = True
+                changed = True
 
         is_long = str(snap.get("position_side") or "") == "long"
         # Price the stop off the run's EFFECTIVE leverage (notional / rail-margin),
@@ -245,7 +277,7 @@ async def sync_session_venue_stop(
             is_long, _f(snap.get("entry_price")), _effective_leverage(snap), float(sl_pct)
         )
         if stop_price is None:
-            return False
+            return changed
         size = abs(_f(snap.get("position_size")))
 
         price_tol = env_float("NADO_VENUE_STOP_PRICE_TOL", 0.001)
@@ -257,7 +289,7 @@ async def sync_session_venue_stop(
             and _rel_close(tracked.get("size"), size, size_tol)
         )
         if same:
-            return False  # idempotent — nothing to do
+            return changed  # idempotent — nothing to do
 
         # A refresh is warranted. Bound churn: defer non-urgent refreshes within
         # the min-reprice interval. Urgent = side flip or a position INCREASE
@@ -267,11 +299,15 @@ async def sync_session_venue_stop(
         urgent = side_flipped or size_increased or not tracked
         min_reprice = env_float("NADO_VENUE_STOP_MIN_REPRICE_SECONDS", 20.0)
         if (not urgent) and (_now - _f(tracked.get("placed_ts")) < min_reprice):
-            return False  # defer: over-coverage is safe (reduce_only clamps to live size)
+            return changed  # defer: over-coverage is safe (reduce_only clamps to live size)
 
         # Replace: cancel the prior tracked stop, then place a fresh one.
-        if tracked:
-            await _cancel_digests(client, int(tracked.get("product_id") or pid), tracked.get("digests") or [])
+        # A denied cancel leaves the old one armed: keep tracking it and retry on the
+        # next poll, instead of arming a second stop nobody would cancel.
+        if tracked and not await _cancel_digests(
+            client, int(tracked.get("product_id") or pid), tracked.get("digests") or []
+        ):
+            return changed
 
         res = await client.place_reduce_only_stop(
             product_id=pid,
@@ -296,7 +332,7 @@ async def sync_session_venue_stop(
         if tracked:
             state.pop(_STATE_KEY, None)
             return True
-        return False
+        return changed
     except Exception:  # noqa: BLE001 - venue stop is a backstop; never break the rail
         logger.debug("venue stop sync skipped", exc_info=True)
-        return False
+        return changed

@@ -2444,9 +2444,11 @@ def retry_pending_cleanups(telegram_id: int, network: str, only_key: str | None 
             if not swept.get("success"):
                 errors.append(str(swept.get("error")))
             if strategy in pending_cleanup.PERP_STRATEGIES:
-                sweep_state = dict(entry.get("trigger_state") or {}, strategy=strategy, product=product)
+                sweep_state = dict(entry.get("trigger_state") or {}, strategy=strategy, product=product,
+                                   _venue_stop=entry.get("stale_stop"))
                 sweep = _sweep_bot_trigger_orders_sync(
                     telegram_id, network, sweep_state, int(pids[0]), keep_protective=True,
+                    cancel_stale_stop=bool(entry.get("stale_stop")),
                 )
                 if sweep is not None and not sweep.get("success"):
                     errors.append(f"venue triggers not confirmed cancelled: {sweep.get('error')}")
@@ -2521,7 +2523,7 @@ async def _sweep_session_triggers_async(
         return False
 
 
-async def _end_session_stop(pending, close_res, triggers_ok: bool) -> None:
+async def _end_session_stop(pending, close_res, triggers_ok: bool, state: dict) -> None:
     """Close out an automatic session stop's pending-cleanup record: deleted when
     the flatten/cancel and the trigger sweep are confirmed, otherwise kept for
     Stop / /stop_all / the network switch to retry (cancel-only)."""
@@ -2531,7 +2533,7 @@ async def _end_session_stop(pending, close_res, triggers_ok: bool) -> None:
         ok=bool(close_ok and triggers_ok),
         error=(None if close_ok else str((close_res or {}).get("error") or "cleanup failed"))
         or "venue triggers not confirmed cancelled",
-        flatten_unconfirmed=not close_ok,
+        flatten_unconfirmed=not close_ok, stale_stop=state.get("_venue_stop"),
     )
 
 
@@ -2545,10 +2547,11 @@ async def _clear_stopped_run_triggers(client, network: str, state: dict, *, flat
         return await _sweep_session_triggers_async(client, network, state, keep_protective=True)
     try:
         from src.nadobro.strategy.venue_stop import cancel_session_venue_stop
-        await cancel_session_venue_stop(client, state)
-    except Exception:  # noqa: BLE001 - reduce-only; the sweep below still runs
-        logger.debug("venue stop cancel on session stop failed", exc_info=True)
-    return await _sweep_session_triggers_async(client, network, state)
+        stop_gone = await cancel_session_venue_stop(client, state)
+    except Exception:  # noqa: BLE001 - the sweep below still runs
+        logger.warning("venue stop cancel on session stop failed", exc_info=True)
+        stop_gone = False
+    return await _sweep_session_triggers_async(client, network, state) and stop_gone
 
 
 async def _stop_session(
@@ -2613,7 +2616,7 @@ async def _stop_session_steps(
     except Exception:  # noqa: BLE001 - the record below must still be written
         logger.warning("session %s report failed user=%s", reason, telegram_id, exc_info=True)
     triggers_ok = await _clear_stopped_run_triggers(client, network, state, flat=closed)
-    await _end_session_stop(pending, close_res, triggers_ok)
+    await _end_session_stop(pending, close_res, triggers_ok, state)
 
 
 async def _settle_stopped_cycle(
@@ -2674,7 +2677,7 @@ async def _settle_stopped_cycle(
     if errors:
         await run_blocking_db(
             pending_cleanup.record_failed, telegram_id, network, state, "stopped_during_cycle",
-            "; ".join(errors), flatten_unconfirmed=position != 0.0,
+            "; ".join(errors), flatten_unconfirmed=position != 0.0, stale_stop=state.get("_venue_stop"),
         )
         await _notify(
             telegram_id,
@@ -2693,13 +2696,16 @@ async def _settle_stopped_cycle(
 
 def _sweep_bot_trigger_orders_sync(
     telegram_id: int, network: str, state: dict, product_id: int, *, keep_protective: bool = False,
+    cancel_stale_stop: bool = False,
 ) -> dict | None:
     """Run the venue trigger sweep from a SYNC stop path. Returns the sweep result,
     or ``None`` when the client is unavailable / the strategy owns no triggers.
     (Every caller pairs it with a resting-order cancel that needs the same client
     and fails loud without one, so ``None`` here never confirms a stop on its own.)
     ``keep_protective``: the position is being left open — keep the run's and the
-    rail's reduce-only stops; otherwise (flat) cancel them too."""
+    rail's reduce-only stops; otherwise (flat) cancel them too. ``cancel_stale_stop``
+    cancels exactly the rail stop recorded in ``state`` even so: a retry, after the
+    run's own position was confirmed closed."""
     strategy = _normalize_strategy_id(str(state.get("strategy") or ""))
     if strategy not in ("grid", "rgrid", "dgrid", "mid") or int(product_id or 0) <= 0:
         return None
@@ -2718,7 +2724,7 @@ def _sweep_bot_trigger_orders_sync(
         box["res"] = await cancel_session_trigger_orders_for_state(
             client, network, state, keep_protective=keep_protective,
         )
-        if keep_protective:
+        if keep_protective and not cancel_stale_stop:
             return
         # The rail's OWN reduce-only venue stop (strategy/venue_stop.py) is not
         # intent-linked, so the sweep above never selects it — cancel it through its
@@ -2727,9 +2733,14 @@ def _sweep_bot_trigger_orders_sync(
         # 2026-09-16; it used to linger until the NEXT run's first reconcile).
         try:
             from src.nadobro.strategy.venue_stop import cancel_session_venue_stop
-            await cancel_session_venue_stop(client, state, product_id=int(product_id))
-        except Exception:  # noqa: BLE001 - reduce-only; best-effort
-            logger.debug("stop: venue stop cancel failed", exc_info=True)
+            stop_gone = await cancel_session_venue_stop(
+                client, state, product_id=int(product_id), reconcile=not keep_protective,
+            )
+        except Exception:  # noqa: BLE001 - reported as unconfirmed, kept for a retry
+            logger.warning("stop: venue stop cancel failed", exc_info=True)
+            stop_gone = False
+        if not stop_gone and box["res"].get("success"):
+            box["res"] = dict(box["res"], success=False, error="protective venue stop not confirmed cancelled")
 
     ok, err = _run_engine_stop_sync(_go, user_id=telegram_id, network=network, strategy=strategy)
     if not ok:
@@ -2834,7 +2845,7 @@ def _stop_running_strategy_steps(
         ok=bool(engine_ok and cleanup_ok and triggers_ok),
         error=cleanup_error or (f"engine cleanup failed: {engine_error}" if not engine_ok else None)
         or "venue triggers not confirmed cancelled",
-        flatten_unconfirmed=not cleanup_ok,
+        flatten_unconfirmed=not cleanup_ok, stale_stop=state.get("_venue_stop"),
     )
     return {
         "engine_ok": engine_ok,

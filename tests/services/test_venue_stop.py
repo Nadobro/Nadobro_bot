@@ -211,3 +211,96 @@ def test_orphan_sweep_runs_once_per_session_on_first_manage(monkeypatch):
     assert len(c.listed) == 1                             # reconciled on first manage
     _run(sync_session_venue_stop(c, _snap(size=2.0), 10.0, state, now=2.0))
     assert len(c.listed) == 1                             # not re-listed on later syncs
+
+
+# ── unknown is never "flat", "gone" or "cancelled" ─────────────────────────
+
+
+class _DeniedClient(_MockClient):
+    """Real denial shapes: a budget-denied cancel is a result, a denied list is None."""
+
+    deny_cancel = deny_list = True
+
+    async def cancel_trigger_orders(self, *, product_id, digests):
+        if self.deny_cancel:
+            return {"success": False, "error": "Rate limited", "rate_limited": True}
+        return await super().cancel_trigger_orders(product_id=product_id, digests=digests)
+
+    async def get_trigger_orders(self, *, product_ids=None, **kw):
+        if self.deny_list:
+            return None
+        return await super().get_trigger_orders(product_ids=product_ids)
+
+
+def _armed(client, monkeypatch) -> dict:
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    state: dict = {}
+    _run(sync_session_venue_stop(client, _snap(), 10.0, state, now=1.0))
+    assert state["_venue_stop"]["digests"] == ["0xdead"]
+    return state
+
+
+@pytest.mark.parametrize("flag", [{"position_unknown": True}, {"position_known": False}])
+def test_an_unread_position_keeps_the_stop_armed(monkeypatch, flag):
+    """unknownoutcomesiblings-13: the flat-looking snapshot of a failed read."""
+    c = _MockClient()
+    state = _armed(c, monkeypatch)
+    changed = _run(sync_session_venue_stop(
+        c, dict(_snap(has_pos=False, size=0.0), **flag), 10.0, state, now=2.0))
+    assert changed is False and c.cancelled == [] and "_venue_stop" in state
+
+
+def test_a_denied_cancel_keeps_the_tracker_and_the_next_poll_retries(monkeypatch):
+    """unknownoutcomesiblings-14: flat, but the venue never cancelled the stop."""
+    c = _DeniedClient()
+    state = _armed(c, monkeypatch)
+    flat = _snap(has_pos=False, size=0.0)
+    _run(sync_session_venue_stop(c, flat, 10.0, state, now=2.0))
+    assert "_venue_stop" in state, "an armed stop was forgotten"
+    c.deny_cancel = False
+    _run(sync_session_venue_stop(c, flat, 10.0, state, now=3.0))
+    assert "_venue_stop" not in state and c.cancelled[-1]["digests"] == ["0xdead"]
+
+
+def test_a_denied_cancel_never_stacks_a_second_stop(monkeypatch):
+    c = _DeniedClient()
+    state = _armed(c, monkeypatch)
+    _run(sync_session_venue_stop(c, _snap(size=3.0), 10.0, state, now=2.0))
+    assert len(c.placed) == 1 and state["_venue_stop"]["digests"] == ["0xdead"]
+    c.deny_cancel = False
+    _run(sync_session_venue_stop(c, _snap(size=3.0), 10.0, state, now=3.0))
+    assert len(c.placed) == 2 and state["_venue_stop"]["size"] == 3.0
+
+
+def test_a_stop_that_already_fired_does_not_block_forever(monkeypatch):
+    """The venue rejects the cancel, but a readable list no longer holds it."""
+    c = _DeniedClient()
+    state = _armed(c, monkeypatch)
+    c.deny_list = False
+    assert _run(cancel_session_venue_stop(c, state)) is True and "_venue_stop" not in state
+
+    state = _armed(c, monkeypatch)
+    c._rows = [{"order": {"digest": "0xDEAD"}, "status": "waiting_price"}]
+    assert _run(cancel_session_venue_stop(c, state)) is False and "_venue_stop" in state
+
+
+def test_session_end_reports_an_unconfirmed_cancel(monkeypatch):
+    c = _DeniedClient()
+    state = _armed(c, monkeypatch)
+    assert _run(cancel_session_venue_stop(c, state)) is False
+    assert state["_venue_stop"]["digests"] == ["0xdead"]
+    # Switched off by an operator meanwhile: an armed stop is still ours to cancel.
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "0")
+    c.deny_cancel = False
+    assert _run(cancel_session_venue_stop(c, state)) is True and c.cancelled[-1]["digests"] == ["0xdead"]
+
+
+def test_an_unread_list_is_swept_again_next_time(monkeypatch):
+    c = _DeniedClient()
+    state = _armed(c, monkeypatch)
+    assert _run(reconcile_venue_stops(c, 2)) is None
+    assert not state.get("_venue_stop_reconciled")
+    c.deny_list = c.deny_cancel = False
+    c._rows = [{"digest": "0xorphan", "reduce_only": True, "trigger": {"mid_price_below": "1"}}]
+    assert _run(sync_session_venue_stop(c, _snap(), 10.0, state, now=2.0)) is True, "the sweep must be persisted"
+    assert c.cancelled[-1]["digests"] == ["0xorphan"] and state["_venue_stop_reconciled"] is True
