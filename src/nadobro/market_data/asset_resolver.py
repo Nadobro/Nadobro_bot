@@ -29,6 +29,9 @@ _NOT_TICKERS = frozenset(
     pnl tp sl usd usdt usdt0 usdc api nlp ta oi pm am hr eps ohlc ohlcv macd atr ema
     sma vwap roi apr apy ath atl dca twap pov ai ui id faq nft lp mm ct dex cex clob
     etf etfs sec fed cpi fomc gdp uk eu utc gmt est asap imo lol wtf gm gn wen ser
+    adl ioc fok gtc gtd rfq otc kyc kyb aml vip tvl fdv iso mcp mev dao tge rpc sdk
+    invite refer ref refs bonus promo reward friend team staked copied maker taker
+    daily weekly yearly annual gross stock stocks tech before during until since
     """.split()
 )
 
@@ -66,22 +69,40 @@ _TOKEN_RE = re.compile(r"\b([A-Za-z]{2,6})\b(?!['’][tT]\b)")
 _WORD_RE = re.compile(r"[A-Za-z0-9]+")
 _BEFORE_TICKER_RE = re.compile(
     r"(?:^|\b(?:of|for|on|is|does|did|will|can|buy|sell|long|short|read|predict|"
-    r"current|what['’]?s|how['’]?s)\s+)$",
+    r"current|what['’]?s|how['’]?s)\s)$",
     re.IGNORECASE,
 )
 _AFTER_TICKER_RE = re.compile(
-    r"^(?:-perp\b|['’]s\b|\s+(?:perps?|price|quote|funding|volume|spread|charts?|candles?|"
-    r"rsi|macd|earnings|eps|up or down|trading at|\d+\s?(?:m|h|d|min|hr)\w*)\b)",
+    r"-perp\b|['’]s\b|\s(?:perps?|price|quote|funding|(?:24h\s)?volume|spread|charts?|candles?|"
+    r"rsi|macd|earnings|eps|up or down|trading at|\d+\s?(?:m|h|d|min|hr)\w*)\b",
+    re.IGNORECASE,
+)
+# Longest text _BEFORE_TICKER_RE and _BEFORE_QUOTED_RE need to see, with the
+# character before it. Searching the whole prefix for every word is quadratic.
+_BEFORE_WINDOW = 16
+# What stands before a ticker nobody lists when a price is asked for. "Does ADL
+# use mark price?" asks about a word in capitals, not for its price.
+_BEFORE_QUOTED_RE = re.compile(
+    r"\b(?:(?:price|quote|volume|stats)\s(?:of|for|on)|how much (?:is|does))\s$", re.IGNORECASE
+)
+# A message that is only market words and then the ticker: "funding rate hype".
+# Other words make it a phrase: "send me the chart link", "why the price pump".
+_MARKET_WORDS_THEN_TICKER_RE = re.compile(
+    r"(?:(?:show|get|check|what['’]?s|current|live|latest|mark|price|quote|funding|rate|"
+    r"spread|volume|open interest|oi|charts?|candles?|rsi|macd|\d+\s?(?:m|h|d|min|hr))\s)+"
+    r"([a-z]{2,6})(?:\s(?:now|today|please|pls|rn))?\W*",
     re.IGNORECASE,
 )
 # A lower-case ticker nobody lists is still clear when it is the subject of an
-# earnings question: "cbrs earnings", "will cbrs beat".
+# earnings question: "cbrs earnings", "will cbrs beat". Not when people ask about
+# their own income: "when do I get my invite earnings".
 _EARNINGS_SUBJECT_RE = re.compile(
     r"\b([a-z]{2,6})(?:['’]s)?\s+(?:earnings|eps|beat\s+or\s+miss|miss\s+or\s+beat)\b"
     r"|\b(?:earnings|eps)\s+(?:(?:report|call|print|date)\s+)?(?:for|of)\s+([a-z]{2,6})\b"
     r"|\b(?:will|does|did|can)\s+([a-z]{2,6})\s+(?:beat|miss)\b",
     re.IGNORECASE,
 )
+_OWN_INCOME_RE = re.compile(r"\b(?:i|we|my|our)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -131,24 +152,34 @@ def _known_symbols() -> set[str]:
     return known
 
 
-def _capital_tokens(raw: str) -> list[str]:
+def _capital_tokens(raw: str) -> list[re.Match[str]]:
     """Tokens typed in capitals, as opposed to a message typed in capitals."""
-    tokens = [t for t in _TOKEN_RE.findall(raw) if t.isupper() and t.lower() not in _NOT_TICKERS]
-    if raw == raw.upper() and len(_TOKEN_RE.findall(raw)) > 1 and len(set(tokens)) != 1:
+    words = list(_TOKEN_RE.finditer(raw))
+    tokens = [m for m in words if m[0].isupper() and m[0].lower() not in _NOT_TICKERS]
+    if raw == raw.upper() and len(words) > 1 and len({m[0] for m in tokens}) != 1:
         return []
     return tokens
 
 
-def named_symbols(text: str, extra: Iterable[str] = ()) -> list[str]:
+def named_symbols(text: str, extra: Iterable[str] = (), *, for_quote: bool = False) -> list[str]:
     """Assets the text actually names, best first; an ordinary word is never one.
 
-    Memory only, so it is safe inside a coroutine.
+    ``for_quote``: a word in capitals that nobody lists counts only where the
+    text asks for its price. Memory only, so it is safe inside a coroutine.
     """
-    raw = str(text or "").strip()
+    raw = " ".join(str(text or "").split())
     if not raw:
         return []
     known = _known_symbols() | {s.upper() for s in extra}
     shouting = raw == raw.upper()
+    lead = _MARKET_WORDS_THEN_TICKER_RE.fullmatch(raw)
+
+    def stands_as_ticker(m: re.Match[str], before: re.Pattern[str]) -> bool:
+        return bool(
+            (lead and lead.start(1) == m.start())
+            or before.search(raw, max(0, m.start() - _BEFORE_WINDOW), m.start())
+            or _AFTER_TICKER_RE.match(raw, m.end())
+        )
 
     names = [m.group(1).upper() for m in _TICKER_RE.finditer(raw)]
     names = [n for n in names if n not in _QUOTE_CURRENCIES]
@@ -166,7 +197,7 @@ def named_symbols(text: str, extra: Iterable[str] = ()) -> list[str]:
             continue
         if typed_as_ticker or (sym not in _WORDLIKE and word.lower() not in _NOT_TICKERS):
             names.append(sym)
-        elif _BEFORE_TICKER_RE.search(raw[: m.start()]) or _AFTER_TICKER_RE.search(raw[m.end():]):
+        elif stands_as_ticker(m, _BEFORE_TICKER_RE):
             wordlike.append(sym)
 
     names += [
@@ -174,11 +205,15 @@ def named_symbols(text: str, extra: Iterable[str] = ()) -> list[str]:
         if not sym.isalnum() and re.search(rf"\b{re.escape(sym.lower())}\b", q)
     ]
 
-    for m in _EARNINGS_SUBJECT_RE.finditer(raw):
-        subject = next(g for g in m.groups() if g)
-        if subject.lower() not in _NOT_TICKERS:
-            names.append(subject.upper())
-    names += _capital_tokens(raw)
+    if not _OWN_INCOME_RE.search(raw):
+        for m in _EARNINGS_SUBJECT_RE.finditer(raw):
+            subject = next(g for g in m.groups() if g)
+            if subject.lower() not in _NOT_TICKERS:
+                names.append(subject.upper())
+    names += [
+        m[0] for m in _capital_tokens(raw)
+        if not for_quote or m[0] in known or stands_as_ticker(m, _BEFORE_QUOTED_RE)
+    ]
     return list(dict.fromkeys(names + wordlike))
 
 
@@ -191,7 +226,9 @@ def is_non_crypto(symbol: str) -> bool:
     return str(symbol or "").upper() in (_KNOWN_EQUITIES | _COMMODITIES)
 
 
-def resolve_asset(text: str, *, network: str = "mainnet") -> ResolvedAsset:
+def resolve_asset(
+    text: str, *, network: str = "mainnet", for_quote: bool = False
+) -> ResolvedAsset:
     """The asset ``text`` names, or an empty symbol when it names none."""
     try:
         from src.nadobro.config import get_perp_products
@@ -202,7 +239,7 @@ def resolve_asset(text: str, *, network: str = "mainnet") -> ResolvedAsset:
 
     # Prefer a Nado-listed name when present, else the first one named.
     first: Optional[ResolvedAsset] = None
-    for sym in named_symbols(text, products):
+    for sym in named_symbols(text, products, for_quote=for_quote):
         pid, listed = _nado_lookup(sym, network)
         asset = ResolvedAsset(
             symbol=sym,

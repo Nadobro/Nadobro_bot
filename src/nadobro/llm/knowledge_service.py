@@ -1155,7 +1155,7 @@ def _resolve_quote_symbol(question: str, network: str) -> str | None:
     try:
         from src.nadobro.market_data.asset_resolver import resolve_asset
 
-        asset = resolve_asset(_question_for_routing(question), network=network)
+        asset = resolve_asset(_question_for_routing(question), network=network, for_quote=True)
         return asset.symbol or None
     except Exception:
         return None
@@ -1356,14 +1356,22 @@ def _execute_price_brief(
 def _direct_price_answer(question: str, network: str) -> str | None:
     """Resolve and quote the asset in ``question``; None when no asset is named.
 
+    Also None for a name that nobody lists, knows or quotes: it is probably not a
+    ticker, and the normal answer path can still help.
     Venue, CMC and Fear & Greed reads all happen in here: worker thread only.
     """
     symbol = _resolve_quote_symbol(question, network)
     if not symbol:
         return None
-    answer, _ = _execute_price_brief(
+    from src.nadobro.config import get_product_id
+    from src.nadobro.market_data.asset_resolver import is_known_crypto, is_non_crypto
+
+    answer, sources = _execute_price_brief(
         symbol, network=network, requested_fields=_requested_market_fields(question),
     )
+    if not sources and not (is_known_crypto(symbol) or is_non_crypto(symbol)):
+        if get_product_id(symbol, network=network) is None:
+            return None
     return answer
 
 
