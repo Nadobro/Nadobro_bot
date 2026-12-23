@@ -2207,11 +2207,18 @@ def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, mon
     assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
 
 
+def _needs_the_handlers():
+    """Skip in the pytest-only CI job. psycopg2 alone does not tell: an earlier test in
+    this file may have put a stub of it in sys.modules. cryptography is never stubbed."""
+    pytest.importorskip("psycopg2")
+    pytest.importorskip("cryptography")
+
+
 @pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
 def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
     """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
     a $3.75 stop while the card said 5% of $250."""
-    pytest.importorskip("psycopg2")
+    _needs_the_handlers()
     from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
     from src.nadobro.trading.live_session import _resolve_margin
 
@@ -2223,7 +2230,7 @@ def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strat
 def test_a_ladder_card_names_the_spread_key_its_engine_reads():
     """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
     the engine quoted ``dgrid_spread_bp``."""
-    pytest.importorskip("psycopg2")
+    _needs_the_handlers()
     from src.nadobro.handlers.strategy_handler import _ladder_spread_text
     from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
 
@@ -2236,7 +2243,7 @@ def test_a_ladder_card_names_the_spread_key_its_engine_reads():
 def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
     """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
     refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
-    pytest.importorskip("psycopg2")
+    _needs_the_handlers()
     from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
 
     for field in ("sl_pct", "tp_pct"):

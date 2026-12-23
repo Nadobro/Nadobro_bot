@@ -3,7 +3,13 @@ import types
 
 
 def install_test_stubs() -> None:
-    # Telegram
+    # Telegram. When the real package is already in use, finish loading it: a missing
+    # ``telegram.ext`` was replaced by an empty module, and every later import of a
+    # handler failed (tests/engine/test_sltp_invariants.py run on its own).
+    if getattr(sys.modules.get("telegram"), "__path__", None):
+        import telegram.constants  # noqa: F401
+        import telegram.error  # noqa: F401
+        import telegram.ext  # noqa: F401
     telegram_mod = sys.modules.get("telegram") or types.ModuleType("telegram")
     telegram_constants = sys.modules.get("telegram.constants") or types.ModuleType("telegram.constants")
     telegram_ext = sys.modules.get("telegram.ext") or types.ModuleType("telegram.ext")
