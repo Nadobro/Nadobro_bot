@@ -16,3 +16,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS trades_testnet_user_submission_idx
   ON trades_testnet (user_id, submission_idx, COALESCE(order_digest, ''))
   WHERE submission_idx IS NOT NULL;
 DROP INDEX IF EXISTS trades_testnet_submission_idx;
+
+-- Wallet of each row (a user can link another wallet later). NULL = written
+-- before the column existed; such rows stay visible.
+ALTER TABLE trades_mainnet ADD COLUMN IF NOT EXISTS subaccount TEXT;
+ALTER TABLE trades_testnet ADD COLUMN IF NOT EXISTS subaccount TEXT;
+ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS subaccount TEXT;
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS subaccount TEXT;

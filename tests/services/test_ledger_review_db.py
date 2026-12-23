@@ -434,3 +434,120 @@ def test_a_denied_window_read_never_closes_anything():
     with patch.object(nado_archive, "query_positions", side_effect=denied):
         asyncio.run(nado_sync._refresh_open_windows(_flat(), U1, "testnet", windows[-200:]))
     assert _one("SELECT is_open FROM venue_positions WHERE user_id = %s AND open_id = 1", U1)["is_open"] is True
+
+
+# --- walletrelinkstalestate-ledger-mixed-and-backfill-skipped ----------------
+
+def _link(sub, user=U1):
+    _exec("UPDATE users SET main_address = %s WHERE telegram_id = %s", sub and sub[:42], user)
+
+
+def _session(*, started_h, stopped_h, wallet=None, user=U1):
+    row = _one("INSERT INTO strategy_sessions (user_id, strategy, product_id, product_name, network, started_at, "
+               "stopped_at, status, subaccount) VALUES (%s,'mid',2,'BTC-PERP','testnet', now() - %s * interval '1 hour',"
+               " now() - %s * interval '1 hour','stopped',%s) RETURNING id", user, started_h, stopped_h, wallet)
+    return row["id"]
+
+
+def test_a_newly_linked_wallet_gets_its_own_history_and_its_own_totals():
+    from src.nadobro.models import database as dbm
+
+    _link(SUB_A)
+    a_windows = [_window(1, is_open=True), _window(2, realized=-510.0)]
+    client_a = _flat(SUB_A, [_match(i) for i in range(1, 11)])
+    for _ in range(2):
+        _sync(client_a, windows=a_windows)
+    assert float(dbm.get_venue_pnl_windows(U1, "testnet")["pnl_windows"]["all"]) == -510.0
+
+    _link(SUB_B)
+    b_windows = [_window(i, sub=SUB_B, realized=1.0) for i in range(1001, 1601)]
+    client_b = _flat(SUB_B, [_match(i) for i in range(5001, 6501)])
+    for _ in range(9):
+        _sync(client_b, windows=b_windows)
+    assert len(dbm.get_analytics_fills(U1, "testnet")) == 1500
+    assert len(dbm.get_paired_trades(U1, "testnet")) >= 1
+    assert float(dbm.get_venue_pnl_windows(U1, "testnet")["pnl_windows"]["all"]) == 600.0
+    shown = dbm.get_venue_positions(U1, "testnet", limit=2000)
+    assert len(shown) == 600 and not [w for w in shown if w["is_open"]]
+
+    _link(SUB_A)                                    # nothing of wallet A was lost
+    assert len(dbm.get_analytics_fills(U1, "testnet")) == 10
+    assert len(dbm.get_venue_positions(U1, "testnet")) == 2
+    _link(None)                                     # unlinked: the old view, everything
+    assert len(dbm.get_analytics_fills(U1, "testnet")) == 1510
+
+
+def test_rows_written_before_the_wallet_was_recorded_stay_visible():
+    from src.nadobro.models import database as dbm
+
+    _link(SUB_B)
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+          "fill_price, status, submission_idx) VALUES (%s,2,'BTC-PERP','match','long',1,1,100,100,'filled',7)", U1)
+    _exec("INSERT INTO venue_positions (user_id, network, product_id, open_id, realized_pnl, update_ts, is_open) "
+          "VALUES (%s,'testnet',2,7,5,now(),false)", U1)
+    assert len(dbm.get_analytics_fills(U1, "testnet")) == 1
+    assert len(dbm.get_venue_positions(U1, "testnet")) == 1
+
+
+def test_another_wallets_trades_are_not_credited_to_a_past_session():
+    _link(SUB_A)
+    known = _session(started_h=30, stopped_h=20, wallet=SUB_A)
+    old = _session(started_h=80, stopped_h=70)      # run before the wallet was recorded
+    _link(SUB_B)
+    at = [time.time() - h * 3600 for h in (25, 75)]
+    windows = [_window(9000 + i, sub=SUB_B, realized=-900.0, ts=ts) for i, ts in enumerate(at)]
+    client = _flat(SUB_B, [_match(8000 + i, ts=ts) for i, ts in enumerate(at)])
+    _sync(client, windows=windows)
+    for sid in (known, old):
+        row = _one("SELECT total_volume_usd, venue_realized_pnl FROM strategy_sessions WHERE id = %s", sid)
+        assert not row["total_volume_usd"] and row["venue_realized_pnl"] is None
+    assert _count("trades_testnet") == 2 and _count("venue_positions") == 2
+
+
+def test_a_lost_link_is_still_recovered_for_the_sessions_own_wallet():
+    _link(SUB_A)
+    sid = _session(started_h=30, stopped_h=20, wallet=SUB_A)
+    ts = time.time() - 25 * 3600
+    _sync(_flat(SUB_A, [_match(8100, ts=ts)]), windows=[_window(9100, realized=4.0, ts=ts)])
+    row = _one("SELECT total_volume_usd, venue_realized_pnl FROM strategy_sessions WHERE id = %s", sid)
+    assert float(row["total_volume_usd"]) == 100.0 and float(row["venue_realized_pnl"]) == 4.0
+
+
+def test_a_new_session_records_the_wallet_it_runs_on():
+    from src.nadobro.models.database import insert_strategy_session
+
+    _link(SUB_A)
+    sid = insert_strategy_session({"user_id": U1, "strategy": "mid", "network": "testnet", "product_id": 2})
+    assert _one("SELECT subaccount FROM strategy_sessions WHERE id = %s", sid)["subaccount"] == SUB_A[:42]
+    _link(None)
+    assert insert_strategy_session({"user_id": U1, "strategy": "mid", "network": "testnet"})
+
+
+def test_an_old_sessions_wallet_is_learned_from_its_own_orders():
+    _link(SUB_A)
+    sid = _session(started_h=2, stopped_h=1)
+    _exec("INSERT INTO order_intents (intent_id, status, value, order_digest) VALUES "
+          "('engine:testnet:ledger1','filled',%s::jsonb,'0xledger8200')", '{"strategy_session_id": %d}' % sid)
+    _sync(_flat(SUB_A, [_match(8200)]))
+    assert _one("SELECT subaccount FROM strategy_sessions WHERE id = %s", sid)["subaccount"] == SUB_A
+
+
+def test_wallet_as_open_position_is_not_settled_with_wallet_bs_fill():
+    _link(SUB_A)
+    _sync(VenueClient(SUB_A, summary=_summary()))
+    _exec("UPDATE positions SET opened_at = now() - interval '1 hour' WHERE user_id = %s", U1)
+    _link(SUB_B)
+    _sync(VenueClient(SUB_B, matches=[_match(8300, base="-1", price="13000", ts=time.time() - 60)],
+                      summary={"cross_positions": []}))
+    row = _one("SELECT status, close_realized_pnl FROM positions WHERE user_id = %s", U1)
+    assert row["status"] == "closed" and row["close_realized_pnl"] is None
+
+
+def test_the_same_product_open_on_both_wallets_is_two_positions():
+    _link(SUB_A)
+    _sync(VenueClient(SUB_A, summary=_summary(size="1", entry="3000")))
+    _link(SUB_B)
+    _sync(VenueClient(SUB_B, summary=_summary(size="2", entry="4000")))
+    rows = _all("SELECT status, size, subaccount FROM positions WHERE user_id = %s ORDER BY id", U1)
+    assert [(r["status"], float(r["size"]), r["subaccount"]) for r in rows] == [
+        ("closed", 1.0, SUB_A), ("open", 2.0, SUB_B)]

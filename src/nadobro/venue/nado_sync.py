@@ -456,7 +456,9 @@ async def _backfill_older_matches(
     return collected
 
 
-def _store_older_matches(user_id: int, network: str, page: list[dict[str, Any]]) -> None:
+def _store_older_matches(
+    user_id: int, network: str, page: list[dict[str, Any]], subaccount: str | None = None,
+) -> None:
     """``_write_matches`` for a page of old history, minus the rows the ledger
     already holds in full: a re-read page is mostly those, and one query settles
     them instead of one per fill."""
@@ -472,8 +474,10 @@ def _store_older_matches(user_id: int, network: str, page: list[dict[str, Any]])
         m for m in page
         if (_safe_idx(m.get("submission_idx")), str(m.get("digest") or "").strip().lower()) not in held
     ]
+    if subaccount:
+        _stamp_fill_wallet(int(user_id), network, page, subaccount)
     if fresh:
-        _write_matches(int(user_id), network, fresh)
+        _write_matches(int(user_id), network, fresh, subaccount=subaccount)
 
 
 async def sync_user(
@@ -712,8 +716,10 @@ async def sync_user(
                 # straight to trades (not into the cached snapshot, which stays the
                 # newest-200 view). Bounded per sync + best-effort.
                 try:
+                    wallet = getattr(client, "subaccount_hex", None)
+
                     async def _store(page: list[dict[str, Any]]) -> None:
-                        await run_blocking_db(_store_older_matches, int(user_id), network, page)
+                        await run_blocking_db(_store_older_matches, int(user_id), network, page, wallet)
 
                     await _backfill_older_matches(client, int(user_id), network, newest_matches, write=_store)
                 except Exception:  # a backfill hiccup must never break the sync
@@ -751,6 +757,7 @@ async def sync_user(
             snapshot = {
                 "user_id": int(user_id),
                 "network": network,
+                "subaccount": getattr(client, "subaccount_hex", None),
                 "summary": summary or {},
                 "positions": positions,
                 "positions_unknown": summary_throttled,
@@ -822,13 +829,17 @@ def _fetch_venue_positions(client: Any, network: str, heavy: bool) -> list[dict[
     except Exception:  # policy: degrade-ok(read failure = unknown this round)
         logger.debug("venue positions read failed", exc_info=True)
         return None
-    return _name_windows(rows, network)
+    return _name_windows(rows, network, sub)
 
 
-def _name_windows(rows: list[dict[str, Any]], network: str) -> list[dict[str, Any]]:
+def _name_windows(rows: list[dict[str, Any]], network: str, wallet: str) -> list[dict[str, Any]]:
+    """Add the product name, and make sure each window carries the owner of the
+    wallet it was read for: the ledger is filtered by it."""
     from src.nadobro.config import get_product_name
 
     for r in rows:
+        if str(r.get("subaccount") or "").lower()[:42] != str(wallet).lower()[:42]:
+            r["subaccount"] = wallet
         try:
             r["product_name"] = get_product_name(int(r.get("product_id") or 0), network=network)
         except Exception:  # policy: degrade-ok(name is display-only)
@@ -857,7 +868,7 @@ async def _backfill_venue_positions(
         )
 
     async def _write(page: list[dict[str, Any]]) -> None:
-        await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(page, network))
+        await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(page, network, wallet))
 
     _, changed = await _walk_ledger(
         state, seed=min(ids) if ids else None, pages=1 if repairing else _VENUE_POSITIONS_BACKFILL_PAGES,
@@ -902,7 +913,7 @@ async def _refresh_open_windows(
             return                              # denied: unknown, retry next pass
         found = [r for r in page if int(r.get("open_id") or 0) == open_id]
         if found:
-            await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(found, network))
+            await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(found, network, wallet))
         else:
             await run_blocking_db(touch_venue_window, int(row["id"]))
 
@@ -939,7 +950,8 @@ async def _stamp_older_fills(client: Any, user_id: int, network: str) -> None:
         if not page:
             done = True
             break
-        await run_blocking_db(_write_matches, int(user_id), network, page)
+        await run_blocking_db(
+            _write_matches, int(user_id), network, page, subaccount=getattr(client, "subaccount_hex", None))
         ids = [i for i in (_safe_idx(m.get("submission_idx")) for m in page) if i is not None]
         if not ids:
             done = True
@@ -1023,6 +1035,7 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     orders = list(snapshot.get("open_orders") or [])
     matches = list(snapshot.get("matches") or [])
     funding = list(snapshot.get("funding_payments") or [])
+    wallet = str(snapshot.get("subaccount") or "").strip().lower() or None
 
     # DENIED-vs-EMPTY for positions: on a throttled account summary ``positions``
     # is the last known list (or empty when nothing is cached), NOT this round's
@@ -1035,7 +1048,7 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
             "user=%s network=%s", user_id, network,
         )
     else:
-        _write_positions(user_id, network, positions)
+        _write_positions(user_id, network, positions, subaccount=wallet)
     if snapshot.get("open_orders_unknown"):
         # The venue book could not be read this round (see sync_user): ``orders``
         # is the last KNOWN list, so neither sweep nor re-upsert against it.
@@ -1045,7 +1058,7 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
         )
     else:
         _write_open_orders(user_id, network, orders, product_scope=snapshot.get("open_orders_scope"))
-    fills_inserted = _write_matches(user_id, network, matches)
+    fills_inserted = _write_matches(user_id, network, matches, subaccount=wallet)
     funding_inserted = _write_funding(user_id, network, funding)
 
     # Settle just-closed manual positions NOW, while their close fills are still in
@@ -1067,8 +1080,14 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     # on 2026-09-16 it showed -$161.36 for a day the venue booked +$10.50.
     venue_windows = snapshot.pop("venue_positions", None)
     try:
-        from src.nadobro.models.database import attribute_venue_positions, upsert_venue_positions
+        from src.nadobro.models.database import (
+            attribute_venue_positions,
+            stamp_session_wallets,
+            upsert_venue_positions,
+        )
 
+        if wallet and snapshot.get("heavy_pass"):
+            stamp_session_wallets(user_id, network)
         if venue_windows:
             upsert_venue_positions(user_id, network, venue_windows)
         attribute_venue_positions(user_id, network)
@@ -1140,7 +1159,20 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     )
 
 
-def _write_positions(user_id: int, network: str, positions: list[dict[str, Any]]) -> None:
+def _write_positions(
+    user_id: int, network: str, positions: list[dict[str, Any]], *, subaccount: str | None = None,
+) -> None:
+    if subaccount:
+        # The user linked another wallet: the old one's open row is not this
+        # wallet's position, even when both hold the same product.
+        execute(
+            """
+            UPDATE positions SET closed_at = now(), synced_at = now(), status = 'closed'
+            WHERE user_id = %s AND network = %s AND closed_at IS NULL
+              AND subaccount IS NOT NULL AND left(lower(subaccount), 42) <> left(lower(%s), 42)
+            """,
+            (user_id, network, subaccount),
+        )
     live_keys = [(int(p.get("product_id") or 0), bool(p.get("isolated"))) for p in positions]
     if live_keys:
         clauses = " OR ".join(["(product_id = %s AND isolated = %s)" for _ in live_keys])
@@ -1234,6 +1266,12 @@ def _write_positions(user_id: int, network: str, positions: list[dict[str, Any]]
                 isolated,
             ),
         )
+    if subaccount and positions:
+        execute(
+            "UPDATE positions SET subaccount = %s "
+            "WHERE user_id = %s AND network = %s AND closed_at IS NULL AND subaccount IS NULL",
+            (subaccount, user_id, network),
+        )
 
 
 def _write_open_orders(
@@ -1318,7 +1356,9 @@ def _write_open_orders(
         )
 
 
-def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) -> int:
+def _write_matches(
+    user_id: int, network: str, matches: list[dict[str, Any]], *, subaccount: str | None = None,
+) -> int:
     inserted = 0
     table = f"trades_{_network_table_suffix(network)}"
     # Sessions that received a (late-syncing) fill this pass. The stored session
@@ -1475,7 +1515,7 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
             # while the rollup still excluded it (source manual): invisible
             # everywhere.
             session_id = _resolve_session_by_window(
-                user_id, network, product_id, _timestamp_or_now(match.get("timestamp"))
+                user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
             if session_id is not None:
                 # A window-recovered fill is an engine fill whose placement
@@ -1727,6 +1767,9 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         inserted += 1
         _maybe_increment_session_win_loss(session_id, pnl_x18)
 
+    if subaccount:
+        _stamp_fill_wallet(user_id, network, matches, subaccount)
+
     # Re-roll up any session that got a fill this pass so its STORED totals
     # (Volume/Fees/PnL/counts) reflect late-syncing fills — crucially the close
     # turnover, which lands after the finalize rollup ran at stop. Off the event
@@ -1751,6 +1794,17 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         except Exception:  # noqa: BLE001 - re-rollup is best-effort, never break sync
             logger.debug("post-sync session re-rollup failed sid=%s", _sid, exc_info=True)
     return inserted
+
+
+def _stamp_fill_wallet(user_id: int, network: str, matches: list[dict[str, Any]], subaccount: str) -> None:
+    """Record which wallet these fills belong to (rows that have none yet)."""
+    idxs = [str(m["submission_idx"]) for m in matches if _safe_idx(m.get("submission_idx")) is not None]
+    if idxs:
+        execute(
+            f"UPDATE trades_{_network_table_suffix(network)} SET subaccount = %s "
+            f"WHERE user_id = %s AND subaccount IS NULL AND submission_idx = ANY(%s::numeric[])",
+            (str(subaccount).lower(), int(user_id), idxs),
+        )
 
 
 def _builder_id_of(match: dict[str, Any]) -> int | None:
@@ -1901,7 +1955,7 @@ def _back_link_intent(
 
 
 def _resolve_session_by_window(
-    user_id: int, network: str, product_id: Any, ts: Any
+    user_id: int, network: str, product_id: Any, ts: Any, *, subaccount: str | None = None,
 ) -> int | None:
     """Fallback session attribution when the digest back-link misses: find the
     user's strategy session on this product whose window contains the fill.
@@ -1910,8 +1964,17 @@ def _resolve_session_by_window(
     an ``order_intents`` row for the order; engine fills that never got one land
     untagged and silently vanish from per-session rollups. Attributing by
     product + time window recovers them. Scoped to the fill's own ``network`` and
-    ``product_id`` so it can't cross-link.
+    ``product_id`` so it can't cross-link, and to the fill's wallet
+    (``subaccount``) when known: another wallet's past trades are not this run's.
+    A session whose wallet is unknown only takes fills of the last day.
     """
+    wallet_sql, wallet_params = "", ()
+    if subaccount:
+        wallet_sql = (
+            "AND (left(lower(subaccount), 42) = left(lower(%s), 42) "
+            "OR (subaccount IS NULL AND %s > now() - interval '1 day'))"
+        )
+        wallet_params = (str(subaccount), ts)
     try:
         pid = int(product_id)
     except (TypeError, ValueError):
@@ -1920,15 +1983,16 @@ def _resolve_session_by_window(
         return None
     try:
         row = query_one(
-            """
+            f"""
             SELECT id FROM strategy_sessions
             WHERE user_id = %s AND network = %s AND product_id = %s
               AND started_at <= %s
               AND (stopped_at IS NULL OR stopped_at >= %s)
+              {wallet_sql}
             ORDER BY started_at DESC
             LIMIT 1
             """,
-            (int(user_id), _normalize_network(network), pid, ts, ts),
+            (int(user_id), _normalize_network(network), pid, ts, ts, *wallet_params),
         )
     except Exception:
         logger.debug("window session resolve failed pid=%s", product_id, exc_info=True)
@@ -1941,15 +2005,16 @@ def _resolve_session_by_window(
     # against the session's resolved spot/perp pair.
     try:
         sessions = query_all(
-            """
+            f"""
             SELECT id, product_name FROM strategy_sessions
             WHERE user_id = %s AND network = %s AND strategy = 'dn'
               AND started_at <= %s
               AND (stopped_at IS NULL OR stopped_at >= %s)
+              {wallet_sql}
             ORDER BY started_at DESC
             LIMIT 20
             """,
-            (int(user_id), _normalize_network(network), ts, ts),
+            (int(user_id), _normalize_network(network), ts, ts, *wallet_params),
         )
     except Exception:
         logger.debug("dn window session resolve failed pid=%s", product_id, exc_info=True)

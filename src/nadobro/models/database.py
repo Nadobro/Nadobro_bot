@@ -66,6 +66,21 @@ def _alerts_table(network: str) -> str:
     return f"alerts_{network}"
 
 
+def _linked_wallet_only(col: str, user_id: int) -> str:
+    """SQL condition: the row belongs to the wallet the user has linked now.
+
+    A user can unlink one wallet and link another; their totals and history are
+    the linked wallet's. ``col`` holds a subaccount hex or an owner address, so
+    only the owner part (0x + 40) is compared: isolated children share it. Rows
+    without a recorded wallet stay visible, and so does everything while no
+    wallet is linked."""
+    return (
+        f"(COALESCE({col}, '') = '' OR left(lower({col}), 42) = COALESCE("
+        f"(SELECT NULLIF(lower(main_address), '') FROM users WHERE telegram_id = {int(user_id)}), "
+        f"left(lower({col}), 42)))"
+    )
+
+
 def init_db():
     from src.nadobro.db import init_db as _init
     _init()
@@ -1014,7 +1029,7 @@ def settle_closed_manual_positions(user_id: int, network: str) -> None:
     execute(
         f"""
         WITH pos AS (
-          SELECT id, product_id, isolated, side, size AS psize, avg_entry_price, opened_at,
+          SELECT id, product_id, isolated, subaccount, side, size AS psize, avg_entry_price, opened_at,
                  LEAD(opened_at) OVER (PARTITION BY product_id, isolated ORDER BY opened_at) AS next_open
           FROM positions
           WHERE user_id = %s AND network = %s AND status = 'closed'
@@ -1034,6 +1049,8 @@ def settle_closed_manual_positions(user_id: int, network: str) -> None:
             AND t.strategy_session_id IS NULL AND COALESCE(t.source, 'manual') = 'manual'
             AND t.submission_idx IS NOT NULL
             AND t.status IN ('filled', 'closed', 'partially_filled')
+            AND (p.subaccount IS NULL OR t.subaccount IS NULL
+                 OR left(lower(p.subaccount), 42) = left(lower(t.subaccount), 42))
             AND (CASE WHEN p.side = 'long' THEN t.side IN ('short', 'sell')
                       ELSE t.side IN ('long', 'buy') END)
             AND COALESCE(t.filled_at, t.created_at) > p.opened_at
@@ -1222,7 +1239,7 @@ def get_latest_copy_snapshot(trader_id: int, network: str) -> Optional[dict]:
 
 _STRATEGY_SESSION_INSERT_COLS = frozenset({
     "user_id", "strategy", "product_id", "product_name", "network",
-    "started_at", "status", "config_snapshot",
+    "started_at", "status", "config_snapshot", "subaccount",
 })
 
 
@@ -1232,6 +1249,13 @@ def insert_strategy_session(data: dict) -> Optional[int]:
         filtered["started_at"] = datetime.now(timezone.utc).isoformat()
     if "status" not in filtered:
         filtered["status"] = "running"
+    if "subaccount" not in filtered and filtered.get("user_id") is not None:
+        try:
+            owner = query_one("SELECT main_address FROM users WHERE telegram_id = %s", (filtered["user_id"],))
+            if owner and owner.get("main_address"):
+                filtered["subaccount"] = str(owner["main_address"]).lower()
+        except Exception:  # policy: degrade-ok(NULL = wallet unknown; learned later from the run's own orders)
+            pass
     cols = list(filtered.keys())
     vals = [filtered[c] for c in cols]
     query = pgsql.SQL("INSERT INTO strategy_sessions ({}) VALUES ({}) RETURNING id").format(
@@ -1243,6 +1267,28 @@ def insert_strategy_session(data: dict) -> Optional[int]:
         vals,
     )
     return row["id"] if row else None
+
+
+def stamp_session_wallets(user_id: int, network: str) -> None:
+    """Record the wallet of sessions started before it was stored, learned from
+    fills of orders the run itself placed (never from a time-window guess)."""
+    execute(
+        f"""
+        UPDATE strategy_sessions s
+           SET subaccount = o.subaccount
+          FROM (
+            SELECT DISTINCT ON (t.strategy_session_id) t.strategy_session_id AS sid, t.subaccount
+              FROM {_trades_table(network)} t
+              JOIN strategy_sessions unknown ON unknown.id = t.strategy_session_id AND unknown.subaccount IS NULL
+              JOIN order_intents oi ON oi.order_digest = t.order_digest
+               AND (oi.value->>'strategy_session_id') = t.strategy_session_id::text
+             WHERE t.user_id = %s AND t.subaccount IS NOT NULL AND t.strategy_session_id IS NOT NULL
+             ORDER BY t.strategy_session_id, t.id
+          ) o
+         WHERE s.id = o.sid AND s.user_id = %s AND s.network = %s AND s.subaccount IS NULL
+        """,
+        (int(user_id), int(user_id), network),
+    )
 
 
 _STRATEGY_SESSION_UPDATE_COLS = frozenset({
@@ -1751,6 +1797,7 @@ def get_account_realized_pnl_windows(user_id: int, network: str, now=None) -> di
             FROM {table}
             WHERE user_id = %s
               AND submission_idx IS NOT NULL
+              AND {_linked_wallet_only('subaccount', user_id)}
               AND COALESCE(product_id, 0) <> 0
               AND status IN ('filled', 'closed', 'partially_filled')
             ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at), id
@@ -1812,6 +1859,7 @@ def upsert_venue_positions(user_id: int, network: str, rows: list[dict]) -> int:
                   realized_pnl = EXCLUDED.realized_pnl, net_funding = EXCLUDED.net_funding,
                   net_interest = EXCLUDED.net_interest, update_ts = EXCLUDED.update_ts,
                   close_reason = EXCLUDED.close_reason, close_digest = EXCLUDED.close_digest,
+                  subaccount = COALESCE(NULLIF(EXCLUDED.subaccount, ''), venue_positions.subaccount),
                   is_open = EXCLUDED.is_open, product_name = COALESCE(EXCLUDED.product_name, venue_positions.product_name),
                   synced_at = now()
                 """,
@@ -1843,7 +1891,9 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
     (the opening order's digest is a fill of that session), then to the single
     session active on that product when the window opened, else 'manual'
     (only once the window is closed and old enough for late fills to have
-    synced). Then refresh each touched session's venue totals."""
+    synced). The time match needs the session to have run on the window's own
+    wallet; a session whose wallet is unknown only takes windows of the last day
+    (otherwise a newly linked wallet's history lands on past runs). Then refresh each touched session's venue totals."""
     table = _trades_table(network)
     execute(
         f"""
@@ -1888,12 +1938,18 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
                        AND s.product_id = v2.product_id
                        AND s.started_at <= v2.open_ts
                        AND COALESCE(s.stopped_at, now()) >= v2.open_ts
+                       AND (COALESCE(v2.subaccount, '') = ''
+                            OR left(lower(s.subaccount), 42) = left(lower(v2.subaccount), 42)
+                            OR (s.subaccount IS NULL AND v2.open_ts > now() - interval '1 day'))
                      ORDER BY s.started_at DESC LIMIT 1) AS sid,
                    (SELECT count(*) FROM strategy_sessions s
                      WHERE s.user_id = v2.user_id AND s.network = v2.network
                        AND s.product_id = v2.product_id
                        AND s.started_at <= v2.open_ts
-                       AND COALESCE(s.stopped_at, now()) >= v2.open_ts) AS n
+                       AND COALESCE(s.stopped_at, now()) >= v2.open_ts
+                       AND (COALESCE(v2.subaccount, '') = ''
+                            OR left(lower(s.subaccount), 42) = left(lower(v2.subaccount), 42)
+                            OR (s.subaccount IS NULL AND v2.open_ts > now() - interval '1 day'))) AS n
               FROM venue_positions v2
              WHERE v2.user_id = %s AND v2.network = %s AND v2.strategy_session_id IS NULL
                AND v2.source IS NULL AND v2.open_ts IS NOT NULL
@@ -1931,13 +1987,16 @@ def get_venue_positions(
     user_id: int, network: str, *, limit: int = 200, offset: int = 0,
     session_id: int | None = None, include_open: bool = True,
 ) -> list[dict]:
-    """Venue position windows newest first (by last change), joined with the
-    owning session's strategy label. ``[]`` on any error."""
+    """Venue position windows of the linked wallet, newest first (by last
+    change), joined with the owning session's strategy label. One session's
+    windows are returned whichever wallet it ran on. ``[]`` on any error."""
     where = "v.user_id = %s AND v.network = %s"
     params: list = [int(user_id), network]
     if session_id is not None:
         where += " AND v.strategy_session_id = %s"
         params.append(int(session_id))
+    else:
+        where += f" AND {_linked_wallet_only('v.subaccount', user_id)}"
     if not include_open:
         where += " AND v.is_open = false"
     params.extend([int(limit), int(offset)])
@@ -1978,6 +2037,8 @@ def count_venue_positions(user_id: int, network: str, *, session_id: int | None 
     if session_id is not None:
         where += " AND strategy_session_id = %s"
         params.append(int(session_id))
+    else:
+        where += f" AND {_linked_wallet_only('subaccount', user_id)}"
     try:
         row = query_one(f"SELECT count(*) AS n FROM venue_positions WHERE {where}", tuple(params))
         return int((row or {}).get("n") or 0)
@@ -2014,7 +2075,7 @@ def get_venue_pnl_windows(user_id: int, network: str) -> dict:
     show 'syncing' instead of a fabricated number) or on error."""
     try:
         row = query_one(
-            """
+            f"""
             SELECT COUNT(*) AS n,
                    COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '24 hours'), 0) AS p24,
                    COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '7 days'), 0) AS p7,
@@ -2030,6 +2091,7 @@ def get_venue_pnl_windows(user_id: int, network: str) -> dict:
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl < 0 AND update_ts > now() - interval '30 days') AS losses_30d
               FROM venue_positions
              WHERE user_id = %s AND network = %s
+               AND {_linked_wallet_only('subaccount', user_id)}
             """,
             (int(user_id), network),
         )
@@ -2106,6 +2168,7 @@ def get_analytics_fills(user_id: int, network: str) -> list[dict]:
             FROM {table}
             WHERE user_id = %s
               AND submission_idx IS NOT NULL
+              AND {_linked_wallet_only('subaccount', user_id)}
               AND status IN ('filled', 'closed', 'partially_filled')
             ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at), id
             """,
@@ -2169,7 +2232,8 @@ def get_paired_trades(
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     # product_id 0 = product-less venue fills (this indexer's match feed carries no
     # product_id); excluded so per-product pairing never mixes BTC with ETH.
-    where = ["user_id = %s", "submission_idx IS NOT NULL", "COALESCE(product_id, 0) <> 0"]
+    where = ["user_id = %s", "submission_idx IS NOT NULL", "COALESCE(product_id, 0) <> 0",
+             _linked_wallet_only("subaccount", user_id)]
     params: list = [int(user_id)]
     if product_id is not None:
         where.append("product_id = %s")

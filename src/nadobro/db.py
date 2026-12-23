@@ -841,6 +841,9 @@ def init_db():
             # fallback for rows synced before these columns existed.
             ("builder_id", "INT"),
             ("builder_fee_x18", "NUMERIC(78,0)"),
+            # The venue subaccount the fill belongs to: a user can link another
+            # wallet later. NULL = written before this column existed.
+            ("subaccount", "TEXT"),
         ]
         with conn.cursor() as cur:
             for net in ("testnet", "mainnet"):
@@ -1026,6 +1029,11 @@ def init_db():
                     ADD COLUMN IF NOT EXISTS venue_realized_pnl DOUBLE PRECISION;
                 ALTER TABLE strategy_sessions
                     ADD COLUMN IF NOT EXISTS venue_trade_count INT;
+                -- The wallet the run traded on (owner address or subaccount hex),
+                -- so another linked wallet's fills are never credited to it.
+                -- NULL = unknown (started before this column existed).
+                ALTER TABLE strategy_sessions
+                    ADD COLUMN IF NOT EXISTS subaccount TEXT;
                 CREATE INDEX IF NOT EXISTS idx_strategy_sessions_user
                     ON strategy_sessions (user_id, network, strategy);
                 CREATE INDEX IF NOT EXISTS idx_strategy_sessions_status
@@ -1300,6 +1308,7 @@ def init_db():
                 ALTER TABLE positions ADD COLUMN IF NOT EXISTS close_price NUMERIC(38,18);
                 ALTER TABLE positions ADD COLUMN IF NOT EXISTS close_realized_pnl NUMERIC(38,18);
                 ALTER TABLE positions ADD COLUMN IF NOT EXISTS synced_at TIMESTAMPTZ;
+                ALTER TABLE positions ADD COLUMN IF NOT EXISTS subaccount TEXT;
                 -- migrations/0010_portfolio_workflow.sql: Nado summary often
                 -- omits leverage on cross/isolated rows; accept NULL to avoid
                 -- portfolio sync write failures.
