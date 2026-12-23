@@ -65,9 +65,9 @@ async def _on_lowiqpts_message(
     photo_bytes: Optional[bytes] = None,
     photo_mime: Optional[str] = None,
 ) -> None:
-    session_id = await find_session_for_incoming(sender_id)
+    session_id = await find_session_for_incoming(sender_id, text)
     if not session_id:
-        logger.debug("No active session for sender_id=%s, dropping message", sender_id)
+        logger.debug("No conversation for a message from sender_id=%s, dropping it", sender_id)
         return
     await store_event(
         session_id,
