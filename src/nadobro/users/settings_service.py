@@ -27,14 +27,28 @@ _OLD_GRID_FAMILY_SL_DEFAULTS: dict[str, dict[str, float]] = {
 }
 
 
+# Same one-time move for Mid (owner go-ahead 2026-12-23): a stored 0.5% that is
+# exactly the old default becomes 5%; any other value is the user's and is kept.
+MID_SL_MIGRATION = "mid_sl_5pct_2026_12"
+_OLD_MID_SL_DEFAULTS: dict[str, dict[str, float]] = {"mid": {"sl_pct": 0.5}}
+
+
 def _migrate_grid_family_sl_default(strategies: dict) -> bool:
     """Replace a stored grid-family SL that exactly equals its OLD default with
     GRID_FAMILY_DEFAULT_SL_PCT, key by key. Returns True if anything changed.
     Pure (in-memory); the caller records the marker and the next save persists."""
+    return _migrate_old_sl_defaults(strategies, _OLD_GRID_FAMILY_SL_DEFAULTS)
+
+
+def _migrate_mid_sl_default(strategies: dict) -> bool:
+    return _migrate_old_sl_defaults(strategies, _OLD_MID_SL_DEFAULTS)
+
+
+def _migrate_old_sl_defaults(strategies: dict, table: dict[str, dict[str, float]]) -> bool:
     changed = False
     if not isinstance(strategies, dict):
         return False
-    for sid, old_keys in _OLD_GRID_FAMILY_SL_DEFAULTS.items():
+    for sid, old_keys in table.items():
         cfg = strategies.get(sid)
         if not isinstance(cfg, dict):
             continue
@@ -65,7 +79,7 @@ def _default_settings() -> dict:
         "strategies": _default_strategy_settings(),
         # A brand-new blob already carries the new defaults, so it is born
         # migrated — otherwise a later explicit 0.5% would be "migrated" away.
-        "migrations": [GRID_FAMILY_SL_MIGRATION],
+        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION],
     }
 
 
@@ -139,6 +153,9 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                 if GRID_FAMILY_SL_MIGRATION not in loaded_migrations:
                     _migrate_grid_family_sl_default(settings.get("strategies"))
                     loaded_migrations.append(GRID_FAMILY_SL_MIGRATION)
+                if MID_SL_MIGRATION not in loaded_migrations:
+                    _migrate_mid_sl_default(settings.get("strategies"))
+                    loaded_migrations.append(MID_SL_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
             pass

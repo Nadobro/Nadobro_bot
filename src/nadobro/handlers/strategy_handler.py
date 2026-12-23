@@ -1315,21 +1315,16 @@ async def _handle_strategy(query, data, context, telegram_id):
         if strategy_id == "dn":
             strategy_leverage = max(1, min(float(strategy_leverage), 5))
         if strategy_id in ("grid", "rgrid", "dgrid", "mid"):
+            # The user's own leverage when they picked one (capped at the live
+            # pair maximum — a saved value may predate an asset change), else the
+            # 5x default. No longer the pair maximum.
+            from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
             try:
                 from src.nadobro.config import get_product_max_leverage as _gpml
-                strategy_leverage = float(_gpml(product, network=network))
+                _pair_max = float(_gpml(product, network=network))
             except Exception:
-                strategy_leverage = float(settings.get("default_leverage", 3))
-        if strategy_id == "mid":
-            try:
-                selected_leverage = float(strategy_conf.get("mm_leverage_override") or 0.0)
-            except (TypeError, ValueError):
-                selected_leverage = 0.0
-            if selected_leverage > 0:
-                # A saved setting may predate an asset change. Keep the live
-                # catalog ceiling authoritative even before the user revisits
-                # Mid Setup, where the button list is rebuilt for this asset.
-                strategy_leverage = min(strategy_leverage, selected_leverage)
+                _pair_max = None
+            strategy_leverage = resolve_mm_session_leverage(strategy_conf, _pair_max)
         wallet_usdt_pf = None
         ro = get_user_readonly_client(telegram_id)
         if ro:
@@ -1768,9 +1763,10 @@ def _start_leverage_for_card(
 
     Mirrors the resolution in the ``preview`` branch (the value that becomes
     ``state["leverage"]``, which is what ``_effective_leverage`` reads): vol is
-    always 1x, dn is clamped to 5x, grid/rgrid/dgrid/mid deploy at the PAIR MAX,
-    and Mid uses its explicit ``mm_leverage_override`` when selected; everything
-    else takes the user's ``default_leverage``. Kept next to
+    always 1x, dn is clamped to 5x, grid/rgrid/dgrid/mid deploy at the user's own
+    ``mm_leverage_override`` when selected and otherwise at the 5x default
+    (``strategy_registry.resolve_mm_session_leverage``); everything else takes
+    the user's ``default_leverage``. Kept next to
     ``_mm_effective_leverage`` so the two stay in step.
 
     Cache-first: ``get_product_max_leverage`` reads the product catalog, the same
@@ -1789,16 +1785,14 @@ def _start_leverage_for_card(
         try:
             from src.nadobro.config import get_product_max_leverage as _gpml
 
-            pair_max = max(1.0, float(_gpml(str(product), network=network)))
-            if strategy_id == "mid":
-                strategy_cfg = settings.get("strategies", {}).get("mid", {}) or {}
-                try:
-                    selected = float(strategy_cfg.get("mm_leverage_override") or 0.0)
-                except (TypeError, ValueError):
-                    selected = 0.0
-                if selected > 0:
-                    return max(1.0, min(selected, pair_max))
-            return pair_max
+            from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
+
+            strategy_cfg = settings.get("strategies", {}).get(strategy_id, {}) or {}
+            try:
+                pair_max = max(1.0, float(_gpml(str(product), network=network)))
+            except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown cap -> the default alone)
+                pair_max = None
+            return resolve_mm_session_leverage(strategy_cfg, pair_max)
         except Exception:  # noqa: BLE001  # policy: degrade-ok(card falls back to the user default)
             return max(1.0, default_lev)
     return max(1.0, default_lev)
@@ -3240,11 +3234,13 @@ def _append_mm_pretrade_breakdown(
 
         network, settings = get_user_settings(telegram_id)
         conf = settings.get("strategies", {}).get(strategy_id, {})
+        from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
         try:
             from src.nadobro.config import get_product_max_leverage as _gpml
-            leverage = float(_gpml(product, network=network))
+            _pair_max = float(_gpml(product, network=network))
         except Exception:
-            leverage = float(settings.get("default_leverage", 3))
+            _pair_max = None
+        leverage = resolve_mm_session_leverage(conf, _pair_max)
         wallet_collateral = None
         try:
             # F6: read from the per-process TTL cache so we don't double-fetch
@@ -3319,18 +3315,13 @@ def _build_strategy_preview_text(
     # at cycle start). Reflect that in the preview so the dashboard shows what
     # the bot will actually use, and so the budget preflight uses the real value.
     if strategy_id in ("grid", "rgrid", "dgrid", "mid"):
+        from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
         try:
             from src.nadobro.config import get_product_max_leverage as _gpml
-            leverage = float(_gpml(product, network=network))
+            _pair_max = float(_gpml(product, network=network))
         except Exception:
-            leverage = float(settings.get("default_leverage", 3))
-        if strategy_id == "mid":
-            try:
-                selected_leverage = float(conf.get("mm_leverage_override") or 0.0)
-            except (TypeError, ValueError):
-                selected_leverage = 0.0
-            if selected_leverage > 0:
-                leverage = min(leverage, selected_leverage)
+            _pair_max = None
+        leverage = resolve_mm_session_leverage(conf, _pair_max)
     elif strategy_id == "vol":
         if (vol_market or "perp").lower() == "spot":
             leverage = 1.0

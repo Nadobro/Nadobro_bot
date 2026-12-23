@@ -154,8 +154,8 @@ def test_liq_guard_leaves_default_configs_untouched():
 def test_grid_family_default_session_sl_is_five_percent():
     """GRIDFAM-2026-09-27-DEFAULT-SL-5: a user who never set an SL gets exactly
     GRID_FAMILY_DEFAULT_SL_PCT (5%) on grid, rgrid and dgrid through the same
-    composition start_user_bot uses (_default_state ∪ runtime ∪ settings defaults);
-    Mid keeps its own 0.5%."""
+    composition start_user_bot uses (_default_state ∪ runtime ∪ settings defaults).
+    MID-DEFAULT-SL-BELOW-FEES (2026-12-23): Mid follows the same 5%."""
     from src.nadobro.strategy.bot_runtime import _default_state
     from src.nadobro.strategy.strategy_registry import (
         GRID_FAMILY_DEFAULT_SL_PCT,
@@ -174,7 +174,52 @@ def test_grid_family_default_session_sl_is_five_percent():
     mid = _default_state()
     mid.update(RUNTIME_STRATEGY_DEFAULTS.get("mid", {}))
     mid.update(SETTINGS_STRATEGY_DEFAULTS["mid"])
-    assert effective_sl_tp_pct("mid", mid)[0] == 0.5
+    assert effective_sl_tp_pct("mid", mid)[0] == 5.0
+
+
+def test_a_stop_smaller_than_the_first_orders_fees_is_refused_at_start():
+    """SL-BELOW-FIRST-FILL-FEES: a 0.5%-of-$100 stop is $0.50; one $5,000 order
+    at 50x costs ~$4.30 in and out. The rail would fire on fees before price
+    moved, so Start refuses it and says why. The same stop at 5x is fine."""
+    from src.nadobro.strategy.bot_runtime import sl_fee_floor_verdict
+    from src.nadobro.strategy.strategy_registry import runtime_strategy_default
+
+    state = dict(runtime_strategy_default("mid"))
+    state.update({"notional_usd": 100.0, "cycle_notional_usd": 100.0, "sl_pct": 0.5})
+    ok, msg = sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=60000, product="BTC", leverage=50)
+    assert ok is False
+    assert "0.5%" in msg and "fees" in msg
+    assert sl_fee_floor_verdict("mid", dict(state, leverage=5), mid=60000, product="BTC", leverage=5)[0]
+    # A disarmed stop has nothing to trip; an unknown price gives no verdict.
+    assert sl_fee_floor_verdict("mid", dict(state, sl_pct=0, leverage=50), mid=60000, product="BTC", leverage=50)[0]
+    assert sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=0, product="BTC", leverage=50)[0]
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_every_default_config_clears_its_own_fee_floor(strategy):
+    """The shipped defaults must start: default stop vs default size, at the 5x
+    default leverage AND at the pair maximum a user may still pick."""
+    from src.nadobro.strategy.bot_runtime import sl_fee_floor_verdict
+    from src.nadobro.strategy.strategy_registry import runtime_strategy_default
+
+    for lev in (5, 50):
+        state = dict(runtime_strategy_default(strategy), leverage=lev)
+        ok, msg = sl_fee_floor_verdict(strategy, state, mid=60000, product="BTC", leverage=lev)
+        assert ok, (strategy, lev, msg)
+
+
+def test_default_mm_leverage_is_five_not_the_pair_maximum():
+    """MM-DEFAULT-LEVERAGE-PAIR-MAX: with no leverage chosen the grid/MM family
+    runs at 5x (capped by the pair); an explicit choice is honoured up to the
+    pair maximum and never above it."""
+    from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
+
+    assert resolve_mm_session_leverage({}, 50) == 5.0
+    assert resolve_mm_session_leverage({}, 3) == 3.0
+    assert resolve_mm_session_leverage({}, None) == 5.0
+    assert resolve_mm_session_leverage({"mm_leverage_override": 20}, 50) == 20.0
+    assert resolve_mm_session_leverage({"mm_leverage_override": 50}, 20) == 20.0
+    assert resolve_mm_session_leverage({"mm_leverage_override": "bad"}, 50) == 5.0
 
 
 def test_grid_does_not_set_fill_blind_limit_price_stop():
