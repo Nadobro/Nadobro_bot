@@ -1158,7 +1158,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             "dn_max_drift_pct": (0.5, 50),
             "dn_hedge_ratio": (0.1, 5.0),
             "mm_leverage_override": (1, 50),
-            "mm_duration_minutes": (1, 14400),   # 1 min .. 240h wall-clock run cap
+            "mm_duration_minutes": (0, 14400),   # 0 = until stopped, else 1 min .. 240h
             "twap_pause_move_bp": (0, 5000),     # 0 = off .. 50% per-cycle move
         }
         # A whitelisted field with no limits entry is a wiring bug — reject
@@ -1189,6 +1189,8 @@ async def _handle_strategy(query, data, context, telegram_id):
         )
         if not mid_sltp_disabled and (value < lo or value > hi):
             return
+        if field == "mm_duration_minutes" and 0 < value < 1:
+            return      # neither "until stopped" nor a whole minute
         int_fields = {
             "interval_seconds", "levels", "max_open_orders",
             "auto_close_on_maintenance", "is_long_bias", "rgrid_reset_timeout_seconds",
@@ -1211,7 +1213,7 @@ async def _handle_strategy(query, data, context, telegram_id):
         section = context.user_data.get(f"strategy_config_section:{strategy_id}") or _strategy_section_for_field(strategy_id, field)
         context.user_data[f"strategy_config_section:{strategy_id}"] = section
         await _edit_loc(query, 
-            _strategy_config_section_text(strategy_id, conf, network, section),
+            _strategy_config_section_text(strategy_id, conf, network, section) + _next_start_note(field),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=_section_kb(strategy_id, section, context, telegram_id),
         )
@@ -1262,7 +1264,7 @@ async def _handle_strategy(query, data, context, telegram_id):
         section = context.user_data.get(f"strategy_config_section:{strategy_id}") or _strategy_section_for_field(strategy_id, field)
         context.user_data[f"strategy_config_section:{strategy_id}"] = section
         await _edit_loc(query, 
-            _strategy_config_section_text(strategy_id, conf, network, section),
+            _strategy_config_section_text(strategy_id, conf, network, section) + _next_start_note(field),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=_section_kb(strategy_id, section, context, telegram_id),
         )
@@ -1350,7 +1352,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             "session_margin_usd": "Enter session margin in USD \\(per\\-cycle notional, example: `500`\\)",
             "target_volume_usd": "Enter target cumulative volume in USD \\(example: `25000`\\)",
             "mm_leverage_override": "Enter leverage \\(1 – pair max; position size \\= margin × leverage, example: `5`\\)",
-            "mm_duration_minutes": "Enter run duration in minutes \\(hard cap for Mid/D\\-Grid; a target for Grid/R\\-Grid, example: `60`\\)",
+            "mm_duration_minutes": "Enter run duration in minutes \\(hard cap for Mid/D\\-Grid; a target for Grid/R\\-Grid, example: `60`; `0` runs until you stop it\\)",
             "twap_pause_move_bp": "Enter fast\\-move pause threshold in bp per cycle \\(0 \\= off; pauses re\\-quoting when price jumps more, example: `200` \\= 2%\\)",
             "fixed_margin_usd": "Enter per\\-leg size in USD \\(example: `100`\\)",
             "dn_hold_seconds": "Enter *minimum* hold in seconds \\(60 – 86400; example: `3600` for 1h\\)\\. After this, the hedge stays open while funding is favorable and closes on a funding flip\\.",
@@ -1907,6 +1909,13 @@ def _mm_effective_leverage(conf: dict) -> float:
     from src.nadobro.strategy.engine_runtime import _effective_leverage
 
     return _effective_leverage(conf, 1.0)
+
+
+def _next_start_note(field: str) -> str:
+    """The run keeps the duration and POV pacing it started with; say so on a change."""
+    if field not in ("mm_duration_minutes", "participation_preset"):
+        return ""
+    return "\n\n" + _loc_fmt("ℹ️ This change applies from the next Start\\.")
 
 
 def _pair_max_leverage(product: str | None, network: str | None) -> float | None:
@@ -2844,10 +2853,12 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("⚡ Aggressive", callback_data="strategy:set_text:grid:participation_preset:aggressive"),
                     InlineKeyboardButton("Normal", callback_data="strategy:set_text:grid:participation_preset:normal"),
                     InlineKeyboardButton("Passive", callback_data="strategy:set_text:grid:participation_preset:passive"),
+                    InlineKeyboardButton("POV Off", callback_data="strategy:set_text:grid:participation_preset:off"),
                 ],
                 [
                     InlineKeyboardButton("Duration 30m", callback_data="strategy:set:grid:mm_duration_minutes:30"),
                     InlineKeyboardButton("2h", callback_data="strategy:set:grid:mm_duration_minutes:120"),
+                    InlineKeyboardButton("Until stopped", callback_data="strategy:set:grid:mm_duration_minutes:0"),
                     InlineKeyboardButton("✍️ Custom Duration", callback_data="strategy:input:grid:mm_duration_minutes"),
                 ],
                 [
@@ -2958,10 +2969,12 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("⚡ Aggressive", callback_data="strategy:set_text:dgrid:participation_preset:aggressive"),
                     InlineKeyboardButton("Normal", callback_data="strategy:set_text:dgrid:participation_preset:normal"),
                     InlineKeyboardButton("Passive", callback_data="strategy:set_text:dgrid:participation_preset:passive"),
+                    InlineKeyboardButton("POV Off", callback_data="strategy:set_text:dgrid:participation_preset:off"),
                 ],
                 [
                     InlineKeyboardButton("Duration 30m", callback_data="strategy:set:dgrid:mm_duration_minutes:30"),
                     InlineKeyboardButton("2h", callback_data="strategy:set:dgrid:mm_duration_minutes:120"),
+                    InlineKeyboardButton("Until stopped", callback_data="strategy:set:dgrid:mm_duration_minutes:0"),
                     InlineKeyboardButton("✍️ Custom Duration", callback_data="strategy:input:dgrid:mm_duration_minutes"),
                 ],
                 [
@@ -3110,9 +3123,11 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("⚡ Aggressive", callback_data="strategy:set_text:rgrid:participation_preset:aggressive"),
                     InlineKeyboardButton("Normal", callback_data="strategy:set_text:rgrid:participation_preset:normal"),
                     InlineKeyboardButton("Passive", callback_data="strategy:set_text:rgrid:participation_preset:passive"),
+                    InlineKeyboardButton("POV Off", callback_data="strategy:set_text:rgrid:participation_preset:off"),
                 ],
                 [
                     InlineKeyboardButton("Duration 30m (target)", callback_data="strategy:set:rgrid:mm_duration_minutes:30"),
+                    InlineKeyboardButton("Until stopped", callback_data="strategy:set:rgrid:mm_duration_minutes:0"),
                     InlineKeyboardButton("✍️ Custom Duration", callback_data="strategy:input:rgrid:mm_duration_minutes"),
                 ],
                 [
@@ -3247,6 +3262,7 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                 [
                     InlineKeyboardButton("Duration 30m", callback_data="strategy:set:mid:mm_duration_minutes:30"),
                     InlineKeyboardButton("2h", callback_data="strategy:set:mid:mm_duration_minutes:120"),
+                    InlineKeyboardButton("Until stopped", callback_data="strategy:set:mid:mm_duration_minutes:0"),
                     InlineKeyboardButton("✍️ Custom Duration", callback_data="strategy:input:mid:mm_duration_minutes"),
                 ],
                 # CADENCE: Mid runs on a fast cycle (capped at ~8s); Custom Interval

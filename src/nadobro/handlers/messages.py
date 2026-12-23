@@ -1869,7 +1869,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         "dn_hold_seconds": (60, 86400),
         "dn_cycles": (1, 100),
         "mm_leverage_override": (1, 50),
-        "mm_duration_minutes": (1, 14400),
+        "mm_duration_minutes": (0, 14400),   # 0 = until stopped
         "twap_pause_move_bp": (0, 5000),
     }
     # The trigger Reverse Grid arms ``levels`` rungs on EACH side and Nado holds at
@@ -1902,12 +1902,17 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         except Exception:  # noqa: BLE001 - degrade to the global cap
             hi = 50
         lo = 1
-    if value < lo or value > hi:
+    # A typed 0.5 is neither "until stopped" (0) nor a whole minute: it used to be
+    # possible to store a 30-second cap.
+    _part_minute = field == "mm_duration_minutes" and 0 < value < 1
+    if value < lo or value > hi or _part_minute:
         if field == "mm_leverage_override" and _lev_product:
             msg = (
                 f"⚠️ Max leverage for {escape_md(_lev_product)} is {hi}x\\. "
                 f"Enter 1–{hi}\\."
             )
+        elif _part_minute:
+            msg = "⚠️ Enter 1 minute or more, or `0` to run until you stop it\\."
         else:
             msg = f"⚠️ Value out of range\\. Allowed: {escape_md(str(lo))} to {escape_md(str(hi))}"
         await _reply_loc(update.message,

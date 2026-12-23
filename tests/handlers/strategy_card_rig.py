@@ -111,7 +111,7 @@ def cards(monkeypatch):
 
 def plain(text: str) -> str:
     """MarkdownV2 card text as the user reads it."""
-    return text.replace("\\", "").replace("*", "")
+    return text.replace("\\", "").replace("*", "").replace("`", "")
 
 
 __all__ = ["CardRig", "MM", "NET", "UID", "cards", "plain"]
