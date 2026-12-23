@@ -40,6 +40,7 @@ from src.nadobro.handlers.keyboards import (
 )
 from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.trade_card import (
+    _get_trade_card_session,
     open_trade_card_from_message,
     handle_trade_card_text_input,
     is_trade_card_mode_enabled,
@@ -49,7 +50,10 @@ from src.nadobro.handlers.home_card import (
     open_home_card_view_from_message,
 )
 from src.nadobro.handlers.render_utils import plain_text_fallback
-from src.nadobro.handlers.state_reset import clear_pending_user_state, leave_strategy_prompt
+from src.nadobro.handlers.state_reset import (
+    TRADE_CARD_TEXT_STATES, clear_pending_user_state, leave_strategy_prompt, leave_typed_prompts,
+    pause_trade_card_input,
+)
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
 from src.nadobro.handlers.wallet_view import (
     build_wallet_view_payload,
@@ -525,7 +529,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_pending_question(update, context, telegram_id, text):
         return
 
-    if await handle_trade_card_text_input(update, context, telegram_id, text):
+    if await _handle_trade_card_text(update, context, telegram_id, text):
         return
 
     if await handle_pending_text_trade_confirmation(update, context, telegram_id, text):
@@ -635,6 +639,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
 
 async def _dispatch_reply_button(update, context, telegram_id, callback_data, text):
     lang = get_active_language()
+    leave_typed_prompts(context)
     await leave_strategy_prompt(context, telegram_id)
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
@@ -1654,6 +1659,55 @@ def _should_update_streaming_draft(text: str, last_len: int, last_ts: float, now
     return text[-1].isspace() or text[-1] in ".,;:!?)]}\n"
 
 
+# Digits with an optional decimal point and exponent; commas only as exact thousands
+# groups, so a decimal comma ("0,0215") is asked for again and never misread.
+_TYPED_AMOUNT = re.compile(r"(?:\d+|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?(?:e[+-]?\d{1,2})?|\.\d+", re.IGNORECASE)
+
+
+def _alert_target(text: str, condition: str) -> float | None:
+    """The alert level in ``text``, or None when it is not clearly one number.
+
+    A price or PnL may carry ``$``, a funding rate ``%``. A price must be above 0."""
+    raw = "".join(text.split()) if re.fullmatch(r"\s*[-+$\s]*\S+\s*%?\s*", text) else ""
+    funding = condition.startswith("funding")
+    sign, body = re.fullmatch(r"([-+]?\$?[-+]?)(.*)", raw).groups()
+    if funding:
+        body = body.removesuffix("%")
+    if (funding and "$" in sign) or len(sign.replace("$", "")) > 1 or not _TYPED_AMOUNT.fullmatch(body):
+        return None
+    value = float(body.replace(",", "")) * (-1.0 if "-" in sign else 1.0)
+    if not math.isfinite(value) or (value <= 0 and condition in ("above", "below")):
+        return None
+    return value
+
+
+CARD_WAITS_FOR_A_NUMBER = (
+    "⌨️ Your trade card is waiting for a number, like `0\\.05`\\. "
+    "Type it, or tap *🏠 Home* to do something else\\."
+)
+
+
+async def _handle_trade_card_text(update, context, telegram_id, text) -> bool:
+    """Typed text for the guided card: only while the user is on it, only a number.
+
+    A command is obeyed instead ("close all" used to vanish), and anything else gets
+    a visible answer. Neither renews the card's 15 minutes; a valid number does."""
+    session = _get_trade_card_session(context)
+    if not session or session.get("text_input_paused") or session.get("state") not in TRADE_CARD_TEXT_STATES:
+        return False
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if math.isfinite(value) and value > 0:
+        return await handle_trade_card_text_input(update, context, telegram_id, text)
+    if _is_chat_command(text, session.get("network") or "mainnet"):
+        pause_trade_card_input(context)
+        return False
+    await _reply_loc(update.message, CARD_WAITS_FOR_A_NUMBER, parse_mode=ParseMode.MARKDOWN_V2)
+    return True
+
+
 async def _handle_pending_alert(update, context, telegram_id, text):
     pending = context.user_data.get("pending_alert")
     if not pending:
@@ -1661,18 +1715,20 @@ async def _handle_pending_alert(update, context, telegram_id, text):
 
     product = pending["product"]
     pre_selected_condition = pending.get("condition")
-    context.user_data.pop("pending_alert", None)
-
     valid_conditions = ("above", "below", "funding_above", "funding_below", "pnl_above", "pnl_below")
+    words = text.lower().split(maxsplit=1) or [""]
 
+    if words[0] not in valid_conditions and _is_chat_command(text, "mainnet"):
+        context.user_data.pop("pending_alert", None)
+        return False
+
+    # The prompt stays armed until an alert exists: one typo used to end it, and the
+    # corrected price then created nothing (ui-alert-typo-drops-pending).
     if pre_selected_condition:
         # Condition was picked via button — user only enters target value
         condition = pre_selected_condition
-        try:
-            target = float(text.strip())
-            if not math.isfinite(target):
-                raise ValueError(text)
-        except ValueError:
+        target = _alert_target(text, condition)
+        if target is None:
             await _reply_loc(update.message,
                 "⚠️ Invalid value\\. Please enter a number\\.",
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -1680,25 +1736,14 @@ async def _handle_pending_alert(update, context, telegram_id, text):
             return True
     else:
         # Legacy flow: user types "above 100000"
-        try:
-            parts = text.lower().split()
-            condition = parts[0]
-            target = float(parts[1])
-            if not math.isfinite(target):
-                raise ValueError(text)
-        except (ValueError, IndexError):
+        condition = words[0]
+        target = _alert_target(words[1], condition) if len(words) == 2 else None
+        if condition not in valid_conditions or target is None:
             await _reply_loc(update.message,
                 "⚠️ Invalid format\\. Use: `above 100000` or `below 90000`",
                 parse_mode=ParseMode.MARKDOWN_V2,
             )
             return True
-
-    if condition not in valid_conditions:
-        await _reply_loc(update.message,
-            "⚠️ Invalid condition\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-        return True
 
     # Defensive wrap: an unhandled exception here was the root cause of the
     # "I can't create alerts" bug — any DB failure crashed the handler with
@@ -1717,6 +1762,7 @@ async def _handle_pending_alert(update, context, telegram_id, text):
         )
         return True
     if result["success"]:
+        context.user_data.pop("pending_alert", None)
         if condition.startswith("funding"):
             target_str = f"{target:,.4f}%"
         elif condition.startswith("pnl"):

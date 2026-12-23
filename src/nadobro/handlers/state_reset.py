@@ -97,11 +97,40 @@ async def leave_strategy_prompt(context: CallbackContext | None, telegram_user_i
         logger.warning("could not clear the strategy prompt for uid=%s", telegram_user_id, exc_info=True)
 
 
+# Trade-card steps that take the next typed number.
+TRADE_CARD_TEXT_STATES = ("size_custom_input", "limit_price", "tp_input", "sl_input")
+
+
+def pause_trade_card_input(context: CallbackContext | None, paused: bool = True) -> None:
+    """Stop (or resume) the guided card taking typed text; the card itself stays.
+
+    The card kept taking every message for its 15 minutes after the user had gone
+    Home: "close all" was swallowed and an alert price became its size
+    (ui-trade-card-input-survives-home). Its own buttons resume it."""
+    session = context.user_data.get("trade_card_session") if context is not None else None
+    if not isinstance(session, dict):
+        return
+    if paused and session.get("state") in TRADE_CARD_TEXT_STATES:
+        session["text_input_paused"] = True
+    elif not paused:
+        session.pop("text_input_paused", None)
+
+
+def leave_typed_prompts(context: CallbackContext | None, callback_data: str = "") -> None:
+    """A button was tapped: end the alert prompt, and pause the trade card's input
+    unless the button is the card's own. ``alert:*`` arms its prompt after this."""
+    if context is None:
+        return
+    context.user_data.pop("pending_alert", None)
+    pause_trade_card_input(context, paused=not callback_data.startswith("card:trade:"))
+
+
 def clear_pending_user_state(context: CallbackContext | None, telegram_user_id: int | None = None) -> None:
     if context is None:
         return
     for key in _TRANSIENT_USER_DATA_KEYS:
         context.user_data.pop(key, None)
+    pause_trade_card_input(context)
     if telegram_user_id is not None:
         _clear_persisted_pending(int(telegram_user_id))
 

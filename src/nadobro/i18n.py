@@ -3934,6 +3934,14 @@ _TEXTS = {
     "off": {"zh": "关闭", "fr": "désactivé", "ar": "متوقف", "ru": "выкл.", "ko": "꺼짐"},
     "auto": {"zh": "自动", "fr": "auto", "ar": "تلقائي", "ru": "авто", "ko": "자동"},
     "until stopped": {"zh": "直到手动停止", "fr": "jusqu'à l'arrêt", "ar": "حتى الإيقاف", "ru": "до остановки", "ko": "중지할 때까지"},
+    # -- the guided trade card waiting for a typed number --
+    "⌨️ Your trade card is waiting for a number, like `0\\.05`\\. Type it, or tap *🏠 Home* to do something else\\.": {
+        "zh": "⌨️ 您的交易卡正在等待输入数字，例如 `0\\.05`。请输入，或点击 *🏠 首页* 进行其他操作。",
+        "fr": "⌨️ Votre carte de trade attend un nombre, par exemple `0\\.05`\\. Saisissez\\-le ou touchez *🏠 Accueil* pour faire autre chose\\.",
+        "ar": "⌨️ بطاقة التداول في انتظار رقم، مثل `0\\.05`\\. اكتبه، أو اضغط *🏠 الرئيسية* للقيام بشيء آخر\\.",
+        "ru": "⌨️ Торговая карточка ждёт число, например `0\\.05`\\. Введите его или нажмите *🏠 Главная*, чтобы заняться другим\\.",
+        "ko": "⌨️ 트레이드 카드가 숫자 입력을 기다리고 있습니다 \\(예: `0\\.05`\\)\\. 입력하거나 *🏠 홈*을 눌러 다른 작업을 하세요\\.",
+    },
 }
 
 
