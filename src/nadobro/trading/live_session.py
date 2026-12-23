@@ -38,7 +38,7 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from src.nadobro.quant.portfolio_calculator import derive_unrealized_pnl
 
@@ -284,7 +284,7 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     return query_all(
         f"""
-        SELECT t.order_digest, i.reduce_only, COALESCE(t.filled_at, t.created_at) AS at,
+        SELECT t.order_digest, i.source, i.reduce_only, COALESCE(t.filled_at, t.created_at) AS at,
                -- A hand limit close stores BUY/SELL.
                CASE WHEN LOWER(t.side) IN ('long', 'buy') THEN 'long' ELSE 'short' END AS side,
                COALESCE(t.order_type, '') ILIKE '%%close%%' AS close_row,
@@ -442,6 +442,53 @@ def foreign_part(net: float, ledger: tuple[float, float, float]) -> float:
         return 0.0
     size = min(abs(rest), abs(foreign))
     return size if foreign > 0 else -size
+
+
+def run_on_market(telegram_id: int, network: str, product_id: int) -> Optional[dict]:
+    """The session of the strategy run that is live on this perp, or None. RAISES when
+    unreadable."""
+    from src.nadobro.models.database import get_running_strategy_sessions
+
+    return next((
+        s for s in get_running_strategy_sessions(int(telegram_id), str(network)) or []
+        if str(s.get("strategy") or "").lower() in SINGLE_PERP_STRATEGIES
+        and s.get("product_id") is not None and int(s["product_id"]) == int(product_id)
+    ), None)
+
+
+class UserLot(NamedTuple):
+    """What the order tags say about a market since a run started there."""
+    net: float          # signed base the user holds by hand
+    others: float       # signed base of the run, copy trading and the Desk together
+    fills: list         # the fills of the user's own orders
+
+    def on(self, side: str) -> float:
+        return max(0.0, self.net if side == "LONG" else -self.net)
+
+    def proven(self, net: float, side: str) -> float:
+        """The size on ``side`` that the venue's ``net`` position confirms as the user's."""
+        return abs(foreign_part(net, (self.net, 0.0, self.others))) if self.on(side) else 0.0
+
+    def closed_since(self, side: str, since: datetime) -> bool:
+        """Whether a position of the user's on ``side`` ended after ``since``."""
+        held = False
+        for i, fill in enumerate(self.fills):
+            before, held = held, UserLot(_replay_foreign_fills(self.fills[:i + 1])[0], 0.0, []).on(side) > 0
+            if before and not held and fill["at"] > since:
+                return True
+        return False
+
+
+def user_lot(telegram_id: int, network: str, session: dict) -> UserLot:
+    """The user's own part of a run's market, apart from copied and Desk positions (see
+    ``foreign_ledger``, which counts those as the user's side). RAISES when unreadable."""
+    sid, pid = int(session["id"]), int(session["product_id"])
+    rows = _load_foreign_fills(sid, telegram_id, network, pid, session["started_at"])
+    mine = [r for r in rows if r["source"] == "manual"]
+    net, _entry, taken = _replay_foreign_fills(mine)
+    theirs, _entry, theirs_taken = _replay_foreign_fills([r for r in rows if r["source"] != "manual"])
+    own = _load_own_base(sid, telegram_id, network, pid)
+    return UserLot(net, own + theirs + taken + theirs_taken, mine)
 
 
 def _session_strategy(session: dict, state: Optional[dict]) -> str:
