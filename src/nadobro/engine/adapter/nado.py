@@ -21,6 +21,7 @@ Fixes applied (search for AUDIT-FIX in this file):
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional,
 from src.nadobro.utils.env import env_float
 from src.nadobro.engine.adapter.base import (
     AdapterError,
+    AdapterOutcomeUnknown,
     AdapterThrottled,
     Fill,
     NadoAdapterBase,
@@ -114,6 +116,13 @@ _FILLED_STATES = ("filled", "matched", "complete", "completed")
 # fill is at most this stale before the next tick's fresh fetch. Poll-only path
 # (verify-after-cancel / reconcile stay uncached — they need post-mutation truth).
 _OPEN_ORDERS_SNAP_TTL_S = env_float("NADO_OPEN_ORDERS_SNAP_TTL_SECONDS", 2.0)
+
+# Unknown outcomes: how long one placement may spend looking for an order whose
+# reply was lost, how long the venue may still accept it when the client did not
+# say (the SDK's nonce window), and how far fills can lag behind the match.
+_RECONCILE_TIMEOUT_S = 5.0
+_DEFAULT_ACCEPT_WINDOW_S = 90.0
+_FILL_INDEX_LAG_S = 15.0
 
 # AUDIT-FIX-3: warn once per process per non-unit leverage so we don't spam logs.
 _warned_leverage_set: set[int] = set()
@@ -380,6 +389,12 @@ class NadoAdapter(NadoAdapterBase):
         # this cycle (a denied book read must not fan out into N archive reads).
         # (matches_or_None, epoch); None = the feed was unreadable this epoch.
         self._held_matches_snap: Dict[int, tuple[Optional[list], int]] = {}
+        # Placements whose reply was lost (orders AND triggers): digest -> the
+        # epoch second after which an order the venue does not show can no longer
+        # turn up. Until then "not on the book" is not evidence that it is gone.
+        self._unresolved: Dict[str, float] = {}
+        # The entry rungs among them (see list_trigger_orders).
+        self._unresolved_entries: set[str] = set()
         # Set by _held_status for the duration of one order_status call: a HELD
         # result must never be written into _status_cache (see order_status).
         self._last_status_held: bool = False
@@ -584,8 +599,12 @@ class NadoAdapter(NadoAdapterBase):
         # AUDIT-FIX-1: also fail loudly when the client returned a non-raising
         # error dict. Placing an order and silently getting a no-op back is a
         # fund-safety risk because the caller assumes the order is live.
+        ref = _OrderRef(trading_pair, meta.product_id, side, order_type, amount_base, price)
         ok, err = _client_call_succeeded(resp)
         if not ok:
+            if resp.get("outcome_unknown"):
+                return await self._resolve_unknown_order(
+                    "place_order", resp, ref, tag, opening=not never_grow)
             order_tags.forget(tag=tag)
             # EXECUTE-BUDGET-BACKOFF (prod 2026-09-04): a client-side execute-budget
             # throttle (the order never reached the venue) is transient, not a venue
@@ -604,33 +623,7 @@ class NadoAdapter(NadoAdapterBase):
         # exit" signal even on a spot leg where reduce_only was stripped to False.
         # Reducing writes are never counted and never capped: the book must always
         # be able to trim inventory or close. See NadoAdapterBase / _OPENING_CAP_PER_CYCLE.
-        if not never_grow:
-            self._note_opening_placement()
-        # Link the venue digest to the tag so stream events keyed by EITHER the
-        # client id (tag) OR the digest resolve back to this order's metadata.
-        order_tags.bind_digest(tag, order.id)
-        order_lifecycle.seed(order.id, state=order.state, tag=tag)
-        # Placement hook: link this digest to the live session NOW (before any
-        # fill/venue-sync) so volume attribution doesn't depend on the executor
-        # detecting the fill. The hook does synchronous DB writes, so run it OFF
-        # the event loop (a grid places many orders per tick — never block the
-        # loop). Best-effort: a link failure must never fail a placed order.
-        if self._on_place is not None:
-            try:
-                await _db(self._on_place, order.id)
-            except Exception:  # noqa: BLE001 - placement link is best-effort
-                logger.debug("on_place link failed for %s", order.id, exc_info=True)
-        ref = _OrderRef(
-            trading_pair, meta.product_id, side, order_type, amount_base, price
-        )
-        self._orders[order.id] = ref
-        # Mutation: a new resting order changes the product's open-orders list,
-        # so drop the coalesced snapshot.
-        self._open_orders_snap.pop(int(meta.product_id), None)
-        try:
-            self._registry.record(order.id, ref)
-        except Exception:  # noqa: BLE001 - persistence must not break placement
-            logger.warning("order registry record failed for %s", order.id, exc_info=True)
+        await self._track_order(order.id, ref, state=order.state, tag=tag, opening=not never_grow)
 
         # Reconcile fills if the venue claims FILLED but didn't include sizes.
         if order.state is OrderState.FILLED and order.filled_base <= 0:
@@ -663,6 +656,74 @@ class NadoAdapter(NadoAdapterBase):
                 )
         return order
 
+    async def _track_order(
+        self, order_id: str, ref: _OrderRef, *, state: OrderState, tag: int, opening: bool,
+    ) -> None:
+        """Bookkeeping for one order the venue has (or may have) taken."""
+        self._orders[order_id] = ref
+        # Mutation: a new resting order changes the product's open-orders list,
+        # so drop the coalesced snapshot.
+        self._open_orders_snap.pop(int(ref.product_id), None)
+        if opening:
+            self._note_opening_placement()
+        # Link the venue digest to the tag so stream events keyed by EITHER the
+        # client id (tag) OR the digest resolve back to this order's metadata.
+        order_tags.bind_digest(tag, order_id)
+        order_lifecycle.seed(order_id, state=state, tag=tag)
+        try:
+            self._registry.record(order_id, ref)
+        except Exception:  # noqa: BLE001 - persistence must not break placement
+            logger.warning("order registry record failed for %s", order_id, exc_info=True)
+        # Placement hook: link this digest to the live session NOW (before any
+        # fill/venue-sync) so volume attribution doesn't depend on the executor
+        # detecting the fill, and Stop's sweep recognises the order as ours.
+        await self._link_placement(order_id)
+
+    # -- unknown outcomes ---------------------------------------------------
+    def _mark_unresolved(self, digest: str, resp: Dict[str, Any]) -> None:
+        until = resp.get("accepts_until")
+        deadline = float(until) if until else time.time() + _DEFAULT_ACCEPT_WINDOW_S
+        self._unresolved[digest] = deadline + _FILL_INDEX_LAG_S
+
+    def _still_unresolved(self, digest: str) -> bool:
+        """True while an order whose reply was lost may yet turn up."""
+        deadline = self._unresolved.get(digest)
+        if deadline is None:
+            return False
+        if time.time() < deadline and digest not in self._cancel_acked:
+            return True
+        self._unresolved.pop(digest, None)
+        return False
+
+    async def _resolve_unknown_order(
+        self, op: str, resp: Dict[str, Any], ref: _OrderRef, tag: int, *, opening: bool,
+    ) -> NadoOrder:
+        """The reply to a placement was lost. Track the order, look for it once,
+        and return it if the venue has it; otherwise raise with the tracked order."""
+        err = str(resp.get("error") or "no reply")
+        digest = str(resp.get("digest") or "")
+        if not digest:
+            logger.error("%s outcome UNKNOWN on %s and no digest to track it by", op, ref.trading_pair)
+            raise AdapterOutcomeUnknown(f"{op} outcome unknown: {err}")
+        self._mark_unresolved(digest, resp)
+        # Seeded OPEN, never FILLED: a terminal lifecycle would end the polling.
+        await self._track_order(digest, ref, state=OrderState.OPEN, tag=tag, opening=opening)
+        try:
+            found = await asyncio.wait_for(self._order_status_rest(digest, ref), _RECONCILE_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 - still unknown; order_status keeps looking
+            logger.debug("%s reconcile read failed for %s: %s", op, digest, exc)
+            found = None
+        if found is not None and digest not in self._unresolved:
+            logger.warning("%s reply was lost but the venue has %s (%s)", op, digest, found.state.value)
+            return found
+        logger.error("%s outcome UNKNOWN on %s: tracking %s until it is confirmed or expires",
+                     op, ref.trading_pair, digest)
+        state = OrderState.PARTIALLY_FILLED if ref.order_type is OrderType.MARKET else OrderState.OPEN
+        raise AdapterOutcomeUnknown(
+            f"{op} outcome unknown: {err}", digest=digest,
+            order=self._mk_order(digest, ref, state, Decimal(0), Decimal(0), Decimal(0)),
+        )
+
     async def cancel_and_place(
         self,
         cancel_order_id: str,
@@ -680,9 +741,11 @@ class NadoAdapter(NadoAdapterBase):
         bookkeeping for the NEW order, but leaves the OLD order's local
         bookkeeping ALONE: the caller settles the replaced executor first (to
         capture any fill that raced the cancel while its ref still resolves),
-        then calls :meth:`forget_cancelled`. On ANY failure this raises
-        ``AdapterError`` with the OLD order untouched on the venue, so the
-        caller can fall back to cancel-then-place with no double-order risk.
+        then calls :meth:`forget_cancelled`. A rejection raises ``AdapterError``
+        with the OLD order untouched on the venue, so the caller can fall back to
+        cancel-then-place with no double-order risk. A LOST REPLY raises
+        ``AdapterOutcomeUnknown``: the old order may be gone and the new one
+        (``exc.order``, tracked here) may be live — do not place another.
         """
         if not cancel_order_id:
             raise AdapterError("cancel_and_place requires the resting order id")
@@ -744,8 +807,12 @@ class NadoAdapter(NadoAdapterBase):
             order_tags.forget(tag=tag)
             raise AdapterError(f"cancel_and_place failed: {exc}") from exc
 
+        ref = _OrderRef(trading_pair, meta.product_id, side, order_type, amount_base, price)
         ok, err = _client_call_succeeded(resp)
         if not ok:
+            if resp.get("outcome_unknown"):
+                return await self._resolve_unknown_order(
+                    "cancel_and_place", resp, ref, tag, opening=True)
             # Atomic failure: nothing placed, OLD order still resting. Forget the
             # NEW tag; the caller falls back to cancel-then-place.
             order_tags.forget(tag=tag)
@@ -763,27 +830,11 @@ class NadoAdapter(NadoAdapterBase):
         except Exception as exc:  # noqa: BLE001 - a malformed OK response must not leak the tag
             order_tags.forget(tag=tag)
             raise AdapterError(f"cancel_and_place response parse failed: {exc}") from exc
-        order_tags.bind_digest(tag, order.id)
-        order_lifecycle.seed(order.id, state=order.state, tag=tag)
         # A fused requote is one signed venue write, so it counts against the
         # per-cycle budget like a fresh quote. cancel_and_place is a net-neutral
         # REPLACE (Mid only) — never a reducing close (nado.py:618-619) — so it is
         # always a budgeted opening/requote here.
-        self._note_opening_placement()
-        if self._on_place is not None:
-            try:
-                await _db(self._on_place, order.id)
-            except Exception:  # noqa: BLE001 - placement link is best-effort
-                logger.debug("on_place link failed for %s", order.id, exc_info=True)
-        ref = _OrderRef(trading_pair, meta.product_id, side, order_type, amount_base, price)
-        self._orders[order.id] = ref
-        # The old resting order is gone and a new one arrived: the product's
-        # open-orders list changed, so drop the coalesced snapshot.
-        self._open_orders_snap.pop(int(meta.product_id), None)
-        try:
-            self._registry.record(order.id, ref)
-        except Exception:  # noqa: BLE001 - persistence must not break placement
-            logger.warning("order registry record failed for %s", order.id, exc_info=True)
+        await self._track_order(order.id, ref, state=order.state, tag=tag, opening=True)
         return order
 
     def forget_cancelled(self, order_id: str) -> None:
@@ -873,21 +924,42 @@ class NadoAdapter(NadoAdapterBase):
         except Exception as exc:  # noqa: BLE001 - normalize venue errors
             raise AdapterError(f"place_trigger_order failed: {exc}") from exc
 
-        ok, err = _client_call_succeeded(resp)
-        if not ok:
-            raise AdapterError(f"place_trigger_order rejected by venue: {err}")
-
-        digest = _trigger_digest(resp)
-        if not digest:
-            # A trigger we cannot address is a trigger we cannot cancel — fail
-            # loudly rather than leak an untracked rung onto the venue.
-            raise AdapterError("venue did not return a trigger order digest")
-
         ref = _OrderRef(
             trading_pair, meta.product_id, side, OrderType.LIMIT,
             abs(_dec(amount_base)), _dec(trigger_price),
         )
+        # A Reverse-Grid entry rung is an exposure-growing opening (base.py contract:
+        # place_trigger_order OPENS/GROWS, never reduces), so it counts against the
+        # per-cycle opening budget.
+        return await self._track_trigger("place_trigger_order", resp, ref, opening=True)
+
+    async def _track_trigger(
+        self, op: str, resp: Any, ref: _OrderRef, *, opening: bool,
+    ) -> NadoOrder:
+        """Turn a trigger-placement reply into a tracked order: raise on a
+        rejection, and track-then-raise when the reply was lost."""
+        ok, err = _client_call_succeeded(resp)
+        unknown = not ok and bool(resp.get("outcome_unknown"))
+        if not ok and not unknown:
+            raise AdapterError(f"{op} rejected by venue: {err}")
+        digest = _trigger_digest(resp)
+        if not digest and isinstance(resp, dict):
+            # Accepted, but the reply carried no digest: we know it anyway.
+            digest = str(resp.get("local_digest") or "")
+        if not digest:
+            # A trigger we cannot address is a trigger we cannot cancel — fail
+            # loudly rather than leak an untracked rung onto the venue.
+            if unknown:
+                raise AdapterOutcomeUnknown(f"{op} outcome unknown: {err}")
+            raise AdapterError(f"{op}: venue did not return a trigger order digest")
+
         self._trigger_orders[digest] = ref
+        if unknown:
+            self._mark_unresolved(digest, resp)
+        if opening:
+            if unknown:
+                self._unresolved_entries.add(digest)
+            self._note_opening_placement()
         try:
             self._registry.record(digest, ref)
         except Exception:  # noqa: BLE001 - persistence must not break placement
@@ -896,20 +968,43 @@ class NadoAdapter(NadoAdapterBase):
         # this run (turnover / realized PnL). Best-effort, off the event loop — a
         # link failure must never fail a placed trigger.
         await self._link_placement(digest)
-        # A Reverse-Grid entry rung is an exposure-growing opening (base.py contract:
-        # place_trigger_order OPENS/GROWS, never reduces), so it counts against the
-        # per-cycle opening budget.
-        self._note_opening_placement()
-        return NadoOrder(
-            id=digest, trading_pair=trading_pair, side=side,
-            order_type=OrderType.LIMIT, amount_base=abs(_dec(amount_base)),
-            price=_dec(trigger_price), state=OrderState.OPEN,
-        )
+        order = self._mk_order(digest, ref, OrderState.OPEN, Decimal(0), Decimal(0), Decimal(0))
+        if not unknown:
+            return order
+        try:
+            pending = await asyncio.wait_for(
+                self._pending_triggers(ref.trading_pair), _RECONCILE_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 - still unknown
+            logger.debug("%s reconcile read failed for %s: %s", op, digest, exc)
+            pending = None
+        if pending is not None and _norm_digest(digest) in pending:
+            logger.warning("%s reply was lost but the venue has %s", op, digest)
+            return order
+        logger.error("%s outcome UNKNOWN on %s: tracking %s until it is confirmed or expires",
+                     op, ref.trading_pair, digest)
+        raise AdapterOutcomeUnknown(f"{op} outcome unknown: {err}", digest=digest, order=order)
 
     async def list_trigger_orders(self, trading_pair: str) -> Optional[List[str]]:
         """Digests of this account's PENDING trigger orders on ``trading_pair``
         (see the base-class contract). One product-scoped trigger-service query;
-        ``None`` on any read failure / budget denial (UNKNOWN, never "none pending")."""
+        ``None`` on any read failure / budget denial (UNKNOWN, never "none pending").
+
+        Includes entry rungs whose placement reply was lost, for as long as the
+        venue may still accept them: reporting such a rung missing would lay a
+        second one over it. A lost STOP is not included — protection we are not
+        sure of must be re-armed, and a second reduce-only stop is harmless."""
+        pending = await self._pending_triggers(trading_pair)
+        if pending is None:
+            return None
+        pid, now = int(self._meta(trading_pair).product_id), time.time()
+        for digest in self._unresolved_entries & self._unresolved.keys():
+            ref = self._trigger_orders.get(digest)
+            if ref is not None and int(ref.product_id) == pid and now < self._unresolved[digest]:
+                pending.append(_norm_digest(digest))
+        return pending
+
+    async def _pending_triggers(self, trading_pair: str) -> Optional[List[str]]:
+        """What the trigger service itself lists as pending; ``None`` = unreadable."""
         meta = self._meta(trading_pair)
         try:
             rows = await self._client.get_trigger_orders(
@@ -940,7 +1035,23 @@ class NadoAdapter(NadoAdapterBase):
                 "list as unreadable", trading_pair, unexplained, len(rows),
             )
             return None
+        listed = set(out)
+        for digest in [d for d in self._unresolved if _norm_digest(d) in listed]:
+            self._forget_unresolved(digest)          # it landed: an ordinary trigger now
         return out
+
+    def _forget_unresolved(self, digest: str) -> None:
+        self._unresolved.pop(digest, None)
+        self._unresolved_entries.discard(digest)
+
+    async def _trigger_never_landed(self, digest: str, ref: _OrderRef) -> bool:
+        """A trigger whose placement reply was lost, that the venue can no longer
+        accept and does not list: there is nothing to cancel."""
+        deadline = self._unresolved.get(digest)
+        if deadline is None or time.time() < deadline:
+            return False
+        pending = await self._pending_triggers(ref.trading_pair)
+        return pending is not None and _norm_digest(digest) not in pending
 
     async def cancel_trigger_order(self, order_id: str) -> bool:
         """Cancel a resting price-trigger by digest via the venue TRIGGER service
@@ -964,10 +1075,11 @@ class NadoAdapter(NadoAdapterBase):
                 f"cancel_trigger_order failed for {order_id}: {exc}"
             ) from exc
         ok, err = _client_call_succeeded(resp)
-        if not ok:
+        if not ok and not await self._trigger_never_landed(order_id, ref):
             raise AdapterError(
                 f"cancel_trigger_order rejected by venue for {order_id}: {err}"
             )
+        self._forget_unresolved(order_id)
         self._trigger_orders.pop(order_id, None)
         try:
             self._registry.forget(order_id)
@@ -1018,31 +1130,13 @@ class NadoAdapter(NadoAdapterBase):
         except Exception as exc:  # noqa: BLE001 - normalize venue errors
             raise AdapterError(f"place_stop_order failed: {exc}") from exc
 
-        ok, err = _client_call_succeeded(resp)
-        if not ok:
-            raise AdapterError(f"place_stop_order rejected by venue: {err}")
-
-        digest = _trigger_digest(resp)
-        if not digest:
-            raise AdapterError("venue did not return a stop order digest")
-
         ref = _OrderRef(
             trading_pair, meta.product_id, close_side, OrderType.LIMIT,
             abs(_dec(close_size)), _dec(stop_price),
         )
-        self._trigger_orders[digest] = ref
-        try:
-            self._registry.record(digest, ref)
-        except Exception:  # noqa: BLE001 - persistence must not break placement
-            logger.warning("stop registry record failed for %s", digest, exc_info=True)
-        # A reduce-only stop that fires books a CLOSE fill — link it so the run's
-        # realized PnL and turnover include the exit, not just the entries.
-        await self._link_placement(digest)
-        return NadoOrder(
-            id=digest, trading_pair=trading_pair, side=close_side,
-            order_type=OrderType.LIMIT, amount_base=abs(_dec(close_size)),
-            price=_dec(stop_price), state=OrderState.OPEN,
-        )
+        # A reduce-only stop that fires books a CLOSE fill — it is linked like an
+        # entry so the run's realized PnL and turnover include the exit.
+        return await self._track_trigger("place_stop_order", resp, ref, opening=False)
 
     async def _link_placement(self, digest: str) -> None:
         """Best-effort placement→session link (off the event loop) for a trigger /
@@ -1265,6 +1359,7 @@ class NadoAdapter(NadoAdapterBase):
             # placed it and have no evidence otherwise); the next cycle retries.
             fb, fq, fee = await self._fills_for_held(ref.product_id, order_id)
             if fb > 0:
+                self._unresolved.pop(order_id, None)
                 lot = self._meta(ref.trading_pair).lot_size
                 unfilled = ref.amount_base - fb
                 state = OrderState.FILLED if unfilled <= lot else OrderState.PARTIALLY_FILLED
@@ -1273,6 +1368,7 @@ class NadoAdapter(NadoAdapterBase):
 
         resting = self._find_open(open_orders, order_id)
         if resting is not None:
+            self._unresolved.pop(order_id, None)       # it landed: an ordinary order now
             # x18-scaled on the gateway open-orders feed — convert to human so a
             # resting/partial fill isn't recorded 1e18× too large.
             filled_base = abs(_match_dec(_first(resting, _OPEN_FILLED_KEYS)))
@@ -1308,6 +1404,12 @@ class NadoAdapter(NadoAdapterBase):
             # (audit AUDIT-DENY-2026-09-02-F3). HOLD until the feed answers.
             return self._held_status(order_id, ref)
         filled_base, filled_quote, fee = _fills
+        if filled_base > 0:
+            self._unresolved.pop(order_id, None)
+        elif self._still_unresolved(order_id):
+            # Its placement reply was lost and the venue may still accept it:
+            # "not there" is not "gone", and CANCELLED would re-place it.
+            return self._held_status(order_id, ref)
         lot = self._meta(ref.trading_pair).lot_size
         unfilled = ref.amount_base - filled_base
         if unfilled <= lot:

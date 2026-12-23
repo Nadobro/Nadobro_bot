@@ -83,6 +83,22 @@ class NadoOrder:
         return self.filled_quote / self.filled_base
 
 
+class AdapterOutcomeUnknown(AdapterError):
+    """A placement was SENT but the venue's reply was lost: the order may be live.
+
+    Never retry it — a re-send is a second order. ``order`` is the order as the
+    adapter now tracks it (its id is ``digest``, computed before sending):
+    adopt it and poll ``order_status`` like any placed order; the adapter reports
+    it gone only once the venue can no longer accept it. ``order`` is ``None``
+    only when the digest could not be computed, and then nothing can be tracked."""
+
+    def __init__(self, message: str, *, digest: Optional[str] = None,
+                 order: Optional[NadoOrder] = None) -> None:
+        super().__init__(message)
+        self.digest = digest
+        self.order = order
+
+
 @dataclass
 class Fill:
     order_id: str

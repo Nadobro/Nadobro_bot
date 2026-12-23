@@ -203,6 +203,114 @@ from src.nadobro.core.http_session import SESSION as _rest_session  # noqa: E402
 from src.nadobro.core.async_utils import run_blocking_exec, run_blocking_sdk  # noqa: E402
 
 
+# ---------------------------------------------------------------------------
+# Unknown outcomes (orders-http-timeout-marked-failed, unknownoutcomesiblings-04,
+# infra-03). A write whose REPLY was lost may have been applied by the venue.
+# Reported as a plain failure it was re-sent, leaving two live orders with only
+# the second one tracked. Every write goes through ``_send_execute``, which
+# separates "the venue refused it / it was never sent" from "it may be live".
+# ---------------------------------------------------------------------------
+# The last SDK request made on THIS thread: (url, HTTP status or None). The SDK
+# drops the status code from its exceptions, and a write may read first (nonces).
+_http_trace = threading.local()
+
+
+class ExecuteOutcomeUnknown(RuntimeError):
+    """A venue write was sent, but whether it was applied is not known."""
+
+
+def _json_or_none(text: str):
+    import json
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_unknown_outcome(exc: BaseException) -> bool:
+    """Could the venue have APPLIED the write that raised ``exc``?
+
+    False only on positive evidence: an explicit venue refusal, or a request
+    that never left (DNS, connect, TLS handshake, local validation)."""
+    last = getattr(_http_trace, "last", None)
+    if last is not None and not last[0].rstrip("/").endswith("/execute"):
+        return False                     # died on a read made before the write
+    status = last[1] if last is not None else None
+    text = str(exc)
+    lower = text.lower()
+
+    if type(exc).__name__ in ("BadStatusCodeException", "ExecuteFailedException"):
+        body = _json_or_none(text)
+        if isinstance(body, dict) and (
+            str(body.get("status") or "").lower() == "failure"
+            or body.get("error_code") is not None
+            or body.get("reason") or body.get("blocked")
+        ):
+            return False                 # the venue answered: refused
+        compact = lower.replace("_", "").replace("-", "")
+        if "just a moment" in lower or "too many requests" in lower or "ipqueryonly" in compact:
+            return False                 # stopped at the edge, never reached the engine
+        return not (status is not None and 400 <= status < 500 and status != 408)
+
+    if isinstance(exc, requests.exceptions.RequestException):
+        if isinstance(exc, (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError, ValueError)):
+            return False                 # never connected / never a valid request
+        if isinstance(exc, requests.exceptions.SSLError):
+            return not ("certificate" in lower or "handshake" in lower)
+        reason = getattr(exc.args[0], "reason", None) if exc.args else None
+        # NameResolutionError is a NewConnectionError: nothing was sent.
+        return type(reason).__name__ not in (
+            "NewConnectionError", "NameResolutionError", "ConnectTimeoutError", "ProxyError",
+        )
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+def _send_execute(send, /, *args, **kwargs):
+    """Run one venue write. A definite failure propagates unchanged; a lost reply
+    becomes :class:`ExecuteOutcomeUnknown`. Must wrap the call on the thread that
+    makes it (the request trace is per thread)."""
+    _http_trace.last = None
+    try:
+        return send(*args, **kwargs)
+    except ExecuteOutcomeUnknown:
+        raise
+    except Exception as exc:
+        if _is_unknown_outcome(exc):
+            raise ExecuteOutcomeUnknown(_format_sdk_error(exc) or type(exc).__name__) from exc
+        raise
+
+
+def _order_digest(execute_client, order, product_id: int) -> Optional[str]:
+    """The digest the venue will know ``order`` by: its EIP-712 hash, computed
+    locally. ``None`` only when it cannot be computed (a stubbed SDK client)."""
+    try:
+        digest = str(execute_client.get_order_digest(order, int(product_id)) or "").lower()
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must not mask the outcome
+        logger.warning("local order digest unavailable product_id=%s: %s", product_id, exc)
+        return None
+    if not digest:
+        return None
+    return digest if digest.startswith("0x") else "0x" + digest
+
+
+def _order_accepts_until(order) -> float:
+    """Epoch seconds after which the venue can no longer accept ``order``: the
+    receive deadline carried in its nonce, or its own expiry if that is sooner."""
+    return min((int(order.nonce) >> 20) / 1000.0, float(int(order.expiration)))
+
+
+def _unknown_outcome_result(what: str, **fields) -> dict:
+    return {
+        "success": False,
+        "outcome_unknown": True,
+        "error": (
+            f"The exchange did not confirm this {what}, so it may have gone through. "
+            "Check your open orders and positions before trying again."
+        ),
+        **fields,
+    }
+
+
 def _install_session_timeout(session, timeout) -> bool:
     """Force a default ``timeout`` onto a ``requests.Session`` instance.
 
@@ -221,7 +329,10 @@ def _install_session_timeout(session, timeout) -> bool:
         def _request(method, url, **kwargs):
             if kwargs.get("timeout") is None:
                 kwargs["timeout"] = timeout
-            return orig_request(method, url, **kwargs)
+            _http_trace.last = (str(url), None)
+            resp = orig_request(method, url, **kwargs)
+            _http_trace.last = (str(url), getattr(resp, "status_code", None))
+            return resp
 
         session.request = _request  # type: ignore[assignment]
         session._nado_timeout_installed = True
@@ -2127,6 +2238,49 @@ class NadoClient:
             logger.error("cancel_trigger_orders failed: %s", e)
             return {"success": False, "error": str(e), "digests": clean_digests}
 
+    async def _send_price_trigger(self, trigger_client, order, *, product_id: int, **kwargs) -> dict:
+        """Send one price-trigger order; the single home of its outcome handling.
+
+        A trigger IS its order, so it is known to the venue by that order's
+        digest. Nonce and expiry are passed explicitly (they were the SDK's own
+        defaults) so the digest can be computed here: ``local_digest`` on
+        success, ``digest`` when the reply was lost."""
+        from nado_protocol.utils.execute import OrderParams
+        from nado_protocol.utils.expiration import OrderType as _SdkOrderType
+        from nado_protocol.utils.expiration import get_expiration_timestamp
+        from nado_protocol.utils.order import OrderAppendixTriggerType, build_appendix
+
+        sent = OrderParams(
+            sender=self.subaccount_hex,
+            priceX18=int(order.priceX18),
+            amount=int(order.amount),
+            expiration=get_expiration_timestamp(60 * 60 * 24 * 7),
+            nonce=int(order.nonce),
+            appendix=build_appendix(
+                order_type=kwargs.get("order_type", _SdkOrderType.DEFAULT),
+                reduce_only=bool(kwargs["reduce_only"]),
+                trigger_type=OrderAppendixTriggerType.PRICE,
+            ),
+        )
+        digest = _order_digest(trigger_client, sent, product_id)
+        try:
+            resp = await run_blocking_exec(
+                _send_execute, trigger_client.place_price_trigger_order,
+                product_id=int(product_id),
+                price_x18=str(int(order.priceX18)),
+                amount_x18=str(int(order.amount)),
+                sender=self.subaccount_hex,
+                nonce=sent.nonce,
+                expiration=sent.expiration,
+                **kwargs,
+            )
+        except ExecuteOutcomeUnknown as e:
+            logger.error("trigger placement outcome UNKNOWN product_id=%s digest=%s: %s", product_id, digest, e)
+            return _unknown_outcome_result(
+                "trigger order", digest=digest, accepts_until=_order_accepts_until(sent),
+            )
+        return {"success": True, "local_digest": digest, "response": self._to_plain(resp)}
+
     async def place_reduce_only_stop(
         self,
         *,
@@ -2189,8 +2343,6 @@ class NadoClient:
         )
         if err is not None:
             return err
-        amount_x18 = int(params.order.amount)
-        price_x18 = int(params.order.priceX18)
         trigger_price_x18 = self._to_x18_int(float(stop_price))
         price_increment_x18 = _price_increment_x18_cache.get((self.network, int(product_id)))
         if price_increment_x18 and price_increment_x18 > 0:
@@ -2202,22 +2354,18 @@ class NadoClient:
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
         try:
-            resp = await run_blocking_exec(
-                trigger_client.place_price_trigger_order,
+            res = await self._send_price_trigger(
+                trigger_client, params.order,
                 product_id=int(product_id),
-                price_x18=str(price_x18),
-                amount_x18=str(amount_x18),
                 trigger_price_x18=str(trigger_price_x18),
                 trigger_type=trigger_type,
                 reduce_only=True,
-                sender=self.subaccount_hex,
             )
             return {
-                "success": True,
+                **res,
                 "trigger_type": trigger_type,
                 "stop_price": float(stop_price),
-                "amount_x18": str(amount_x18),
-                "response": self._to_plain(resp),
+                "amount_x18": str(int(params.order.amount)),
             }
         except Exception as e:  # noqa: BLE001 - venue-write guard: never raise into a rail
             logger.error("place_reduce_only_stop failed: %s", _format_sdk_error(e))
@@ -2302,8 +2450,6 @@ class NadoClient:
         )
         if err is not None:
             return err
-        amount_x18 = int(params.order.amount)
-        price_x18 = int(params.order.priceX18)
         trigger_price_x18 = self._to_x18_int(float(trigger_price))
         price_increment_x18 = _price_increment_x18_cache.get((self.network, int(product_id)))
         if price_increment_x18 and price_increment_x18 > 0:
@@ -2320,26 +2466,22 @@ class NadoClient:
 
             kwargs = dict(
                 product_id=int(product_id),
-                price_x18=str(price_x18),
-                amount_x18=str(amount_x18),
                 trigger_price_x18=str(trigger_price_x18),
                 trigger_type=trigger_type,
                 reduce_only=False,
-                sender=self.subaccount_hex,
                 # The execution type the venue applies WHEN the trigger fires
                 # (encoded in the order appendix by the SDK).
                 order_type=(_SdkOrderType.IOC if _otype == "ioc" else _SdkOrderType.DEFAULT),
             )
             if dependency is not None:
                 kwargs["dependency"] = dependency
-            resp = await run_blocking_exec(trigger_client.place_price_trigger_order, **kwargs)
+            res = await self._send_price_trigger(trigger_client, params.order, **kwargs)
             return {
-                "success": True,
+                **res,
                 "trigger_type": trigger_type,
                 "trigger_price": float(trigger_price),
-                "amount_x18": str(amount_x18),
+                "amount_x18": str(int(params.order.amount)),
                 "order_type": _otype,
-                "response": self._to_plain(resp),
             }
         except Exception as e:  # noqa: BLE001 - venue-write guard: never raise
             logger.error("place_entry_trigger_order failed: %s", _format_sdk_error(e))
@@ -3539,7 +3681,18 @@ class NadoClient:
                     "ws v2 send failed (%s); falling back to REST: %s",
                     op, _format_sdk_error(exc),
                 )
-                return send_rest(params)
+                may_have_landed = is_place and not isinstance(exc, ConnectionRefusedError) and (
+                    isinstance(exc, (TimeoutError, ConnectionError))
+                    or "closed" in f"{type(exc).__name__} {exc}".lower()
+                )
+                if not may_have_landed:
+                    return send_rest(params)
+                # The socket may have delivered it: a REST refusal of the SAME
+                # signed order (e.g. a duplicate digest) then proves nothing.
+                try:
+                    return send_rest(params)
+                except Exception as rest_exc:
+                    raise ExecuteOutcomeUnknown(_format_sdk_error(rest_exc)) from rest_exc
         return send_rest(params)
 
     def _prepare_place_order_params(
@@ -3787,7 +3940,7 @@ class NadoClient:
             )
             if _prep_err is not None:
                 return _prep_err
-            result = self._dispatch_execute(params, "place_order", product_id=product_id)
+            result = _send_execute(self._dispatch_execute, params, "place_order", product_id=product_id)
 
             if hasattr(result, 'data') and result.data:
                 if hasattr(result.data, 'digest') and result.data.digest:
@@ -3860,12 +4013,15 @@ class NadoClient:
             if is_blocked_result:
                 return {"success": False, "error": self._friendly_error(result_str)}
 
-            return {
-                "success": False,
-                "error": self._friendly_error(
-                    "Exchange did not confirm order acceptance (missing digest/status)."
-                ),
-            }
+            # Neither a digest nor a refusal: the venue may well have taken it.
+            raise ExecuteOutcomeUnknown("reply carried neither a digest nor a failure status")
+        except ExecuteOutcomeUnknown as e:
+            # Before every retry ladder below: re-sending an order that may be
+            # live is a second order.
+            res = self._unknown_place_result(params, product_id, size, price, is_buy, tag)
+            logger.error("place_order outcome UNKNOWN product_id=%s digest=%s: %s",
+                         product_id, res["digest"], e)
+            return res
         except Exception as e:
             err_str = str(e)
 
@@ -4023,7 +4179,7 @@ class NadoClient:
                             never_grow=never_grow,
                             _retry_count=_retry_count + 1,
                         )
-                        if retry_result.get("success"):
+                        if retry_result.get("success") or retry_result.get("outcome_unknown"):
                             return retry_result
                     except Exception as retry_e:
                         logger.error("place_order fallback retry failed: %s", retry_e)
@@ -4062,6 +4218,21 @@ class NadoClient:
             logger.error("place_order failed: %s", err_str)
             return {"success": False, "error": self._friendly_error(err_str)}
 
+    def _unknown_place_result(self, params, product_id, size, price, is_buy, tag) -> dict:
+        """Everything a caller needs to find, track and cancel an order whose
+        placement was sent but never confirmed."""
+        engine = getattr(getattr(self.client, "context", None), "engine_client", None)
+        return _unknown_outcome_result(
+            "order",
+            digest=_order_digest(engine, params.order, product_id),
+            accepts_until=_order_accepts_until(params.order),
+            product_id=product_id,
+            size=size,
+            price=price,
+            side="LONG" if is_buy else "SHORT",
+            client_id=tag,
+        )
+
     def cancel_and_place(
         self,
         *,
@@ -4089,12 +4260,12 @@ class NadoClient:
         ``market.cancel_and_place`` signs the cancel and the place separately
         and submits them as one atomic engine request.
 
-        Failure is TOTAL, never partial: the venue processes the request
-        atomically, so a rejection places nothing and cancels nothing (the SDK
-        raises or returns a failure status). That is what lets the caller fall
-        back to the classic stop-then-spawn safely — this can never leave a
-        half-done state, so it can only ever be as good as, never worse than,
-        cancelling and placing separately.
+        A REJECTION is total, never partial: the venue processes the request
+        atomically, so it places nothing and cancels nothing (the SDK raises or
+        returns a failure status). That is what lets the caller fall back to the
+        classic stop-then-spawn safely. A LOST REPLY is not a rejection: both
+        legs or neither were applied, and the result says ``outcome_unknown``
+        with the new order's ``digest``.
 
         Returns a dict shaped like :meth:`place_order` (``success`` / ``digest``
         / ``client_id`` …) plus ``cancelled`` (the digests requested).
@@ -4145,8 +4316,9 @@ class NadoClient:
                 digests=clean_digests,
             )
             # REST directly — see the transport note above. Not _dispatch_execute.
-            result = self.client.market.cancel_and_place(
-                CancelAndPlaceParams(cancel_orders=cancel_params, place_order=place_params)
+            result = _send_execute(
+                self.client.market.cancel_and_place,
+                CancelAndPlaceParams(cancel_orders=cancel_params, place_order=place_params),
             )
 
             if hasattr(result, "data") and result.data:
@@ -4184,8 +4356,17 @@ class NadoClient:
                 return {"success": False, "rate_limited": True, "ip_query_only": True,
                         "error": self._friendly_error(str(result)), "cancelled": clean_digests}
 
-            return {"success": False, "cancelled": clean_digests,
-                    "error": self._friendly_error(str(result))}
+            lowered = str(result).lower()
+            if ("failure" in lowered) or ("blocked" in lowered) or ("reason" in lowered):
+                return {"success": False, "cancelled": clean_digests,
+                        "error": self._friendly_error(str(result))}
+            raise ExecuteOutcomeUnknown("reply carried neither a digest nor a failure status")
+        except ExecuteOutcomeUnknown as e:
+            res = self._unknown_place_result(place_params, product_id, size, price, is_buy, tag)
+            res["cancelled"] = clean_digests
+            logger.error("cancel_and_place outcome UNKNOWN product_id=%s digest=%s: %s",
+                         product_id, res["digest"], e)
+            return res
         except Exception as e:  # noqa: BLE001 - normalize venue errors for the caller
             err_str = str(e)
             compact_err = err_str.lower().replace("_", "").replace("-", "")
@@ -4747,7 +4928,7 @@ class NadoClient:
                 quoteAmount=quote_amount_x18,
                 spot_leverage=bool(spot_leverage),
             )
-            resp = self.client.market.mint_nlp(params)
+            resp = _send_execute(self.client.market.mint_nlp, params)
             digest = getattr(resp, "digest", None) or getattr(resp, "tx_hash", None)
             return {
                 "success": True,
@@ -4755,6 +4936,9 @@ class NadoClient:
                 "quote_amount_x18": quote_amount_x18,
                 "digest": digest,
             }
+        except ExecuteOutcomeUnknown as e:
+            logger.error("mint_nlp outcome UNKNOWN user=%s: %s", _mask_address(self.address or ""), e)
+            return _unknown_outcome_result("vault deposit", digest=None)
         except Exception as e:
             logger.error("mint_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
             return {"success": False, "error": self._friendly_error(str(e))}
@@ -4788,7 +4972,7 @@ class NadoClient:
             if nlp_amount_x18 <= 0:
                 return {"success": False, "error": "Withdraw amount rounds to zero. Try a larger amount."}
             params = BurnNlpParams(sender=sender_hex, nlpAmount=nlp_amount_x18)
-            resp = self.client.market.burn_nlp(params)
+            resp = _send_execute(self.client.market.burn_nlp, params)
             digest = getattr(resp, "digest", None) or getattr(resp, "tx_hash", None)
             return {
                 "success": True,
@@ -4796,6 +4980,9 @@ class NadoClient:
                 "nlp_amount_x18": nlp_amount_x18,
                 "digest": digest,
             }
+        except ExecuteOutcomeUnknown as e:
+            logger.error("burn_nlp outcome UNKNOWN user=%s: %s", _mask_address(self.address or ""), e)
+            return _unknown_outcome_result("vault withdrawal", digest=None)
         except Exception as e:
             logger.error("burn_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
             return {"success": False, "error": self._friendly_error(str(e))}
