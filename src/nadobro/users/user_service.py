@@ -203,6 +203,20 @@ def _invalidate_user_caches(address: Optional[str], telegram_id: int) -> None:
         logger.debug("nado_sync cache clear failed user=%s", telegram_id, exc_info=True)
 
 
+def _forget_signer_clients(signer_address: Optional[str], telegram_id: int) -> None:
+    """Drop the cached signing clients of a signer that was just revoked or replaced:
+    each one holds its decrypted key. They are cached under the SIGNER's address, so
+    clearing by the wallet's address never found them (secrets-revoked-signer-cached)."""
+    signer = str(signer_address or "").strip()
+    if not signer:
+        return
+    for net in ("testnet", "mainnet"):
+        try:
+            clear_client_cache(address=signer, network=net)
+        except Exception:  # noqa: BLE001 - the key is gone from the database either way
+            logger.warning("old signing client not dropped user=%s net=%s", telegram_id, net, exc_info=True)
+
+
 def _is_wallet_fully_linked(user: Optional[UserRow]) -> bool:
     return bool(user and user.linked_signer_address and user.encrypted_linked_signer_pk)
 
@@ -271,6 +285,8 @@ def save_linked_signer(
     salt: bytes = None,
 ) -> None:
     import base64
+
+    prior_signer = getattr(get_user(telegram_id), "linked_signer_address", None)
     execute(
         "UPDATE users SET main_address = %s, linked_signer_address = %s, encrypted_linked_signer_pk = %s, salt = NULL WHERE telegram_id = %s",
         (
@@ -282,6 +298,7 @@ def save_linked_signer(
     )
     invalidate_user_cache(telegram_id)
     _invalidate_user_caches(main_address, telegram_id)
+    _forget_signer_clients(prior_signer, telegram_id)
 
 
 def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> str | None:
@@ -479,12 +496,14 @@ def remove_user_private_key(telegram_id: int, network: str = "testnet") -> tuple
     # entries in the global caches instead of nuking every other user's.
     prior_user = get_user(telegram_id)
     prior_address = prior_user.main_address if prior_user else None
+    prior_signer = getattr(prior_user, "linked_signer_address", None)
     execute(
         "UPDATE users SET main_address = NULL, linked_signer_address = NULL, encrypted_linked_signer_pk = NULL, salt = NULL WHERE telegram_id = %s",
         (telegram_id,),
     )
     invalidate_user_cache(telegram_id)
     _invalidate_user_caches(prior_address, telegram_id)
+    _forget_signer_clients(prior_signer, telegram_id)
     try:
         from src.nadobro.users.audit_log import record_audit_event
 

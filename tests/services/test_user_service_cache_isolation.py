@@ -13,6 +13,8 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
+import pytest
+
 from src.nadobro.venue import nado_client
 
 from src.nadobro.users import user_service
@@ -58,3 +60,40 @@ def test_invalidate_user_caches_handles_missing_address(monkeypatch):
     nado_client._client_cache["0xdead_mainnet"] = object()
     user_service._invalidate_user_caches(None, telegram_id=2)
     assert "0xdead_mainnet" in nado_client._client_cache
+
+
+@pytest.mark.parametrize("how", ["revoke", "relink"])
+def test_a_replaced_signers_clients_are_dropped(monkeypatch, how):
+    """secrets-revoked-signer-cached: signing clients are cached under the SIGNER's
+    address and hold its decrypted key; clearing by wallet address missed them."""
+    from types import SimpleNamespace
+
+    from src.nadobro.strategy import bot_runtime
+
+    wallet, old, new, other = ("0x" + c * 40 for c in "1234")
+    user = SimpleNamespace(main_address=wallet, linked_signer_address=old)
+    p = monkeypatch.setattr
+    p(nado_client, "_client_cache", {})
+    p(nado_client, "_NADO_CLIENT_CACHE", {})
+    p(user_service, "get_user", lambda _u: user)
+
+    def _execute(_sql, params=()):
+        user.linked_signer_address = params[1] if len(params) > 1 else None
+
+    p(user_service, "execute", _execute)
+    p(user_service, "wallet_change_refusal", lambda *_a: None)
+    p(bot_runtime, "prepare_wallet_removal", lambda _u: "")
+    p("src.nadobro.users.audit_log.record_audit_event", lambda *_a, **_k: None)
+    p("src.nadobro.venue.nado_sync.clear_cache", lambda *_a, **_k: None, raising=False)
+    for signer in (old, new, other):
+        for net in ("mainnet", "testnet"):
+            client = SimpleNamespace(address=signer)
+            nado_client._client_cache[nado_client._cache_key_for(signer, net)] = client
+            nado_client._NADO_CLIENT_CACHE[("signer", f"digest-{signer}", net)] = client
+
+    if how == "revoke":
+        assert user_service.remove_user_private_key(1)[0] is True
+    else:
+        user_service.save_linked_signer(1, wallet, new, b"ciphertext")
+    held = {c.address for cache in (nado_client._client_cache, nado_client._NADO_CLIENT_CACHE) for c in cache.values()}
+    assert held == {new, other}
