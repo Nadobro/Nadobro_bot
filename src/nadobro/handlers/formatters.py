@@ -1898,6 +1898,10 @@ def fmt_status_overview(status: dict, onboarding: dict):
         elif _gate_reason_key == "stop_budget_too_tight":
             # A sizing hold: the plan cannot trade inside the user's own PnL stop.
             _resume_line = _loc("Raise the PnL stop, add margin or use fewer rungs to arm.")
+        elif _gate_reason_key == "venue_rejected_triggers":
+            _resume_line = _loc("The bot keeps retrying. If it stays like this, Stop and pick another market.")
+        elif _gate_reason_key == "venue_cancel_pending":
+            _resume_line = _loc("Resumes automatically once the old orders are gone.")
         elif _gate_reason_key in VENUE_GATE_REASONS:
             # A venue hold (position unreadable / residual being cleared) is not a
             # regime verdict — it resumes when the venue read recovers.

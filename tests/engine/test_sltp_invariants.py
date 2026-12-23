@@ -2513,3 +2513,50 @@ def test_every_rung_of_the_ladder_is_worth_the_venue_minimum(strategy, levels):
     assert rungs == cfg["levels_count"] == min(levels, 3)
     assert rungs * 100 <= cfg["total_amount_quote"]
     assert er._live_config_signature(cfg, limits) == er._live_config_signature(*again)
+
+
+def _reverse_grid_rig():
+    from src.nadobro.engine.controllers.reverse_grid import ReverseGridController
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=MID, lot=Decimal("0.0001"), venue_held={PRODUCT: Decimal(0)})
+    return adapter, ReverseGridController(
+        user_id=1, orchestrator=object(), adapter=adapter, inventory=None,
+        configs={"trading_pair": PRODUCT, "levels": 2, "step_pct": Decimal("0.01"),
+                 "order_amount_quote": Decimal(100), "revgrid_chop_stand_down": False})
+
+
+def test_the_reverse_grid_never_stacks_a_ladder_over_one_it_could_not_cancel():
+    """gridengine-7, sameproductcontention-3: a rung whose cancel failed was forgotten and
+    a second ladder armed over it, so a breakout filled twice the size the user set.
+    Behaviour: tests/engine/test_reverse_grid_lost_cancels.py."""
+    import asyncio
+
+    async def run():
+        adapter, ctrl = _reverse_grid_rig()
+        await ctrl.on_tick()
+        first = set(adapter._triggers)
+        adapter.fail_on, adapter.fail_remaining = {"cancel_trigger_order"}, 10 ** 6
+        adapter.set_mid(MID * Decimal("1.03"))
+        await ctrl.on_tick()
+        assert set(adapter._triggers) == first
+        assert first <= set(ctrl.grid_metrics()["grid_trigger_digests"])
+
+    asyncio.run(run())
+
+
+def test_the_reverse_grid_never_stops_out_a_position_it_did_not_open():
+    """sameproductcontention-2: a position opened by hand mid-run got the run's tight
+    reduce-only stop. Behaviour: tests/engine/test_reverse_grid_foreign_fills.py."""
+    import asyncio
+
+    async def run():
+        adapter, ctrl = _reverse_grid_rig()
+        await ctrl.on_tick()
+        adapter.venue_held[PRODUCT] = Decimal(50)
+        for _ in range(3):
+            await ctrl.on_tick()
+        assert not [t for t in adapter._triggers.values() if t.get("kind") == "reduce"]
+        assert ctrl.gate_reason == "venue_foreign_position"
+
+    asyncio.run(run())

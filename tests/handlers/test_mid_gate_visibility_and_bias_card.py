@@ -166,3 +166,15 @@ def test_gate_pause_renders_end_to_end_through_get_user_bot_status(monkeypatch):
     text = fmt_status_overview(status, _ONBOARDING_OK)
     assert "PAUSED" in text
     assert "range is expanding" in text
+
+
+def test_reverse_grid_order_holds_say_what_ends_them():
+    """gridengine-7/-9: neither hold ends "when the venue read recovers"."""
+    def card(reason):
+        return fmt_status_overview(
+            _mid_status(strategy="rgrid", mm_gate_verdict="PAUSE", mm_gate_reason=reason), _ONBOARDING_OK)
+
+    rejected = card("venue_rejected_triggers")
+    assert "not accepting orders" in rejected and "pick another market" in rejected
+    pending = card("venue_cancel_pending")
+    assert "not confirmed cancelled" in pending and "old orders are gone" in pending
