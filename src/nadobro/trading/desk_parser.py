@@ -27,6 +27,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from src.nadobro.utils.text_intent import command_text
 from src.nadobro.trading.desk_plans import (
     DEFAULT_TWAP_INTERVAL_SECONDS,
     EntryTrigger,
@@ -70,10 +71,10 @@ class DeskParseResult:
 
 def looks_like_desk_text(text: str) -> bool:
     """Cheap pre-filter: only trade-verb-bearing statements enter the parser."""
-    raw = (text or "").strip()
+    # A polite request ("can you buy $50 of ETH on spot?") is an instruction;
+    # a real question is not. One shared rule decides (utils.text_intent).
+    raw = command_text(text) or ""
     if not raw or len(raw) > 600:
-        return False
-    if raw.endswith("?") or _QUESTION_START.match(raw):
         return False
     # A bare verb ("buy", "long") is navigation, not an instruction — the
     # interaction-intent handler opens the trade menu for those.
@@ -450,7 +451,41 @@ def parse_desk_intent(
     """
     if not looks_like_desk_text(text):
         return DeskParseResult(not_trade=True)
+    text = command_text(text) or text
+    return _with_canonical_spot(
+        _parse_desk_intent(
+            text, perp_symbols=perp_symbols, spot_symbols=spot_symbols,
+            allow_llm=allow_llm, chat_json_fn=chat_json_fn,
+        ),
+        spot_symbols,
+    )
 
+
+def _with_canonical_spot(result: DeskParseResult, spot_symbols: set[str]) -> DeskParseResult:
+    """SPOT-ALIAS: people say "ETH" and "BTC"; Nado's spot markets are WETH and
+    KBTC. A spot plan naming the everyday symbol is pointed at the real market
+    instead of being refused with "ETH has no spot market on Nado"."""
+    plan = result.plan
+    if plan is None or plan.market != "spot" or not plan.product:
+        return result
+    if plan.product in spot_symbols:
+        return result
+    from src.nadobro.config import normalize_volume_spot_symbol
+
+    canonical = normalize_volume_spot_symbol(plan.product)
+    if canonical in spot_symbols:
+        plan.product = canonical
+    return result
+
+
+def _parse_desk_intent(
+    text: str,
+    *,
+    perp_symbols: set[str],
+    spot_symbols: set[str],
+    allow_llm: bool,
+    chat_json_fn: Optional[Callable],
+) -> DeskParseResult:
     fast = _fast_parse(text, perp_symbols=perp_symbols, spot_symbols=spot_symbols)
     if fast is not None and fast.plan is not None and not fast.clarify:
         return fast

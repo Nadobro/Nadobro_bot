@@ -60,6 +60,24 @@ def _network_of(telegram_id: int) -> str:
     return user.network_mode.value if user else "mainnet"
 
 
+def _venue_min_notional_usd(plan: ExecutionPlan, network: str) -> float:
+    """The market's real minimum order value. Spot markets on Nado require
+    $100; the Desk checked a flat $10 and the venue client then quietly GREW a
+    $50 buy to $100. The plan is refused with the real number instead."""
+    floor = 10.0
+    if plan.market != "spot" or not plan.product:
+        return floor
+    try:
+        from src.nadobro.venue.product_catalog import get_spot_catalog
+
+        info = (get_spot_catalog(network).get("spots") or {}).get(plan.product) or {}
+        venue_min = float(info.get("min_size_x18") or 0) / 1e18
+        return max(floor, venue_min)
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(falls back to the flat floor)
+        logger.debug("desk: spot minimum unresolved for %s", plan.product, exc_info=True)
+        return floor
+
+
 def _mid_for_plan(telegram_id: int, plan: ExecutionPlan, network: str) -> Optional[float]:
     """Mid price from the product's own book (spot id for spot, perp id for perp)."""
     from src.nadobro.config import get_product_id, get_spot_product_id
@@ -296,9 +314,10 @@ async def handle_desk_text(update, context, telegram_id: int, text: str) -> bool
             max_lev = None
 
     mid = await run_blocking(_mid_for_plan, telegram_id, plan, network)
+    venue_min = await run_blocking(_venue_min_notional_usd, plan, network)
     problems = validate_plan(
         plan, perp_symbols=perps, spot_symbols=spots,
-        max_leverage=max_lev, mid_price=mid,
+        max_leverage=max_lev, mid_price=mid, min_notional_usd=venue_min,
     )
     if mid is None:
         problems.append(f"Could not fetch a live price for {plan.product or 'that product'}.")
