@@ -2452,3 +2452,61 @@ def test_a_level_that_would_fire_at_once_is_refused():
     ):
         assert (_tp_sl_error(is_long, 60.0, tp, sl) is None) is ok, (is_long, tp, sl)
     assert _tp_sl_error(True, 0.0, None, 55.0) is not None      # an unread price judges nothing
+
+
+def _armed_stop(monkeypatch, *, live, side="LONG", network="mainnet"):
+    """One bot-side stop at 59000 for 0.1 BTC; ``live`` = what is open on the rule's side."""
+    from src.nadobro.trading import stop_loss_service as sl
+    from src.nadobro.trading import trade_service as ts
+
+    rule = {"active": True, "rule_id": "r", "user_id": 1, "network": network, "product": "BTC-PERP", "side": side,
+            "size": 0.1, "stop_price": 59_000.0, "wallet_address": "0xa", "created_at": "2026-01-01T00:00:00+00:00"}
+    closes, saved = [], []
+    p = monkeypatch.setattr
+    p(sl, "query_all", lambda *_a: [{"key": "stop_loss:1:mainnet:BTC-PERP:r", "value": rule}])
+    p(sl, "query_one", lambda *_a: None)
+    p(sl, "execute_returning", lambda _q, params: saved.append(params[0]) or {"key": params[2]})
+    p(sl, "_linked_wallet", lambda _u: "0xa")
+    p("src.nadobro.i18n.get_user_language", lambda _u: "en")
+    p(ts, "get_product_id", lambda *a, **k: 2)
+    p(ts, "open_size_on_side", lambda *a, **k: live)
+    p(ts, "after_position_closed", lambda *a, **k: [])
+    p(ts, "close_position", lambda _u, _p, **k: closes.append(k) or {"success": True, "cancelled": k["size"]})
+    return sl, closes, saved
+
+
+def test_a_stop_is_judged_on_the_price_of_its_own_network(monkeypatch):
+    """orders-sl-wrong-network-price / copydesk-02 / infra-04: one price map, testnet by
+    default, judged every rule, so a testnet print closed a healthy mainnet position."""
+    pytest.importorskip("psycopg2")
+    sl, closes, _ = _armed_stop(monkeypatch, live=0.1)
+    book = {"testnet": {"BTC": {"mid": 57_000.0}}, "mainnet": {"BTC": {"mid": 60_000.0}}}
+    assert sl.process_stop_losses(book.get) == [] and closes == []
+    book["mainnet"] = {}                                      # unread: wait, never use the other one
+    assert sl.process_stop_losses(book.get) == [] and closes == []
+    book["mainnet"] = {"BTC": {"mid": 58_900.0}}
+    assert len(sl.process_stop_losses(book.get)) == 1 and len(closes) == 1
+
+
+@pytest.mark.parametrize("live,closed", [(0.0, None), (0.04, 0.04), (0.5, 0.1)])
+def test_a_stop_closes_only_the_position_it_was_set_for(monkeypatch, live, closed):
+    """orders-stale-sl-rule / copydesk-03 / infra-05: a leftover long stop bought back a
+    later short, whatever its size, and cancelled every order on the market."""
+    pytest.importorskip("psycopg2")
+    sl, closes, saved = _armed_stop(monkeypatch, live=live)
+    sl.process_stop_losses({"mainnet": {"BTC": {"mid": 58_900.0}}}.get)
+    assert [(c["size"], c["side"], c["cancel_open_orders"]) for c in closes] == (
+        [(closed, "LONG", False)] if closed else [])
+    assert '"active": false' in saved[-1]
+
+
+def test_a_moved_stop_replaces_the_old_one():
+    """orders-sl-move-not-replaced: both stayed armed, so the tighter, abandoned one fired.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    import inspect
+
+    from src.nadobro.trading import trade_service as ts
+
+    src = inspect.getsource(ts.apply_tp_sl_to_open_position)
+    assert src.index("_arm_stop_loss_rule(") < src.index("clear_stop_loss_rules(\n")   # never without a stop

@@ -542,6 +542,7 @@ def fmt_bracket_result(result: dict) -> str:
                 lines.append(
                     f"⚠️ *{_loc_md('Stop Loss')}:* {escape_md(str(result.get('sl_error', _loc('Failed to arm SL rule.'))))}"
                 )
+        lines += [f"⚠️ {escape_md(str(w))}" for w in result.get("warnings") or []]
         return "\n".join(lines)
     return order_failure_text(result, f"❌ *{_loc('Trade Failed')}:* TP/SL")
 

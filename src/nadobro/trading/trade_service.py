@@ -23,7 +23,7 @@ from src.nadobro.config import (
     MIN_TRADE_SIZE_USD,
     get_nado_builder_routing_config,
 )
-from src.nadobro.trading.order_intents import session_linked_digests
+from src.nadobro.trading.order_intents import TAKE_PROFIT_KIND, session_linked_digests, take_profit_digests
 from src.nadobro.users.user_service import get_user, get_user_nado_client, get_user_readonly_client, update_trade_stats, ensure_active_wallet_ready
 from src.nadobro.venue.nado_archive import query_order_by_digest
 from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd, is_product_id_isolated_only
@@ -2209,6 +2209,7 @@ def execute_limit_order(
 
 def _tag_resting_close(
     result: dict, network: str, product_id: int, *, source: str = "manual", strategy_session_id: int | None = None,
+    kind: str | None = None,
 ) -> None:
     """Tag a resting reduce-only order with its owner. Untagged, its fill lands on
     whatever strategy runs on the product (sameproductcontention-1). A lost reply is
@@ -2220,7 +2221,7 @@ def _tag_resting_close(
 
     link_digest_intent(
         str(digest), network, source=source, strategy_session_id=strategy_session_id, product_id=product_id,
-        product_name=get_product_name(product_id, network=network), reduce_only=True,
+        product_name=get_product_name(product_id, network=network), reduce_only=True, **({"kind": kind} if kind else {}),
     )
 
 
@@ -2283,7 +2284,8 @@ def _place_take_profit_order(
     except TypeError:
         # Backward compatibility for mocked/legacy clients without reduce_only.
         tp_result = client.place_limit_order(product_id, float(size), tp, is_buy=(not is_long))
-    _tag_resting_close(tp_result, network, product_id, source=source, strategy_session_id=strategy_session_id)
+    _tag_resting_close(tp_result, network, product_id, source=source, strategy_session_id=strategy_session_id,
+                       kind=TAKE_PROFIT_KIND)
     if tp_result.get("success"):
         return {
             "tp_requested": True,
@@ -2337,6 +2339,77 @@ def _arm_stop_loss_rule(
         "sl_price": float(stop_price or 0),
         "sl_error": result.get("error", "Failed to arm stop-loss."),
     }
+
+
+OLD_TP_MAY_REMAIN = "Your earlier take profit could not be confirmed cancelled. Check Orders and cancel it there."
+OLD_SL_MAY_REMAIN = "Your earlier stop-loss could not be removed and may still fire. Please set the stop again."
+
+
+def _cancel_bot_take_profits(client, network: str, product_id: int, *, keep: str | None = None) -> bool:
+    """Cancel the take profits the bot placed on a product (never the user's other orders),
+    except ``keep``. False when that could not be confirmed."""
+    kept, ok = str(keep or "").lower(), True
+    try:
+        for sender in _order_sender_params(client, network):
+            orders = client.get_open_orders(product_id, refresh=True, sender=sender)
+            if orders is None:                   # DENIED-vs-EMPTY: unknown, not empty
+                ok = False
+                continue
+            digests = [str(o["digest"]) for o in orders if o.get("digest") and str(o["digest"]).lower() != kept]
+            ours = take_profit_digests(network, digests) if digests else set()
+            for digest in digests:
+                if digest.lower() in ours:
+                    ok = bool(client.cancel_order(product_id, digest, sender=sender).get("success")) and ok
+    except Exception:  # noqa: BLE001 - reported to the user as not confirmed
+        logger.warning("take profits on product %s not confirmed cancelled", product_id, exc_info=True)
+        return False
+    return ok
+
+
+def open_size_on_side(telegram_id: int, product: str, network: str, side: str, *, refresh: bool = False) -> float:
+    """How much is open on one side ("LONG"/"SHORT") of a product, across every margin
+    subaccount. RAISES when it cannot be read: unknown is never "flat"."""
+    product_id = get_product_id(product, network=network)
+    client = get_user_nado_client(telegram_id, network=network)
+    if product_id is None or not client:
+        raise RuntimeError("Wallet not initialized or market unknown.")
+    entry = _normalize_net_positions(client.get_all_positions(refresh=refresh) or []).get(int(product_id))
+    return sum(abs(float(leg.get("signed_amount") or 0)) for leg in _legs_on_side(entry, side))
+
+
+def _legs_on_side(entry: dict | None, side: str | None) -> list[dict]:
+    legs = _iter_position_legs(entry)
+    if not side:
+        return legs
+    return [leg for leg in legs if (float(leg.get("signed_amount") or 0) > 0) == (str(side).upper() == "LONG")]
+
+
+def after_position_closed(
+    telegram_id: int, product: str, network: str, *, cancel_take_profit: bool = False, since: str | None = None,
+) -> list[str]:
+    """A close left the product flat, so the stops set for it are over: left armed, one
+    would fire on the next position there (orders-stale-sl-rule). ``since``: when the close
+    began; a stop set after that belongs to a newer position. Returns warnings for the user."""
+    from src.nadobro.trading.stop_loss_service import clear_stop_loss_rules, list_active_stop_loss_rules
+
+    warnings: list[str] = []
+    try:
+        client, product_id = get_user_nado_client(telegram_id, network=network), get_product_id(product, network=network)
+        name = str(product).upper().replace("-PERP", "")
+        armed = any(str(r.get("product") or "").upper().replace("-PERP", "") == name
+                    for r in list_active_stop_loss_rules(telegram_id, network))
+        if not (armed or cancel_take_profit) or not client or product_id is None:
+            return []
+        # Past the cached list of isolated accounts: a live position must keep its stop.
+        if _normalize_net_positions(client.get_all_positions(refresh=True) or []).get(int(product_id)):
+            return []
+        if armed:
+            clear_stop_loss_rules(telegram_id, network, product, reason="position_closed", created_before=since)
+        if cancel_take_profit and not _cancel_bot_take_profits(client, network, int(product_id)):
+            warnings.append(_loc(OLD_TP_MAY_REMAIN))
+    except Exception:  # noqa: BLE001 - the close itself is done; the trigger-time check still guards a stale stop
+        logger.warning("stops of a closed position not cleared user=%s %s", telegram_id, product, exc_info=True)
+    return warnings
 
 
 def apply_tp_sl_to_open_position(
@@ -2421,12 +2494,15 @@ def apply_tp_sl_to_open_position(
             sender=sender_leg,
             covers_whole_leg=lambda: True,
         )
-        _tag_resting_close(tp_res, network, product_id)
+        _tag_resting_close(tp_res, network, product_id, kind=TAKE_PROFIT_KIND)
         if tp_res.get("success"):
             any_ok = True
             out["tp_set"] = True
             out["tp_price"] = float(tp_price)
             out["tp_digest"] = tp_res.get("digest")
+            # Replaced only once the new one rests, so there is never none.
+            if not _cancel_bot_take_profits(client, network, product_id, keep=tp_res.get("digest")):
+                out.setdefault("warnings", []).append(_loc(OLD_TP_MAY_REMAIN))
         else:
             out["tp_set"] = False
             out["tp_price"] = float(tp_price)
@@ -2445,6 +2521,16 @@ def apply_tp_sl_to_open_position(
         out.update(sl_part)
         if sl_part.get("sl_armed"):
             any_ok = True
+            # The user moved the stop: the old one must not fire any more. The new one is
+            # saved first, so the position is never without a stop.
+            from src.nadobro.trading.stop_loss_service import clear_stop_loss_rules
+
+            try:
+                clear_stop_loss_rules(
+                    telegram_id, network, product_name, reason="replaced", keep_rule_id=sl_part.get("sl_rule_id"))
+            except Exception:  # noqa: BLE001 - said to the user: the old stop may still fire
+                logger.error("old stop-loss not replaced user=%s %s", telegram_id, product_name, exc_info=True)
+                out.setdefault("warnings", []).append(_loc(OLD_SL_MAY_REMAIN))
 
     if out.get("tp_requested") and out.get("sl_requested"):
         out["success"] = bool(any_ok)
@@ -3195,6 +3281,9 @@ def close_position(
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
 
+    # ``side``: close only that direction (a stop-loss rule must never close the other one).
+    only_side = kwargs.get("side")
+    began = datetime.now(timezone.utc).isoformat()
     cancelled_orders = 0
     order_errors: list[str] = []
     try:
@@ -3241,8 +3330,9 @@ def close_position(
             }
         return {"success": False, "error": f"No open positions on {product}."}
 
+    legs = _legs_on_side(product_pos, only_side)
     signed_amount = float(product_pos.get("signed_amount", 0) or 0)
-    pos_size = abs(signed_amount)
+    pos_size = sum(abs(float(leg.get("signed_amount") or 0)) for leg in legs) if only_side else abs(signed_amount)
     if pos_size <= 0:
         return {"success": False, "error": f"No open positions on {product}."}
 
@@ -3258,7 +3348,7 @@ def close_position(
     product_name = get_product_name(product_id, network=selected_network)
     total_filled = 0.0
     failed: dict | None = None
-    for leg in _iter_position_legs(product_pos):
+    for leg in legs:
         target = min(close_size - total_filled, abs(float(leg.get("signed_amount", 0) or 0)))
         if target <= 1e-12:
             continue
@@ -3286,7 +3376,8 @@ def close_position(
     if full_close_requested:
         try:
             post_pos = _normalize_net_positions(client.get_all_positions() or []).get(product_id)
-            still_open = bool(post_pos and abs(float(post_pos.get("signed_amount", 0) or 0)) > 0)
+            still_open = bool(_legs_on_side(post_pos, only_side)) if only_side else bool(
+                post_pos and abs(float(post_pos.get("signed_amount", 0) or 0)) > 0)
         except Exception as exc:  # noqa: BLE001 - DENIED-vs-EMPTY: unread is not closed
             logger.warning("close verify: positions unreadable for %s: %s", product, exc)
             still_open = None
@@ -3324,6 +3415,8 @@ def close_position(
                 "success": False,
                 "error": f"Close verification failed for {product}: {', '.join(detail)}.",
             }
+        if not only_side:
+            after_position_closed(telegram_id, product_name, selected_network, since=began)
 
     payload = {
         "success": True,
@@ -3726,6 +3819,8 @@ def close_all_positions(
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
 
+    began = datetime.now(timezone.utc).isoformat()
+
     # Scope: a strategy stop only needs to flatten the one product it traded.
     # When ``only_product`` resolves to a pid, cancel/close JUST that market. Only a
     # caller that names NO product means every market: a name that cannot be resolved
@@ -3863,6 +3958,11 @@ def close_all_positions(
     except Exception as exc:  # noqa: BLE001 - DENIED-vs-EMPTY: unread is not closed
         logger.warning("close-all verify: positions unreadable: %s", exc)
         post_positions, positions_read = {}, False
+    if positions_read:
+        for pid in net_positions:
+            if (only_pid is None or int(pid) == int(only_pid)) and pid not in post_positions:
+                after_position_closed(
+                    telegram_id, get_product_name(pid, network=selected_network), selected_network, since=began)
     if only_pid is not None:
         # Scoped close: only verify the product we actually flattened, so an
         # unrelated position on another market can't false-fail a strategy stop.

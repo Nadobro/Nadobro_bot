@@ -43,6 +43,7 @@ from src.nadobro.models.database import (
 logger = logging.getLogger(__name__)
 
 ORDER_INTENT_PREFIX = "order_intent:"
+TAKE_PROFIT_KIND = "take_profit"
 ACTIVE_STATUSES = {"pending", "recorded", "submitted", "filled"}
 
 # AUDIT-FIX-OI-1: a local lock prevents the in-process race when two coroutines
@@ -252,6 +253,7 @@ def link_digest_intent(
     product_id: int | None = None,
     product_name: str | None = None,
     reduce_only: bool = False,
+    kind: str | None = None,
 ) -> bool:
     """Tag an order digest with its ``source`` (and session, when known) so the
     venue match-sync (``nado_sync._back_link_intent``) attributes the fill
@@ -284,6 +286,8 @@ def link_digest_intent(
         value["product_name"] = str(product_name)
     if reduce_only:
         value["reduce_only"] = True
+    if kind:
+        value["kind"] = str(kind)
     intent_id = f"close:{network}:{digest}"
     try:
         execute(
@@ -331,5 +335,23 @@ def session_linked_digests(network: str, digests: list[str], strategy_session_id
         """,
         (wanted, f"engine:{net}:%", f"close:{net}:%", str(int(strategy_session_id)),
          int(strategy_session_id), wanted),
+    )
+    return {str(r["digest"]) for r in rows or []}
+
+
+def take_profit_digests(network: str, digests: list[str]) -> set[str]:
+    """Which of ``digests`` (returned lower-case) are take profits the bot placed for a
+    manual position. RAISES when the database cannot be read."""
+    from src.nadobro.db import query_all
+
+    wanted = sorted({str(d).strip().lower() for d in digests if str(d or "").strip()})
+    if not wanted:
+        return set()
+    rows = query_all(
+        """
+        SELECT lower(order_digest) AS digest FROM order_intents
+         WHERE lower(order_digest) = ANY(%s) AND intent_id LIKE %s AND value->>'kind' = %s
+        """,
+        (wanted, f"close:{network}:%", TAKE_PROFIT_KIND),
     )
     return {str(r["digest"]) for r in rows or []}

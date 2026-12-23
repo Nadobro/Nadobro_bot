@@ -1,7 +1,11 @@
+import functools
+import itertools
 import logging
+import time
 from datetime import datetime
 from src.nadobro.models.database import AlertCondition, insert_alert, get_alerts_by_user, get_alert_by_id_and_user, update_alert, get_all_active_alerts, update_alert_triggered
 from src.nadobro.config import get_product_id, get_product_name
+from src.nadobro.core.async_utils import run_blocking_db
 from src.nadobro.users.user_service import get_user
 from src.nadobro.i18n import get_active_language, localize_text
 
@@ -126,18 +130,23 @@ def get_triggered_alerts(
     funding_rates: dict = None,
     positions_by_user: dict = None,
     network: str = None,
+    alerts: list | None = None,
 ) -> list:
+    """The alerts whose level is reached. They stay active until ``deliver_notices`` has
+    sent them; one that already waits there is not returned again."""
     # When `network` is provided, evaluate only alerts in that network's
     # table and use it as the source-of-truth for `update_alert_triggered`.
     # Without this scope, alerts from BOTH networks are evaluated against
     # the caller's single price feed — a testnet alert can fire on mainnet
     # prices and vice versa. (Audit 2026-05.)
     triggered = []
-    active_alerts = get_all_active_alerts(network=network)
+    active_alerts = get_all_active_alerts(network=network) if alerts is None else alerts
     for alert in active_alerts:
         if network and (alert.get("network") or network) != network:
             # Belt-and-suspenders: drop any row whose network column
             # disagrees with the requested scope.
+            continue
+        if (network or alert.get("network") or "mainnet", alert.get("id")) in _outbox:
             continue
         product_name = (alert.get("product_name") or "").replace("-PERP", "")
         cond = alert.get("condition")
@@ -191,7 +200,6 @@ def get_triggered_alerts(
             # network table without a `network` column — use the param as
             # source-of-truth so we update the right table.
             alert_network = network or alert.get("network") or "mainnet"
-            update_alert_triggered(alert["id"], network=alert_network)
             if cond in (AlertCondition.FUNDING_ABOVE.value, AlertCondition.FUNDING_BELOW.value):
                 value_type = "funding_rate"
             elif cond in (AlertCondition.PNL_ABOVE.value, AlertCondition.PNL_BELOW.value):
@@ -199,6 +207,8 @@ def get_triggered_alerts(
             else:
                 value_type = "price"
             triggered.append({
+                "id": alert.get("id"),
+                "network": alert_network,
                 "user_id": alert.get("user_id"),
                 "product": alert.get("product_name"),
                 "condition": cond,
@@ -209,3 +219,62 @@ def get_triggered_alerts(
                 "current_price": current_value,
             })
     return triggered
+
+
+# Messages that must reach the user, kept until Telegram takes them. An alert is marked
+# triggered only then, so one that fails to send is not lost (infra-12); a restart finds it
+# still active. Keyed by (network, alert id), or ("notice", n) for a stop-loss notice.
+_outbox: dict[tuple, dict] = {}
+_notice_ids = itertools.count()
+_now = time.time
+_DELIVERY_PASS_SECONDS = 10.0
+_MAX_ATTEMPTS = 10
+_MAX_TIMEOUTS = 3            # a timed-out message may have arrived: do not repeat it for long
+
+
+def queue_notice(user_id: int, text: str, *, alert: tuple[str, int] | None = None) -> None:
+    """Hand over a message for ``deliver_notices``. ``alert`` = (network, alert id)."""
+    _outbox.setdefault(alert or ("notice", next(_notice_ids)), {
+        "user_id": user_id, "text": text, "alert": alert, "sent": False, "due": 0.0, "attempts": 0, "timeouts": 0,
+    })
+
+
+async def deliver_notices(send) -> None:
+    """Send what is due with ``send(chat_id=, text=)``. Never waits out a flood limit and
+    works for a few seconds at most: the next stop-loss scan runs after it."""
+    from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TimedOut
+
+    started = time.monotonic()
+    for key, item in list(_outbox.items()):
+        if time.monotonic() - started > _DELIVERY_PASS_SECONDS:
+            return
+        if item["due"] > _now():
+            continue
+        if not item["sent"]:
+            try:
+                await send(chat_id=item["user_id"], text=item["text"])
+                item["sent"] = True
+            except RetryAfter as exc:
+                wait = exc.retry_after
+                item["due"] = _now() + float(wait.total_seconds() if hasattr(wait, "total_seconds") else wait) + 1.0
+                continue
+            except (Forbidden, BadRequest, ChatMigrated) as exc:
+                logger.warning("notice to %s cannot be delivered: %s", item["user_id"], exc)
+                item["sent"] = True              # it never will be: use the alert up
+            except Exception as exc:  # noqa: BLE001 - temporary: tried again later, a few times
+                item["attempts"] += 1
+                item["timeouts"] += isinstance(exc, TimedOut)
+                if item["attempts"] < _MAX_ATTEMPTS and item["timeouts"] < _MAX_TIMEOUTS:
+                    item["due"] = _now() + min(300.0, 5.0 * 2 ** item["attempts"])
+                    logger.warning("notice to %s not sent yet: %s", item["user_id"], exc)
+                    continue
+                logger.error("notice to %s given up after %s attempts: %s", item["user_id"], item["attempts"], exc)
+                item["sent"] = True
+        if item["alert"]:
+            network, alert_id = item["alert"]
+            try:
+                await run_blocking_db(functools.partial(update_alert_triggered, alert_id, network=network))
+            except Exception:  # noqa: BLE001 - kept, so that it is marked later and not sent twice
+                logger.warning("alert %s delivered but not marked", alert_id, exc_info=True)
+                continue
+        _outbox.pop(key, None)

@@ -602,6 +602,14 @@ def get_or_create_signing_client(
                 _NADO_CLIENT_BUILDS.pop(cache_key, None)
 
 
+def all_market_prices_age(network: str) -> Optional[float]:
+    """Seconds since ``get_all_market_prices`` last got prices from the venue (it serves
+    the last good snapshot when throttled, however old). ``None`` = never."""
+    with _caches_lock:
+        cached = _ALL_PRICES_CACHE.get(network)
+    return time.time() - float(cached.get("ts", 0)) if cached else None
+
+
 def get_or_create_readonly_client(
     address: str,
     network: str = "testnet",

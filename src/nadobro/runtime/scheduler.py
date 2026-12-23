@@ -4,9 +4,9 @@ import time
 from datetime import datetime, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from src.nadobro.utils.env import env_float, env_int
-from src.nadobro.notify.alert_service import get_triggered_alerts
+from src.nadobro.notify.alert_service import deliver_notices, get_triggered_alerts, queue_notice
 from src.nadobro.trading.stop_loss_service import process_stop_losses
-from src.nadobro.venue.nado_client import NadoClient
+from src.nadobro.venue.nado_client import NadoClient, all_market_prices_age, get_or_create_readonly_client
 from src.nadobro.core.async_utils import run_blocking, run_blocking_bg
 from src.nadobro.core.perf import timed_metric
 from src.nadobro.trading.execution_queue import enqueue_alert
@@ -158,7 +158,28 @@ def _alert_condition_label(condition: str) -> str:
     return labels.get(str(condition or ""), str(condition or ""))
 
 
-async def _build_alert_context(network: str | None = None) -> tuple[dict, dict]:
+_ZERO_ADDRESS = "0x" + "0" * 40
+_ALERT_NETWORKS = ("mainnet", "testnet")
+# Older than this, a price snapshot is not judged against: the client serves its last good
+# one for as long as the venue throttles it.
+_SCAN_PRICE_MAX_AGE_SECONDS = 30.0
+
+
+def _market_client(network: str):
+    """Read-only client for one network's public market data."""
+    if _check_client is not None and getattr(_check_client, "network", None) == network:
+        return _check_client
+    return get_or_create_readonly_client(_ZERO_ADDRESS, network)
+
+
+def _scan_prices(network: str) -> dict:
+    """Blocking: that network's own prices, or {} when there are no recent ones."""
+    prices = _market_client(network).get_all_market_prices() or {}
+    age = all_market_prices_age(network)
+    return prices if age is None or age <= _SCAN_PRICE_MAX_AGE_SECONDS else {}
+
+
+async def _build_alert_context(network: str | None = None, active_alerts: list | None = None) -> tuple[dict, dict]:
     """Build optional context maps used by funding/pnl alerts.
 
     ``network`` scopes the scan to the evaluation network (the alert worker's
@@ -173,7 +194,8 @@ async def _build_alert_context(network: str | None = None) -> tuple[dict, dict]:
     funding_rates: dict = {}
     positions_by_user: dict = {}
 
-    active_alerts = await run_blocking(get_all_active_alerts, network)
+    if active_alerts is None:
+        active_alerts = await run_blocking(get_all_active_alerts, network)
     if not active_alerts:
         return funding_rates, positions_by_user
 
@@ -198,19 +220,19 @@ async def _build_alert_context(network: str | None = None) -> tuple[dict, dict]:
                 except Exception:
                     continue
 
-    if needs_funding and _check_client:
+    if needs_funding:
+        def _funding_rate(product: str):
+            client = _market_client(network or "mainnet")
+            pid = get_product_id(product, network=network or "mainnet", client=client)
+            return client.get_funding_rate(pid) if pid is not None else None
+
         for product in funding_products:
             try:
-                pid = get_product_id(
-                    product,
-                    network=getattr(_check_client, "network", "mainnet"),
-                    client=_check_client,
-                )
-                if pid is None:
-                    continue
-                fr = await run_blocking(_check_client.get_funding_rate, pid)
-                if isinstance(fr, dict):
-                    funding_rates[product] = float(fr.get("funding_rate", 0) or 0)
+                fr = await run_blocking(_funding_rate, product)
+                # The rate is a fraction; alert levels are set and shown in percent. An
+                # unknown rate is not 0.
+                if isinstance(fr, dict) and fr.get("funding_rate") is not None:
+                    funding_rates[product] = float(fr["funding_rate"]) * 100.0
             except Exception:
                 continue
 
@@ -262,55 +284,49 @@ async def handle_alert_job(payload: dict):
     global _bot_app, _check_client
     if not _bot_app or not _check_client:
         return
-    try:
-        with timed_metric("scheduler.check_alerts.total"):
-            prices = await _get_market_snapshot()
-        if not prices:
-            return
-        # Scope evaluation to the alert worker's configured network so we
-        # don't fire mainnet alerts against testnet prices (or vice versa).
-        # Alerts in the OTHER network are paused until a second worker
-        # covers it. (Audit 2026-05.)
-        alert_network = getattr(_check_client, "network", "mainnet")
-        funding_rates, positions_by_user = await _build_alert_context(alert_network)
-        triggered = await run_blocking(
-            get_triggered_alerts,
-            prices,
-            funding_rates,
-            positions_by_user,
-            alert_network,
-        )
-        for alert in triggered:
+    with timed_metric("scheduler.check_alerts.total"):
+        # Stops first: no alert, price feed or Telegram failure may hold one up.
+        try:
+            for note in await run_blocking(process_stop_losses, _scan_prices):
+                queue_notice(note["user_id"], note["text"])
+        except Exception as e:
+            logger.error("Stop-loss scan failed: %s", e, exc_info=True)
+        for network in _ALERT_NETWORKS:
             try:
-                from src.nadobro.i18n import language_context, get_user_language, localize_text, get_active_language
-                with language_context(get_user_language(alert["user_id"])):
-                    lang = get_active_language()
-                    condition_label = _alert_condition_label(alert.get("condition"))
-                    target_fmt = _format_alert_metric_value(alert.get("condition"), alert.get("target", 0))
-                    current_fmt = _format_alert_metric_value(
-                        alert.get("condition"),
-                        alert.get("current_value", alert.get("current_price", 0)),
-                    )
-                    msg = (
-                        f"{localize_text('Alert Triggered!', lang)}\n"
-                        f"{alert['product']} {localize_text('is', lang)} {condition_label}: {target_fmt}\n"
-                        f"{localize_text('Current value:', lang)} {current_fmt}"
-                    )
-                await _bot_app.bot.send_message(chat_id=alert["user_id"], text=msg)
-                logger.info(f"Alert sent to user {alert['user_id']}: {alert['product']} {alert['condition']}")
+                await _queue_triggered_alerts(network)
             except Exception as e:
-                logger.error(f"Failed to send alert to {alert['user_id']}: {e}")
-        sl_notifications = await run_blocking(process_stop_losses, prices)
-        for note in sl_notifications:
-            try:
-                from src.nadobro.i18n import language_context, get_user_language, localize_text, get_active_language
-                with language_context(get_user_language(note["user_id"])):
-                    lang = get_active_language()
-                    await _bot_app.bot.send_message(chat_id=note["user_id"], text=localize_text(note["text"], lang))
-            except Exception as e:
-                logger.error("Failed to send stop-loss notification to %s: %s", note.get("user_id"), e)
-    except Exception as e:
-        logger.error(f"Alert check failed: {e}")
+                logger.error("Alert check failed on %s: %s", network, e)
+        await deliver_notices(_bot_app.bot.send_message)
+
+
+async def _queue_triggered_alerts(network: str) -> None:
+    from src.nadobro.i18n import get_active_language, get_user_language, language_context, localize_text
+    from src.nadobro.models.database import get_all_active_alerts
+
+    active = await run_blocking(get_all_active_alerts, network)
+    if not active:
+        return
+    prices = await run_blocking(_scan_prices, network)
+    funding_rates, positions_by_user = await _build_alert_context(network, active)
+    triggered = await run_blocking(
+        get_triggered_alerts, prices, funding_rates, positions_by_user, network, active,
+    )
+    for alert in triggered:
+        with language_context(await run_blocking(get_user_language, alert["user_id"])):
+            lang = get_active_language()
+            condition_label = _alert_condition_label(alert.get("condition"))
+            target_fmt = _format_alert_metric_value(alert.get("condition"), alert.get("target", 0))
+            current_fmt = _format_alert_metric_value(
+                alert.get("condition"),
+                alert.get("current_value", alert.get("current_price", 0)),
+            )
+            msg = (
+                f"{localize_text('Alert Triggered!', lang)}\n"
+                f"{alert['product']} {localize_text('is', lang)} {condition_label}: {target_fmt}\n"
+                f"{localize_text('Current value:', lang)} {current_fmt}"
+            )
+        queue_notice(alert["user_id"], msg, alert=(network, alert["id"]))
+        logger.info("Alert triggered for user %s: %s %s", alert["user_id"], alert["product"], alert["condition"])
 
 
 async def tick_price_tracker():
