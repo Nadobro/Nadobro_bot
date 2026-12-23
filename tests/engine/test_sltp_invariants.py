@@ -1982,3 +1982,29 @@ def test_the_venue_stop_survives_an_unread_position_and_a_denied_cancel():
             state = {"_venue_stop": {"product_id": 2, "digests": ["0x1"]}}
             assert asyncio.run(sync_session_venue_stop(_Denied(), snap, 10.0, state)) is False
             assert state["_venue_stop"]["digests"] == ["0x1"], snap
+
+
+def test_a_foreign_position_is_neither_judged_nor_closed_by_the_rail():
+    """sameproductcontention-1: the user's own trade on the run's product tripped the
+    run's stop and was market-closed with it. Behaviour, including the closes:
+    tests/strategy/test_foreign_position.py."""
+    import inspect
+    from pathlib import Path
+
+    from src.nadobro.trading import live_session as ls
+
+    ledger = ls._replay_foreign_fills([{"order_digest": "0x1", "side": "long", "base": 0.1, "price": 60000.0}])
+    assert abs(ls.foreign_part(0.105, ledger, 0.005) - 0.1) < 1e-12
+    # Never on one proof alone: the run's own exposure always stays the rail's.
+    assert ls.foreign_part(0.005, ledger, 0.005) == 0.0
+    assert ls.foreign_part(0.105, (0.0, 0.0, 0.0), 0.005) == 0.0
+    assert "foreign_part(" in inspect.getsource(ls.get_live_session_snapshot)
+
+    root = Path("src/nadobro/strategy")
+    for name, func, whole in (
+        ("bot_runtime.py", "async def _close_session_product(", "close_all_positions, telegram_id"),
+        ("strategy_lifecycle.py", "def cleanup_strategy_positions(", "return close_all_positions("),
+    ):
+        body = (root / name).read_text()
+        body = body[body.index(func):]
+        assert body.index("close_own_part_only") < body.index(whole), name

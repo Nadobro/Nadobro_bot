@@ -182,6 +182,8 @@ def _stop_strategy(telegram_id: int, network: str, state: dict) -> SwitchItem:
         label=str(res.get("strategy") or ""),
         product=str(res.get("product") or ""),
         error=str(res.get("error") or "")[:240],
+        # The user's own position on the run's product is never closed for them.
+        warning=POSITION_MAY_BE_OPEN if (res.get("ok") and res.get("left_open")) else "",
     )
 
 

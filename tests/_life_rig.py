@@ -62,7 +62,10 @@ class FakeVenue:
 
     def place_market_order(self, pid, size, is_buy, **kwargs):
         self.closes.append((pid, size, bool(kwargs.get("reduce_only"))))
-        self.pos.pop(pid, None)
+        left = self.pos.get(pid, 0.0) + (size if is_buy else -size)
+        self.pos[pid] = left
+        if abs(left) < 1e-12:
+            self.pos.pop(pid)
         return {"success": True, "digest": f"0xclose{pid}"}
 
 
@@ -84,6 +87,7 @@ class Rig:
         self.settings: dict = {}
         self.paused = False
         self.desk_plans: list[dict] = []
+        self.foreign_fills: list[dict] = []
         self.venue = FakeVenue()
         self.user = SimpleNamespace(
             network_mode=SimpleNamespace(value=NET), main_address=WALLET, language="en",
@@ -132,6 +136,7 @@ class Rig:
         p(ts, "_get_post_fill_price", lambda *a, **k: 100.0)
         p(ts, "_record_close_in_db", lambda *a, **k: None)
         p(oi, "link_digest_intent", lambda *a, **k: True)
+        p(ls, "_load_foreign_fills", lambda *a, **k: [dict(f) for f in self.foreign_fills])
         self.real_snapshot = ls.get_live_session_snapshot
         p(ls, "get_live_session_snapshot", lambda *a, **k: dict(self.snap))
         p(br, "_sweep_bot_trigger_orders_sync", lambda *a, **k: {"success": True, "cancelled": 0})

@@ -90,7 +90,11 @@ from src.nadobro.strategy.strategy_registry import (
     runtime_strategy_default,
     strategy_display_name,
 )
-from src.nadobro.strategy.strategy_lifecycle import cleanup_strategy_positions, unresolved_close_product
+from src.nadobro.strategy.strategy_lifecycle import (
+    cleanup_strategy_positions,
+    close_own_part_only,
+    unresolved_close_product,
+)
 from src.nadobro.strategy import pending_cleanup
 
 logger = logging.getLogger(__name__)
@@ -953,10 +957,14 @@ def _migrate_legacy_bro_state(telegram_id: int, network: str, state: dict) -> di
 async def _close_session_product(telegram_id: int, network: str, state: dict) -> dict:
     """Cancel + flatten the run's OWN product for a session rail (lifecycle-rail-
     flattens-whole-account). The rails used to call ``close_all_positions``
-    unscoped, which market-closed every other position on the account too."""
+    unscoped, which market-closed every other position on the account too. A
+    position somebody else opened on the SAME product is left open as well."""
     unresolved = unresolved_close_product(network, state)
     if unresolved is not None:
         return unresolved
+    own_only = await run_blocking(close_own_part_only, telegram_id, network, state)
+    if own_only is not None:
+        return own_only
     return await run_blocking(
         close_all_positions, telegram_id, network,
         only_product=str(state.get("product") or "").strip(),
@@ -2487,6 +2495,25 @@ def _retry_stop_leftovers(telegram_id: int, network: str, state: dict, strategy:
     return _cancel_leftover_resting_orders(telegram_id, network, state, strategy)
 
 
+_LEFT_OPEN_TEXT = (
+    "ℹ️ Your {side} {size} {product} position on {network} was not opened by {strategy}, so it was "
+    "left open. All resting orders on this market were cancelled, including your own take-profit "
+    "or stop orders: place them again if you need them."
+)
+
+
+def _left_open_fmt(close_res: dict, network: str, state: dict) -> dict | None:
+    """Fields of ``_LEFT_OPEN_TEXT`` when a stop left another owner's position open."""
+    left = float(close_res.get("left_open") or 0.0) if isinstance(close_res, dict) else 0.0
+    if not left:
+        return None
+    return {
+        "side": "LONG" if left > 0 else "SHORT", "size": f"{abs(left):g}", "network": network,
+        "product": f"{str(state.get('product') or '').upper().removesuffix('-PERP')}-PERP",
+        "strategy": _strategy_display_name(str(state.get("strategy") or "")),
+    }
+
+
 def _position_unconfirmed_note(labels: list[str]) -> str:
     if not labels:
         return ""
@@ -2613,6 +2640,9 @@ async def _stop_session_steps(
         await run_blocking_db(_finalize_session, state, stop_reason=reason)
     try:
         await report(close_res)
+        left_open = _left_open_fmt(close_res, network, state)
+        if left_open:
+            await _notify(telegram_id, _LEFT_OPEN_TEXT, **left_open)
     except Exception:  # noqa: BLE001 - the record below must still be written
         logger.warning("session %s report failed user=%s", reason, telegram_id, exc_info=True)
     triggers_ok = await _clear_stopped_run_triggers(client, network, state, flat=closed)
@@ -2777,7 +2807,7 @@ def _stop_running_strategy_steps(
     only once all of it is confirmed. A crash or an unconfirmed venue half leaves
     it pending for Stop / /stop_all / the network switch to retry.
     Returns ``{"engine_ok", "engine_error", "cleanup_ok", "cleanup_error",
-    "triggers_ok"}``."""
+    "triggers_ok", "left_open_note"}``."""
     pending = pending_cleanup.begin(telegram_id, network, state, stop_reason) if cancel_orders else None
     state["running"] = False
     _save_state(telegram_id, network, state)
@@ -2802,7 +2832,7 @@ def _stop_running_strategy_steps(
     engine_ok, engine_error = _stop_engine_runtime_for_state(telegram_id, network, state)
 
     cleanup_ok, cleanup_error = True, None
-    triggers_ok = True
+    triggers_ok, left_open_note = True, ""
     if cancel_orders and _is_other_wallet(telegram_id, state.get("wallet_address")):
         cleanup_ok, cleanup_error = False, _other_wallet_error(state)
     elif cancel_orders:
@@ -2839,6 +2869,8 @@ def _stop_running_strategy_steps(
                 logger.warning("stop: venue trigger sweep failed user=%s", telegram_id, exc_info=True)
         cleanup_ok = bool(close_res.get("success"))
         cleanup_error = None if cleanup_ok else str(close_res.get("error") or "unknown")
+        left_open = _left_open_fmt(close_res, network, state)
+        left_open_note = _user_text(_LEFT_OPEN_TEXT, **left_open) if left_open else ""
 
     pending_cleanup.end(
         pending,
@@ -2853,6 +2885,7 @@ def _stop_running_strategy_steps(
         "cleanup_ok": cleanup_ok,
         "cleanup_error": cleanup_error,
         "triggers_ok": triggers_ok,
+        "left_open_note": left_open_note,
     }
 
 
@@ -2903,9 +2936,12 @@ def stop_user_bot(telegram_id: int, cancel_orders: bool = True) -> tuple[bool, s
             "cancelled — tap Stop again to retry."
         )
 
-    summary = _session_fee_truth_summary(state)
-    base_msg = "Strategy bot stopped. Open orders cancellation requested."
-    return True, f"{base_msg}\n{summary}" if summary else base_msg
+    parts = [
+        "Strategy bot stopped. Open orders cancellation requested.",
+        str(res.get("left_open_note") or ""),
+        _session_fee_truth_summary(state),
+    ]
+    return True, "\n".join(p for p in parts if p)
 
 
 def _session_fee_truth_summary(state: dict) -> str:
@@ -2953,6 +2989,7 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
     unconfirmed: list[str] = []
     close_errors: list[str] = []
     stop_errors: list[str] = []
+    left_open_notes: list[str] = []
     rows = query_all(
         "SELECT key, value FROM bot_state WHERE key LIKE %s",
         (f"{STATE_PREFIX}{telegram_id}:%",),
@@ -2996,6 +3033,8 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
                 close_errors.append(f"{network}: {res['cleanup_error']}")
             if not res["triggers_ok"]:
                 close_errors.append(f"{network}: venue trigger orders not confirmed cancelled")
+            if res.get("left_open_note"):
+                left_open_notes.append(str(res["left_open_note"]))
             stopped += 1
         except Exception as exc:
             key = str(row.get("key", ""))
@@ -3011,6 +3050,7 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
                 " Open resting orders were cancelled and positions closed on Nado per stopped strategy "
                 "(same behavior as single-bot stop)."
             )
+        cleanup_note = "\n".join([cleanup_note, *left_open_notes])
         if all_errors:
             return True, (
                 f"Stopped {stopped} running strategy loop(s). Some stop/cleanup actions failed: "
@@ -3336,7 +3376,7 @@ def stop_strategy_for_network_switch(telegram_id: int, network: str, state: dict
     runtime is single-active-network — Stop, /status and the cards only read the
     active network — so a run left behind would be stranded out of reach.
 
-    Returns ``{"strategy", "product", "ok", "error"}``; ``ok`` is True only when
+    Returns ``{"strategy", "product", "ok", "error", "left_open"}``; ``ok`` is True only when
     the engine stop, the flatten + cancel and the trigger sweep are all
     CONFIRMED (anything else stays recorded as a pending cleanup)."""
     strategy = _normalize_strategy_id(str(state.get("strategy") or ""))
@@ -3351,7 +3391,8 @@ def stop_strategy_for_network_switch(telegram_id: int, network: str, state: dict
             or (f"engine cleanup failed: {res['engine_error'] or 'unknown'}" if not res["engine_ok"] else None)
             or "venue triggers not confirmed cancelled"
         )
-    return {"strategy": strategy, "product": product, "ok": ok, "error": error}
+    return {"strategy": strategy, "product": product, "ok": ok, "error": error,
+            "left_open": bool(res.get("left_open_note"))}
 
 
 def stop_runtime():
