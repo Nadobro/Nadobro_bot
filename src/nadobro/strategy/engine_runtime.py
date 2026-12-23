@@ -3481,6 +3481,9 @@ async def _run_engine_cycle_locked(
                                     close_delta_neutral_legs,
                                     telegram_id, product, network,
                                     source="dn_rebuild_reconcile",
+                                    # Scoped to this session's own fills — an
+                                    # unscoped flatten sold the user's holdings.
+                                    strategy_session_id=state.get("strategy_session_id"),
                                 )
                             except Exception:  # noqa: BLE001 - best-effort safety net
                                 logger.warning(

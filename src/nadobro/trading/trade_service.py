@@ -2857,8 +2857,14 @@ def _close_spot_leg_with_sweep(
     source: str,
     strategy_session_id: int | None,
     max_rounds: int = 3,
+    max_base: float | None = None,
 ) -> dict:
     """Flatten the spot leg and VERIFY it, retrying up to ``max_rounds``.
+
+    ``max_base`` (DN-STOP-SELLS-USER-HOLDINGS) caps the sweep at the base this
+    session itself bought: the wallet balance above that cap is the user's own
+    coins and is treated as the floor, never sold. ``None`` sweeps the whole
+    balance (callers that own the entire balance by construction).
 
     A single market sell can partial-fill on a thin book or be rejected, which
     is how the DN spot leg got stranded after a stop. Each round re-reads the
@@ -2872,8 +2878,13 @@ def _close_spot_leg_with_sweep(
 
     last_sell: dict = {"success": True, "skipped": True, "spot_size": 0.0}
     rounds = 0
+    # The user's own balance: whatever the wallet holds beyond what this session
+    # bought. Fixed ONCE from the first read so each round sells down to it.
+    floor = 0.0
+    if max_base is not None:
+        floor = max(0.0, _read_spot_balance(readonly, spot_product_id) - max(0.0, float(max_base)))
     for _ in range(max_rounds):
-        size = _read_spot_balance(readonly, spot_product_id)
+        size = _read_spot_balance(readonly, spot_product_id) - floor
         if size <= 0:
             return {"success": True, "spot_size": 0.0, "rounds": rounds, "skipped": rounds == 0}
         mid = _spot_mid(readonly, spot_product_id)
@@ -2892,7 +2903,7 @@ def _close_spot_leg_with_sweep(
             break  # rejection (e.g. sub-min) — verify below, don't spin
 
     # Final verification — flat, dust-only, or genuinely still exposed.
-    final_size = _read_spot_balance(readonly, spot_product_id)
+    final_size = max(0.0, _read_spot_balance(readonly, spot_product_id) - floor)
     mid = _spot_mid(readonly, spot_product_id)
     final_value = final_size * mid if mid > 0 else 0.0
     if final_size <= 0 or (mid > 0 and final_value < MIN_TRADE_SIZE_USD):
@@ -2909,6 +2920,37 @@ def _close_spot_leg_with_sweep(
         "residual_value_usd": final_value,
         "rounds": rounds,
     }
+
+
+def _dn_session_owned_base(strategy_session_id: int | None, network: str) -> dict | None:
+    """Net base this session holds per product_id, or ``None`` if unknowable.
+
+    ``None`` (no session id, or the fills could not be read) means "cannot
+    attribute" and the caller must close nothing — it is never read as "flat".
+    """
+    if strategy_session_id is None:
+        return None
+    try:
+        from src.nadobro.models.database import get_session_net_base_by_product
+
+        return dict(get_session_net_base_by_product(int(strategy_session_id), network) or {})
+    except Exception:  # noqa: BLE001  # policy: fail-closed(unknown attribution -> close nothing)
+        logger.warning(
+            "dn close: session-fill attribution unreadable for session %s",
+            strategy_session_id, exc_info=True,
+        )
+        return None
+
+
+def _venue_position_is_short(telegram_id: int, product_id: int | None, network: str) -> bool:
+    """True only when the account's net position on ``product_id`` is short."""
+    if product_id is None:
+        return False
+    client = get_user_nado_client(telegram_id, network=network)
+    if not client:
+        return False
+    pos = _normalize_net_positions(client.get_all_positions() or []).get(int(product_id))
+    return bool(pos) and float(pos.get("signed_amount", 0) or 0) < 0
 
 
 def close_delta_neutral_legs(
@@ -2936,14 +2978,49 @@ def close_delta_neutral_legs(
     spot_product_id = dn_pair.get("spot_product_id")
     spot_symbol = str(dn_pair.get("spot_symbol") or asset).upper()
 
+    # DN-STOP-SELLS-USER-HOLDINGS: Stop used to sell the account's WHOLE spot
+    # balance and close the WHOLE perp position on the pair — including coins and
+    # positions the user held for their own reasons. Close only what this session
+    # opened, from the persisted per-session fills. If that cannot be read we
+    # close NOTHING and say so: selling coins we cannot prove are ours is worse
+    # than leaving a hedged pair for the user to close.
+    owned = _dn_session_owned_base(strategy_session_id, selected_network)
+    if owned is None:
+        return {
+            "success": False,
+            "asset": asset,
+            "error": (
+                f"Could not confirm which {asset} holdings this Delta Neutral run opened, "
+                "so nothing was closed. Both legs are still open — close them from Portfolio."
+            ),
+            "perp": {"success": False, "skipped": True},
+            "spot": {"success": False, "skipped": True},
+        }
+    perp_product_id = get_product_id(perp_product, network=selected_network)
+    perp_owned = float(owned.get(int(perp_product_id), 0)) if perp_product_id is not None else 0.0
+    # The session's perp leg is a SHORT (net sold). Nothing net-sold -> nothing of
+    # ours to close; a net-long reading is not a DN leg and is left alone.
+    perp_close_size = max(0.0, -perp_owned)
+
     perp_result: dict = {"success": True, "skipped": True}
     try:
-        close_result = close_position(
-            telegram_id,
-            perp_product,
-            network=selected_network,
-            source=source,
-            strategy_session_id=strategy_session_id,
+        if perp_close_size > 0 and not _venue_position_is_short(
+            telegram_id, perp_product_id, selected_network
+        ):
+            # The account is flat or net LONG there: a reduce-only "close" would
+            # sell the user's own long. The session's short is already netted out.
+            perp_close_size = 0.0
+        close_result = (
+            close_position(
+                telegram_id,
+                perp_product,
+                size=perp_close_size,
+                network=selected_network,
+                source=source,
+                strategy_session_id=strategy_session_id,
+            )
+            if perp_close_size > 0
+            else {"success": False, "error": f"No open positions on {perp_product}."}
         )
         if close_result.get("success") or "No open positions" in str(close_result.get("error") or ""):
             perp_result = close_result if close_result.get("success") else {"success": True, "skipped": True}
@@ -2969,6 +3046,7 @@ def close_delta_neutral_legs(
                 slippage_pct=slippage_pct,
                 source=source,
                 strategy_session_id=strategy_session_id,
+                max_base=max(0.0, float(owned.get(int(spot_product_id), 0))),
             )
     except Exception as e:
         spot_result = {"success": False, "error": str(e)}
