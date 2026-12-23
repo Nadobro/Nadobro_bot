@@ -695,6 +695,8 @@ def get_live_session_snapshot(
         # False: the venue position could not be read and nothing is stored, so
         # every position/uPnL figure above is a placeholder (never "flat").
         "position_known": position_known,
+        # Epoch seconds of the position read behind ``net_base``; 0 when undated.
+        "position_synced_ts": _f(pos.get("synced_ts")),
         # True: the figures come from an old stored row (brought up to date with
         # the run's own fills since), not a current read.
         "position_estimated": position_estimated,

@@ -203,3 +203,99 @@ def test_the_classic_path_signs_the_same_leverage_as_the_fused_path():
     # The fused run's initial placements also sign 5, and its replaces sign 5.
     assert set(fused.place_leverages) == {5}
     assert set(fused.cap_leverages) == {5}
+
+
+# --- a lost reply (unknownoutcomesiblings-05) --------------------------------
+
+class _LostReplyAdapter(MockNadoAdapter):
+    """cancel_and_place answers with a LOST REPLY ``lose`` times: the request was
+    sent and ``landed`` says whether the venue applied it. Either way the adapter
+    raises with the new order as it tracks it, as the real adapter does."""
+
+    def __init__(self, *, lose, landed=True, old_survives=False, tracked=True, **kw):
+        super().__init__(**kw)
+        self._lose, self._landed, self._tracked = lose, landed, tracked
+        self._old_survives = old_survives
+
+    async def cancel_and_place(self, cancel_order_id, *a, **kw):
+        from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, OrderState
+
+        if self._lose <= 0:
+            return await super().cancel_and_place(cancel_order_id, *a, **kw)
+        self._lose -= 1
+        old = self._orders[cancel_order_id]
+        order = await super().cancel_and_place(cancel_order_id, *a, **kw)
+        if not self._landed or self._old_survives:
+            old.state = OrderState.OPEN
+        if not self._landed:
+            self._orders[order.id].state = OrderState.CANCELLED     # "expired"
+        if not self._tracked:
+            raise AdapterOutcomeUnknown("read timed out")
+        raise AdapterOutcomeUnknown("read timed out", digest=order.id, order=order)
+
+
+def _tracked_order_ids(orch, c):
+    return {ex.order.id for ex in orch.list(c.id) if ex.order and not ex.is_terminated}
+
+
+def test_a_lost_reply_adopts_the_new_quote_and_never_places_a_second():
+    adapter = _LostReplyAdapter(lose=1, mid=Decimal(100), auto_fill_market=False)
+    orch, c = _run(adapter, _enabled(), mids=[100, 100.5])
+    live = _live_orders(adapter)
+    assert len(live) == 2, "a lost reply left an extra live quote"
+    assert {o.id for o in live} == _tracked_order_ids(orch, c)
+    # The slot follows the adopted order, so the next requote moves THAT quote.
+    asyncio.run(_tick(adapter, orch, c, 101))
+    assert len(_live_orders(adapter)) == 2
+
+
+async def _tick(adapter, orch, c, mid):
+    adapter.set_mid(Decimal(str(mid)))
+    await orch.tick_controller(c.id)
+
+
+def test_a_lost_reply_that_never_landed_still_retires_the_old_quote():
+    adapter = _LostReplyAdapter(lose=1, landed=False, mid=Decimal(100), auto_fill_market=False)
+    orch, c = _run(adapter, _enabled(), mids=[100, 100.5, 100.5])
+    live = _live_orders(adapter)
+    assert len(live) == 2
+    assert {o.id for o in live} == _tracked_order_ids(orch, c)
+    assert max(float(o.price) for o in live if o.side.name == "BUY") > 99.4
+
+
+def test_an_old_quote_that_cannot_be_confirmed_gone_is_kept_and_retried():
+    adapter = _LostReplyAdapter(lose=1, old_survives=True, mid=Decimal(100),
+                                auto_fill_market=False, fail_on=["cancel_order"], fail_times=0)
+
+    async def body():
+        orch = ExecutorOrchestrator()
+        c = MarketMakingController(
+            user_id=1, orchestrator=orch, adapter=adapter, inventory=InventoryRepository(),
+            configs={**_enabled(), "max_net_exposure_pct": "1000", "margin_quote": "100"},
+            controller_id="mm-cap",
+        )
+        await orch.spawn_controller(c)
+        await _tick(adapter, orch, c, 100)
+        old_bid = next(o.id for o in _live_orders(adapter) if o.side.name == "BUY")
+        adapter.fail_remaining = 99                       # the cancel cannot go through
+        await _tick(adapter, orch, c, 100.5)
+        assert adapter._orders[old_bid].state.value == "OPEN"
+        # Still ours to clear, and still counted as resting on the side.
+        assert c._resting_side_notional(True, exclude_level=0) >= Decimal(100)
+        adapter.fail_remaining = 0
+        await _tick(adapter, orch, c, 100.5)
+        return orch, c
+
+    orch, c = asyncio.run(body())
+    live = _live_orders(adapter)
+    assert len(live) == 2
+    assert {o.id for o in live} == _tracked_order_ids(orch, c)
+    assert c._resting_side_notional(True, exclude_level=0) == 0
+
+
+def test_an_untrackable_lost_reply_holds_the_slot():
+    adapter = _LostReplyAdapter(lose=99, landed=False, tracked=False, mid=Decimal(100),
+                                auto_fill_market=False)
+    _run(adapter, _enabled(), mids=[100, 100.5])
+    assert adapter.cancelled == []               # nothing placed over a possible quote
+    assert len(_live_orders(adapter)) == 2

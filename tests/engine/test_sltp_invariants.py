@@ -2639,6 +2639,128 @@ def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
     from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, NadoOrder, OrderState
     from src.nadobro.engine.controllers.desk import DeskController
     from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan
+
+
+def test_a_lost_requote_reply_never_leaves_an_unowned_quote():
+    """unknownoutcomesiblings-05: Mid read a timed-out cancel_and_place as "nothing
+    happened" and placed again over a quote that had landed.
+    Behaviour: tests/engine/controllers/test_mm_cancel_and_place.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+
+    src = inspect.getsource(MM._replace_quote)
+    unknown = src.index("except AdapterOutcomeUnknown")
+    assert unknown < src.index("except Exception")
+    assert "return True" in src[unknown:src.index("except Exception")]
+
+
+def test_reweighting_the_ladder_never_pulls_a_quote_or_adds_size():
+    """midhlsignalpath-sr-shaping-cancels-quotes: a rung planned larger was judged
+    against the other rungs' old sizes and cancelled. It takes what is left instead,
+    and filled inventory over the cap still refuses it."""
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+    from src.nadobro.engine.types import TradeType
+
+    def rung(inventory):
+        c = SimpleNamespace(
+            order_amount_quote=Decimal(500), trading_pair="P",
+            adapter=SimpleNamespace(min_notional=lambda _p: Decimal(10)),
+            _quoting_cap_quote=lambda _m: Decimal(500), _base_value=lambda _m: Decimal(inventory),
+            _resting_side_notional=lambda *_a: Decimal(250), _slot_order_live=lambda _s: True)
+        return MM._clamped_rung_quote(
+            c, TradeType.BUY, Decimal(100), Decimal(259), SimpleNamespace(size_quote=Decimal(250)), 0)
+
+    assert rung(0) == Decimal(250)
+    assert rung(400) == 0
+
+
+def test_a_rebuilt_mid_run_keeps_the_position_it_holds():
+    """mmengine-mid-rebuild-resets-exposure: the rebuild after a venue outage cleared
+    the run's inventory and Mid quoted a fresh full deployment on top of it.
+    Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import inspect
+
+    from src.nadobro.strategy import engine_runtime as er
+
+    start = inspect.getsource(er.EngineRuntime.start)
+    assert "if callable(clear_inv) and not keep_inventory:" in start
+    cycle = inspect.getsource(er._run_engine_cycle_locked)
+    assert 'keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0' in cycle
+
+
+def test_mid_never_quotes_more_than_the_deployed_size_per_side():
+    """mmengine-mid-aggressive-over-cap: Aggressive maps 1.25x and only a live overlay
+    signal clamped it, so without one the risk engine refused every order."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    settings = {"notional_usd": 100.0, "cycle_notional_usd": 100.0, "mid_execution_mode": "aggressive"}
+    cfg = er.map_strategy_config("mid", settings, Decimal(100), product="BTC-PERP", leverage=5)
+    limits = er.map_risk_limits(settings, "mid", leverage=5)
+    er._cap_mid_order_to_deployment(cfg, limits)
+    assert cfg["order_amount_quote"] == limits.max_single_order_quote == Decimal("500.0")
+
+
+def test_a_live_edit_never_drops_mids_fee_floor():
+    """mmengine-mid-fee-floor-lost: re-applying the config put the half-spread floor
+    back to the unprofiled one, so a SPREAD session quoted inside its own fees."""
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.strategy import engine_runtime as er
+
+    cfg = er.map_strategy_config(
+        "mid", {"notional_usd": 100.0, "spread_bp": 1.0}, Decimal(100), product="BTC-PERP")
+    c = MarketMakingController(
+        user_id=1, orchestrator=ExecutorOrchestrator(), adapter=None,
+        inventory=InventoryRepository(), configs=dict(cfg))
+    c.profile = "spread"
+    c.apply_profile_floor()
+    floor = c.spread_floor_half_pct
+    er._apply_mid_controller_config(c, dict(cfg))
+    assert floor > Decimal(str(cfg["spread_floor_half_pct"]))
+    assert min(c.spread_floor_half_pct, c.spread_bid_pct, c.spread_ask_pct) >= floor
+
+
+def test_a_hedge_never_opens_over_an_account_it_could_not_read():
+    """unknownoutcomesiblings-11: a denied position read fell back to the book, which a
+    rebuild has just cleared, so a second hedge opened on top of the first.
+    Behaviour: tests/engine/controllers/test_dn_double_open.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
+
+    admission = inspect.getsource(DN._open_cycle)
+    assert admission.index("_wait_for_a_readable_account(_unread)") < admission.index("_spawn_leg(")
+    read = inspect.getsource(DN._account_net_base)
+    assert "if self.adapter.balance_not_listed(pair) else None" in read
+
+
+def test_an_edit_never_loosens_a_running_volume_stop():
+    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to a target and a
+    stop. An edit during the run may tighten them, never loosen them, and what the run
+    uses is what /status reads. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    state = {"target_volume_usd": 10_000.0, "sl_pct": 5.0}
+    er._hold_vol_run_terms(state)
+    for sl, target, want in ((10.0, 100_000.0, (5.0, 10_000.0)), (0.0, 0.0, (5.0, 0.0)),
+                             (2.0, 2_000.0, (2.0, 2_000.0)), (5.0, 10_000.0, (5.0, 10_000.0))):
+        state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
+        er._hold_vol_run_terms(state)
+        assert (state["sl_pct"], state["target_volume_usd"]) == want
+
+
+def test_mid_never_opens_against_a_position_the_user_already_closed():
+    """sameproductcontention-5-manual-close-desyncs-inventory: Mid knows only its own
+    fills, so after a hand close it rested ordinary asks against nothing and built a real
+    short up to twice its cap. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import asyncio
+    import time
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
     from src.nadobro.engine.inventory import InventoryRepository
     from src.nadobro.engine.orchestrator import ExecutorOrchestrator
     from src.nadobro.engine.types import TradeType
@@ -3011,3 +3133,126 @@ def test_a_wallet_switch_does_not_end_a_stop():
     assert "wallet_switch" in inspect.getsource(nado_sync._write_positions)
     src = inspect.getsource(sl._position_closed_since)
     assert "IS DISTINCT FROM 'wallet_switch'" in src and "c.subaccount" in src
+
+
+    adapter, hold = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False), InventoryRepository()
+    orch = ExecutorOrchestrator()
+    c = MarketMakingController(
+        controller_id="m", user_id=1, adapter=adapter, inventory=hold, orchestrator=orch,
+        configs={"trading_pair": "BTC-PERP", "order_amount_quote": "100", "spread_pct": "0.001"},
+    )
+
+    def asks():
+        return [o for o in adapter._orders.values()
+                if o.side is TradeType.SELL and not o.state.is_terminal]
+
+    async def go():
+        await orch.spawn_controller(c)
+        hold.apply_fill(1, "BTC-PERP", "m", TradeType.BUY, 1, 100)
+        await orch.tick_controller(c.id)
+        assert asks()
+        for i in range(2):
+            c.note_venue_base("0", time.time() + 60 + i)
+            await orch.tick_controller(c.id)
+        assert not asks()
+        # The run is flat and the user opened a long of their own: not ours to sell.
+        hold.apply_fill(1, "BTC-PERP", "m", TradeType.SELL, 1, 100)
+        await orch.tick_controller(c.id)
+        for i in range(3):
+            c.note_venue_base("3", time.time() + 120 + i)
+            await orch.tick_controller(c.id)
+        assert c._venue_offset == 3 and not asks()
+    asyncio.run(go())
+
+
+def _volume_bot(adapter, **cfg):
+    from src.nadobro.engine.controllers.volume_bot import VolumeBotController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+
+    orch = ExecutorOrchestrator()
+    return orch, VolumeBotController(
+        controller_id="v", user_id=1, adapter=adapter, inventory=InventoryRepository(),
+        orchestrator=orch, configs={
+            "trading_pair": "KBTC", "total_amount_quote": "100", "target_volume_usd": "1000",
+            **cfg})
+
+
+def test_a_volume_run_does_not_walk_away_from_what_it_bought():
+    """mmengine-vol-one-reject-ends-session: one refused sell ended the run with the
+    base still held. Behaviour: tests/engine/controllers/test_volume_bot_recovery.py."""
+    import asyncio
+
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
+    orch, c = _volume_bot(adapter)
+
+    async def go():
+        await orch.spawn_controller(c)
+        adapter.fill_order(adapter.placed[0].id)
+        adapter.fail_on, adapter.fail_remaining = {"place_order"}, 3
+        await orch.tick_controller(c.id)
+        assert not c.completed and c.volume_metrics()["vol_open_base"] > 0
+        c._retry_at = 0.0
+        await orch.tick_controller(c.id)
+        assert adapter.placed[-1].amount_base == c.entry_base
+    asyncio.run(go())
+
+
+def test_a_volume_leg_never_has_two_orders_out():
+    """mmengine-vol-cross-remainder-stall and the late-fill follow-up: a cancel that
+    failed, or whose fill is not listed yet, is not a free slot. The next order would
+    trade the same amount again."""
+    import asyncio
+
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
+    adapter.fill_is_final = lambda _oid: False
+    orch, c = _volume_bot(adapter)
+
+    async def go():
+        await orch.spawn_controller(c)
+        for _ in range(3):
+            c.leg_quoted_ts = 1.0                              # long due for a requote
+            await orch.tick_controller(c.id)
+        assert len(adapter.placed) == 1
+        adapter.fill_is_final = lambda _oid: True
+        await orch.tick_controller(c.id)
+        assert len(adapter.placed) == 2
+    asyncio.run(go())
+
+
+def test_a_hedge_open_that_was_cut_short_is_always_served():
+    """Follow-up of the unknown-outcome work: no tick handled OPENING, so a leg whose
+    placement outlived its cycle stayed open alone.
+    Behaviour: tests/engine/controllers/test_dn_interrupted_open.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
+
+    assert "self.phase is DNPhase.OPENING" in inspect.getsource(DN.on_tick)
+    leg = inspect.getsource(DN._spawn_leg)
+    assert leg.index("self.long_id = ex.id") < leg.index("self.spawn_executor(")
+    assert leg.index("finish_when_interrupted = True") < leg.index("self.spawn_executor(")
+
+
+def test_the_markout_defence_reads_the_rows_that_were_written(monkeypatch):
+    """midhlsignalpath-markout-defense-dead: a session knows "BTC", its fills are stored
+    as "BTC-PERP", so Mid's protection against toxic fills never saw one. It may only
+    widen. Behaviour: tests/services/test_markout_defense.py."""
+    import inspect
+
+    from src.nadobro.strategy import engine_runtime as er
+    from src.nadobro.trading import markout_defense as md
+    from src.nadobro.venue import product_catalog
+
+    catalog = {"by_id": {2: "BTC"}, "perps": {"BTC": {"symbol": "BTC-PERP"}}}
+    monkeypatch.setattr(product_catalog, "get_catalog", lambda *a, **k: catalog)
+    assert md._stored_name("BTC", 2, "mainnet") == "BTC-PERP"
+    cycle = inspect.getsource(er)
+    call = cycle[cycle.index("markout_defense.widen_factor("):][:300]
+    assert "product_id=int(product_id)" in call
+    assert "strategy = 'mid'" in inspect.getsource(md._load_samples)
+    assert "max(1.0, min(float(MAX_FACTOR)" in inspect.getsource(md._refresh)

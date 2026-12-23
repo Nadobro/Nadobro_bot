@@ -4526,6 +4526,8 @@ async def _evaluate_session_pnl_rail(
         get_live_session_snapshot, telegram_id, network, sess,
         state=state, client=client,
     )
+    from src.nadobro.strategy.engine_runtime import note_run_venue_position
+    note_run_venue_position(telegram_id, network, strategy, snap)
     if float(snap.get("margin") or 0.0) <= 0:
         # No margin basis to measure a % against — skip rather than divide by zero.
         return None
@@ -5357,6 +5359,10 @@ async def _run_cycle(
                     "⚠️ Delta Neutral on {product} ({network}): one leg failed to open — "
                     "rolling the other back so you are not left directional.\n{detail}"
                 ),
+                "open_waiting": (
+                    "⏳ Delta Neutral on {product} ({network}): your current positions on Nado could "
+                    "not be read, so the hedge has not been opened yet. The bot keeps trying.\n{detail}"
+                ),
                 "leg_dead": (
                     "⚠️ Delta Neutral on {product} ({network}): one leg of your hedge died — "
                     "closing both legs now to avoid directional exposure.\n{detail}"
@@ -5509,6 +5515,13 @@ async def _run_cycle(
                     "⚠️ {strategy} completed on {market} ({network}) — {reason}, but selling what it still "
                     "held could not be confirmed. Please check your balance on Nado. Error: {error}",
                     error=str(close_res.get("error") or close_res.get("errors") or "unknown"), **fmt,
+                )
+            elif reason in ("buy_spawn_failed", "sell_spawn_failed"):
+                await _notify(
+                    telegram_id,
+                    "⚠️ {strategy} stopped on {market} ({network}) before it was done: it could not place "
+                    "its next order. Volume traded: ${vol}. Start it again to go on.",
+                    vol=f"{float(vol_usd or 0):,.0f}", **fmt,
                 )
             elif vol_usd:
                 await _notify(

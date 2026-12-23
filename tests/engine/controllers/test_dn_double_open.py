@@ -41,6 +41,8 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 
+import pytest
+
 from tests.engine._mock_nado import MockNadoAdapter
 
 from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController, DNPhase
@@ -378,7 +380,7 @@ def test_the_cap_is_NET_unsold_base_not_gross_buys():
     asyncio.run(body())
 
 
-def test_an_unreadable_venue_falls_back_to_the_book():
+def test_a_product_the_venue_does_not_list_falls_back_to_the_book():
     async def body():
         adapter = MockNadoAdapter(mid=Decimal("63890"), venue_held={})
         orch = ExecutorOrchestrator()
@@ -389,6 +391,72 @@ def test_an_unreadable_venue_falls_back_to_the_book():
         assert await c._account_net_base("BTC-USDT0") == Decimal("0.00155")
         sweepable, orphan = await c._sweepable_net_base("BTC-USDT0")
         assert sweepable == Decimal("0.00155") and orphan == 0
+    asyncio.run(body())
+
+
+def test_an_unreadable_venue_is_unknown_for_opening_and_the_book_for_sweeping():
+    """unknownoutcomesiblings-11: "could not read" is not "flat". Opening waits; the
+    sweep keeps the book, because refusing to sweep could strand a leg."""
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal("63890"))
+        adapter.venue_unreadable = True
+        inv = InventoryRepository()
+        inv.apply_fill(1, "BTC-USDT0", "dn:1:mainnet", TradeType.BUY,
+                       Decimal("0.00155"), Decimal("63890"), Decimal(0))
+        c = _controller(adapter, ExecutorOrchestrator(), inventory=inv)
+        assert await c._account_net_base("BTC-USDT0") is None
+        assert await c._sweepable_net_base("BTC-USDT0") == (Decimal("0.00155"), Decimal(0))
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("failure", ["returns_unknown", "raises"])
+def test_no_hedge_is_opened_over_a_venue_that_cannot_be_read(failure, monkeypatch):
+    """unknownoutcomesiblings-11: a hedge left by an earlier run is still open, the
+    rebuilt controller's book is empty and both reads are throttled. It opened a
+    second pair. It waits instead, says so once, and opens when the venue is flat."""
+    from src.nadobro.engine.controllers import delta_neutral as dn
+
+    clock = [1000.0]
+    monkeypatch.setattr(dn.time, "time", lambda: clock[0])
+
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal("63890"), auto_fill_market=True)
+        if failure == "raises":
+            adapter.fail_on, adapter.fail_remaining = {"held_base"}, 10_000
+        else:
+            adapter.venue_unreadable = True
+        orch = ExecutorOrchestrator()
+        c = _controller(adapter, orch)
+        assert await orch.spawn_controller(c) is True, "an unread venue is not a failed start"
+        kinds = []
+        for _ in range(8):
+            clock[0] += 10
+            await orch.tick_controller(c.id)
+            kinds += [e["kind"] for e in c.consume_dn_events()]
+        assert adapter.placed == [], "opened a hedge without knowing what is held"
+        assert kinds.count("open_waiting") == 1
+        assert c.cycles_completed == 0 and not c.completed
+        # The venue answers and it is flat: the run opens as it would have at Start.
+        adapter.venue_unreadable, adapter.fail_remaining = False, 0
+        adapter.venue_held = {"BTC-USDT0": Decimal(0), "BTC-PERP": Decimal(0)}
+        clock[0] += 60
+        await orch.tick_controller(c.id)
+        assert len(adapter.placed) == 2 and c.phase is dn.DNPhase.HOLDING
+    asyncio.run(body())
+
+
+def test_one_unread_leg_beside_an_open_one_still_blocks_as_a_leftover():
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal("63890"), auto_fill_market=True)
+
+        async def _held(pair):
+            return None if pair == "BTC-USDT0" else Decimal("-0.5")
+        adapter.held_base = _held
+        adapter.balance_not_listed = lambda _p: False
+        c = _controller(adapter, ExecutorOrchestrator())
+        await c._open_cycle()
+        assert "duplicate_open_blocked" in [e["kind"] for e in c.consume_dn_events()]
+        assert adapter.placed == []
     asyncio.run(body())
 
 

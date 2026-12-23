@@ -320,6 +320,7 @@ class EngineRuntime:
         *,
         limits: Optional[RiskLimits] = None,
         risk_state_provider: Optional[Any] = None,
+        keep_inventory: bool = False,
     ) -> Controller:
         # BUG-ER-1 fix: if a previous instance is still registered (e.g. the
         # controller failed mid-tick or the user restarted the strategy
@@ -340,9 +341,11 @@ class EngineRuntime:
         # new session must NOT inherit the prior run's engine_position_hold (it
         # would skew exposure caps / sizing). PnL is already session-scoped via
         # trades_<network>; this keeps the engine's own position view per-run.
+        # ``keep_inventory``: the SAME run being rebuilt. Its position is still open
+        # on the venue, so the hold is the one thing that must survive.
         cid = deterministic_controller_id(strategy, user_id, network)
         clear_inv = getattr(inventory, "clear_for_controller", None)
-        if callable(clear_inv):
+        if callable(clear_inv) and not keep_inventory:
             try:
                 clear_inv(cid)
             except Exception:  # noqa: BLE001 - best-effort; never block start
@@ -756,6 +759,51 @@ def _apply_mid_controller_config(controller: Controller, configs: Dict[str, obje
         controller.expected_budget_usd = _dec(  # type: ignore[attr-defined]
             configs.get("expected_budget_usd", "0") or "0"
         )
+    # The mapped floor knows nothing of the profile this session resolved, so every
+    # live edit (or overlay change) put a SPREAD session back inside its own fees.
+    controller.apply_profile_floor()  # type: ignore[attr-defined]
+
+
+def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
+    """Keep a Volume run inside the target and stop it was started with.
+
+    config-vol-dn-midrun-edits-ignored: an edit during the run was shown but never
+    reached the controller. The start card is a consent (fees quoted for a margin, a
+    target and a stop), so an edit may tighten the run at once; a looser one waits for
+    the next run, across a rebuild too. ``state`` is re-merged from the saved settings
+    every cycle, so writing the running values back only makes /status truthful."""
+    if state.get("vol_run_target_usd") is None:
+        state["vol_run_target_usd"] = _f(state, "target_volume_usd", 0.0)
+    if state.get("vol_run_sl_pct") is None:
+        state["vol_run_sl_pct"] = _f(state, "sl_pct", 5.0)
+    target = _f(state, "vol_run_target_usd", 0.0)
+    state["target_volume_usd"] = min(target, _f(state, "target_volume_usd", target))
+    # 0 = no stop at all, the loosest value there is.
+    agreed_sl = _f(state, "vol_run_sl_pct", 5.0)
+    stops = [s for s in (agreed_sl, _f(state, "sl_pct", agreed_sl)) if s > 0]
+    state["sl_pct"] = min(stops) if stops else 0.0
+
+
+def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:
+    """Hand a running Volume / Delta Neutral controller the terms that may change
+    during a run. Never the size: what is open was sized at the start."""
+    if strategy == "vol" and isinstance(controller, VolumeBotController):
+        controller.target_volume_usd = _dec(configs["target_volume_usd"])
+        controller.session_loss_limit_usd = _dec(configs["vol_session_loss_limit_usd"])
+    elif strategy == "dn" and isinstance(controller, DeltaNeutralController):
+        controller.update_run_terms(configs)
+
+
+def _cap_mid_order_to_deployment(configs: Dict[str, object], limits: RiskLimits) -> None:
+    """Never quote more per side than the size the user deployed.
+
+    The Aggressive profile asks for 1.25x, which the risk engine refuses outright at
+    one level ("LIVE but 0 orders") and which over-deploys on a ladder. Only the
+    overlay used to bring it back, and only when it had a signal. The user's size
+    is the budget, so the order comes down; the cap never goes up."""
+    cap = limits.max_single_order_quote
+    if cap is not None and _dec(configs.get("order_amount_quote", "0") or "0") > cap:
+        configs["order_amount_quote"] = cap
 
 
 def _apply_orchestrator_risk_limits(orch: ExecutorOrchestrator, limits: RiskLimits) -> None:
@@ -2542,6 +2590,21 @@ def map_risk_limits(
     )
 
 
+def note_run_venue_position(
+    telegram_id: int, network: str, strategy: str, snap: Dict[str, Any]
+) -> None:
+    """Hand the session rail's position read to the running Mid controller, so it
+    notices a position the user closed by hand without a venue read of its own
+    (sameproductcontention-5). An unread, estimated or undated position says nothing."""
+    if strategy != "mid" or not snap.get("position_known") or snap.get("position_estimated") \
+            or snap.get("position_unknown"):
+        return
+    read_at = _f(snap, "position_synced_ts", 0.0)
+    controller = RUNTIME._controllers.get((telegram_id, network, strategy))  # noqa: SLF001
+    if read_at > 0 and isinstance(controller, MarketMakingController):
+        controller.note_venue_base(str(_f(snap, "net_base", 0.0)), read_at)
+
+
 def _persist_dn_progress(telegram_id: int, network: str, strategy: str) -> None:
     """Write the live DN controller progress (cycles-completed + funding-earned
     + phase) to engine_controller_state so the main process can surface it in
@@ -3186,6 +3249,8 @@ async def _run_engine_cycle_locked(
     if strategy not in ENGINE_MAPPED_STRATEGIES:
         return {"success": False, "error": f"strategy '{strategy}' not engine-mapped"}
 
+    if strategy == "vol":
+        _hold_vol_run_terms(state)
     settings = {k: v for k, v in state.items() if not isinstance(v, (dict, list))}
     _start_lev = _f(settings, "leverage", 1)
     configs = map_strategy_config(strategy, settings, _dec(mid), product=product,
@@ -3201,6 +3266,8 @@ async def _run_engine_cycle_locked(
         telegram_id, network, strategy, product, product_id, configs, state,
         client=client, mid=mid, limits=limits,
     )
+    if strategy == "mid":
+        _cap_mid_order_to_deployment(configs, limits)
 
     # NO_ORDERS_AUDIT-FIX-R2: inject the dgrid candle_provider HERE, because
     # this is where ``client`` and ``product_id`` are available. The provider
@@ -3265,7 +3332,8 @@ async def _run_engine_cycle_locked(
                 from src.nadobro.trading import markout_defense
 
                 return await markout_defense.widen_factor(
-                    _uid, _net, _prod, half_spread_bp=float(half_spread_bp)
+                    _uid, _net, _prod, half_spread_bp=float(half_spread_bp),
+                    product_id=int(product_id),
                 )
             except Exception:  # noqa: BLE001 - a grading outage must not move quotes
                 logger.debug("markout_provider failed product=%s", _prod, exc_info=True)
@@ -3590,6 +3658,11 @@ async def _run_engine_cycle_locked(
         started_controller = await RUNTIME.start(
             telegram_id, network, strategy, configs, adapter, DbInventoryRepository(),
             limits=limits,
+            # mmengine-mid-rebuild-resets-exposure: Mid does nothing about a position
+            # it does not know of, so a rebuild that forgot it quoted a fresh full
+            # deployment on top. Runs > 0 = this run has already cycled (the guard the
+            # restores above use), so a new run still starts clean.
+            keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0,
         )
         # Fail loudly when the controller could not start. If on_start raised
         # (e.g. a leg rejected by the risk gate or the venue), spawn_controller
@@ -3664,6 +3737,10 @@ async def _run_engine_cycle_locked(
                     "engine live config updated user=%s network=%s strategy=%s",
                     telegram_id, network, strategy,
                 )
+
+    if strategy in ("vol", "dn"):
+        _push_run_terms(
+            strategy, RUNTIME._controllers.get((telegram_id, network, strategy)), configs)  # noqa: SLF001
 
     # Overlay read -> controller, every cycle and OUTSIDE the live-config path.
     # D-Grid weighs it when deciding a flip and R-Grid surfaces it on /status, but

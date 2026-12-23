@@ -165,6 +165,8 @@ def _hl_close_series(coin: str) -> List[Sequence[float]]:
     mark-out would be read off a price that is really 0-60s older than that,
     biasing the whole series toward whatever happened before the horizon. One
     bar is added here so the timestamp says when the price actually existed.
+    The bar still forming has no close yet: its price is the current one, so it is
+    left out and the fill is graded on a later pass.
 
     Blocking HTTP — callers must run this off the event loop.
     """
@@ -172,13 +174,14 @@ def _hl_close_series(coin: str) -> List[Sequence[float]]:
 
     candles = get_candles_sync(coin, interval=_CANDLE_TF,
                                lookback_ms=_CANDLE_LIMIT * _TF_SECONDS * 1000)
+    now = datetime.now(timezone.utc).timestamp()
     series: List[Sequence[float]] = []
     for c in candles or []:
         try:
             ts, close = float(c.get("time") or 0), float(c.get("close") or 0)
         except (TypeError, ValueError):
             continue
-        if ts > 0 and close > 0:
+        if ts > 0 and close > 0 and ts + _TF_SECONDS <= now:
             series.append((ts + _TF_SECONDS, close))
     series.sort(key=lambda r: r[0])
     return series

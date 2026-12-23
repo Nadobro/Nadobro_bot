@@ -39,6 +39,8 @@ from src.nadobro.engine.adapter.base import (
     OrderBookLevel,
     OrderBookSnapshot,
     OrderState,
+    inflight_placements,
+    track_inflight as _track_inflight,
 )
 from src.nadobro.engine import order_lifecycle, order_tags
 from src.nadobro.engine.types import OrderType, TradeType, _dec
@@ -131,26 +133,13 @@ _WS_FILL_HOLD_S = 600.0
 _LATE_FILL_WAIT_S = 3.0
 _late_fill_pause = asyncio.sleep
 
-# Placements still being sent or tracked, for every adapter in the process. Each is
-# its own task, so cancelling the caller (SIGTERM, a cycle timeout) cannot stop an
-# order that is already on its way from being tracked and linked to its run.
-_inflight_placements: set["asyncio.Task[Any]"] = set()
-
-
-def _track_inflight(step: Coroutine[Any, Any, Any]) -> "asyncio.Task[Any]":
-    task = asyncio.ensure_future(step)
-    _inflight_placements.add(task)
-    task.add_done_callback(_inflight_placements.discard)
-    return task
-
-
 async def drain_placements(timeout: float) -> int:
     """Wait for the placements in flight on this loop. Shutdown must call this after
     cancelling the workers: an order that lands unlinked is one the boot sweep
     leaves armed as "not ours" (bootshutdownwindow-05). Returns how many are left."""
     loop, deadline = asyncio.get_running_loop(), time.monotonic() + timeout
     while True:
-        pending = [t for t in list(_inflight_placements) if t.get_loop() is loop and not t.done()]
+        pending = [t for t in list(inflight_placements) if t.get_loop() is loop and not t.done()]
         left = deadline - time.monotonic()
         if not pending or left <= 0:
             return len(pending)
@@ -417,6 +406,8 @@ class NadoAdapter(NadoAdapterBase):
         # through to fill resolution, so a fill that raced the cancel is still
         # captured (the old poisoned-[] path recovered it by accident).
         self._cancel_acked: set[str] = set()
+        # Pairs the last balance read answered for without listing (balance_not_listed).
+        self._balance_not_listed: set[str] = set()
         # Acked cancels whose reply also said how much was unfilled: final at once.
         self._cancel_exact: set[str] = set()
         # digest -> when we first knew the order was off the book, and the largest
@@ -1487,6 +1478,10 @@ class NadoAdapter(NadoAdapterBase):
             self._status_cache[order_id] = (order, lc.seq if lc is not None else -1)
         return order
 
+    def fill_is_final(self, order_id: str) -> bool:
+        cached = self._status_cache.get(order_id)      # only settled amounts are cached
+        return cached is not None and cached[0].state.is_terminal
+
     async def _open_orders_coalesced(self, product_id: int) -> Optional[list]:
         """get_open_orders(product_id) coalesced per STATUS EPOCH (one engine
         cycle) so N per-level order_status polls share ONE gateway read — and,
@@ -1886,6 +1881,7 @@ class NadoAdapter(NadoAdapterBase):
         broken call as "flat" and leaving a leg naked.
         """
         meta = self._meta(trading_pair)
+        self._balance_not_listed.discard(trading_pair)
         try:
             if bool(meta.is_perp):
                 rows = await _sdk(self._client.get_all_positions)
@@ -1952,10 +1948,15 @@ class NadoAdapter(NadoAdapterBase):
                 "held_base: %s (product_id=%s) absent from the balance snapshot — "
                 "reporting UNKNOWN, not flat", trading_pair, meta.product_id,
             )
+            if not data.get("_cached"):
+                self._balance_not_listed.add(trading_pair)
             return None
         except Exception as exc:  # noqa: BLE001 - unknown, NOT flat
             logger.warning("held_base read failed for %s: %s", trading_pair, exc)
             return None
+
+    def balance_not_listed(self, trading_pair: str) -> bool:
+        return trading_pair in self._balance_not_listed
 
     async def funding_rate(self, trading_pair: str) -> Optional[Decimal]:
         meta = self._meta(trading_pair)

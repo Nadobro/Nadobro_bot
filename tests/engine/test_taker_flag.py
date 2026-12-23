@@ -131,24 +131,34 @@ def test_the_vol_bots_resting_quotes_still_record_as_maker():
 
 
 def test_every_vol_bot_crossing_site_declares_it():
-    """``crosses_book`` is only correct if EVERY crossing site sets it. A new
-    taker leg that forgets to would silently record as maker, which is exactly
-    the bug this closes — so pin the count at the source."""
-    import pathlib
+    """``crosses_book`` is only correct if EVERY crossing leg sets it. A taker leg
+    that forgets to would silently record as maker, which is exactly the bug this
+    closes — so drive each kind and look at the order it was given."""
+    async def body():
+        for kind, algo, side in (("buy_taker", "taker", "buy"), ("sell_taker", "taker", "sell"),
+                                 ("buy_cross", "twap", "buy"), ("sell_cross", "twap", "sell"),
+                                 ("buy", "twap", "buy"), ("sell", "twap", "sell")):
+            adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
+            orch = ExecutorOrchestrator()
+            c = VolumeBotController(
+                user_id=1, orchestrator=orch, adapter=adapter, controller_id="V",
+                inventory=InventoryRepository(), configs={
+                    "trading_pair": "KBTC", "total_amount_quote": "100",
+                    "target_volume_usd": "1000", "vol_execution_algo": algo})
+            await orch.spawn_controller(c)
+            if side == "sell":
+                adapter.fill_order(adapter.placed[0].id)
+                await orch.tick_controller(c.id)
+            if kind.endswith("_cross"):
+                c.leg_started_ts = 1.0                     # far past its patience
+                await orch.tick_controller(c.id)
+            assert c.last_order_kind == kind
+            cfg = orch.get(c.buy_id if side == "buy" else c.sell_id).config
+            crossing = "_" in kind
+            assert cfg.crosses_book is crossing
+            assert (cfg.execution_strategy is ExecutionStrategy.LIMIT) is crossing
 
-    src = pathlib.Path(
-        "src/nadobro/engine/controllers/volume_bot.py"
-    ).read_text()
-    crossing_kinds = ("buy_taker", "sell_taker", "buy_cross", "sell_cross")
-    for kind in crossing_kinds:
-        assert f'kind="{kind}"' in src, f"{kind} leg disappeared — retune this test"
-    # Every _spawn_order that requests a plain LIMIT is a crossing leg for this
-    # controller (its resting default is LIMIT_MAKER).
-    assert src.count("execution=ExecutionStrategy.LIMIT,") == len(crossing_kinds)
-    assert src.count("crosses_book=True") == len(crossing_kinds), (
-        "a crossing leg is not declaring crosses_book — its fills will record "
-        "as maker"
-    )
+    asyncio.run(body())
 
 
 # ---------------------------------------------------------------------------

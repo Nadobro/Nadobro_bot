@@ -5,7 +5,7 @@ records where the reference price went after every strategy fill; if the median
 NET mark-out on a product is negative, the quotes are being picked off faster
 than the spread pays, and the only honest response is to widen.
 
-Three disciplines, all of them learned the hard way:
+Four disciplines, all of them learned the hard way:
 
 * **Widen only.** A mark-out series is evidence of harm. It is never evidence
   that quoting TIGHTER is safe — the fills that would have hurt at a tighter
@@ -15,6 +15,8 @@ Three disciplines, all of them learned the hard way:
   the refresh runs on the DB thread pool, so a slow query delays the next
   refresh and nothing else. Blocking IO inside a coroutine is what starves the
   loop and makes APScheduler skip jobs.
+* **Only what the market did to us.** The rows are Mid's own fills, and the venue
+  basis is taken out: Nado trading a few bp above Hyperliquid is not toxicity.
 * **No evidence means no change.** Below ``min_samples`` the factor is 1.0.
   Widening on four fills is noise-chasing, and it would punish exactly the
   quiet products that generate few fills.
@@ -77,17 +79,48 @@ def reset_state() -> None:
     _inflight.clear()
 
 
+def _stored_name(product: str, product_id: Optional[int], network: str) -> str:
+    """The name fills are stored under ("BTC-PERP"); a session knows "BTC"."""
+    if product_id is None:
+        return product
+    from src.nadobro.config import get_product_name
+
+    name = get_product_name(int(product_id), network=network)
+    return product if name.startswith("ID:") else name
+
+
+def _venue_basis_bp(rows: list) -> float:
+    """How far Nado's price sits above the reference, from both sides' fills.
+
+    A buy fills half a spread under Nado's price and a sell half a spread above it, so
+    the half-spread cancels in the mean of the two sides, however many fills each has.
+    With one side only the two cannot be told apart, and nothing is taken out."""
+    sides: Dict[bool, list] = {True: [], False: []}
+    for row in rows:
+        if row["basis_bp"] is not None:
+            sides[_is_sell(row)].append(float(row["basis_bp"]))
+    if not sides[True] or not sides[False]:
+        return 0.0
+    return sum(sum(v) / len(v) for v in sides.values()) / 2.0
+
+
+def _is_sell(row: dict) -> bool:
+    return str(row["side"] or "").upper().startswith("S")
+
+
 def _load_samples(user_id: int, network: str, product_name: str) -> list:
-    """Blocking DB read — only ever called on the DB thread pool."""
+    """Blocking DB read — only ever called on the DB thread pool. Mid's own fills only:
+    those of another strategy on the product say nothing about Mid's quotes."""
     from src.nadobro.db import query_all
 
     cutoff = time.time() - _LOOKBACK_S
     rows = query_all(
         """
-        SELECT horizon_nominal_s, horizon_actual_s, ref_price,
+        SELECT horizon_nominal_s, horizon_actual_s, ref_price, side,
                markout_bp, net_markout_bp, ref_source, basis_bp
           FROM fill_markouts
          WHERE user_id = %s AND network = %s AND product_name = %s
+           AND strategy = 'mid'
            AND horizon_nominal_s = %s
            AND ts_fill >= to_timestamp(%s)
          ORDER BY ts_fill DESC
@@ -95,16 +128,19 @@ def _load_samples(user_id: int, network: str, product_name: str) -> list:
         """,
         (int(user_id), str(network), str(product_name),
          float(DECISION_HORIZON_S), cutoff, int(_ROW_LIMIT)),
-    )
+    ) or []
+    basis = _venue_basis_bp(rows)
     out = []
-    for r in rows or []:
+    for r in rows:
         try:
+            # A buy above the reference grades worse by the basis, a sell better.
+            venue = -basis if _is_sell(r) else basis
             out.append(mk.MarkoutSample(
                 horizon_nominal_s=float(r["horizon_nominal_s"]),
                 horizon_actual_s=float(r["horizon_actual_s"] or r["horizon_nominal_s"]),
                 ref_price=float(r["ref_price"] or 0.0),
-                markout_bp=float(r["markout_bp"] or 0.0),
-                net_markout_bp=float(r["net_markout_bp"] or 0.0),
+                markout_bp=float(r["markout_bp"] or 0.0) + venue,
+                net_markout_bp=float(r["net_markout_bp"] or 0.0) + venue,
                 ref_source=str(r["ref_source"] or ""),
                 basis_bp=None if r["basis_bp"] is None else float(r["basis_bp"]),
             ))
@@ -114,8 +150,8 @@ def _load_samples(user_id: int, network: str, product_name: str) -> list:
 
 
 def _compute(user_id: int, network: str, product_name: str,
-             half_spread_bp: float) -> float:
-    samples = _load_samples(user_id, network, product_name)
+             half_spread_bp: float, product_id: Optional[int] = None) -> float:
+    samples = _load_samples(user_id, network, _stored_name(product_name, product_id, network))
     if not samples:
         return 1.0
     summary = mk.summarize(samples)
@@ -129,7 +165,8 @@ def _compute(user_id: int, network: str, product_name: str,
 
 
 async def widen_factor(
-    user_id: int, network: str, product_name: str, *, half_spread_bp: float
+    user_id: int, network: str, product_name: str, *, half_spread_bp: float,
+    product_id: Optional[int] = None,
 ) -> float:
     """Multiplier for the half-spread, in [1, MAX_FACTOR]. Never blocks.
 
@@ -138,37 +175,33 @@ async def widen_factor(
     served instantly rather than waiting on a query.
     """
     key = (int(user_id), str(network), str(product_name))
-    now = time.time()
     cached = _cache.get(key)
-    if cached and (now - cached[0]) < _TTL_S:
-        return cached[1]
+    if (cached is None or time.time() - cached[0] >= _TTL_S) and key not in _inflight:
+        from src.nadobro.core.async_utils import fire_and_forget
 
-    if key in _inflight:
-        return cached[1] if cached else 1.0
-    _inflight.add(key)
+        _inflight.add(key)
+        fire_and_forget(_refresh(key, float(half_spread_bp), product_id), name="markout-defense")
+    return cached[1] if cached else 1.0
+
+
+async def _refresh(key: Tuple[int, str, str], half_spread_bp: float,
+                   product_id: Optional[int]) -> None:
+    cached = _cache.get(key)
     try:
         from src.nadobro.core.async_utils import run_blocking_db
 
-        factor = await run_blocking_db(
-            _compute, int(user_id), str(network), str(product_name),
-            float(half_spread_bp),
-        )
+        factor = await run_blocking_db(_compute, *key, half_spread_bp, product_id)
+        value = max(1.0, min(float(MAX_FACTOR), float(factor)))
+        if cached is None or abs(value - cached[1]) > 1e-9:
+            logger.info("markout defense %s user=%s widen=%.2fx", key[2], key[0], value)
     except Exception:  # noqa: BLE001 - a grading outage must not move quotes
-        logger.debug("markout defense read failed %s", product_name, exc_info=True)
-        # Re-stamp so a broken DB does not retry on every single tick.
-        _cache[key] = (now, cached[1] if cached else 1.0)
-        return cached[1] if cached else 1.0
+        logger.debug("markout defense read failed %s", key[2], exc_info=True)
+        value = cached[1] if cached else 1.0
     finally:
         _inflight.discard(key)
-
-    value = max(1.0, min(float(MAX_FACTOR), float(factor)))
-    if cached is None or abs(value - cached[1]) > 1e-9:
-        logger.info(
-            "markout defense %s user=%s widen=%.2fx", product_name, user_id, value
-        )
-    _cache[key] = (now, value)
-    _prune_cache(now)
-    return value
+    # Stamped after a failure too, so a broken DB is not asked on every tick.
+    _cache[key] = (time.time(), value)
+    _prune_cache(time.time())
 
 
 def cached_factor(user_id: int, network: str, product_name: str) -> Optional[float]:

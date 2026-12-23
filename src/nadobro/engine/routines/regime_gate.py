@@ -84,6 +84,8 @@ GATE_REASON_HUMAN: Dict[str, str] = {
     # pyramid round trip in taker fees alone meets the session stop budget: it
     # could only pay fees into a guaranteed session stop (GRIDFAM-2026-09-27).
     "stop_budget_too_tight": "stop too tight — fees alone would hit the PnL stop",
+    # Mid's fills no longer add up to the venue position (closed or changed by hand).
+    "venue_position_changed": "the position was changed outside this run",
 }
 
 # Reasons whose resume condition is "a trend forms" (reverse grid), NOT "the
@@ -97,7 +99,7 @@ REVGRID_GATE_REASONS: frozenset = frozenset({"revgrid_chop"})
 # trend forms", and the gate never emits pause/resume events for them.
 VENUE_GATE_REASONS: frozenset = frozenset({
     "venue_unreadable", "venue_residual", "venue_foreign_position", "venue_min_notional",
-    "stop_budget_too_tight",
+    "stop_budget_too_tight", "venue_position_changed",
 })
 
 
