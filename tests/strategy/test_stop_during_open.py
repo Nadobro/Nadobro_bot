@@ -162,11 +162,11 @@ def fills(monkeypatch):
                     "VALUES (%s, 'filled', %s::jsonb, %s, now())",
                     (f"engine:{digest}", json.dumps({"source": "strategy", "strategy_session_id": sid}), digest))
 
-        def row(self, digest, side, size, product=SPOT):
+        def row(self, digest, side, size, product=SPOT, status="filled"):
             execute("INSERT INTO trades_mainnet (user_id, product_id, product_name, order_type, side, size, fill_size, "
                     "price, status, order_digest, source, strategy_session_id, filled_at, created_at) VALUES "
-                    "(%s, %s, 'X', 'market', %s, 1, %s, 100, 'filled', %s, 'strategy', %s, now(), now())",
-                    (uid, product, side, size, digest, sid))
+                    "(%s, %s, 'X', 'market', %s, 1, %s, 100, %s, %s, 'strategy', %s, now(), now())",
+                    (uid, product, side, size, status, digest, sid))
 
         def indexed(self, digest, amount, product=SPOT):
             self.archive[digest] = {"digest": digest, "product_id": product, "fill_size": abs(amount),
@@ -240,3 +240,39 @@ def test_a_close_that_is_not_recorded_yet_is_not_made_twice(fills, strategy):
 def test_volume_sells_what_its_fills_say_not_what_the_old_state_says(fills):
     fills.row("0xlate_buy", "long", 0.5)
     assert fills.cleanup("vol", vol_open_base=9.0)["success"] and fills.closed == [0.5]
+
+
+# -- the first Stop: its state is a copy from before the controller's last fills -------
+def _stop(state):
+    from src.nadobro.strategy import strategy_lifecycle as sl
+
+    return sl.cleanup_strategy_positions(
+        990188, NET, {"strategy": "vol", "product": "BTC", "strategy_session_id": 990188, **state})
+
+
+def test_a_stop_does_not_sell_again_what_the_run_sold_after_its_state_was_saved(fills):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.row("0xlate_sell", "short", 0.5)
+    assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [0.0]
+
+
+def test_a_stop_waits_for_a_sell_whose_size_is_not_known_yet(fills):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.row("0xlate_sell", "short", None)
+    res = _stop({"vol_open_base": 0.5})
+    assert not res["success"] and "could not confirm" in res["error"].lower()
+    assert fills.closed == [0.0], "its resting orders are still cancelled"
+
+
+@pytest.mark.parametrize("strategy", ["dn", "vol"])
+def test_a_sell_whose_reply_was_lost_is_not_made_twice(fills, strategy):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.row("0xlate_sell", "short", None, status="pending")
+    assert not fills.cleanup(strategy, vol_open_base=0.5)["success"]
+
+
+@pytest.mark.parametrize("recorded,sold", [(0.5, 0.5), (0.7, 0.5), (None, 0.5)])
+def test_a_stop_still_sells_what_the_run_holds(fills, recorded, sold):
+    if recorded:
+        fills.row("0xlate_buy", "long", recorded)
+    assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [sold]

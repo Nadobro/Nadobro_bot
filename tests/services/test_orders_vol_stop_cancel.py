@@ -54,7 +54,7 @@ def test_the_users_own_limit_order_stays_and_is_reported(stop):
 @pytest.mark.parametrize("kw", [{"owned": None}, {"session": None}])
 def test_when_ownership_is_unknown_nothing_is_cancelled_and_the_stop_is_not_clear(stop, kw):
     venue, res = stop(["0xMine", "0xRun"], **kw)
-    assert venue.cancelled == [] and res["success"] is False and res["errors"]
+    assert venue.cancelled == [] and res["success"] is False and "tell which" in res["error"]
 
 
 def test_an_empty_book_needs_no_ownership(stop):

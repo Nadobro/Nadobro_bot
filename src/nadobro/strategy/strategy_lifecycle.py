@@ -175,7 +175,7 @@ def _record_unseen_fills(telegram_id: int, network: str, session_id: int, *, pla
     unseen = {r["order_digest"] for r in query_all(
         f"""
         SELECT order_digest FROM {table}
-         WHERE strategy_session_id = %s AND order_digest IS NOT NULL AND status = 'filled'
+         WHERE strategy_session_id = %s AND order_digest IS NOT NULL AND status IN ('filled', 'pending')
            AND created_at > now() - interval '10 minutes'
          GROUP BY order_digest HAVING COALESCE(MAX(fill_size), 0) = 0
         """, (int(session_id),),
@@ -236,6 +236,31 @@ def cleanup_after_late_cycle(telegram_id: int, network: str, state: dict[str, An
     return cleanup_strategy_positions(telegram_id, network, state)
 
 
+def _volume_size_still_held(
+    telegram_id: int, network: str, state: dict[str, Any], spot_pid: int,
+) -> float | None:
+    """What a Volume stop may sell: the size in ``state``, but no more than the run's
+    recorded fills say it still holds. ``state`` was loaded before the engine stopped, so
+    a sell that filled since is missing from it, and selling that size again would take
+    the user's own coins. ``None`` = a recent order's fill could not be confirmed."""
+    size = _volume_spot_managed_size(state)
+    session_id = int(state.get("strategy_session_id") or 0)
+    if size <= 0 or not session_id:
+        return size
+    from src.nadobro.models.database import get_session_net_base_by_product
+
+    try:
+        if not _record_unseen_fills(telegram_id, network, session_id, placed=False):
+            return None
+        held = get_session_net_base_by_product(session_id, network)
+    except Exception:  # noqa: BLE001 - unknown: the caller sells nothing and says so
+        logger.warning("volume stop: fills unreadable session=%s", session_id, exc_info=True)
+        return None
+    if spot_pid not in held:
+        return size                      # nothing recorded for the run at all
+    return min(size, max(0.0, float(held[spot_pid])))
+
+
 def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, Any]) -> dict[str, Any]:
     """Close or clean up positions according to the active strategy shape."""
     strategy = normalize_strategy_id(str(state.get("strategy") or ""))
@@ -263,15 +288,23 @@ def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, 
         if spot_pid is None:
             return {"success": True, "skipped": True}
         sym = str((get_spot_metadata(prod, network=network) or {}).get("symbol") or prod).upper()
-        return stop_volume_spot_cleanup(
+        held = _volume_size_still_held(telegram_id, network, state, int(spot_pid))
+        res = stop_volume_spot_cleanup(
             telegram_id,
             int(spot_pid),
             sym,
             network=network,
             slippage_pct=slippage_pct,
             strategy_session_id=session_id,
-            max_base_size=_volume_spot_managed_size(state),
+            max_base_size=held or 0.0,
         )
+        if held is None:
+            return {
+                **res, "success": False,
+                "error": f"could not confirm how much {sym} the run still holds, so nothing was sold - "
+                         "check Portfolio and sell it there",
+            }
+        return res
 
     # Grid / D-Grid / R-Grid / Mid are single-product strategies — scope the
     # flatten to the product they traded instead of sweeping every perp market

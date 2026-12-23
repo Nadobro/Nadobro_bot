@@ -1912,6 +1912,7 @@ def stop_volume_spot_cleanup(
         "spot_flatten": spot_res,
         "spot_base_detected": base,
         "spot_base_sold": base_to_sell,
+        "error": "; ".join(hard_errors) or None,      # what the stop message shows
         "errors": hard_errors or None,
     }
 
