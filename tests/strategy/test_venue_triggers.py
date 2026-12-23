@@ -53,11 +53,13 @@ def _linked(*digests):
     return _db, (lambda network, ds, session_id=None: {d for d in ds if d in digests})
 
 
-def _run(coro, linked):
+def _run(coro, linked, rail=()):
     passthrough, lookup = linked
     with ExitStack() as es:
         es.enter_context(mock.patch("src.nadobro.core.async_utils.run_blocking_db", passthrough))
         es.enter_context(mock.patch("src.nadobro.models.database.get_bot_linked_digests", lookup))
+        es.enter_context(mock.patch("src.nadobro.strategy.venue_stop._load_rail_stops",
+                                    lambda _net, ds: {d for d in ds if d in rail}))
         return asyncio.run(coro)
 
 
@@ -129,6 +131,52 @@ def test_state_wrapper_scopes_to_the_strategys_product_and_session():
         assert res2["cancelled"] == 3, "flat: the stale stop goes too"
     skipped = asyncio.run(vt.cancel_session_trigger_orders_for_state(c, "mainnet", {"strategy": "vol", "product": "BTC"}))
     assert skipped["cancelled"] == 0 and "skipped" in skipped
+
+
+def test_a_sweep_over_an_open_position_knows_the_rails_stop_without_the_saved_state():
+    """The rail's stop is tagged as this session's, so the registry vouches for it. A
+    retried stop has no ``_venue_stop`` any more: the tag is all that tells it apart."""
+    state = {"strategy": "grid", "product": "BTC", "strategy_session_id": 9}
+    linked = _linked("0xrung", "0xstop")
+    with mock.patch("src.nadobro.config.get_product_id", lambda product, network=None, **k: 2):
+        c = _Client([_row("0xrung"), _row("0xSTOP"), _row("0xuser")])
+        res = _run(vt.cancel_session_trigger_orders_for_state(c, "mainnet", state, keep_protective=True),
+                   linked, rail={"0xstop"})
+        assert c.cancelled == [(2, ["0xrung"])] and res["kept_protective"] == ["0xstop"]
+        flat = _Client([_row("0xrung"), _row("0xSTOP")])
+        _run(vt.cancel_session_trigger_orders_for_state(flat, "mainnet", state), linked, rail={"0xstop"})
+        assert flat.cancelled == [(2, ["0xrung", "0xstop"])], "flat: it is stale and goes"
+
+
+def test_an_unreadable_tag_cancels_nothing_over_an_open_position():
+    async def _db(fn, *a, **k):
+        if getattr(fn, "__name__", "") == "_load_rail_stops":
+            raise RuntimeError("db down")
+        return fn(*a, **k)
+    c = _Client([_row("0xrung"), _row("0xstop")])
+    with mock.patch("src.nadobro.core.async_utils.run_blocking_db", _db), \
+         mock.patch("src.nadobro.models.database.get_bot_linked_digests", lambda *_a, **_k: {"0xstop"}):
+        res = asyncio.run(vt.cancel_bot_trigger_orders(c, "mainnet", 2, keep_rail_stops=True))
+    assert res["success"] is False and not c.cancelled
+
+
+@pytest.mark.parametrize("own_stop", [{"grid_stop_digest": "0xstop"}, {"_venue_stop": {"digests": ["0xstop"]}}, {}])
+def test_a_stop_without_a_local_controller_keeps_the_protective_stop(monkeypatch, own_stop):
+    """It runs BEFORE the close. Should that fail, the stop is all the position has."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime, engine_runtime as er
+    c = _Client([_row("0xrung"), _row("0xstop")])
+
+    async def _pass(fn, *a, **k):
+        return fn(*a, **k)
+    monkeypatch.setattr("src.nadobro.core.async_utils.run_blocking_sdk", _pass)
+    monkeypatch.setattr("src.nadobro.trading.trade_service.get_user_nado_client", lambda *_a, **_k: c)
+    monkeypatch.setattr("src.nadobro.trading.engine_persistence.resolve_running_session_id", lambda *_a: None)
+    monkeypatch.setattr("src.nadobro.config.get_product_id", lambda *_a, **_k: 2)
+    monkeypatch.setattr(bot_runtime, "_load_state", lambda *_a: {"product": "BTC", **own_stop})
+    _run(er._sweep_triggers_for_stop(1, "mainnet", "rgrid"), _linked("0xrung", "0xstop"),
+         rail=() if own_stop else {"0xstop"})
+    assert c.cancelled == [(2, ["0xrung"])]
 
 
 # ── boot stand-down runs the sweep ──────────────────────────────────────

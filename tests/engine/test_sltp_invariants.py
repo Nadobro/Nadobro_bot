@@ -2736,3 +2736,31 @@ def test_the_reverse_grid_never_closes_the_users_part(when):
         assert a.venue_held[PAIR] == 50 and c._pos_base == 0
 
     asyncio.run(run())
+
+
+def test_a_retried_stop_never_cancels_the_stop_of_an_open_position():
+    """Handover (d), review: the rail's stop is tagged as the session's, so the retry of a
+    stop whose close had failed cancelled the position's last protection. Behaviour:
+    tests/strategy/test_stop_cancels_venue_stop.py, tests/strategy/test_venue_triggers.py."""
+    import asyncio
+    from unittest import mock
+
+    from src.nadobro.core import async_utils
+    from src.nadobro.strategy import venue_stop, venue_triggers
+
+    pytest.importorskip("psycopg2")
+    client = mock.AsyncMock(network="mainnet")
+    client.get_trigger_orders.return_value = [
+        {"status": "waiting_price", "order": {"digest": d}} for d in ("0xrung", "0xstop")]
+    client.cancel_trigger_orders.return_value = {"success": True}
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+
+    with mock.patch.object(async_utils, "run_blocking_db", inline), \
+         mock.patch("src.nadobro.config.get_product_id", lambda *_a, **_k: 2), \
+         mock.patch("src.nadobro.models.database.get_bot_linked_digests", lambda _n, ds, **_k: set(ds)), \
+         mock.patch.object(venue_stop, "_load_rail_stops", lambda _n, ds: {"0xstop"} & set(ds)):
+        asyncio.run(venue_triggers.cancel_session_trigger_orders_for_state(
+            client, "mainnet", {"strategy": "grid", "product": "BTC"}, keep_protective=True))
+    client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xrung"])

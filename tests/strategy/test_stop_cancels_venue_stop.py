@@ -33,7 +33,11 @@ def armed(rig, monkeypatch):  # noqa: F811
         return {"success": True}
 
     rig.venue.get_trigger_orders, rig.venue.cancel_trigger_orders = _list, _cancel
-    rig.mp.setattr("src.nadobro.models.database.get_bot_linked_digests", lambda *_a, **_k: set())
+    # As in production: the rail tags its stop as this session's when it places it.
+    rig.mp.setattr("src.nadobro.models.database.get_bot_linked_digests",
+                   lambda _net, ds, **_k: {d for d in ds if d == "0xstop"})
+    rig.mp.setattr("src.nadobro.strategy.venue_stop._load_rail_stops",
+                   lambda _net, ds: {d for d in ds if d == "0xstop"})
     rig.venue.pos = {2: 0.01}
     return rig
 
@@ -67,5 +71,14 @@ def test_a_retry_keeps_the_stop_of_a_position_that_may_be_open(armed):
     armed.deny = False
     _stop(armed, "tapped")
     assert armed.venue.pos == {2: 0.01}
+    armed.br.retry_pending_cleanups(UID, NET)
+    assert armed.armed == ["0xstop"]
+
+
+def test_a_retry_after_a_crash_mid_stop_keeps_the_stop_too(armed):
+    """The record was begun and never finished: nobody knows whether the close landed."""
+    pending_cleanup.begin(UID, NET, {"strategy": "grid", "product": "BTC", "strategy_session_id": 7,
+                                     "_venue_stop": STOP}, "stopped")
+    armed.deny = False
     armed.br.retry_pending_cleanups(UID, NET)
     assert armed.armed == ["0xstop"]

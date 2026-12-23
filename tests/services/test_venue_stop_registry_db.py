@@ -45,3 +45,27 @@ def test_only_the_rails_own_tag_on_this_network_vouches():
     asked = ["0xvstoprail", "0xvstoptest", "0xvstopmanual", "0xvstopengine", "0xvstopuser"]
     assert _load_rail_stops("mainnet", asked) == {"0xvstoprail"}
     assert _load_rail_stops("testnet", asked) == {"0xvstoptest"}
+
+
+def test_the_session_sweep_would_take_the_stop_and_the_tag_keeps_it():
+    """The registry vouches for the rail's stop like for any order of the session."""
+    from src.nadobro.strategy import venue_triggers as vt
+    from src.nadobro.strategy.venue_stop import tag_stop
+
+    asyncio.run(tag_stop("mainnet", {"product_id": 2, "digests": ["0xVstopRail"]}, 7))
+
+    class Client:
+        cancelled: list = []
+
+        async def get_trigger_orders(self, **_k):
+            return [{"order": {"digest": "0xvstoprail"}, "status": "waiting_price"}]
+
+        async def cancel_trigger_orders(self, *, product_id, digests):
+            self.cancelled += digests
+            return {"success": True}
+
+    client = Client()
+    asyncio.run(vt.cancel_bot_trigger_orders(client, "mainnet", 2, session_id=7, keep_rail_stops=True))
+    assert client.cancelled == []
+    asyncio.run(vt.cancel_bot_trigger_orders(client, "mainnet", 2, session_id=7))
+    assert client.cancelled == ["0xvstoprail"]

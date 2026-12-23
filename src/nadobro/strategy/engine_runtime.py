@@ -206,13 +206,23 @@ async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) ->
     """Cancel the bot's own venue trigger orders for a strategy stopped WITHOUT a
     local controller (product + session resolved from the running session row;
     falls back to the user's saved product when the session is already
-    finalized). Returns the sweep result; never raises."""
+    finalized). The protective stops stay armed, as in a local stop: this runs before
+    the close, and the sweep that follows it clears them once flat. Returns the sweep
+    result; never raises."""
     from src.nadobro.core.async_utils import run_blocking_db, run_blocking_sdk
     from src.nadobro.strategy.venue_triggers import cancel_bot_trigger_orders
 
-    def _scope() -> tuple[Optional[int], Optional[int]]:
+    def _scope() -> tuple[Optional[int], Optional[int], list]:
         pid: Optional[int] = None
         sid: Optional[int] = None
+        st: dict = {}
+        try:
+            from src.nadobro.strategy.bot_runtime import _load_state
+            st = _load_state(user_id, network) or {}
+        except Exception:  # policy: degrade-ok(the session row can still scope the sweep)
+            logger.debug("trigger sweep: saved run unreadable user=%s", user_id, exc_info=True)
+        stops = [d for d in [st.get("grid_stop_digest"),
+                             *((st.get("_venue_stop") or {}).get("digests") or [])] if d]
         try:
             from src.nadobro.models.database import get_strategy_session_by_id
             from src.nadobro.trading.engine_persistence import resolve_running_session_id
@@ -226,23 +236,22 @@ async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) ->
         if pid is None:
             try:
                 from src.nadobro.config import get_product_id
-                from src.nadobro.strategy.bot_runtime import _load_state
-                st = _load_state(user_id, network) or {}
                 product = str(st.get("product") or "").strip()
                 if product and product.upper() != "MULTI":
                     pid = get_product_id(product, network=network)
             except Exception:  # policy: degrade-ok(no scope -> no sweep)
                 pid = None
-        return pid, sid
+        return pid, sid, stops
 
-    pid, sid = await run_blocking_db(_scope)
+    pid, sid, stops = await run_blocking_db(_scope)
     if not pid:
         return {"success": True, "cancelled": 0, "skipped": "no product to scope the sweep to"}
     from src.nadobro.trading.trade_service import get_user_nado_client
     client = await run_blocking_sdk(get_user_nado_client, user_id, network=network)
     if client is None:
         return {"success": True, "cancelled": 0, "skipped": "no client"}
-    res = await cancel_bot_trigger_orders(client, network, int(pid), session_id=sid)
+    res = await cancel_bot_trigger_orders(
+        client, network, int(pid), session_id=sid, exclude_digests=stops, keep_rail_stops=True)
     if not res.get("success"):
         logger.warning(
             "stop: venue trigger sweep not confirmed user=%s strategy=%s pid=%s: %s",
