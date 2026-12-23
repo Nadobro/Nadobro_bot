@@ -3381,6 +3381,13 @@ _TEXTS = {
         "ru": "⚠️ Ваш стоп-лосс по {product} на ${price} ({network}) достигнут. Закрыто: {closed}. Ещё не закрыто: {left}. Стоп остаётся активным и закроет остаток, как только сможет.",
         "ko": "⚠️ {product} ${price} ({network}) 손절가에 도달했습니다. 청산됨: {closed}. 아직 청산되지 않음: {left}. 손절은 계속 유효하며 가능해지는 즉시 나머지를 청산합니다.",
     },
+    "A strategy is trading this market, and none of the open position is known to be yours, so there is nothing of yours to protect. The strategy has its own stop-loss and take-profit.": {
+        "zh": "有策略正在该市场交易，且未发现当前仓位中有属于您的部分，因此没有需要保护的仓位。该策略有自己的止损和止盈。",
+        "fr": "Une stratégie trade ce marché et aucune part de la position ouverte n’est identifiée comme la vôtre : il n’y a donc rien à protéger. La stratégie a son propre stop-loss et son propre take-profit.",
+        "ar": "هناك استراتيجية تتداول في هذا السوق، ولا يوجد جزء معروف من المركز المفتوح يخصك، لذلك لا يوجد ما يمكن حمايته. للاستراتيجية وقف خسارة وجني أرباح خاصان بها.",
+        "ru": "На этом рынке торгует стратегия, и ни одна часть открытой позиции не определена как ваша, поэтому защищать нечего. У стратегии есть собственные стоп-лосс и тейк-профит.",
+        "ko": "이 마켓에서 전략이 거래 중이며, 열린 포지션 중 회원님의 것으로 확인된 부분이 없어 보호할 대상이 없습니다. 전략에는 자체 손절과 익절이 있습니다.",
+    },
     "A strategy on this market holds the opposite side, and the exchange counts the two as one position.": {
         "zh": "该市场上的一个策略持有相反方向的仓位，而交易所将两者合并计算为一个仓位。",
         "fr": "Une stratégie sur ce marché détient le sens opposé, et la plateforme compte les deux comme une seule position.",

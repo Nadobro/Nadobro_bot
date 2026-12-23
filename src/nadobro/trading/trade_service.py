@@ -2357,6 +2357,10 @@ def _arm_stop_loss_rule(
 
 
 OLD_TP_MAY_REMAIN = "Your earlier take profit could not be confirmed cancelled. Check Orders and cancel it there."
+NOT_YOURS_BESIDE_RUN = (
+    "A strategy is trading this market, and none of the open position is known to be yours, so there is nothing "
+    "of yours to protect. The strategy has its own stop-loss and take-profit."
+)
 OLD_SL_MAY_REMAIN = "Your earlier stop-loss could not be removed and may still fire. Please set the stop again."
 
 
@@ -2491,19 +2495,27 @@ def apply_tp_sl_to_open_position(
     leverage = float(settings.get("default_leverage", 3) or 3)
     leverage = max(1.0, leverage)
 
+    from src.nadobro.trading import live_session
+
     try:
         net_positions = _normalize_net_positions(client.get_all_positions() or [])
+        # Beside a strategy run the account's net says neither the size nor the side of the
+        # user's own position; the order tags do (ownership-P7).
+        run = live_session.run_on_market(telegram_id, network, int(product_id))
+        lot = live_session.user_lot(telegram_id, network, run) if run else None
     except Exception as exc:  # DENIED-vs-EMPTY: an unreadable position book is UNKNOWN, never flat
         return {"success": False, "error": f"Venue positions unavailable — please retry in a moment ({exc})"}
+    if lot is not None and not lot.net:
+        return {"success": False, "error": _loc(NOT_YOURS_BESIDE_RUN)}
     product_pos = net_positions.get(product_id)
-    if not product_pos:
+    if not product_pos and lot is None:
         return {"success": False, "error": f"No open position on {get_product_name(product_id, network=network)}."}
 
-    legs = _iter_position_legs(product_pos)
-    if not legs:
+    legs = _iter_position_legs(product_pos) if product_pos else []
+    if not legs and lot is None:
         return {"success": False, "error": f"No open position on {get_product_name(product_id, network=network)}."}
-    leg0 = legs[0]
-    signed_amount = float(leg0.get("signed_amount", 0) or 0)
+    leg0 = legs[0] if legs else {}
+    signed_amount = float(leg0.get("signed_amount", 0) or 0) if lot is None else lot.net
     pos_size = abs(signed_amount)
     if pos_size <= 0:
         return {"success": False, "error": f"No open position on {get_product_name(product_id, network=network)}."}
@@ -2540,7 +2552,7 @@ def apply_tp_sl_to_open_position(
             isolated_only=isolated_only,
             isolated_margin=isolated_margin,
             sender=sender_leg,
-            may_grow=lambda: True,
+            may_grow=lambda: lot is None,           # what is added would be the run's
         )
         _tag_resting_close(tp_res, network, product_id, kind=TAKE_PROFIT_KIND)
         if tp_res.get("success"):

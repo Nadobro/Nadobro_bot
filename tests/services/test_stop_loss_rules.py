@@ -684,3 +684,37 @@ def test_flattening_the_account_keeps_the_stop_of_a_hidden_part(w, beside):
     w.arm(size=0.15)
     assert ts.close_position(UID, "BTC", network=NET)["success"] is True and w.v.pos == 0
     assert len(w.active()) == 1 and w.user_holds() == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("run,user,side,stop", [
+    (0.1, 0.05, "LONG", 59_000.0), (-0.1, 0.05, "LONG", 59_000.0), (-0.05, 0.05, "LONG", 59_000.0),
+    (0.1, -0.05, "SHORT", 61_000.0),
+])
+def test_a_stop_set_beside_a_run_has_the_users_size_and_side(w, beside, run, user, side, stop):
+    """ownership-P7: it took both from the account's net, which the run is part of."""
+    beside(run, user)
+    res = ts.apply_tp_sl_to_open_position(UID, "BTC", sl_price=stop)
+    assert res["success"] is True, res
+    assert [(r["side"], r["size"]) for r in w.active()] == [(side, pytest.approx(0.05))]
+
+
+def test_a_take_profit_set_beside_a_run_covers_the_users_part_only(w, beside, monkeypatch):
+    beside(0.1, 0.05)
+    sizes, place = [], w.v.place_limit_order
+    monkeypatch.setattr(w.v, "place_limit_order", lambda pid, size, *a, **k: sizes.append(size) or place(pid, size, *a, **k))
+    assert ts.apply_tp_sl_to_open_position(UID, "BTC", tp_price=65_000.0)["success"] is True
+    assert sizes == [pytest.approx(0.05)]
+
+
+def test_a_runs_own_position_cannot_be_given_a_stop_by_hand(w, beside):
+    beside(0.1, 0.0)
+    res = ts.apply_tp_sl_to_open_position(UID, "BTC", tp_price=65_000.0, sl_price=59_000.0)
+    assert res["success"] is False and "its own stop-loss" in res["error"]
+    assert w.active() == [] and w.v.resting == {}
+
+
+def test_a_stop_is_not_guessed_when_the_owners_cannot_be_read(w, beside):
+    beside(0.1, 0.05)
+    w.ledger_down = True
+    res = ts.apply_tp_sl_to_open_position(UID, "BTC", sl_price=59_000.0)
+    assert res["success"] is False and "retry" in res["error"] and w.active() == []

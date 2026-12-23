@@ -81,6 +81,7 @@ def wire(monkeypatch):
         p(ts, "find_open_trade", lambda *a, **k: None)
         p(ts, "update_trade_stats", lambda *a, **k: None)
         p(ts, "_clear_portfolio_caches", lambda *a, **k: None)
+        p("src.nadobro.trading.live_session.run_on_market", lambda *a: None)
         p(ts, "_POSITION_SETTLE_SECONDS", 0.0)
         p(ts, "_resolve_fill_data", lambda *a, **k: fill)
         p(ts, "_resolve_fill_data_retry", lambda *a, **k: fill)
