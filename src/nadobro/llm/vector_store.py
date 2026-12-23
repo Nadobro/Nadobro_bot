@@ -63,37 +63,18 @@ def _get_pinecone_index():
         return None
 
     try:
-        from pinecone import Pinecone
-        pc = Pinecone(api_key=PINECONE_API_KEY)
+        # Direct REST client, not the pinecone SDK: the SDK requires orjson,
+        # which has unpatched memory-safety advisories (see llm/pinecone_rest.py).
+        from src.nadobro.llm.pinecone_rest import connect_index
+
         index_name = PINECONE_INDEX_NAME or "nadobro"
-
-        listed = pc.list_indexes()
-        existing: list[str] = []
-        if hasattr(listed, "names"):
-            try:
-                existing = list(listed.names())
-            except Exception:
-                existing = []
-        elif isinstance(listed, list):
-            for idx in listed:
-                name = _read_attr_or_key(idx, "name")
-                if name:
-                    existing.append(str(name))
-        if index_name not in existing:
-            from pinecone import ServerlessSpec
-            pc.create_index(
-                name=index_name,
-                dimension=EMBEDDING_DIMENSION,
-                metric="cosine",
-                spec=ServerlessSpec(cloud="aws", region="us-east-1"),
-            )
-            logger.info("Created Pinecone index: %s", index_name)
-
-        _pinecone_index = pc.Index(index_name)
+        _pinecone_index = connect_index(
+            PINECONE_API_KEY, index_name, dimension=EMBEDDING_DIMENSION,
+        )
         logger.info("Connected to Pinecone index: %s", index_name)
         return _pinecone_index
     except ImportError as e:
-        logger.warning("Pinecone SDK unavailable — vector store disabled: %s", e)
+        logger.warning("Pinecone client unavailable — vector store disabled: %s", e)
         _pinecone_index = None
         return None
     except Exception as e:

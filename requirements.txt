@@ -7,7 +7,7 @@ APScheduler==3.11.2
 # Brotli decoder: the shared HTTP session advertises Accept-Encoding derived
 # from what urllib3 can decode; installing brotli turns "br" support on
 # (nadoexplorer's edge serves brotli-compressed JSON — 2026-07-14 incident).
-Brotli==1.2.0
+Brotli==1.2.1
 # >=50.0.0 clears CVE-2026-69248 and CVE-2026-69249 (both fixed in 49.0.0) plus
 # CVE-2026-69247 (PKCS#7 Bleichenbacher oracle, fixed only in 50.0.0) — so 50.0.0
 # is the floor that clears all three. Fernet token format is unchanged, so
@@ -27,8 +27,7 @@ coincurve>=21,<22
 httpx>=0.27,<1.0
 nado-protocol==0.3.3
 openai==2.17.0
-Pillow>=10.4.0
-pinecone>=8.1,<9.0
+Pillow>=13.0.0
 psycopg2-binary==2.9.11
 python-dotenv==1.2.2
 python-telegram-bot[webhooks]==22.6
