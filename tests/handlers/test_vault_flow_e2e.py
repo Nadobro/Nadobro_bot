@@ -209,7 +209,7 @@ def env(monkeypatch):
     monkeypatch.setattr(svc, "get_pool_metrics", lambda *_a, **_k: {
         "tvl_usdt0": 9_099_631.40, "apr_pct": 7.59, "apr_source": "snapshots",
     })
-    monkeypatch.setattr(svc, "_sync_lp_events_with_archive", lambda *_a, **_k: None)
+    monkeypatch.setattr(svc, "_sync_lp_events_with_archive", lambda *_a, **_k: True)
     monkeypatch.setattr(svc, "_ledger_rows_for_pnl", lambda *_a, **_k: [])
     monkeypatch.setattr(svc, "get_vault_deposit_watch", lambda *_a, **_k: None)
     monkeypatch.setattr(svc, "_log_vault_event", lambda *_a, **_k: None)

@@ -2824,6 +2824,7 @@ def insert_vault_lp_event(
     tx_digest: str | None = None,
     event_ts=None,
     network: str = "mainnet",
+    subaccount: str | None = None,
 ) -> None:
     table = _vault_lp_events_table(network)
     # Archive rows (submission_idx NOT NULL) UPSERT so a corrected re-sync can
@@ -2832,14 +2833,15 @@ def insert_vault_lp_event(
     # never match the partial unique index, so they always insert as before.
     execute(
         f"""INSERT INTO {table}
-            (user_id, event_type, quote_usdt0, nlp_amount, submission_idx, tx_digest, event_ts)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            (user_id, event_type, quote_usdt0, nlp_amount, submission_idx, tx_digest, event_ts, subaccount)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (user_id, event_type, submission_idx) WHERE submission_idx IS NOT NULL
             DO UPDATE SET
                 quote_usdt0 = COALESCE(EXCLUDED.quote_usdt0, {table}.quote_usdt0),
                 nlp_amount  = COALESCE(EXCLUDED.nlp_amount, {table}.nlp_amount),
                 tx_digest   = COALESCE(EXCLUDED.tx_digest, {table}.tx_digest),
-                event_ts    = COALESCE(EXCLUDED.event_ts, {table}.event_ts)""",
+                event_ts    = COALESCE(EXCLUDED.event_ts, {table}.event_ts),
+                subaccount  = COALESCE(EXCLUDED.subaccount, {table}.subaccount)""",
         (
             telegram_id,
             event_type,
@@ -2848,19 +2850,23 @@ def insert_vault_lp_event(
             submission_idx,
             tx_digest,
             event_ts,
+            subaccount.lower() if subaccount else None,
         ),
     )
 
 
-def get_vault_lp_events(telegram_id: int, network: str = "mainnet", limit: int = 500) -> list:
+def get_vault_lp_events(
+    telegram_id: int, network: str = "mainnet", limit: int = 500, *, subaccount: str,
+) -> list:
+    """One wallet's vault events: a user may have linked several over time."""
     table = _vault_lp_events_table(network)
     return query_all(
         f"""SELECT event_type, quote_usdt0, nlp_amount, submission_idx, tx_digest, event_ts
             FROM {table}
-            WHERE user_id = %s
+            WHERE user_id = %s AND subaccount = %s
             ORDER BY event_ts ASC NULLS LAST, id ASC
             LIMIT %s""",
-        (telegram_id, limit),
+        (telegram_id, str(subaccount).lower(), limit),
     )
 
 

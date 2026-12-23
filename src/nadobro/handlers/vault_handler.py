@@ -97,6 +97,7 @@ def _vault_home_card(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
     # users their whole deposit was lost.
     position_known = bool(snapshot.get("position_known", True))
     lp_balance_known = bool(snapshot.get("lp_balance_known", True))
+    pnl_known = position_known and bool(snapshot.get("pnl_known", True))
     unavailable = "temporarily unavailable"
     lockup = int(snapshot.get("lockup_seconds_remaining") or 0)
     pool = snapshot.get("pool") or {}
@@ -111,8 +112,8 @@ def _vault_home_card(snapshot: dict) -> tuple[str, InlineKeyboardMarkup]:
         "*Your Position*",
         f"Position: `{_fmt_usd(position) if position_known else unavailable}`",
         f"Balance: `{lp_balance:.6f}` NLP" if lp_balance_known else f"Balance: `{unavailable}`",
-        f"All-time Earned: `{_fmt_signed_usd(all_time) if position_known else unavailable}`",
-        f"Unrealized PnL: `{_fmt_signed_usd(unrealized) if position_known else unavailable}`",
+        f"All-time Earned: `{_fmt_signed_usd(all_time) if pnl_known else unavailable}`",
+        f"Unrealized PnL: `{_fmt_signed_usd(unrealized) if pnl_known else unavailable}`",
         "",
         # "USDT0 balance", NOT "Idle": this is the raw spot balance from
         # subaccount_info, and on a cross-margin venue it simultaneously backs

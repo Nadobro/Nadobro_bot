@@ -125,6 +125,7 @@ def settle_pending_vault_op(telegram_id: int, pending: dict) -> None:
             event_type=op,
             quote_usdt0=amount if op == "mint" else None,
             nlp_amount=amount if op == "burn" else None,
+            subaccount=str(pending.get("subaccount") or ""),
         )
 
 
@@ -168,9 +169,11 @@ def _send_vault_op(
     The pending record is written BEFORE the request, so a lost reply or a
     restart in the middle still blocks a repeat until the balance settles it.
     """
-    key = _pending_op_key(telegram_id, network, getattr(client, "subaccount_hex", None))
+    subaccount = str(getattr(client, "subaccount_hex", None) or "")
+    key = _pending_op_key(telegram_id, network, subaccount)
     record = {
         "key": key,
+        "subaccount": subaccount,
         "network": network,
         "op": op,
         "amount": amount,
@@ -201,11 +204,11 @@ def _user_network(user) -> str:
     return str(getattr(getattr(user, "network_mode", None), "value", None) or "mainnet")
 
 
-def _ledger_rows_for_pnl(telegram_id: int, network: str) -> list[dict]:
-    """Archive-sourced rows only (rows with submission_idx) — bot-side rows
+def _ledger_rows_for_pnl(telegram_id: int, network: str, subaccount_hex: str) -> list[dict]:
+    """This wallet's archive-sourced rows only (rows with submission_idx) — bot-side rows
     are stored for audit but excluded so PnL never double-counts after the
     archive backfill catches the same tx."""
-    rows = get_vault_lp_events(telegram_id, network=network)
+    rows = get_vault_lp_events(telegram_id, network=network, subaccount=subaccount_hex)
     ledger = []
     for row in rows:
         if not row.get("submission_idx"):
@@ -220,8 +223,8 @@ def _ledger_rows_for_pnl(telegram_id: int, network: str) -> list[dict]:
     return ledger
 
 
-def _lp_events_sync_marker_key(telegram_id: int, network: str) -> str:
-    return f"vault_lp_events_sync:{network}:{telegram_id}"
+def _lp_events_sync_marker_key(telegram_id: int, network: str, subaccount_hex: str) -> str:
+    return f"vault_lp_events_sync:{network}:{telegram_id}:{str(subaccount_hex).lower()}"
 
 
 def _sync_lp_events_with_archive(
@@ -231,21 +234,27 @@ def _sync_lp_events_with_archive(
     nlp_product_id: int,
     *,
     force: bool = False,
-) -> None:
+) -> bool:
     """Pull archive mint/burn events into vault_lp_events_{network}, deduped
-    via the unique constraint. TTL-gated to avoid hammering the archive."""
-    marker_key = _lp_events_sync_marker_key(telegram_id, network)
+    via the unique constraint. TTL-gated to avoid hammering the archive.
+
+    Returns True once this wallet's history has been read at least once. Until
+    then its rows may be missing and PnL built on them would be wrong."""
+    marker_key = _lp_events_sync_marker_key(telegram_id, network, subaccount_hex)
+    marker = get_bot_state(marker_key) or {}
+    synced = bool(marker.get("synced"))
     if not force:
-        marker = get_bot_state(marker_key) or {}
         last_ts = float(marker.get("ts") or 0)
         if (time.time() - last_ts) < _LP_EVENTS_SYNC_TTL_SECONDS:
-            return
+            return synced
 
     try:
         payload = query_nlp_lp_events(network, subaccount_hex, limit=500)
     except Exception as e:
         logger.debug("vault lp events archive query failed user=%s err=%s", telegram_id, e)
-        return
+        return synced
+    if payload.get("ok") is False:
+        return synced
 
     ledger = build_lp_ledger_from_archive(payload, nlp_product_id)
     for row in ledger:
@@ -259,11 +268,13 @@ def _sync_lp_events_with_archive(
             submission_idx=row.get("submission_idx"),
             event_ts=event_ts,
             network=network,
+            subaccount=subaccount_hex,
         )
     try:
-        set_bot_state(marker_key, {"ts": time.time(), "count": len(ledger)})
+        set_bot_state(marker_key, {"ts": time.time(), "count": len(ledger), "synced": True})
     except Exception as e:
         logger.debug("vault lp events sync marker write failed user=%s err=%s", telegram_id, e)
+    return True
 
 
 def get_user_vault_snapshot(telegram_id: int) -> dict:
@@ -290,6 +301,8 @@ def get_user_vault_snapshot(telegram_id: int) -> dict:
         # False = the read did not answer: the zeros are not a position.
         "lp_balance_known": False,
         "position_known": False,
+        # False = earnings could not be worked out: the zeros are not a result.
+        "pnl_known": False,
         "pending_op": None,
         "lp_unlocked": 0.0,
         "lp_locked": 0.0,
@@ -408,14 +421,15 @@ def get_user_vault_snapshot(telegram_id: int) -> dict:
     snapshot["pool"] = pool
 
     try:
-        _sync_lp_events_with_archive(
+        synced = _sync_lp_events_with_archive(
             telegram_id, network, client.subaccount_hex, nlp_product_id,
         )
-        ledger = _ledger_rows_for_pnl(telegram_id, network)
-        if snapshot["position_known"]:
+        if synced and snapshot["position_known"]:
+            ledger = _ledger_rows_for_pnl(telegram_id, network, client.subaccount_hex)
             pnl = compute_pnl_from_ledger(ledger, snapshot["lp_value_usdt0"])
             snapshot["all_time_earned_usdt0"] = float(pnl.get("all_time_earned_usdt0") or 0.0)
             snapshot["unrealized_pnl_usdt0"] = float(pnl.get("unrealized_pnl_usdt0") or 0.0)
+            snapshot["pnl_known"] = True
     except Exception as e:
         logger.debug("vault pnl metrics failed user=%s err=%s", telegram_id, e)
 
@@ -429,6 +443,7 @@ def _log_vault_event(
     telegram_id: int,
     network: str,
     *,
+    subaccount: str,
     event_type: str,
     quote_usdt0: float | None = None,
     nlp_amount: float | None = None,
@@ -445,11 +460,13 @@ def _log_vault_event(
         tx_digest=str(digest) if digest else None,
         event_ts=datetime.now(timezone.utc),
         network=network,
+        subaccount=subaccount,
     )
     # Invalidate the archive sync marker so the next vault refresh refetches
     # quickly and (eventually) replaces this row with the indexed event.
     try:
-        set_bot_state(_lp_events_sync_marker_key(telegram_id, network), {"ts": 0})
+        marker_key = _lp_events_sync_marker_key(telegram_id, network, subaccount)
+        set_bot_state(marker_key, {**(get_bot_state(marker_key) or {}), "ts": 0})
     except Exception:
         pass
 
@@ -536,6 +553,7 @@ def deposit_to_vault(telegram_id: int, usdt0_amount: float) -> dict:
     if result.get("success"):
         _log_vault_event(
             telegram_id, network,
+            subaccount=str(getattr(client, "subaccount_hex", None) or ""),
             event_type="mint",
             quote_usdt0=usdt0_amount,
             digest=result.get("digest"),
@@ -645,6 +663,7 @@ def withdraw_from_vault(telegram_id: int, nlp_amount: float) -> dict:
     if result.get("success"):
         _log_vault_event(
             telegram_id, network,
+            subaccount=str(getattr(client, "subaccount_hex", None) or ""),
             event_type="burn",
             nlp_amount=nlp_amount,
             quote_usdt0=est_usdt0,

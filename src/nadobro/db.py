@@ -568,8 +568,12 @@ def init_db():
                 tx_digest TEXT,
                 event_ts TIMESTAMPTZ,
                 created_at TIMESTAMPTZ DEFAULT now(),
+                subaccount TEXT,
                 CHECK (event_type IN ('mint', 'burn'))
             );
+            -- NULL = written before the wallet was recorded; the next archive
+            -- sync of the wallet that owns the event fills it in.
+            ALTER TABLE vault_lp_events_{net} ADD COLUMN IF NOT EXISTS subaccount TEXT;
             CREATE INDEX IF NOT EXISTS idx_vault_lp_events_{net}_user
                 ON vault_lp_events_{net} (user_id, event_ts DESC);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_lp_events_{net}_dedupe
