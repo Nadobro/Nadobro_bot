@@ -162,12 +162,24 @@ def _replace_mm_preset(
     preset's owned keys behind creates hybrid modes (for example Tiny leverage
     with Turbo touch quotes and TP disabled), so transitions must be explicit.
     Unrelated/manual settings remain untouched.
+
+    Turbo also overwrites values the user owns (stop, spread, levels, cadence).
+    ``mm_preset_undo`` remembers what it wrote and what was there before, so
+    leaving Turbo keeps a value the user changed since and puts the rest back
+    (ui-turbo-exit-resets-user-sl). A Turbo saved before that record existed
+    falls back to the defaults, as it always did.
     """
     current = str(cfg.get("mm_preset") or "").lower()
+    undo = cfg.pop("mm_preset_undo", None)
     if current == "turbo":
+        undo = undo if isinstance(undo, dict) else {}
+        wrote, before = undo.get("wrote") or {}, undo.get("before") or {}
         for key in _turbo_preset_settings(strategy_id, 1.0):
-            if key != "mm_preset":
-                cfg.pop(key, None)
+            if key == "mm_preset" or (key in wrote and cfg.get(key) != wrote[key]):
+                continue
+            cfg.pop(key, None)
+            if key in before:
+                cfg[key] = before[key]
     elif current == "tiny":
         for key in _TINY_PRESET_KEYS:
             cfg.pop(key, None)
@@ -179,8 +191,34 @@ def _replace_mm_preset(
         for key in _TINY_PRESET_KEYS:
             cfg.pop(key, None)
     else:
-        cfg.update(values or {})
+        owned = {k: v for k, v in (values or {}).items() if k != "mm_preset"}
+        if preset_name == "turbo":
+            cfg["mm_preset_undo"] = {
+                "wrote": owned, "before": {k: cfg[k] for k in owned if k in cfg},
+            }
+        cfg.update(owned)
     cfg["mm_preset"] = preset_name
+
+
+def _loc_fmt(template: str, **values: object) -> str:
+    """A MarkdownV2 template in the user's language, its values escaped."""
+    from src.nadobro.i18n import localize_text
+
+    return localize_text(template).format(**{k: escape_md(str(v)) for k, v in values.items()})
+
+
+def _preset_values_line(strategy_id: str, conf: dict) -> str:
+    """The stop, target, levels and spread that are in force after a preset change."""
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+
+    sl, tp = effective_sl_tp_pct(strategy_id, conf)
+    spread_key = {"rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}.get(strategy_id, "spread_bp")
+    return _loc_fmt(
+        "Now in force: stop *{sl}* and take profit *{tp}* of margin, levels *{levels}*, "
+        "spread *{spread}*\\.",
+        sl=f"{sl:.2f}%", tp=f"{tp:.2f}%", levels=int(float(conf.get("levels") or 0)),
+        spread=f"{float(conf.get(spread_key, conf.get('spread_bp', 0.0)) or 0.0):.1f} bp",
+    )
 
 
 def _strategy_available_products(strategy_id: str, network: str, vol_market: str | None = None) -> tuple[str, ...]:
@@ -800,18 +838,16 @@ async def _handle_strategy(query, data, context, telegram_id):
             section = "setup"
             context.user_data[f"strategy_config_section:{strategy_id}"] = section
             # Confirmation note so Standard is no longer a silent no-op: it clears
-            # the Tiny override and returns to the leverage the run will resolve
-            # (the pair max for grid/rgrid/dgrid, else the user's default) — read
-            # through _mm_effective_leverage so the number shown is the engine's.
-            margin_std = float(conf.get("notional_usd", 100.0) or 0.0)
-            deployed_std = margin_std * _mm_effective_leverage(conf)
-            std_note = (
+            # the leverage override and returns to the leverage the run will
+            # resolve — read through _mm_effective_leverage so the number shown is
+            # the engine's, for a run that is live now as well as for the next one.
+            deployed_std = _effective_margin_usd(conf) * _mm_effective_leverage(conf)
+            std_note = _loc_fmt(
                 "*Standard preset applied*\n"
-                f"✅ Cleared the Tiny override — back to default leverage "
-                f"\\({escape_md(f'{_mm_effective_leverage(conf):.0f}x')}\\)\\. "
-                f"Position \\= *{escape_md(f'${deployed_std:,.0f}')}* "
-                f"\\(margin × leverage\\)\\. Pick a Lev button to override\\."
-            )
+                "✅ Preset overrides cleared, back to default leverage \\({lev}\\)\\. "
+                "Position \\= *{position}* \\(margin × leverage\\)\\. Pick a Lev button to override\\.",
+                lev=f"{_mm_effective_leverage(conf):.0f}x", position=f"${deployed_std:,.0f}",
+            ) + "\n" + _preset_values_line(strategy_id, conf)
             body_std = _strategy_config_section_text(strategy_id, conf, network, section)
             await _edit_loc(
                 query,
@@ -894,7 +930,8 @@ async def _handle_strategy(query, data, context, telegram_id):
         body = _strategy_config_section_text(strategy_id, conf, network, section)
         await _edit_loc(
             query,
-            f"{body}\n\n*Tiny Budget Preset applied for {escape_md(selected_product)}*\n{preflight_note}",
+            f"{body}\n\n*Tiny Budget Preset applied for {escape_md(selected_product)}*\n{preflight_note}\n"
+            f"{_preset_values_line(strategy_id, conf)}",
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=_section_kb(strategy_id, section, context, telegram_id),
         )
@@ -2030,7 +2067,7 @@ def _mm_sizing_line(conf: dict) -> str:
     eff_lev = _mm_effective_leverage(conf)
     deployed = margin * eff_lev
     preset = str(conf.get("mm_preset") or "").lower()
-    preset_label = {"tiny": "Tiny Budget", "standard": "Standard"}.get(preset, "—")
+    preset_label = {"tiny": "Tiny Budget", "standard": "Standard", "turbo": "Turbo Volume"}.get(preset, "—")
     src = "preset/custom" if override >= 1 else "default"
     return (
         f"Leverage: *{escape_md(f'{eff_lev:.0f}x')}* \\({escape_md(src)}\\) \\| "
@@ -2158,7 +2195,15 @@ def _conf_for_card(
     venue exit floor raising a $100 leg to $115) was DEAD in every config card.
     Audit round 3. This is a display-only overlay; it never mutates the stored dict.
     """
+    from src.nadobro.strategy.strategy_registry import (
+        MARKET_MAKING_STRATEGIES, SETTINGS_STRATEGY_DEFAULTS,
+    )
+
     conf = dict(settings.get("strategies", {}).get(strategy_id, {}) or {})
+    if strategy_id in MARKET_MAKING_STRATEGIES:
+        # A key a preset has just cleared is missing from the settings in hand, and
+        # the engine will run the registry default, not this card's own fallback.
+        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy_id], **conf}
     try:
         sel = context.user_data.get(f"strategy_pair:{strategy_id}")
     except Exception:  # noqa: BLE001  # policy: degrade-ok(no context -> card falls back to the plain size)

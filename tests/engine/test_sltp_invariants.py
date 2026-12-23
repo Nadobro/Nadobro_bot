@@ -2188,6 +2188,25 @@ def test_the_volume_rail_is_measured_against_the_users_margin(monkeypatch):
     assert _resolve_margin(state, None) == 500.0
 
 
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, monkeypatch):
+    """config-standard-preset-keeps-turbo-leverage: the merge only assigned keys that
+    were present, so Standard during a 50x Turbo run showed 5x and kept 50x live."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.strategy.engine_runtime import _effective_leverage
+    from src.nadobro.strategy.strategy_registry import DEFAULT_MM_LEVERAGE, SETTINGS_STRATEGY_DEFAULTS
+    from src.nadobro.users import settings_service
+
+    saved = dict(SETTINGS_STRATEGY_DEFAULTS[strategy], mm_preset="standard")
+    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", saved))
+    state = {**saved, "strategy": strategy, "leverage": 50.0, "pair_max_leverage": 50.0,
+             "mm_leverage_override": 50, "mm_quote_mode": "touch", "max_net_exposure_pct": 100.0}
+    bot_runtime._merge_saved_settings(1, state)
+    assert _effective_leverage(state) == DEFAULT_MM_LEVERAGE
+    assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
+
+
 def test_a_cycle_can_never_bring_a_stopped_run_back():
     """lifecycle-stop-undone-by-inflight-cycle: Stop does not wait for a cycle
     that is working, so nothing inside a cycle may save its copy of the run
