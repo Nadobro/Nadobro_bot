@@ -2460,3 +2460,34 @@ def test_a_filled_rung_is_never_left_without_an_owner_or_an_exit(failure):
         assert level.state is GridLevelState.CLOSE_ORDER_PLACED and level.close_order_id
 
     asyncio.run(run())
+
+
+def test_a_profit_tier_is_not_sold_twice_while_its_fill_is_unknown():
+    """gridengine-1: the venue's reply to a marketable limit does not say what it
+    filled. Read as "nothing", the tier sold the same slice again every tick until the
+    position was gone. Behaviour: tests/engine/controllers/test_dgrid_tier_settles.py."""
+    import asyncio
+
+    from src.nadobro.engine.executors.grid_executor import GridExecutor, GridExecutorConfig
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, auto_fill_market=False, fill_marketable_limits=False)
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.02"), max_open_orders=1),
+            user_id=1, controller_id="G", adapter=adapter)
+        await ex.on_create()
+        adapter.fill_order(ex.levels[0].open_order_id)
+        await ex.on_tick()
+        before = len(adapter.placed)
+        assert await ex.reduce_position(Decimal(1)) == 0
+        assert ex.exit_pending and len(adapter.placed) == before + 1
+        assert await ex.reduce_position(Decimal(1)) == 0
+        assert len(adapter.placed) == before + 1, "the same slice was sent again"
+        adapter.fill_order(ex._exit_id)
+        await ex.on_tick()
+        assert ex.take_settled_exit() == Decimal(1) and not ex.exit_pending
+
+    asyncio.run(run())

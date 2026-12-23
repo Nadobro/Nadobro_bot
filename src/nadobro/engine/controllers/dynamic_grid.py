@@ -810,6 +810,14 @@ class DynamicGridController(Controller):
         tiers, margin = self._tp_tier_ladder()
         if not tiers or margin <= 0:
             return
+        # gridengine-1: what a slice filled may only be known a tick later. Credit it
+        # first, and send nothing more while an exit is still unresolved.
+        ladders = [ex for ex in self.my_executors(active_only=True) if isinstance(ex, GridExecutor)]
+        settled = sum((ex.take_settled_exit() for ex in ladders), Decimal(0))
+        if self._book_slice is not None:
+            self._book_slice.done += settled
+        if any(ex.exit_pending for ex in ladders):
+            return
         hold = self.inventory.get(self.user_id, self.trading_pair, self.id)
         net = hold.net_amount_base
         if abs(net) <= 0:
@@ -868,7 +876,8 @@ class DynamicGridController(Controller):
         # Never work more than is actually held (the position shrinks as we fill).
         slice_.target = min(slice_.target, slice_.done + abs(net))
         self._book_slice = slice_
-        if slice_.remaining > 0:
+        # A leftover under one lot cannot be sold; it ends the slice below.
+        if slice_.done <= 0 < slice_.remaining or self._quantize_base(slice_.remaining) > 0:
             try:
                 slice_.done += await self._work_maker_close(
                     slice_.remaining, close_side, mid,

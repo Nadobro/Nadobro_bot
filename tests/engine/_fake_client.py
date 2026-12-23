@@ -103,9 +103,12 @@ class FakeClient:
         return list(self.matches)
 
     async def cancel_orders(self, *, product_id, digests):
-        for d in digests:
-            self.orders.pop(d, None)
-        return {"success": True}
+        rows = {d: self.orders.pop(d, None) for d in digests}
+        if None in rows.values():
+            return {"success": False, "error": "order not found"}
+        return {"success": True, "response": {"data": {"cancelled_orders": [
+            {"digest": d, "amount": str(int(D(str(o["size"])) * _X)),
+             "unfilled_amount": str(int(D(str(o["size"])) * _X))} for d, o in rows.items()]}}}
 
     def get_market_price(self, _pid, **_k):
         return {"bid": self.bid, "ask": self.ask, "mid": self.mid}
