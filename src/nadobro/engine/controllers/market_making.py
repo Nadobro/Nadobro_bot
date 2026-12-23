@@ -438,6 +438,24 @@ class MarketMakingController(Controller):
             )
         self._venue_offset = offset
 
+    async def _check_shared_position(self, mid: Decimal) -> None:
+        """The same, at once, while somebody else's position is on the market too: the order
+        tags say whose is whose (ownership-P9). A position closed by hand and opened again
+        looks unchanged from the account's size, and Mid sold the user's new one."""
+        if self.inventory is None or mid <= 0:
+            return
+        try:
+            share = await self.adapter.own_share(self.trading_pair)
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(the rail's reads still judge it)
+            logger.debug("mid %s: the run's part is unreadable: %s", self.trading_pair, exc)
+            return
+        if share is None:
+            return
+        offset = share[0] - self._read_hold(self.inventory).net_amount_base
+        self._venue_read = None
+        shared = abs(offset) > self._venue_tolerance(mid)
+        self._venue_offset, self._venue_misses = (offset, 2) if shared else (Decimal(0), 0)
+
     def _run_part_still_held(self, own: Decimal, mid: Decimal) -> Decimal:
         """How much base Mid may still work off while the venue and its fills disagree:
         what the run bought (sold) AND the account still holds. The rest is a position
@@ -833,6 +851,7 @@ class MarketMakingController(Controller):
         await self._refresh_markout_widen()
         await self._refresh_levels()
         self._check_venue_base(mid)
+        await self._check_shared_position(mid)
         base_value = self._base_value(mid)
         at_max = self.max_base_quote is not None and base_value >= self.max_base_quote
         at_min = self.min_base_quote is not None and base_value <= self.min_base_quote

@@ -226,6 +226,26 @@ def _session_fill_provider(session_id: int, network: str, pid_by_pair: dict[str,
     return provider
 
 
+def _own_part_reader(telegram_id: int, network: str, session_id: int):
+    """``adapter.own_part`` for a run: what the order tags leave of the account's size."""
+    async def own_part(read_held) -> Optional[tuple[Decimal, Decimal]]:
+        from src.nadobro.core.async_utils import run_blocking_db
+        from src.nadobro.models.database import get_strategy_session_by_id
+        from src.nadobro.trading import live_session
+
+        ledger = await run_blocking_db(
+            lambda: live_session.foreign_ledger(telegram_id, network, get_strategy_session_by_id(session_id)))
+        if not ledger[0]:
+            return None
+        held = await read_held()
+        if held is None:
+            raise RuntimeError("the account's position could not be read")
+        own = float(held) - live_session.foreign_part(float(held), ledger)
+        return _dec(str(round(own, 9))), _dec(held)
+
+    return own_part
+
+
 async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) -> dict:
     """Cancel the bot's own venue trigger orders for a strategy stopped WITHOUT a
     local controller (product + session resolved from the running session row;
@@ -303,6 +323,8 @@ class EngineRuntime:
         # the signature last written successfully (see _persist_executors).
         self._persisted_sig: Dict[tuple, Dict[str, tuple]] = {}
         self._persist_inflight: Dict[tuple, "asyncio.Future"] = {}
+        # Runs whose stop sent a close and never learned what it filled.
+        self._unsettled_closes: set = set()
 
     def _key(self, user_id: int, network: str, strategy: str) -> tuple:
         return (user_id, network, strategy)
@@ -367,6 +389,61 @@ class EngineRuntime:
         await self._persist_executors(orch, key)
         return all(ex.is_terminated for ex in left)
 
+    async def _settle_stop(self, key: tuple, orch: ExecutorOrchestrator, controller: Controller) -> None:
+        """Repeat an unfinished stop-out until what its close filled is known.
+
+        ownership-P1: the venue does not say in its reply what a crossing close filled, so
+        one pass never knew. The close that follows a stop then took the run for still
+        holding its position and sold that size again, out of the user's own."""
+        from src.nadobro.engine.executors.grid_executor import GridExecutor
+
+        def _unknown() -> list:
+            return [ex for ex in orch.list(controller.id, active_only=True)
+                    if isinstance(ex, GridExecutor) and ex.stop_unsettled]
+
+        self._unsettled_closes.discard(key)
+        if not _unknown():
+            return
+        self._unsettled_closes.add(key)
+        try:
+            shared = await controller.adapter.own_share(_unknown()[0].trading_pair) is not None
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown is treated as shared: the stop waits)
+            shared = True
+        if not shared:
+            return          # the whole position is the run's: what is left of it is closed by its size
+        deadline, close_sent = time.monotonic() + _STOP_SETTLE_SECONDS, False
+        begin_cycle = getattr(controller.adapter, "begin_cycle", None)
+        while True:
+            if callable(begin_cycle):
+                begin_cycle()
+            for ex in _unknown():
+                try:
+                    await orch.stop(ex.id)
+                except Exception as exc:  # noqa: BLE001 - asked again until the deadline
+                    logger.warning("stop-out of %s not finished yet: %s", ex.id, exc)
+            if not _unknown():
+                self._unsettled_closes.discard(key)
+                return
+            if not close_sent and any(ex.exit_pending for ex in _unknown()):
+                # Orders cancelled moments ago can use up the time before the close goes out.
+                deadline, close_sent = max(deadline, time.monotonic() + _CLOSE_SETTLE_SECONDS), True
+            if time.monotonic() >= deadline:
+                logger.error("stop %s: what the run's last orders filled is not known in time", key)
+                return
+            await asyncio.sleep(0.5)
+
+    def close_unsettled(self, user_id: int, network: str, strategy: str) -> bool:
+        """The last stop of this run sent a close and never learned what it filled."""
+        from src.nadobro.engine.executors.grid_executor import GridExecutor
+
+        key = self._key(user_id, network, strategy)
+        controller, orch = self._controllers.get(key), self._orchestrators.get(key)
+        if controller is not None and orch is not None and any(     # a stop that ran out of time
+                isinstance(ex, GridExecutor) and ex.stop_unsettled
+                for ex in orch.list(controller.id, active_only=True)):
+            return True
+        return key in self._unsettled_closes
+
     async def start(
         self,
         user_id: int,
@@ -409,6 +486,7 @@ class EngineRuntime:
             except Exception:  # noqa: BLE001 - best-effort; never block start
                 logger.debug("inventory clear_for_controller failed for %s", cid, exc_info=True)
 
+        self._unsettled_closes.discard(key)
         orch = build_orchestrator(
             limits=limits,
             risk_state_provider=risk_state_provider,
@@ -485,6 +563,7 @@ class EngineRuntime:
             if callable(_begin):
                 _begin()
             await orch.stop_controller(controller.id)
+            await self._settle_stop(key, orch, controller)
             # Final rows are written UNCONDITIONALLY (a tick's pass may be in
             # flight — wait for it, then write), and any row the batch could not
             # reach is swept TERMINATED so is_running/_remote_active never sees a
@@ -1201,6 +1280,10 @@ ENGINE_MAPPED_STRATEGIES = ("grid", "rgrid", "dgrid", "mid", "vol", "dn")
 # How many of THIS session's most-recent recorded fills to seed the fill-anchored
 # exposure VWAP from on (re)build (matches FillAnchoredQuotingController history).
 _FILL_HISTORY_SEED = 200
+# How long a stop asks what its last orders filled (see ``_settle_stop``): past the 15s the
+# adapter gives the venue's archive to list a fill, and within the 30s a stop has.
+_STOP_SETTLE_SECONDS = 17.0
+_CLOSE_SETTLE_SECONDS = 6.0
 
 # These controllers derive live order sizing from config values that can be
 # edited from the UI while the bot remains LIVE. A price move alone changes
@@ -3743,6 +3826,8 @@ async def _run_engine_cycle_locked(
                 _placement_recorder.link_placement(_placement_cid, digest)
 
         adapter = build_adapter(client, meta, on_place=_link_placed_digest)
+        if state.get("strategy_session_id"):
+            adapter.own_part = _own_part_reader(telegram_id, network, int(state["strategy_session_id"]))
         # Again, now that the reads above are done: from here to the controller being
         # registered nothing waits, and a registered controller is one Stop can stop.
         if not await _run_db_live(is_run_live, telegram_id, network, state):

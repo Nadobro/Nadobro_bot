@@ -126,6 +126,24 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
 
     # The cancel comes first: an order that fills during the close would change it.
     orders = cancel_resting_orders_for_user(telegram_id, network, only_pid=int(product_id))
+    from src.nadobro.strategy.engine_runtime import RUNTIME
+
+    if RUNTIME.close_unsettled(telegram_id, network, normalize_strategy_id(str(state.get("strategy") or ""))):
+        # ownership-P1: a ledger that lacks the run's own close would sell the same size a
+        # second time, out of somebody else's position. Ask the venue by order first.
+        try:
+            confirmed = _record_unseen_fills(
+                telegram_id, network, session_id, may_rest=True, off_book=bool(orders.get("success")))
+            ledger = live_session.foreign_ledger(telegram_id, network, session)
+        except Exception:  # noqa: BLE001 - unknown: nothing more is closed, and the user is told
+            logger.warning("close: last fills unreadable session=%s", session_id, exc_info=True)
+            confirmed = False
+        if not confirmed:
+            return {
+                "success": False,
+                "error": f"could not confirm what the strategy's last {product} orders filled, and you hold "
+                         "another position there, so nothing more was closed - check Portfolio",
+            }
     try:
         start = net = _net()
         foreign = live_session.foreign_part(net, ledger)

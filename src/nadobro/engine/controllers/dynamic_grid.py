@@ -717,6 +717,10 @@ class DynamicGridController(Controller):
             logger.warning("dgrid %s: %s waits for the %s ladder to finish its stop-out "
                            "(controller=%s)", self.id, reason, old_phase, self.id)
             return
+        if old_phase != variance_regime.RGRID and await self._market_is_shared():
+            # ownership-P6: the ladder closed what it held. Its size from before the stop-out
+            # let the user's position pass for a leftover of ours, and sold it.
+            self._phase_net = Decimal(0)
         self._phase_confirm_streak = 0
         # Breakout / expansion: the position is now closed (protective), but do
         # NOT arm a fresh grid into the regime the gate says to sit out. The
@@ -1209,6 +1213,15 @@ class DynamicGridController(Controller):
             self.gate_verdict, self.gate_reason = "QUOTE", ""
             self._venue_hold_ticks = 0
         return flat
+
+    async def _market_is_shared(self) -> bool:
+        """Whether somebody else's position is on this market. Unknown counts as yes: a
+        leftover of ours that waits costs less than the user's position sold."""
+        try:
+            return await self.adapter.own_share(self.trading_pair) is not None
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown is treated as shared)
+            logger.debug("dgrid %s: owners of %s unreadable", self.id, self.trading_pair, exc_info=True)
+            return True
 
     async def _session_opened(self, residual: Decimal, dust: Decimal) -> bool:
         """After a rebuild: do this session's recorded fills account for all of

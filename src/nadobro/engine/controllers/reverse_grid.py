@@ -185,6 +185,7 @@ class ReverseGridController(Controller):
                 self._baseline_net = None
         # Rebuild: there is no ladder to compare with, so the first read takes
         # everything beyond the restored baseline as the run's own.
+        self._tagged_foreign = Decimal(0)       # see ``_without_tagged``
         self._adopt_first_read = self._baseline_net is not None
         # Growth nobody can explain yet, seen once (see _own_part), and whether the
         # last read left something undecided.
@@ -573,7 +574,25 @@ class ReverseGridController(Controller):
                 logger.info("revgrid %s: foreign position cleared after %s tick(s) — arming (user=%s)",
                             self.trading_pair, self._foreign_ticks, self.user_id)
                 self._foreign_ticks = 0
-        return await self._own_part(held, self._baseline_net, mid)
+        return await self._without_tagged(held, await self._own_part(held, self._baseline_net, mid))
+
+    async def _without_tagged(self, held: Decimal, own: Decimal) -> Decimal:
+        """ownership-P10: when the run's stop fires in the same cycle in which the user opens
+        a position, what is left looks like half of the run's own. The order tags say whose
+        it is; the same answer twice settles it, because a fill is recorded a moment late."""
+        try:
+            share = await self.adapter.own_share(self.trading_pair) if own != 0 else None
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(the ladder's own reading stands)
+            logger.debug("revgrid %s: the run's part is unreadable: %s", self.trading_pair, exc)
+            share = None
+        others = held - share[0] if share is not None else Decimal(0)
+        seen, self._tagged_foreign = self._tagged_foreign, others
+        extra = abs(others) - abs(self._baseline_net or Decimal(0))
+        if _sign(others) != _sign(held) or extra <= self._lot() or abs(seen - others) > self._lot():
+            return own
+        logger.info("revgrid %s: %s of %s was opened by somebody else", self.trading_pair, others, held)
+        self._baseline_net, self._unexplained = others, Decimal(0)
+        return held - others
 
     async def _own_part(self, held: Decimal, foreign: Decimal, mid: Optional[Decimal]) -> Decimal:
         """The run's own signed part of ``held``; the rest is the baseline.

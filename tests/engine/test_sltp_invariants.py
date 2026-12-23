@@ -3645,3 +3645,119 @@ def test_a_rebuilt_dgrid_closes_its_own_late_fill_and_nothing_else(recorded, lef
         assert adapter.venue_held[PRODUCT] == Decimal(left)
 
     asyncio.run(run())
+
+
+class _SharedLadder:
+    """A filled Grid ladder whose account also holds ``user`` base of the user's own."""
+
+    def __init__(self, monkeypatch, user):
+        from src.nadobro.engine import order_lifecycle
+        from src.nadobro.engine.adapter import nado
+        from tests.engine.controllers.test_grid_close_leg import Rig
+
+        self.now, self.user = [1_800_000_000.0], Decimal(user)
+        monkeypatch.setattr(nado.time, "time", lambda: self.now[0])
+        monkeypatch.setattr(nado, "_OPEN_ORDERS_SNAP_TTL_S", 0.0)
+        order_lifecycle.clear()
+        self.rig = Rig(self.now)
+
+    async def fill(self):
+        await self.rig.start()
+        self.rig.v.move(98.9)
+        await self.rig.tick(2)
+        self.run = self.rig.v.pos
+        assert self.run > 0
+        self.rig.v.pos += self.user
+
+        async def own_part(read_held):
+            held = await read_held()
+            return held - self.user, held
+
+        self.rig.a.own_part = own_part
+
+
+def test_a_stop_beside_the_users_position_knows_what_its_close_filled(monkeypatch):
+    """ownership-P1: one stop pass never learned what its crossing close filled, so the
+    close that follows a stop sold the run's size again, out of the user's position.
+    Behaviour: tests/strategy/test_run_beside_user_position.py."""
+    import asyncio
+
+    from src.nadobro.strategy.engine_runtime import EngineRuntime
+
+    async def run():
+        m = _SharedLadder(monkeypatch, 50)
+        await m.fill()
+        runtime, key = EngineRuntime(), (1, "mainnet", "grid")
+        runtime._controllers[key], runtime._orchestrators[key] = m.rig.c, m.rig.orch
+        await runtime.stop(*key)
+        assert m.rig.v.pos == 50 and m.rig.net == 0
+        assert not runtime.close_unsettled(*key)
+
+    asyncio.run(run())
+
+
+def test_a_ladder_is_not_written_off_for_the_users_opposite_position(monkeypatch):
+    """ownership-P2: the account's net was read as "our position is gone"; the ladder was
+    written off and bought again, up to three times the configured size."""
+    import asyncio
+
+    async def run():
+        m = _SharedLadder(monkeypatch, -500)
+        await m.fill()
+        for _ in range(6):
+            for digest in [d for d, o in m.rig.v.orders.items() if o["ro"]]:
+                m.rig.v.orders.pop(digest)          # the venue drops what has nothing to reduce
+            await m.rig.tick()
+        assert m.rig.net == m.run and m.rig.v.pos == m.run - 500
+
+    asyncio.run(run())
+
+
+def test_a_stop_out_never_closes_more_than_the_runs_own_part(monkeypatch):
+    """ownership-P9: the run's position was closed by hand and the user opened a new one of
+    the same size. The stop sold that one."""
+    import asyncio
+
+    async def run():
+        m = _SharedLadder(monkeypatch, 0)
+        await m.fill()
+        m.user = m.run                      # the same account size, all of it the user's now
+        ladder = m.rig.orch.list(m.rig.c.id)[0]
+        m.rig.v.orders.clear()
+        for _ in range(3):
+            await m.rig.orch.stop(ladder.id)
+            m.now[0] += 30
+        assert m.rig.v.pos == m.run and ladder.is_terminated
+
+    asyncio.run(run())
+
+
+def test_a_phase_flip_does_not_sell_the_users_position():
+    """ownership-P6: D-Grid kept the ladder's size from before its stop-out, so up to that
+    much of the user's position passed for a leftover of its own and was sold."""
+    import asyncio
+
+    from src.nadobro.engine.types import OrderType
+    from tests.engine.test_dgrid_phase_handoff import PAIR, _rig
+
+    async def run():
+        adapter, orch, ctrl, phase = await _rig()
+        adapter.fill_marketable_limits = True
+        await orch.tick_controller(ctrl.id)
+        adapter.fill_order(adapter.placed[0].id)
+        await orch.tick_controller(ctrl.id)
+        user = Decimal("0.3")
+        adapter.venue_held[PAIR] += user
+
+        async def own_part(read_held):
+            held = await read_held()
+            return held - user, held
+
+        adapter.own_part = own_part
+        phase["want"] = "rgrid"
+        for _ in range(3):
+            await orch.tick_controller(ctrl.id)
+        assert adapter.venue_held[PAIR] == user
+        assert not [o for o in adapter.placed if o.order_type is OrderType.MARKET]
+
+    asyncio.run(run())

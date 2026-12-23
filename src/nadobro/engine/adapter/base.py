@@ -15,7 +15,7 @@ import asyncio
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import Any, AsyncIterator, Coroutine, List, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, List, Optional
 
 from src.nadobro.engine.types import OrderType, TradeType
 from src.nadobro.utils.env import env_int
@@ -514,6 +514,20 @@ class NadoAdapterBase(abc.ABC):
         (the trigger service), and the returned :class:`NadoOrder` carries the stop
         digest as its ``id``. Concrete default raises ``NotImplementedError``."""
         raise NotImplementedError
+
+    #: Set by the engine for a strategy run. Awaited with a reader of the account's signed
+    #: size: ``own_share``'s answer.
+    own_part: Optional[Callable[
+        [Callable[[], Awaitable[Optional[Decimal]]]], Awaitable[Optional[tuple[Decimal, Decimal]]]]] = None
+
+    async def own_share(self, trading_pair: str) -> Optional[tuple[Decimal, Decimal]]:
+        """``(the run's signed part, the account's signed size)`` on ``trading_pair``, while
+        somebody else's position (the user's, a copy's, the Desk's) is netted into the same
+        number. None = no such position is known, so ``held_base`` is the run's. RAISES when
+        unreadable."""
+        if self.own_part is None:
+            return None
+        return await self.own_part(lambda: self.held_base(trading_pair))
 
     async def held_base(self, trading_pair: str) -> Optional[Decimal]:
         """Base units of ``trading_pair`` the account ACTUALLY holds, per the

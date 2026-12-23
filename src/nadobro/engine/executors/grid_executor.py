@@ -366,27 +366,34 @@ class GridExecutor(Executor):
         if self._exit_id is not None:
             return
         try:
-            held = await self.adapter.held_base(self.trading_pair)
+            # ownership-P2: the account's net says nothing about this ladder while the user
+            # holds the other side. Written off for it, the ladder was bought again and again.
+            share = await self.adapter.own_share(self.trading_pair)
+            held = share[0] if share is not None else await self.adapter.held_base(self.trading_pair)
         except Exception as exc:  # noqa: BLE001 - unknown, not flat
             logger.warning("grid %s: position read failed: %s", self.id, exc)
             held = None
         if held is None:
             return
-        ours = max(Decimal(0), _dec(held) if self.open_side is TradeType.BUY else -_dec(held))
+        ours = self._our_side(held)
+        if share is None and ours == 0 and _dec(held) != 0:
+            return      # somebody holds the other side: ours may be netted into that
         loose = [(lv, lv.filled_base - lv._close_recorded - lv._close_booked_base)
                  for lv in self.levels if lv.close_order_id is None]
         gone = sum((base for _lv, base in loose), Decimal(0)) - ours
         if gone <= 0:
             self._missing = None
             return
-        now = time.time()
-        if self._missing is None:
-            self._missing = (now, gone)
-            return
-        since, first = self._missing
-        if now - since < _GONE_CONFIRM_S:
-            return
-        self._missing, gone = None, min(gone, first)
+        if share is None:       # with a share, the fills on record say the same
+            now = time.time()
+            if self._missing is None:
+                self._missing = (now, gone)
+                return
+            since, first = self._missing
+            if now - since < _GONE_CONFIRM_S:
+                return
+            gone = min(gone, first)
+        self._missing = None
         logger.warning("grid %s: %s of %s was closed outside this run (the account holds %s); "
                        "taken off the book", self.id, gone, self.trading_pair, held)
         if self.inventory is not None:
@@ -405,6 +412,9 @@ class GridExecutor(Executor):
             lv._close_refusals, lv._close_retry_at = 0, 0.0
             if self._stopping is None:
                 await self._maybe_complete_level(lv)
+
+    def _our_side(self, held: object) -> Decimal:
+        return max(Decimal(0), _dec(held) if self.open_side is TradeType.BUY else -_dec(held))
 
     def _note_lost_order(self, exc: Exception) -> None:
         self.lost_order = True
@@ -685,6 +695,13 @@ class GridExecutor(Executor):
         """What this ladder holds, signed. From its own books: no read."""
         net = self._net_base()
         return net if self.open_side is TradeType.BUY else -net
+
+    @property
+    def stop_unsettled(self) -> bool:
+        """A stop-out sent a close, or left an order, whose fill is not known yet."""
+        return self._stopping is not None and not self.is_terminated and (
+            self._exit_id is not None or self._flatten_lost or any(
+                lv.open_order_id or lv.close_order_id for lv in self.levels))
 
     @property
     def exit_pending(self) -> bool:
@@ -1077,7 +1094,14 @@ class GridExecutor(Executor):
                     # Drop back to OPEN_ORDER_FILLED so _place_close re-issues
                     # against the remaining inventory.
                     level.state = GridLevelState.OPEN_ORDER_FILLED
-                    await self._place_close_remaining(level, remaining)
+                    if self.adapter.own_part is not None:
+                        # ownership-P9: a close by hand cancels this leg too. Placed again it
+                        # sells what the user has bought since.
+                        await self._write_off_missing()
+                        remaining = (level.filled_base - level._close_recorded
+                                     - level._close_booked_base)
+                    if remaining > 0:
+                        await self._place_close_remaining(level, remaining)
 
     # -- stop / teardown --------------------------------------------------
     async def _cancel_all_resting(self) -> Set[str]:
@@ -1140,9 +1164,14 @@ class GridExecutor(Executor):
             await self._stop_cancel(self._exit_id)
             await self._book_exit(await self._stop_poll(self._exit_id))
         net = self._net_base() - closing
+        netted = Decimal(0)
         if self._flatten_lost:
             await self._write_off_missing()     # all that can still tell what it did
         elif not self.config.keep_position and net > 0 and self._exit_id is None:
+            net, netted = await self._closable(net)
+            if net <= 0:
+                await self._write_off_missing()
+        if not self._flatten_lost and not self.config.keep_position and net > 0 and self._exit_id is None:
             stop_mid = await self._guard(
                 lambda: self.adapter.mid_price(self.trading_pair), label="grid_stop_mid",
             )
@@ -1166,7 +1195,7 @@ class GridExecutor(Executor):
             else:
                 self._track_exit(flat)
                 await self._book_exit(flat)
-        remaining = Decimal(0) if self.config.keep_position else self._net_base()
+        remaining = Decimal(0) if self.config.keep_position else self._net_base() - netted
         if unknown or self._exit_id is not None or remaining > Decimal("1e-12"):
             logger.warning(
                 "grid %s: %s not finished (open base=%s, flatten=%s, unresolved orders=%s); "
@@ -1175,6 +1204,21 @@ class GridExecutor(Executor):
             )
             return
         self._terminate(close_type)
+
+    async def _closable(self, net: Decimal) -> Tuple[Decimal, Decimal]:
+        """``(closable, netted)`` of ``net`` beside somebody else's position: no more than
+        the run's own part (ownership-P9), and what of that is already gone against an
+        opposite position, which no reduce-only order can close. All of it when unknown."""
+        try:
+            share = await self.adapter.own_share(self.trading_pair)
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(a stop must act; it closes no more than its own fills)
+            logger.warning("grid %s: the run's part of %s is unreadable: %s", self.id, self.trading_pair, exc)
+            return net, Decimal(0)
+        if share is None:
+            return net, Decimal(0)
+        own = min(net, self._our_side(share[0]))
+        closable = min(own, self._our_side(share[1]))
+        return closable, own - closable
 
     async def _stop_poll(self, oid: str) -> Optional[NadoOrder]:
         """One order's state during a stop-out; ``None`` = could not be read."""
