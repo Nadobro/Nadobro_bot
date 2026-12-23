@@ -305,8 +305,6 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "use_sentiment": True,
         "use_cmc": True,
         "min_confidence": 0.65,
-        "howl_enabled": True,
-        "howl_hour_utc": 2,
     },
 }
 
@@ -419,7 +417,6 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "leverage_cap": 5,
         "min_reward_risk": 1.2,
         "use_sentiment": True, "use_cmc": True, "min_confidence": 0.65,
-        "howl_enabled": True, "howl_hour_utc": 2,
     },
 }
 

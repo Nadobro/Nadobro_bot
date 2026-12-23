@@ -1028,7 +1028,6 @@ def bro_action_kb(is_running: bool = False):
             InlineKeyboardButton("⚙️ Advanced", callback_data="bro:config"),
             InlineKeyboardButton("📋 Game Plan", callback_data="bro:gameplan"),
         ],
-        [InlineKeyboardButton("🐺 HOWL Report", callback_data="bro:howl")],
     ]
     if is_running:
         rows.insert(0, [

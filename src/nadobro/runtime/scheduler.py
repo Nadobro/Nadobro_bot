@@ -269,130 +269,6 @@ async def _get_market_snapshot(force_refresh: bool = False) -> dict:
         return _last_market_snapshot["prices"]
 
 
-async def tick_howl():
-    global _bot_app
-    if not _bot_app:
-        return
-    try:
-        from src.nadobro.llm.howl_service import run_howl_analysis, format_howl_message, get_pending_howl
-        from src.nadobro.strategy.bot_runtime import _load_state
-        from src.nadobro.db import query_all
-        import json
-
-        rows = await run_blocking(
-            query_all,
-            "SELECT key, value FROM bot_state WHERE key LIKE %s",
-            ("strategy_bot:%",),
-        )
-        for row in rows:
-            try:
-                key = row.get("key", "")
-                state = json.loads(row.get("value") or "{}")
-                if not state.get("running") or state.get("strategy") != "bro":
-                    continue
-                if not state.get("bro_state", {}).get("started_at"):
-                    continue
-
-                settings = state.get("bro_state", {})
-                if not bool(state.get("howl_enabled", True)):
-                    continue
-
-                user_network = key.replace("strategy_bot:", "")
-                user_id_str, network = user_network.split(":", 1)
-                telegram_id = int(user_id_str)
-
-                existing = await run_blocking(get_pending_howl, telegram_id, network)
-                if existing:
-                    continue
-
-                howl_data = await run_blocking(run_howl_analysis, telegram_id, network, state)
-                if howl_data and howl_data.get("suggestions"):
-                    msg = format_howl_message(howl_data)
-                    from src.nadobro.llm.howl_ui import howl_approval_kb
-                    from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language
-                    suggestions_count = len(howl_data.get("suggestions", []))
-                    try:
-                        with language_context(get_user_language(telegram_id)):
-                            lang = get_active_language()
-                            await _bot_app.bot.send_message(
-                                chat_id=telegram_id,
-                                text=localize_text(msg, lang),
-                                parse_mode="HTML",
-                                reply_markup=localize_markup(howl_approval_kb(suggestions_count), lang),
-                            )
-                    except Exception as e:
-                        logger.error("Failed to send HOWL to user %s: %s", telegram_id, e)
-            except Exception as e:
-                logger.debug("HOWL skip for row: %s", e)
-    except Exception as e:
-        logger.error("HOWL ticker failed: %s", e)
-
-
-async def tick_night_howl():
-    """Hourly sweep that delivers each active user's Night HOWL report at THEIR
-    local 8am (per-user UTC offset; falls back to UTC). Builds a backtest-backed
-    trade-pattern report, sends it, and saves it for later (/howl). De-duped per
-    local day; users with no 24h activity are marked sent without a noisy ping."""
-    global _bot_app
-    if not _bot_app:
-        return
-    try:
-        from src.nadobro.llm.night_howl_service import (
-            build_report, last_sent_date, mark_sent, night_howl_due,
-            night_howl_enabled, _user_tz_offset,
-        )
-        from src.nadobro.db import query_all
-        from src.nadobro.i18n import (
-            language_context, get_user_language, localize_text, get_active_language,
-        )
-
-        now_utc = datetime.now(timezone.utc)
-        rows = await run_blocking(
-            query_all, "SELECT key FROM bot_state WHERE key LIKE %s", ("strategy_bot:%",),
-        )
-        seen = set()
-        for row in rows:
-            try:
-                user_network = str(row.get("key", "")).replace("strategy_bot:", "")
-                user_id_str, network = user_network.split(":", 1)
-                telegram_id = int(user_id_str)
-                if (telegram_id, network) in seen:
-                    continue
-                seen.add((telegram_id, network))
-
-                if not await run_blocking(night_howl_enabled, telegram_id):
-                    continue
-                offset = await run_blocking(_user_tz_offset, telegram_id)
-                last = await run_blocking(last_sent_date, telegram_id, network)
-                if not night_howl_due(now_utc, offset, last):
-                    continue
-
-                report = await run_blocking(build_report, telegram_id, network, now_utc=now_utc)
-                if not report:
-                    continue
-                # Mark sent regardless so we don't rebuild every hour today.
-                await run_blocking(mark_sent, telegram_id, network, report.get("date"))
-                # Skip the ping for a no-activity day (report is still saved).
-                if int((report.get("pattern") or {}).get("trades") or 0) <= 0:
-                    continue
-                md = report.get("markdown")
-                if not md:
-                    continue
-                try:
-                    with language_context(get_user_language(telegram_id)):
-                        lang = get_active_language()
-                        await _bot_app.bot.send_message(
-                            chat_id=telegram_id, text=localize_text(md, lang),
-                            parse_mode="Markdown",
-                        )
-                except Exception as e:
-                    logger.error("Failed to send Night HOWL to user %s: %s", telegram_id, e)
-            except Exception as e:
-                logger.debug("Night HOWL skip for row: %s", e)
-    except Exception as e:
-        logger.error("Night HOWL ticker failed: %s", e)
-
-
 # AUDIT-BOOT-2026-09-04-POLL-FLATTEN-RACE: the fast SL/TP safety poll below
 # enumerates every running strategy session and can enqueue a rails-only cycle
 # that FLATTENS a position on a session SL/TP/liq breach. start_scheduler() arms
@@ -1111,13 +987,6 @@ def start_scheduler():
         tick_sltp_safety, "interval", seconds=_sltp_poll_seconds,
         id="sltp_safety_poll", replace_existing=True, **_SHORT_TICK,
     )
-    scheduler.add_job(tick_howl, "cron", hour=2, minute=0, id="howl_nightly", replace_existing=True, **_LONG_TICK)
-    # Night HOWL: runs every hour on the hour and delivers to users for whom it's
-    # now their local 8am (per-user UTC offset), de-duped per local day.
-    scheduler.add_job(
-        tick_night_howl, "cron", minute=0, id="night_howl_hourly",
-        replace_existing=True, **_LONG_TICK,
-    )
     # Grade elapsed overlay signals. Read-only against the venue; no trading
     # side effects, so it is safe on a short interval.
     if _SIGNAL_SCORER_SECONDS > 0:
@@ -1198,7 +1067,7 @@ def start_scheduler():
     )
     scheduler.start()
     logger.info(
-        "Scheduler started - alerts %ss, price tracker 60s, HOWL nightly 02:00 UTC, LOWIQ relay %ss, fill sync 30s, edge scanner %ss",
+        "Scheduler started - alerts %ss, price tracker 60s, LOWIQ relay %ss, fill sync 30s, edge scanner %ss",
         _ALERT_SCAN_SECONDS,
         relay_poll_seconds,
         _EDGE_SCAN_SECONDS,

@@ -9,7 +9,6 @@ token, or address into the audit row.
 Sensitive events currently recorded:
   - wallet_linked / wallet_unlinked        (key lifecycle)
   - order_placed                           (every signed order; agent + manual)
-  - howl_suggestion_rejected               (blocked unsafe auto-tuning)
   - agent_enabled / agent_disabled         (autonomous execution toggles)
 """
 from __future__ import annotations

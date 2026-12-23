@@ -36,7 +36,7 @@ Layering (enforced by `tests/lint/test_architecture_layers.py` — domain packag
 - Integration: `venue/` (Nado REST/WS clients, fill `nado_sync`, archive indexer, product catalog,
   `gateway_budget`), `market_data/` (CMC/HL/X/news/scanners), `llm/` (`llm_gateway.py` — ALL LLM
   reasoning routes through here; NanoGPT, per-task model env vars — plus AI chat, knowledge/vector,
-  HOWL/edge/signals/briefs, managed agent), `connectors/` (+ `provider_config.py`, source registry).
+  edge/signals/briefs, managed agent), `connectors/` (+ `provider_config.py`, source registry).
 - Domain: `engine/` — Engine v2: `controllers/` (grid_trading, dynamic_grid, market_making,
   volume_bot, delta_neutral, desk, fill_anchored), `executors/`, `risk.py`, `backtester/` — a
   cost-aware (fees + funding + slippage) sim harness driving the same controllers as live.
@@ -50,8 +50,7 @@ Layering (enforced by `tests/lint/test_architecture_layers.py` — domain packag
   `runtime/` (`scheduler.py`, supervisor).
 - `handlers/` — Telegram UI: `commands.py`, `callbacks.py` (button router), `messages.py` (free
   text + passphrase flow), `keyboards.py`, `home_card.py`/`trade_card.py` (edit-in-place cards).
-  Domain-owned keyboards a service must send itself live in the domain (`users/points_ui.py`,
-  `llm/howl_ui.py`).
+  Domain-owned keyboards a service must send itself live in the domain (`users/points_ui.py`).
 - `relay/` (repo root) — separate FastAPI/Telethon microservice for @lowiqpts points lookups,
   deployed independently.
 

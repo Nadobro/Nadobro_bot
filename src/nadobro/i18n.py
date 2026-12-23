@@ -970,13 +970,6 @@ _LABELS = {
         "ru": "🔥 Дегенерат",
         "ko": "🔥 디젠 브로",
     },
-    "🐺 HOWL Report": {
-        "zh": "🐺 HOWL 报告",
-        "fr": "🐺 Rapport HOWL",
-        "ar": "🐺 تقرير HOWL",
-        "ru": "🐺 Отчет HOWL",
-        "ko": "🐺 HOWL 리포트",
-    },
     "⚖️ Delta Neutral": {
         "zh": "⚖️ Delta 中性",
         "fr": "⚖️ Delta Neutral",
@@ -1337,20 +1330,6 @@ _TEXTS = {
         "ar": "⚠️ يلزم الوصول كمسؤول\\.",
         "ru": "⚠️ Требуется доступ администратора\\.",
         "ko": "⚠️ 관리자 권한이 필요합니다\\.",
-    },
-    "No pending HOWL suggestions\\.": {
-        "zh": "没有待处理的 HOWL 建议\\。",
-        "fr": "Pas de suggestions HOWL en attente\\.",
-        "ar": "لا توجد اقتراحات HOWL معلقة\\.",
-        "ru": "Нет ожидающих предложений HOWL\\.",
-        "ko": "대기 중인 HOWL 제안이 없습니다\\.",
-    },
-    "🐺 HOWL suggestions dismissed\\.": {
-        "zh": "🐺 HOWL 建议已忽略\\。",
-        "fr": "🐺 Suggestions HOWL rejetées\\.",
-        "ar": "🐺 تم تجاهل اقتراحات HOWL\\.",
-        "ru": "🐺 Предложения HOWL отклонены\\.",
-        "ko": "🐺 HOWL 제안이 무시되었습니다\\.",
     },
     "⚙️ *Control Panel*": {
         "zh": "⚙️ *控制面板*",
@@ -3570,13 +3549,6 @@ _TEXTS = {
         "ru": "Не удалось создать оповещение.",
         "ko": "알림 생성 실패.",
     },
-    "No pending HOWL suggestions\\.": {
-        "zh": "没有待处理的 HOWL 建议。",
-        "fr": "Aucune suggestion HOWL en attente\\.",
-        "ar": "لا توجد اقتراحات HOWL معلقة\\.",
-        "ru": "Нет ожидающих предложений HOWL\\.",
-        "ko": "대기 중인 HOWL 제안이 없습니다\\.",
-    },
     "User not found.": {
         "zh": "未找到用户。",
         "fr": "Utilisateur introuvable.",
@@ -3730,20 +3702,6 @@ _TEXTS = {
         "ar": "❌ لا يبدو صحيحاً. أرسل عنوان محفظتك الرئيسية — يبدأ بـ 0x متبوعاً بـ 40 حرفاً سداسياً عشرياً.",
         "ru": "❌ Похоже, что-то не так. Отправьте адрес основного кошелька — начинается с 0x, за которым следуют 40 шестнадцатеричных символов.",
         "ko": "❌ 올바르지 않습니다. 메인 지갑 주소를 보내주세요 — 0x로 시작하고 40개의 16진수 문자가 따릅니다.",
-    },
-    "🐺 *HOWL*\n\nNo pending optimization suggestions\\.\nHOWL runs nightly and will notify you when it has suggestions\\.": {
-        "zh": "🐺 *HOWL*\n\n没有待处理的优化建议。\nHOWL 每晚运行，有建议时会通知您。",
-        "fr": "🐺 *HOWL*\n\nAucune suggestion d'optimisation en attente\\.\nHOWL s'exécute chaque nuit et vous notifiera quand il aura des suggestions\\.",
-        "ar": "🐺 *HOWL*\n\nلا توجد اقتراحات تحسين معلقة\\.\nيعمل HOWL ليلاً وسيُعلمك عندما تتوفر اقتراحات\\.",
-        "ru": "🐺 *HOWL*\n\nНет ожидающих предложений по оптимизации\\.\nHOWL работает ночью и уведомит вас, когда появятся предложения\\.",
-        "ko": "🐺 *HOWL*\n\n대기 중인 최적화 제안이 없습니다\\.\nHOWL은 매일 밤 실행되며 제안이 있으면 알려드립니다\\.",
-    },
-    "🐺 HOWL suggestions dismissed\\.": {
-        "zh": "🐺 HOWL 建议已忽略。",
-        "fr": "🐺 Suggestions HOWL rejetées\\.",
-        "ar": "🐺 تم تجاهل اقتراحات HOWL\\.",
-        "ru": "🐺 Предложения HOWL отклонены\\.",
-        "ko": "🐺 HOWL 제안이 무시되었습니다\\.",
     },
     "📊 *Slippage Control*": {
         "zh": "📊 *滑点控制*",
