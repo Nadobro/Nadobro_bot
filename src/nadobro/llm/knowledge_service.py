@@ -1271,22 +1271,18 @@ def _execute_price_brief(
     cmc_sources = []
     if _is_cmc_available():
         try:
-            from src.nadobro.market_data.cmc_client import get_crypto_quotes
-            data = get_crypto_quotes([symbol]) or {}
-            row = data.get(symbol) or {}
-            quote_usd = ((row.get("quote") or {}).get("USD") or {})
-            if change_24h is None:
-                raw_change = row.get("change_24h")
-                if raw_change is None:
-                    raw_change = quote_usd.get("percent_change_24h")
-                if raw_change is not None:
-                    change_24h = float(raw_change)
-            cmc_px = row.get("price")
-            if cmc_px is None:
-                cmc_px = quote_usd.get("price")
-            if (mid is None or mid <= 0) and cmc_px is not None:
-                mid = float(cmc_px)
-            cmc_sources = ["https://coinmarketcap.com"]
+            from src.nadobro.market_data.asset_resolver import is_known_crypto
+            from src.nadobro.market_data.cmc_client import get_crypto_quotes, quote_is_same_asset
+
+            row = (get_crypto_quotes([symbol]) or {}).get(symbol) or {}
+            # Nado also lists stocks and commodities: use CMC only when its coin
+            # is this asset, by price or, with no venue price, by name.
+            if quote_is_same_asset(row, mid) if mid else (row and is_known_crypto(symbol)):
+                if change_24h is None and row.get("change_24h") is not None:
+                    change_24h = float(row["change_24h"])
+                if not mid and row.get("price"):
+                    mid = float(row["price"])
+                cmc_sources = ["https://coinmarketcap.com"]
         except Exception as e:
             logger.warning("Price brief CMC fetch failed for %s: %s", symbol, e)
 
@@ -1294,7 +1290,7 @@ def _execute_price_brief(
         return f"[PRICE BRIEF] Could not fetch current price for {symbol} right now.", []
 
     if change_24h is None:
-        change_text = "unchanged"
+        change_text = "n/a"
     elif change_24h >= 0:
         change_text = f"up {abs(change_24h):.1f}%"
     else:
@@ -1373,6 +1369,8 @@ def _direct_price_answer(question: str, network: str) -> str | None:
 
 def _execute_offvenue_quote(symbol: str) -> tuple[str, list[str]]:
     """CMC / FMP quote for names that are not Nado perps. Never 'Supported: BTC…'."""
+    from src.nadobro.market_data.cmc_client import format_price
+
     sources: list[str] = []
     mid = None
     change_24h = None
@@ -1419,7 +1417,7 @@ def _execute_offvenue_quote(symbol: str) -> tuple[str, list[str]]:
         change_text = f"down {abs(float(change_24h)):.1f}%"
     result = (
         f"[MARKET STATS]\n"
-        f"{name} ({symbol}): ${float(mid):,.2f} ({change_text} 24h)\n"
+        f"{name} ({symbol}): {format_price(mid)} ({change_text} 24h)\n"
         f"24h Volume: {_format_usd_compact(float(volume_24h) if volume_24h is not None else None)}\n"
         f"Not listed as a Nado perp — quote from {', '.join(sources) or 'external feeds'}."
     )
@@ -1703,18 +1701,6 @@ def _filter_official_sources(sources: list[str]) -> list[str]:
     allowed = set(OFFICIAL_SOURCES.values()) | {"https://coinmarketcap.com", "https://x.com"}
     filtered = [s for s in sources if s in allowed]
     return filtered[:3]
-
-
-def _append_freshness(answer: str, limit: int = 3) -> str:
-    try:
-        from src.nadobro.connectors.source_registry import freshness_footer
-
-        footer = freshness_footer(limit=limit)
-    except Exception:
-        footer = ""
-    if not footer or "Data freshness:" in (answer or ""):
-        return answer
-    return f"{answer}\n\n{footer}"
 
 
 _LIVE_CONTEXT_MARKERS = (
@@ -2034,7 +2020,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
         if direct_answer:
             if telegram_id:
                 _add_to_chat_history(telegram_id, "assistant", direct_answer)
-            yield _append_freshness(direct_answer)
+            yield direct_answer
             return
 
     await _llm_thread(_load_knowledge_base)
@@ -2269,7 +2255,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
         if direct_answer:
             if telegram_id:
                 _add_to_chat_history(telegram_id, "assistant", direct_answer)
-            return _append_freshness(direct_answer)
+            return direct_answer
 
     await _llm_thread(_load_knowledge_base)
 

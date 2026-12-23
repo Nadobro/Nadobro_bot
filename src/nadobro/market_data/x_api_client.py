@@ -159,16 +159,18 @@ def search_recent_tweets(
         _record_x_source(f"X cached tweets: {query[:60]}")
         return cached["tweets"]
 
-    start_time = (datetime.now(timezone.utc) - timedelta(hours=capped_hours_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
     params = {
         "query": query,
         "max_results": min(max(max_results, 10), 100),
-        "start_time": start_time,
         "tweet.fields": "created_at,public_metrics,author_id,conversation_id",
         "expansions": "author_id",
         "user.fields": "username,name,verified",
     }
+    # The endpoint already defaults to its full 7 days, and a start_time of
+    # exactly 7 days ago has aged past that limit when the request arrives.
+    if capped_hours_back < 168:
+        start = datetime.now(timezone.utc) - timedelta(hours=capped_hours_back)
+        params["start_time"] = start.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     try:
         resp = requests.get(

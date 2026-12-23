@@ -13,6 +13,15 @@ import time
 from typing import Any
 
 
+_PROVIDER_LABELS = {
+    "coinmarketcap": "CoinMarketCap",
+    "coingecko": "CoinGecko",
+    "x": "X",
+    "fmp": "Financial Modeling Prep",
+    "ink_intelligence": "Nado market data",
+}
+
+
 @dataclass(frozen=True)
 class SourceRecord:
     provider: str
@@ -117,16 +126,18 @@ class SourceRegistry:
         }
 
     def freshness_footer(self, limit: int = 3) -> str:
-        records = self.recent(limit=limit)
-        if not records:
-            return ""
-        parts = []
-        for rec in records:
-            age = int(rec.age_seconds)
-            status = "stale" if rec.is_stale else "fresh"
-            label = rec.detail or rec.provider
-            parts.append(f"{label}: {status}, {age}s old")
-        return "Data freshness: " + " | ".join(parts)
+        """Provider names and ages only. ``detail`` is for operators: it carries
+        raw provider errors and other users' search text."""
+        latest: dict[str, SourceRecord] = {}
+        for rec in reversed(self._records):
+            if rec.confidence > 0 and "llm" not in rec.allowed_use:
+                latest.setdefault(rec.provider, rec)
+        parts = [
+            f"{_PROVIDER_LABELS.get(rec.provider, rec.provider)}: "
+            f"{'stale' if rec.is_stale else 'fresh'}, {int(rec.age_seconds)}s old"
+            for rec in list(latest.values())[: max(1, int(limit))]
+        ]
+        return "Data freshness: " + " | ".join(parts) if parts else ""
 
 
 GLOBAL_SOURCE_REGISTRY = SourceRegistry()
