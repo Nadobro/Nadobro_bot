@@ -226,9 +226,9 @@ def test_stop_with_a_lost_reply_is_cancelled_before_the_next_one(monkeypatch):
 
     state: dict = {}
     c.place_reduce_only_stop = lost_reply
-    assert _run(sync_session_venue_stop(c, _snap(), 10.0, state, now=1000.0)) is True
+    assert asyncio.run(sync_session_venue_stop(c, _snap(), 10.0, state, now=1000.0)) is True
     c.place_reduce_only_stop = confirmed
-    _run(sync_session_venue_stop(c, _snap(), 10.0, state, now=1001.0))
+    asyncio.run(sync_session_venue_stop(c, _snap(), 10.0, state, now=1001.0))
     assert [d for row in c.cancelled for d in row["digests"]] == ["0xmaybe"]
     assert len(c.placed) == 2, "an unconfirmed stop is not relied on: a fresh one is armed"
     assert state["_venue_stop"]["digests"] == ["0xsecond"]
