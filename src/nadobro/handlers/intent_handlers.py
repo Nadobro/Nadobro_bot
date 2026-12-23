@@ -2,6 +2,7 @@ import re
 import logging
 
 from telegram.constants import ParseMode
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from src.nadobro.handlers.keyboards import confirm_close_all_kb
 from telegram.ext import CallbackContext
 from telegram.error import BadRequest
@@ -51,18 +52,15 @@ PENDING_TEXT_TRADE_KEY = "pending_text_trade"
 logger = logging.getLogger(__name__)
 
 
-async def _reply_md_safe(message, text: str) -> None:
+async def _reply_md_safe(message, text: str, reply_markup=None) -> None:
+    extra = {"reply_markup": reply_markup} if reply_markup is not None else {}
     try:
-        await message.reply_text(text, parse_mode=ParseMode.MARKDOWN_V2)
+        await message.reply_text(text, parse_mode=ParseMode.MARKDOWN_V2, **extra)
     except BadRequest as e:
         if "Can't parse entities" not in str(e):
             raise
         logger.warning("intent_handlers: markdown parse fallback triggered: %s", e)
-        await message.reply_text(plain_text_fallback(text))
-
-
-def _auto_execute_requested(text: str) -> bool:
-    return bool(re.search(r"\b(now|execute|confirm|place)\b", text.lower()))
+        await message.reply_text(plain_text_fallback(text), **extra)
 
 
 def _settings_for_user(telegram_id: int) -> dict:
@@ -317,14 +315,8 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
         return True
     preview = _preview_text(payload)
 
-    if _auto_execute_requested(text):
-        if is_trading_paused():
-            await _reply_md_safe(update.message, localize_text("⏸ Trading is temporarily paused by admin\\.", lang))
-            return True
-        from src.nadobro.handlers.messages import execute_action_directly
-        await execute_action_directly(update, context, telegram_id, {"type": "execute_trade", "payload": payload})
-        return True
-
+    # Every text trade is previewed and confirmed. "now" / "place" / "execute" in
+    # the message used to skip the confirmation ("should I long 2 ETH now?").
     context.user_data[PENDING_TEXT_TRADE_KEY] = payload
     try:
         await run_blocking(persist_text_trade_pending, int(telegram_id), payload)
@@ -409,28 +401,72 @@ async def handle_position_management_intent(update, context: CallbackContext, te
         await _reply_md_safe(update.message, fmt_bracket_result(result))
         return True
 
-    if action == "limit_close":
-        product = intent.get("product")
-        price = intent.get("limit_price")
-        size = intent.get("size")
-        result = await run_blocking(limit_close_position, telegram_id, product, price, size)
-        await _reply_md_safe(update.message, fmt_limit_close_result(result))
-        return True
-
-    if action == "close_market":
-        product = intent.get("product")
-        size = intent.get("size")
-        result = await run_blocking(close_position, telegram_id, product, size)
-        if result.get("success"):
-            msg = (
-                f"✅ *Market close*\n\n"
-                f"Closed {escape_md(str(result.get('cancelled', 0)))} "
-                f"{escape_md(str(result.get('product', product)))}\\."
-            )
-        else:
-            err = humanize_exchange_error(result.get("error", "unknown"))
-            msg = f"❌ *Close failed*\n\n{escape_md(err)}"
-        await _reply_md_safe(update.message, msg)
+    if action in ("limit_close", "close_market"):
+        await prompt_text_close_confirmation(
+            update.message, context,
+            product=str(intent.get("product") or ""),
+            size=intent.get("size"),
+            limit_price=intent.get("limit_price") if action == "limit_close" else None,
+        )
         return True
 
     return False
+
+
+PENDING_TEXT_CLOSE_KEY = "pending_text_close"
+PENDING_TEXT_CLOSE_TTL_SECONDS = 600
+
+
+def text_close_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Yes, close", callback_data="pos:confirm_text_close"),
+        InlineKeyboardButton("✖️ Cancel", callback_data="pos:cancel_text_close"),
+    ]])
+
+
+async def prompt_text_close_confirmation(
+    message, context, *, product: str, size=None, limit_price=None,
+) -> None:
+    """A typed close is confirmed with a button before anything is sent to the
+    venue (QUESTION-TRADES): text is easy to mis-read and a close is not undoable."""
+    import time as _time
+
+    context.user_data[PENDING_TEXT_CLOSE_KEY] = {
+        "product": product, "size": size, "limit_price": limit_price, "ts": _time.time(),
+    }
+    what = f"{size:g} {product}" if size else f"your whole {product} position"
+    how = f"with a limit order at {limit_price:g}" if limit_price else "at market"
+    await _reply_md_safe(
+        message,
+        f"⚠️ *Close {escape_md(what)} {escape_md(how)}?*\n\n"
+        "Nothing is sent until you confirm\\.",
+        reply_markup=text_close_confirm_kb(),
+    )
+
+
+async def execute_pending_text_close(context, telegram_id: int) -> tuple[bool, str]:
+    """Run the close the user just confirmed. ``(found, markdown_message)``."""
+    import time as _time
+
+    pending = context.user_data.pop(PENDING_TEXT_CLOSE_KEY, None)
+    if not isinstance(pending, dict) or (
+        _time.time() - float(pending.get("ts") or 0) > PENDING_TEXT_CLOSE_TTL_SECONDS
+    ):
+        return False, "⌛ That close request expired\\. Send it again if you still want it\\."
+    if is_trading_paused():
+        return True, "⏸ Trading is temporarily paused by admin\\."
+    product, size = pending.get("product"), pending.get("size")
+    if pending.get("limit_price"):
+        result = await run_blocking(
+            limit_close_position, telegram_id, product, pending["limit_price"], size
+        )
+        return True, fmt_limit_close_result(result)
+    result = await run_blocking(close_position, telegram_id, product, size)
+    if result.get("success"):
+        return True, (
+            f"✅ *Market close*\n\n"
+            f"Closed {escape_md(str(result.get('cancelled', 0)))} "
+            f"{escape_md(str(result.get('product', product)))}\\."
+        )
+    err = humanize_exchange_error(result.get("error", "unknown"))
+    return True, f"❌ *Close failed*\n\n{escape_md(err)}"

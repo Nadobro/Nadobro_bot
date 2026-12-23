@@ -2269,7 +2269,9 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
         product = intent.get("product")
         if not product:
             return False
-        await execute_action_directly(update, context, telegram_id, {"type": "close_position", "product": product})
+        from src.nadobro.handlers.intent_handlers import prompt_text_close_confirmation
+
+        await prompt_text_close_confirmation(update.message, context, product=str(product))
         return True
 
     return False

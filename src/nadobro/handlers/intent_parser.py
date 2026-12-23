@@ -29,8 +29,11 @@ def _extract_direction(text_lower: str) -> Optional[str]:
     return None
 
 
+from src.nadobro.utils.text_intent import command_text  # noqa: E402,F401  (re-exported)
+
+
 def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Optional[dict]:
-    raw = text.strip()
+    raw = command_text(text) or ""
     if not raw:
         return None
     text_lower = raw.lower()
@@ -103,7 +106,12 @@ def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Opti
         size = numeric_tokens[0][0]
         limit_price = numeric_tokens[1][0]
 
-    looks_like_trade = bool(direction or (product and (size is not None or order_type == "limit")))
+    # A side word is what makes text an order. Without one, only an explicit
+    # limit instruction counts — "top 5 news in the ETH market today" used to
+    # read as size 5 on ETH and get "I need a bit more info".
+    looks_like_trade = bool(
+        direction or (product and re.search(r"\blimit\b", text_lower))
+    )
     if not looks_like_trade:
         return None
 
@@ -162,8 +170,10 @@ def parse_interaction_intent(text: str, network: str = "mainnet", client=None) -
     ):
         return {"kind": "interaction", "action": "open_view", "target": "portfolio:view", "raw": raw}
 
-    # Position-closing intents.
-    if re.search(r"\b(close|exit)\b", text_lower):
+    # Position-closing intents — instructions only, never questions.
+    _cmd = command_text(raw)
+    if _cmd is not None and re.search(r"\b(close|exit)\b", _cmd.lower()):
+        text_lower = _cmd.lower()
         if re.search(r"\b(all|everything)\b", text_lower) and re.search(
             r"\b(position|positions|order|orders|trade|trades)\b",
             text_lower,
@@ -344,9 +354,13 @@ def parse_position_management_intent(text: str, network: str = "mainnet", client
         return None
     text_lower = raw.lower()
 
-    # Do not hijack Q&A (e.g. "how do I close all positions?")
-    if raw.endswith("?") and _looks_like_question(text_lower):
+    # Do not hijack Q&A ("how do I close all positions?", "did ETH close green
+    # today") — with or without a question mark.
+    raw = command_text(raw) or ""
+    if not raw:
         return None
+    text = raw
+    text_lower = raw.lower()
 
     trade = parse_trade_intent(text, network=network, client=client)
     if trade and not trade.get("missing"):

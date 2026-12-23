@@ -925,6 +925,21 @@ async def _handle_positions(query, data, telegram_id, context):
             return
         await execute_action_directly(query, context, telegram_id, {"type": "close_all", "network": built_network})
 
+    elif action == "confirm_text_close":
+        from src.nadobro.handlers.intent_handlers import execute_pending_text_close
+
+        _found, msg = await execute_pending_text_close(context, telegram_id)
+        await _edit_loc(query, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb())
+
+    elif action == "cancel_text_close":
+        from src.nadobro.handlers.intent_handlers import PENDING_TEXT_CLOSE_KEY
+
+        context.user_data.pop(PENDING_TEXT_CLOSE_KEY, None)
+        await _edit_loc(
+            query, "✖️ Close cancelled\\. Nothing was sent\\.",
+            parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb(),
+        )
+
 
 async def _handle_portfolio(query, data, telegram_id):
     """Shim: the portfolio domain lives in portfolio_handler.py (lazy import avoids a cycle)."""
