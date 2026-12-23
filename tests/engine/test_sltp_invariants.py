@@ -521,19 +521,54 @@ def test_isolated_position_upnl_is_derived_not_dropped():
     assert abs(float(upnl) - (-3.0)) < 0.01
 
 
-def test_isolated_upnl_reaches_the_session_rail():
-    """The rail reads live_session._aggregate_position_rows; an isolated row
-    must contribute its loss so SL can fire."""
-    from src.nadobro.trading.live_session import _aggregate_position_rows
+# What get_open_position_rows_for_product returns for an isolated row: the venue's
+# IsolatedPositionMetrics has no entry, liquidation price or PnL, so they are NULL.
+def _isolated_db_row() -> dict:
+    import time
 
-    rows = [{
-        "product_id": 2, "side": "short", "size": "1", "signed_amount": "-1",
-        "entry_price": "100", "mark_price": "110",   # short at 100, now 110
-        "est_pnl": None, "isolated": True, "synced_ts": 0,
-    }]
-    view = _aggregate_position_rows(rows)
-    assert view["upnl"] < 0, "isolated loss must reach the rail (was 0.0)"
-    assert abs(view["upnl"] - (-10.0)) < 1e-6
+    return {"side": "long", "size": 1.0, "avg_entry_price": None, "est_liq_price": None, "est_pnl": None,
+            "margin_used": 100.0, "leverage": 30.0, "isolated": True, "synced_ts": time.time()}
+
+
+class _IsolatedVenue:
+    """Long 1 opened at 3000, now 2700, as NadoClient reports an isolated child."""
+
+    denied = False
+
+    def get_market_price(self, _pid):
+        return {"mid": 2700.0}
+
+    def get_all_positions(self):
+        if self.denied:
+            raise RuntimeError("rate limited")
+        return [{"product_id": 4, "amount": 1.0, "signed_amount": 1.0, "side": "LONG", "price": 0.0,
+                 "v_quote_balance": -3000.0}]
+
+
+def _isolated_position(venue) -> dict:
+    from unittest import mock
+
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import live_session
+
+    with mock.patch("src.nadobro.models.database.get_open_position_rows_for_product",
+                    lambda *_a, **_k: [_isolated_db_row()]):
+        return live_session._venue_position(1, "mainnet", 4, venue)
+
+
+def test_isolated_upnl_reaches_the_session_rail():
+    """unknownoutcomesiblings-03: a FRESH stored isolated row cannot be priced, and
+    adding it as $0 blinded the stop to the whole loss. The venue read prices it."""
+    view = _isolated_position(_IsolatedVenue())
+    assert abs(view["upnl"] - (-300.0)) < 1e-6
+    assert not view.get("unknown")
+
+
+def test_an_isolated_position_nobody_can_price_is_unknown_not_flat_pnl():
+    venue = _IsolatedVenue()
+    venue.denied = True
+    view = _isolated_position(venue)
+    assert view["unknown"] is True and view["size_signed"] == 1.0
 
 
 def test_cross_position_with_explicit_est_pnl_is_unchanged():

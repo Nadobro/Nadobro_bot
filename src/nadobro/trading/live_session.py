@@ -121,6 +121,7 @@ def _aggregate_position_rows(rows: list) -> dict:
     dominant_abs = -1.0
     newest_sync = 0.0
     oldest_sync: Optional[float] = None
+    unpriced = False
     for r in rows:
         size = abs(_f(r.get("size")))
         side = str(r.get("side") or "").lower()
@@ -129,7 +130,10 @@ def _aggregate_position_rows(rows: list) -> dict:
         # Isolated rows carry est_pnl NULL (the venue's IsolatedPositionMetrics
         # has no PnL field), so this used to add 0.0 and the SL/TP rail was
         # blind to open isolated losses — DN and copy trading both run isolated.
+        # The stored isolated row has no entry, notional or mark either: its uPnL
+        # cannot be computed from here, which is not a uPnL of zero.
         row_upnl = derive_unrealized_pnl(r)
+        unpriced = unpriced or (row_upnl is None and size > 0)
         upnl += float(row_upnl) if row_upnl is not None else 0.0
         margin_used += _f(r.get("margin_used"))
         synced = _f(r.get("synced_ts"))
@@ -147,6 +151,7 @@ def _aggregate_position_rows(rows: list) -> dict:
         "upnl": upnl,
         "synced_ts": newest_sync,
         "oldest_synced_ts": oldest_sync or 0.0,
+        "unknown": unpriced,
     }
 
 
@@ -210,7 +215,8 @@ def _venue_position(
 ) -> dict:
     """The live venue position for ``product_id`` — the SAME source Portfolio
     uses (the nado_sync-maintained ``positions`` table), with a direct client
-    read when the DB row is stale, missing, or older than the run. Never raises.
+    read when the DB row is stale, missing, older than the run, or cannot be
+    priced (an isolated row, unknownoutcomesiblings-03). Never raises.
 
     ``unknown`` is set when nothing usable could be read: a denied read is not a
     flat position, and the session rail must not judge it as one."""
@@ -235,7 +241,7 @@ def _venue_position(
     else:
         pre_start = False
     stale = (db_view is None) or ((time.time() - _f(db_view.get("synced_ts"))) > _POSITION_STALE_SECONDS)
-    if stale and client is not None:
+    if (stale or db_view["unknown"]) and client is not None:
         live = _live_position_from_client(client, int(product_id))
         if live is not None:
             return live
