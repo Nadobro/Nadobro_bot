@@ -63,6 +63,11 @@ class AdapterThrottled(AdapterError):
     the budget until reads also 429 and the gateway circuit opens (prod 2026-09-04)."""
 
 
+class AdapterClosed(AdapterThrottled):
+    """The strategy is stopping, so the entry was NOT sent. A throttle subclass on
+    purpose: every caller already treats that as "not placed, not a failure"."""
+
+
 @dataclass
 class NadoOrder:
     id: str
@@ -81,6 +86,22 @@ class NadoOrder:
         if self.filled_base <= 0:
             return None
         return self.filled_quote / self.filled_base
+
+
+class AdapterOutcomeUnknown(AdapterError):
+    """A placement was SENT but the venue's reply was lost: the order may be live.
+
+    Never retry it — a re-send is a second order. ``order`` is the order as the
+    adapter now tracks it (its id is ``digest``, computed before sending):
+    adopt it and poll ``order_status`` like any placed order; the adapter reports
+    it gone only once the venue can no longer accept it. ``order`` is ``None``
+    only when the digest could not be computed, and then nothing can be tracked."""
+
+    def __init__(self, message: str, *, digest: Optional[str] = None,
+                 order: Optional[NadoOrder] = None) -> None:
+        super().__init__(message)
+        self.digest = digest
+        self.order = order
 
 
 @dataclass
@@ -168,6 +189,30 @@ class NadoAdapterBase(abc.ABC):
         self._cycle_reads_throttled = 0
         self._status_epoch = int(getattr(self, "_status_epoch", 0)) + 1
 
+    # -- stopping (lifecycle-tick-places-after-stop) --------------------------
+    # Stop runs beside the tick that is placing the ladder. Once closed, an entry
+    # is refused wherever it comes from (a new executor, a grid rung, a trigger);
+    # exits and protective stops still pass, so a position can always be closed.
+    def close_openings(self) -> None:
+        """Refuse every exposure-growing placement until :meth:`open_openings`."""
+        self._openings_closed = True
+
+    def open_openings(self) -> None:
+        self._openings_closed = False
+        self._late_openings_disowned = False
+
+    def disown_late_openings(self) -> None:
+        """Stop has finished: an entry whose reply arrives from now on has no owner,
+        so the adapter cancels it itself."""
+        self._late_openings_disowned = True
+
+    def openings_closed(self) -> bool:
+        return bool(getattr(self, "_openings_closed", False))
+
+    def _refuse_if_closed(self, op: str) -> None:
+        if self.openings_closed():
+            raise AdapterClosed(f"{op} not sent: the strategy is stopping")
+
     def _note_read_throttled(self) -> None:
         """Record one open-orders read this cycle that the venue budget denied
         (or the venue failed). The affected quotes are HELD, never marked gone."""
@@ -202,6 +247,8 @@ class NadoAdapterBase(abc.ABC):
         requote placements. Controllers consult this to DEFER further OPENING
         quotes (never a reducing/exit quote) to the next cycle. Cap <=0 disables
         the bound entirely."""
+        if self.openings_closed():
+            return True
         cap = _OPENING_CAP_PER_CYCLE
         if cap <= 0:
             return False
@@ -245,7 +292,7 @@ class NadoAdapterBase(abc.ABC):
         executor stays ACTIVE, never FAILED). The HARD rails are unaffected: cancel_order
         and place_stop_order never raise AdapterThrottled, and the session SL/TP rail runs
         outside the engine on_tick path."""
-        return int(getattr(self, "_cycle_executes_throttled", 0)) > 0
+        return self.openings_closed() or int(getattr(self, "_cycle_executes_throttled", 0)) > 0
 
     @abc.abstractmethod
     async def place_order(
@@ -336,12 +383,12 @@ class NadoAdapterBase(abc.ABC):
         order. Replaces a resting quote with NO gap between the cancel and the
         re-place, and for ONE execute round trip instead of two.
 
-        Failure is atomic and TOTAL: on any error this raises
-        :class:`AdapterError`, and because the venue processes the request as
-        one unit, a failure means the OLD order is still resting and nothing new
-        was placed. That invariant is what lets a caller fall back to the
-        classic cancel-then-place safely — a fused replace can never leave a
-        half-done state, so it is never worse than doing the two separately.
+        A REJECTION is atomic and TOTAL: this raises :class:`AdapterError`, the
+        OLD order is still resting and nothing new was placed, so a caller may
+        fall back to the classic cancel-then-place. A LOST REPLY is not a
+        rejection: it raises :class:`AdapterOutcomeUnknown`, the old order may be
+        gone and the new one (``exc.order``) may be live. Adopt that order; never
+        fall back, a second placement could be a second quote.
 
         Concrete default raises ``NotImplementedError``: only the live adapter
         (and the test doubles that exercise replace) implement it, and no

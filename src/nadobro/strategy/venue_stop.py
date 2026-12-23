@@ -291,6 +291,14 @@ async def sync_session_venue_stop(
                 "digests": [digest] if digest else [],
             }
             return True
+        if res.get("outcome_unknown") and res.get("digest"):
+            # The reply was lost, so this stop may be live. Keep its digest so the
+            # next poll (or a stop) cancels it; size 0 makes that poll arm afresh.
+            state[_STATE_KEY] = {
+                "product_id": pid, "is_long": is_long, "stop_price": float(stop_price),
+                "size": 0.0, "placed_ts": _now, "digests": [str(res["digest"])],
+            }
+            return True
         # Placement failed — drop the tracker so the next poll retries rather than
         # assuming a stop is resting on the venue.
         if tracked:

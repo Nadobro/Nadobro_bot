@@ -1726,3 +1726,184 @@ def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
     cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=5)
     assert cfg["max_base_quote"] == Decimal("100.0")
     assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")
+
+
+@pytest.mark.parametrize("is_long", [True, False])
+def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypatch):
+    """gridengine-8: a long opened by one $100 rung has a stop worth ~$99. Our own
+    client applied the RESTING-order minimum to it and refused it on every tick,
+    so the position had no venue stop. It must be sent, at the size asked, and it
+    may not be grown to reach the minimum either."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.venue import nado_client as nc
+
+    sent: dict = {}
+
+    class _Triggers:
+        def place_price_trigger_order(self, **kw):
+            sent.update(kw)
+            return SimpleNamespace(digest="0xstop")
+
+    client = nc.NadoClient.from_address("0x" + "9f3c" * 10, "testnet")
+    client._initialized = True
+    client.client = SimpleNamespace(context=SimpleNamespace(trigger_client=_Triggers()))
+    monkeypatch.setattr(client, "_gateway_allowed", lambda **_k: True)
+    monkeypatch.setattr(client, "_warm_product_increment_cache", lambda _pid: None)
+    monkeypatch.setattr(nc, "get_nado_builder_routing_config", lambda _n: (1, 10))
+    for cache, value in (
+        (nc._size_increment_cache, 0.00005), (nc._size_increment_x18_cache, 5 * 10 ** 13),
+        (nc._price_increment_cache, 1.0), (nc._price_increment_x18_cache, 10 ** 18),
+        (nc._min_size_x18_cache, 100 * 10 ** 18),
+    ):
+        monkeypatch.setitem(cache, ("testnet", 2), value)
+
+    res = asyncio.run(client.place_reduce_only_stop(
+        product_id=2, close_size=0.001, stop_price=99200.0 if is_long else 100800.0,
+        position_is_long=is_long))
+    assert res["success"] is True, res
+    assert sent["reduce_only"] is True
+    assert abs(int(sent["amount_x18"])) == 10 ** 15, "a protective stop never changes size"
+
+
+def test_a_fill_the_archive_has_not_listed_never_escapes_the_stop():
+    """gridengine-10 / mmengine-offbook-unindexed-fill-cancelled: SL/TP can only act
+    on a position the engine knows. A filled entry that left the book before the
+    archive listed it must stay tracked, never be booked CANCELLED with zero."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.adapter.nado import NadoAdapter, ProductMeta
+    from src.nadobro.engine.types import OrderType, TradeType
+
+    listed: list = []
+
+    async def get_matches(**_k):
+        return list(listed)
+
+    client = SimpleNamespace(
+        place_limit_order=lambda *_a, **_k: {"success": True, "digest": "0xsltp-lag"},
+        get_open_orders=lambda *_a, **_k: [], get_matches=get_matches)
+    adapter = NadoAdapter(client, {PRODUCT: ProductMeta(2, Decimal(1), Decimal("0.001"), Decimal(1), True)})
+
+    async def run():
+        order = await adapter.place_order(
+            PRODUCT, TradeType.BUY, OrderType.LIMIT_MAKER, Decimal(1), Decimal(99))
+        first = await adapter.order_status(order.id)
+        assert not first.state.is_terminal, "the position was written off"
+        listed.append({"digest": order.id, "base_filled": "1", "quote_filled": "99", "fee": "0"})
+        assert (await adapter.order_status(order.id)).filled_base == Decimal(1)
+
+    asyncio.run(run())
+
+
+def test_the_grid_stop_never_ends_with_an_unlisted_fill_open():
+    """gridengine-10: price falls through the ladder and the stop at once. The stop
+    must stay active until every rung's fill is known, then close all of it, once."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+
+    from src.nadobro.engine.adapter import nado
+    from src.nadobro.engine.adapter.nado import NadoAdapter
+    from tests.engine.test_adapter_fill_index_lag import FINE, LotVenue, _fine_grid
+
+    venue = LotVenue()
+    adapter = NadoAdapter(venue, FINE)
+    grid = _fine_grid(adapter, None, limit_price=Decimal(97500))
+
+    async def run():
+        async def no_wait(_s):
+            return None
+        saved, nado._late_fill_pause = nado._late_fill_pause, no_wait
+        try:
+            await grid.on_create()
+            for digest in list(venue.book):
+                venue.fill(digest)
+            venue.mid = 97000.0
+            await grid.on_tick()
+            assert not grid.is_terminated, "stopped out with the position open and no close sent"
+            venue.index()
+            for _ in range(2):
+                adapter.begin_cycle()
+                await grid.on_tick()
+                for digest in list(venue.book):
+                    venue.fill(digest)
+                venue.index()
+            assert grid.is_terminated and abs(venue.position) < 1e-9
+        finally:
+            nado._late_fill_pause = saved
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["throttled", "rejected"])
+def test_an_interrupted_ladder_leaves_no_rung_outside_the_stop(failure):
+    """gridengine-3: every resting rung must belong to a live executor. A ladder cut
+    short by a throttle or a rejection was dropped with its rungs still resting:
+    their fills were invisible to SL/TP and a second full ladder was laid on top."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError, AdapterThrottled
+    from src.nadobro.engine.executors.grid_executor import GridExecutor, GridExecutorConfig
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        async def place_order(self, *a, **k):
+            if len(self.placed) == 3:
+                raise (AdapterThrottled if failure == "throttled" else AdapterError)("no")
+            return await super().place_order(*a, **k)
+
+    async def run():
+        adapter, orch = Adapter(mid=MID, auto_fill_market=False), ExecutorOrchestrator()
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        assert await orch.spawn(ex)
+        assert orch.list("G", active_only=True) == [ex]
+        assert {lv.open_order_id for lv in ex.levels} - {None} == set(adapter._orders)
+
+    asyncio.run(run())
+
+
+def test_nothing_opens_after_stop_and_exits_still_pass():
+    """lifecycle-tick-places-after-stop: once a strategy is stopping no rail watches
+    it, so no entry may reach the venue from the tick in progress; an exit must."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterThrottled
+    from src.nadobro.engine.controllers.grid_trading import GridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import OrderType, TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Slow(MockNadoAdapter):
+        async def place_order(self, *a, **k):
+            await asyncio.sleep(0.01)
+            return await super().place_order(*a, **k)
+
+    async def run():
+        adapter, orch = Slow(mid=MID, auto_fill_market=False), ExecutorOrchestrator()
+        controller = GridController(
+            user_id=1, orchestrator=orch, adapter=adapter, inventory=InventoryRepository(),
+            configs=dict(trading_pair=PRODUCT, start_price=95, end_price=99, limit_price=0,
+                         total_amount_quote=600, min_spread_between_orders="0.005",
+                         step_pct="0.005", levels_count=6, max_open_orders=6, side="BUY"))
+        start = asyncio.create_task(orch.spawn_controller(controller))
+        while not adapter.placed:
+            await asyncio.sleep(0.001)
+        await orch.stop_controller(controller.id)
+        await start
+        assert [o for o in adapter._orders.values() if not o.state.is_terminal] == []
+        with pytest.raises(AdapterThrottled):
+            await adapter.place_order(PRODUCT, TradeType.BUY, OrderType.MARKET, Decimal(1))
+        await adapter.place_order(PRODUCT, TradeType.SELL, OrderType.MARKET, Decimal(1), None, 1, True)
+
+    asyncio.run(run())

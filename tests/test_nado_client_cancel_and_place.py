@@ -160,6 +160,8 @@ def test_a_throttled_budget_returns_rate_limited_without_calling_the_venue():
 def test_an_uninitialised_client_is_refused():
     c = _client()
     c._initialized = False
+    c.initialize = lambda: False                 # and it still cannot be built
+    c.private_key = "0x01"
     assert _call(c)["success"] is False
 
 

@@ -272,6 +272,7 @@ def test_order_status_cancelled_with_fills_when_gone_and_partially_matched():
         o = await a.place_order(PAIR, TradeType.BUY, OrderType.LIMIT_MAKER, Decimal(1), Decimal(99))
         a._client.open_orders = []  # terminal: remainder is no longer resting
         a._client.matches = [{"digest": "d1", "amount": "0.4", "price": 99, "fee": "0.04"}]
+        a._off_book_since[o.id] = 0.0    # past the archive-lag window (gridengine-10)
         st = await a.order_status(o.id)
         assert st.id == o.id
         assert st.state is OrderState.CANCELLED
@@ -288,6 +289,7 @@ def test_order_status_cancelled_when_gone_and_no_fills():
         o = await a.place_order(PAIR, TradeType.BUY, OrderType.LIMIT_MAKER, Decimal(1), Decimal(99))
         a._client.open_orders = []
         a._client.matches = []
+        a._off_book_since[o.id] = 0.0    # past the archive-lag window (gridengine-10)
         st = await a.order_status(o.id)
         assert st.id == o.id
         assert st.state is OrderState.CANCELLED
@@ -852,6 +854,7 @@ def test_denial_shared_within_cycle_then_retried_next_cycle():
         c.deny = False
         c.open_orders = []
         c.open_orders_calls = 0
+        a._off_book_since[ids[0]] = 0.0                 # past the archive-lag window
         st = await a.order_status(ids[0])
         assert c.open_orders_calls == 1                 # retried once
         assert st.state in (_OS.CANCELLED, _OS.FILLED)

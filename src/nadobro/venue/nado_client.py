@@ -204,6 +204,114 @@ from src.nadobro.core.http_session import SESSION as _rest_session  # noqa: E402
 from src.nadobro.core.async_utils import run_blocking_exec, run_blocking_sdk  # noqa: E402
 
 
+# ---------------------------------------------------------------------------
+# Unknown outcomes (orders-http-timeout-marked-failed, unknownoutcomesiblings-04,
+# infra-03). A write whose REPLY was lost may have been applied by the venue.
+# Reported as a plain failure it was re-sent, leaving two live orders with only
+# the second one tracked. Every write goes through ``_send_execute``, which
+# separates "the venue refused it / it was never sent" from "it may be live".
+# ---------------------------------------------------------------------------
+# The last SDK request made on THIS thread: (url, HTTP status or None). The SDK
+# drops the status code from its exceptions, and a write may read first (nonces).
+_http_trace = threading.local()
+
+
+class ExecuteOutcomeUnknown(RuntimeError):
+    """A venue write was sent, but whether it was applied is not known."""
+
+
+def _json_or_none(text: str):
+    import json
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_unknown_outcome(exc: BaseException) -> bool:
+    """Could the venue have APPLIED the write that raised ``exc``?
+
+    False only on positive evidence: an explicit venue refusal, or a request
+    that never left (DNS, connect, TLS handshake, local validation)."""
+    last = getattr(_http_trace, "last", None)
+    if last is not None and not last[0].rstrip("/").endswith("/execute"):
+        return False                     # died on a read made before the write
+    status = last[1] if last is not None else None
+    text = str(exc)
+    lower = text.lower()
+
+    if type(exc).__name__ in ("BadStatusCodeException", "ExecuteFailedException"):
+        body = _json_or_none(text)
+        if isinstance(body, dict) and (
+            str(body.get("status") or "").lower() == "failure"
+            or body.get("error_code") is not None
+            or body.get("reason") or body.get("blocked")
+        ):
+            return False                 # the venue answered: refused
+        compact = lower.replace("_", "").replace("-", "")
+        if "just a moment" in lower or "too many requests" in lower or "ipqueryonly" in compact:
+            return False                 # stopped at the edge, never reached the engine
+        return not (status is not None and 400 <= status < 500 and status != 408)
+
+    if isinstance(exc, requests.exceptions.RequestException):
+        if isinstance(exc, (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError, ValueError)):
+            return False                 # never connected / never a valid request
+        if isinstance(exc, requests.exceptions.SSLError):
+            return not ("certificate" in lower or "handshake" in lower)
+        reason = getattr(exc.args[0], "reason", None) if exc.args else None
+        # NameResolutionError is a NewConnectionError: nothing was sent.
+        return type(reason).__name__ not in (
+            "NewConnectionError", "NameResolutionError", "ConnectTimeoutError", "ProxyError",
+        )
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+def _send_execute(send, /, *args, **kwargs):
+    """Run one venue write. A definite failure propagates unchanged; a lost reply
+    becomes :class:`ExecuteOutcomeUnknown`. Must wrap the call on the thread that
+    makes it (the request trace is per thread)."""
+    _http_trace.last = None
+    try:
+        return send(*args, **kwargs)
+    except ExecuteOutcomeUnknown:
+        raise
+    except Exception as exc:
+        if _is_unknown_outcome(exc):
+            raise ExecuteOutcomeUnknown(_format_sdk_error(exc) or type(exc).__name__) from exc
+        raise
+
+
+def _order_digest(execute_client, order, product_id: int) -> Optional[str]:
+    """The digest the venue will know ``order`` by: its EIP-712 hash, computed
+    locally. ``None`` only when it cannot be computed (a stubbed SDK client)."""
+    try:
+        digest = str(execute_client.get_order_digest(order, int(product_id)) or "").lower()
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must not mask the outcome
+        logger.warning("local order digest unavailable product_id=%s: %s", product_id, exc)
+        return None
+    if not digest:
+        return None
+    return digest if digest.startswith("0x") else "0x" + digest
+
+
+def _order_accepts_until(order) -> float:
+    """Epoch seconds after which the venue can no longer accept ``order``: the
+    receive deadline carried in its nonce, or its own expiry if that is sooner."""
+    return min((int(order.nonce) >> 20) / 1000.0, float(int(order.expiration)))
+
+
+def _unknown_outcome_result(what: str, **fields) -> dict:
+    return {
+        "success": False,
+        "outcome_unknown": True,
+        "error": (
+            f"The exchange did not confirm this {what}, so it may have gone through. "
+            "Check your open orders and positions before trying again."
+        ),
+        **fields,
+    }
+
+
 def _install_session_timeout(session, timeout) -> bool:
     """Force a default ``timeout`` onto a ``requests.Session`` instance.
 
@@ -222,13 +330,57 @@ def _install_session_timeout(session, timeout) -> bool:
         def _request(method, url, **kwargs):
             if kwargs.get("timeout") is None:
                 kwargs["timeout"] = timeout
-            return orig_request(method, url, **kwargs)
+            _http_trace.last = (str(url), None)
+            resp = orig_request(method, url, **kwargs)
+            _http_trace.last = (str(url), getattr(resp, "status_code", None))
+            return resp
 
         session.request = _request  # type: ignore[assignment]
         session._nado_timeout_installed = True
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+# The verifying contract + chain id every signature needs, per network. They are
+# fixed for a deployment, so ONE successful lookup serves every later client.
+# The SDK factory looks them up again for each client, with no HTTP timeout, and
+# swallows a failure: the client it then returns has no endpoint address, chain
+# id or trigger client and can never sign (infra-06, infra-11). So the lookup is
+# ours: timed, shared, and a failure is reported instead of cached.
+_NETWORK_CONTRACTS: dict[str, tuple[str, int]] = {}
+_CONTRACTS_RETRY_AT: dict[str, float] = {}
+_CONTRACTS_RETRY_COOLDOWN_SECONDS = env_float("NADO_CONTRACTS_RETRY_COOLDOWN_SECONDS", 2.0)
+_CONTRACTS_LOCKS = {"testnet": threading.Lock(), "mainnet": threading.Lock()}
+
+
+class ContractsUnavailable(RuntimeError):
+    """The venue's signing contracts could not be read, so nothing can be signed."""
+
+
+def _network_contracts(network: str, engine_client) -> tuple[str, int]:
+    """``(endpoint_addr, chain_id)`` for ``network``; raises when unknown.
+
+    One lookup at a time per network. After a failure, callers inside the
+    cooldown fail at once rather than queueing behind (and hammering) a venue
+    that is already refusing us."""
+    known = _NETWORK_CONTRACTS.get(network)
+    if known is not None:
+        return known
+    with _CONTRACTS_LOCKS["testnet" if network == "testnet" else "mainnet"]:
+        known = _NETWORK_CONTRACTS.get(network)
+        if known is not None:
+            return known
+        if time.monotonic() < _CONTRACTS_RETRY_AT.get(network, 0.0):
+            raise ContractsUnavailable("venue contracts lookup failed moments ago")
+        try:
+            data = engine_client.get_contracts()
+            known = (str(data.endpoint_addr), int(data.chain_id))
+        except Exception as exc:
+            _CONTRACTS_RETRY_AT[network] = time.monotonic() + _CONTRACTS_RETRY_COOLDOWN_SECONDS
+            raise ContractsUnavailable(f"venue contracts lookup failed: {_format_sdk_error(exc)}") from exc
+        _NETWORK_CONTRACTS[network] = known
+        return known
 
 
 _open_orders_cache: dict[tuple[str, str, int], dict] = {}
@@ -323,7 +475,8 @@ def _mask_payload(value: object, *, limit: int = 600) -> str:
 #    The raw key never sits in the dict — only its truncated digest.
 #  * Key for read-only clients: ("readonly", address.lower(), network).
 #  * Returns an *already-initialized* client (we call .initialize() inside
-#    the factory) so callers never re-init.
+#    the factory) so callers never re-init. A client that could NOT be
+#    initialized is returned but never cached: the next call tries again.
 #  * Signer rotation detection: when a caller asks for a signing client and
 #    the cached key for the user differs from the new private_key hash, the
 #    old entry is evicted before constructing the new one. Callers route
@@ -340,7 +493,14 @@ import hashlib  # noqa: E402
 
 _NADO_CLIENT_CACHE: "dict[tuple, NadoClient]" = {}
 _NADO_CLIENT_CACHE_USER_INDEX: "dict[int, set[tuple]]" = {}
+# Guards the dicts only. NEVER hold it across network I/O: every user's order,
+# cancel and read path takes it (infra-11).
 _NADO_CLIENT_CACHE_LOCK = threading.RLock()
+# Bumped by every eviction. A client whose build overlapped one is not cached,
+# or an unlinked signer's client would come back right after being dropped.
+_NADO_CLIENT_CACHE_EPOCH = 0
+# cache_key -> [lock, waiters]: one build per key, dropped with its last waiter.
+_NADO_CLIENT_BUILDS: "dict[tuple, list]" = {}
 _NADO_CLIENT_CACHE_STATS = {
     "signer_hit": 0, "signer_miss": 0, "signer_rotate": 0,
     "readonly_hit": 0, "readonly_miss": 0,
@@ -404,19 +564,34 @@ def get_or_create_signing_client(
             _NADO_CLIENT_CACHE_STATS["signer_hit"] += 1
             return cached
         _NADO_CLIENT_CACHE_STATS["signer_miss"] += 1
-        client = NadoClient(private_key, network, main_address=main_address)
-        # Initialize INSIDE the cache build so callers don't re-pay the
-        # ~400 ms cost on every retrieval.
-        try:
-            client.initialize()
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "get_or_create_signing_client: initialize() raised; caching uninitialized client for %s",
-                _mask_address(getattr(client, "address", "")), exc_info=True,
-            )
-        _NADO_CLIENT_CACHE[cache_key] = client
-        _track_user_key(user_id, cache_key)
-        return client
+        build = _NADO_CLIENT_BUILDS.setdefault(cache_key, [threading.Lock(), 0])
+        build[1] += 1
+    try:
+        with build[0]:
+            with _NADO_CLIENT_CACHE_LOCK:
+                cached = _NADO_CLIENT_CACHE.get(cache_key)   # a concurrent build won
+                if cached is not None:
+                    return cached
+                epoch = _NADO_CLIENT_CACHE_EPOCH
+            client = NadoClient(private_key, network, main_address=main_address)
+            # Initialize here so callers don't re-pay the build on every
+            # retrieval. ``initialize`` reports failure instead of raising.
+            if client.initialize():
+                with _NADO_CLIENT_CACHE_LOCK:
+                    if epoch == _NADO_CLIENT_CACHE_EPOCH:
+                        _NADO_CLIENT_CACHE[cache_key] = client
+                        _track_user_key(user_id, cache_key)
+            else:
+                logger.warning(
+                    "signing client for %s on %s is not ready; not cached, the next call retries",
+                    _mask_address(getattr(client, "address", "")), network,
+                )
+            return client
+    finally:
+        with _NADO_CLIENT_CACHE_LOCK:
+            build[1] -= 1
+            if build[1] <= 0 and _NADO_CLIENT_BUILDS.get(cache_key) is build:
+                _NADO_CLIENT_BUILDS.pop(cache_key, None)
 
 
 def get_or_create_readonly_client(
@@ -445,7 +620,9 @@ def get_or_create_readonly_client(
 def invalidate_client_cache_for_user(user_id: int) -> int:
     """Drop every cached client (signing + readonly) associated with the
     given user_id. Call this from the wallet rotation / unlink paths."""
+    global _NADO_CLIENT_CACHE_EPOCH
     with _NADO_CLIENT_CACHE_LOCK:
+        _NADO_CLIENT_CACHE_EPOCH += 1
         keys = _NADO_CLIENT_CACHE_USER_INDEX.pop(int(user_id), set())
         for k in list(keys):
             _NADO_CLIENT_CACHE.pop(k, None)
@@ -455,7 +632,9 @@ def invalidate_client_cache_for_user(user_id: int) -> int:
 
 def clear_nado_client_cache() -> None:
     """Wipe the entire cache. Mainly for tests and emergency operator use."""
+    global _NADO_CLIENT_CACHE_EPOCH
     with _NADO_CLIENT_CACHE_LOCK:
+        _NADO_CLIENT_CACHE_EPOCH += 1
         _NADO_CLIENT_CACHE.clear()
         _NADO_CLIENT_CACHE_USER_INDEX.clear()
         _NADO_CLIENT_CACHE_STATS["clear_all"] += 1
@@ -550,14 +729,15 @@ class NadoClient:
             logger.error(f"Failed to derive address from private key: {e}")
 
     def initialize(self):
+        # Key BEFORE flag: a concurrent winner sets the flag and then drops the
+        # key, so a missing key on a signing client means "already done" and can
+        # never be mistaken for a read-only client.
+        private_key = self.private_key
         if self._initialized:
             return True
         try:
-            from nado_protocol.client import create_nado_client, NadoClientMode
-
-            mode = NadoClientMode.TESTNET if self.network == "testnet" else NadoClientMode.MAINNET
-            self.client = create_nado_client(mode, self.private_key)
-            self._install_sdk_timeouts()
+            # Assigned only once usable: a half-built client must not be reachable.
+            self.client = self._build_sdk_client(private_key)
             signer = getattr(getattr(self.client, "context", None), "signer", None)
             signer_address = getattr(signer, "address", None)
             if signer_address:
@@ -575,29 +755,92 @@ class NadoClient:
             return True
         except ImportError:
             logger.warning("nado_protocol not installed, using REST API fallback")
-            self._initialized = False
             return False
         except Exception as e:
             logger.error(f"Failed to initialize Nado client: {e}")
-            self._initialized = False
             return False
 
-    def _install_sdk_timeouts(self) -> None:
+    def _build_sdk_client(self, private_key: Optional[str]):
+        """The SDK's ``create_nado_client``, with two differences: every HTTP
+        session gets its timeout BEFORE the first request, and a signing client
+        without verifying contracts is an error instead of a client that can
+        never sign. A read-only client signs nothing and works without them."""
+        from nado_protocol.client import NadoClient as SdkClient
+        from nado_protocol.client import NadoClientMode, client_mode_to_setup
+        from nado_protocol.client.context import NadoClientContext
+        from nado_protocol.contracts import NadoContracts, NadoContractsContext
+        from nado_protocol.contracts.loader import load_deployment
+        from nado_protocol.contracts.types import NadoNetwork
+        from nado_protocol.engine_client import EngineClient
+        from nado_protocol.engine_client.types import EngineClientOpts
+        from nado_protocol.indexer_client import IndexerClient
+        from nado_protocol.indexer_client.types import IndexerClientOpts
+        from nado_protocol.trigger_client import TriggerClient
+        from nado_protocol.trigger_client.types import TriggerClientOpts
+
+        mode = NadoClientMode.TESTNET if self.network == "testnet" else NadoClientMode.MAINNET
+        engine_url, indexer_url, trigger_url, network_name = client_mode_to_setup(mode)
+        network = NadoNetwork(network_name)
+        deployment = load_deployment(network)
+        signer = None
+        if private_key is not None:
+            from eth_account import Account
+            signer = Account.from_key(private_key)
+
+        engine = EngineClient(EngineClientOpts(url=engine_url, signer=signer))
+        ctx = NadoClientContext(
+            signer=signer,
+            engine_client=engine,
+            trigger_client=None,
+            indexer_client=IndexerClient(IndexerClientOpts(url=indexer_url)),
+            contracts=NadoContracts(
+                deployment.node_url,
+                NadoContractsContext(
+                    network=network,
+                    **{
+                        name: getattr(deployment, name)
+                        for name in (
+                            "endpoint_addr", "querier_addr", "perp_engine_addr", "spot_engine_addr",
+                            "clearinghouse_addr", "offchain_exchange_addr", "airdrop_addr",
+                            "staking_addr", "foundation_rewards_airdrop_addr",
+                        )
+                    },
+                ),
+            ),
+        )
+        self._install_sdk_timeouts(ctx)
+        try:
+            endpoint_addr, chain_id = _network_contracts(self.network, engine)
+        except ContractsUnavailable as exc:
+            if exc.__cause__ is not None:
+                self._record_gateway_error(exc.__cause__)  # type: ignore[arg-type]
+            if signer is not None:
+                raise
+            logger.warning("Nado read-only client built without contracts network=%s: %s", self.network, exc)
+            return SdkClient(ctx)
+        engine.endpoint_addr = endpoint_addr
+        engine.chain_id = chain_id
+        trigger = TriggerClient(TriggerClientOpts(url=trigger_url, signer=signer))
+        trigger.endpoint_addr = endpoint_addr
+        trigger.chain_id = chain_id
+        ctx.trigger_client = trigger
+        self._install_sdk_timeouts(ctx)
+        return SdkClient(ctx)
+
+    def _install_sdk_timeouts(self, ctx) -> None:
         """Attach a (connect, read) timeout to every SDK ``requests.Session``.
 
-        ``EngineClient`` (query+execute), ``IndexerClient`` and the optional
-        ``TriggerClient`` each own one ``self.session``; the SDK never passes
+        ``EngineClient`` (query+execute), its nonce querier, ``IndexerClient`` and
+        the optional ``TriggerClient`` each own one session; the SDK never passes
         ``timeout=`` on its calls, so without this a hung connection wedges the
         worker thread permanently. Best-effort: any structural drift in the SDK
         is swallowed so client init never fails on account of this hardening.
         """
         timeout = (_SDK_CONNECT_TIMEOUT_SECONDS, _SDK_READ_TIMEOUT_SECONDS)
-        ctx = getattr(self.client, "context", None)
-        if ctx is None:
-            return
         installed = 0
-        for attr in ("engine_client", "indexer_client", "trigger_client"):
-            sub = getattr(ctx, attr, None)
+        subs = [getattr(ctx, attr, None) for attr in ("engine_client", "indexer_client", "trigger_client")]
+        subs.append(getattr(subs[0], "_querier", None))
+        for sub in subs:
             if sub is None:
                 continue
             if _install_session_timeout(getattr(sub, "session", None), timeout):
@@ -1400,6 +1643,7 @@ class NadoClient:
                         "side": "LONG" if float(amount) > 0 else "SHORT",
                         "product_id": product_id,
                         "product_name": get_product_name(product_id),
+                        **self._open_order_filled(o.amount, getattr(o, "unfilled_amount", None)),
                     })
                 with _caches_lock:
                     _open_orders_cache[cache_key] = {"data": orders, "ts": time.time()}
@@ -1452,6 +1696,7 @@ class NadoClient:
                             ),
                             "product_id": product_id,
                             "product_name": get_product_name(product_id),
+                            **self._open_order_filled(o.get("amount"), o.get("unfilled_amount")),
                         }
                     )
                 with _caches_lock:
@@ -1465,6 +1710,16 @@ class NadoClient:
         # poisoned ``[]`` — every resting quote then read as "gone". The cache
         # keeps its last SUCCESSFUL snapshot; the caller learns the read failed.
         return None if refresh else []
+
+    @staticmethod
+    def _open_order_filled(amount, unfilled) -> dict:
+        """``{"filled": <human base>}`` for an open-order row, or ``{}`` when the
+        venue did not say. The engine cannot see a partial fill without it."""
+        try:
+            total, rest = abs(int(amount)), abs(int(unfilled))
+        except (TypeError, ValueError):
+            return {}
+        return {"filled": max(0, total - rest) / 1e18}
 
     def _open_orders_for_sender_batched(
         self,
@@ -1546,6 +1801,7 @@ class NadoClient:
                         "side": "LONG" if float(amount) > 0 else "SHORT",
                         "product_id": pid,
                         "product_name": get_product_name(pid, network=self.network, client=self),
+                        **self._open_order_filled(o.amount, getattr(o, "unfilled_amount", None)),
                     }
                 )
             cache_key = (self.network, str(sender), pid)
@@ -1758,7 +2014,7 @@ class NadoClient:
 
         Nado SDK 0.3.3 names the cursor ``max_idx`` on this endpoint.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_sdk(self._ensure_sdk_client):
             return []
         # Run the (potentially sleeping) token-bucket gate in the SDK pool.
         if not await run_blocking_sdk(
@@ -1805,7 +2061,7 @@ class NadoClient:
         In SDK 0.3.3 MarginManager.calculate_account_summary takes no args; the
         subaccount and optional snapshot timestamp are supplied through from_client.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_sdk(self._ensure_sdk_client):
             raise RuntimeError("SDK client unavailable for account summary")
         # Budget (2026-09-16): MarginManager.from_client issues subaccount_info
         # (IP weight 2) + isolated_positions (IP weight 10) on the gateway and a
@@ -1860,10 +2116,14 @@ class NadoClient:
         clean_digests = [str(d).strip() for d in (digests or []) if str(d).strip()]
         if not clean_digests:
             return {"success": True, "cancelled": 0, "digests": []}
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized", "digests": clean_digests}
         # Cancel with digests = wallet weight equal to the number of digests.
-        if not self._gateway_allowed(
+        # The budget gate can sleep up to 2s: like every blocking step in these
+        # async methods it runs on the execution pool, never on the loop, where
+        # it froze every user's taps and safety polls (infra-09).
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=len(clean_digests), kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True, "digests": clean_digests}
@@ -1906,7 +2166,7 @@ class NadoClient:
                 )
                 return {
                     "success": False,
-                    "error": self._friendly_error(str(response)),
+                    "error": await run_blocking_exec(self._friendly_error, str(response)),
                     "digests": clean_digests,
                     "response": self._to_plain(response),
                 }
@@ -1939,7 +2199,7 @@ class NadoClient:
         "every rung is gone" (re-arming a duplicate ladder on top of the live one)
         and the stop-path trigger sweep as "clear".
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_sdk(self._ensure_sdk_client):
             if strict:
                 raise RuntimeError("SDK client unavailable for trigger-order sync")
             return None
@@ -1992,12 +2252,13 @@ class NadoClient:
         clean_digests = [str(d).strip() for d in (digests or []) if str(d).strip()]
         if not clean_digests:
             return {"success": True, "cancelled": 0, "digests": []}
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized", "digests": clean_digests}
         trigger_client = getattr(getattr(self.client, "context", None), "trigger_client", None)
         if not trigger_client:
             return {"success": False, "error": "Trigger client not initialized", "digests": clean_digests}
-        if not self._gateway_allowed(
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=len(clean_digests), kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True, "digests": clean_digests}
@@ -2019,6 +2280,62 @@ class NadoClient:
         except Exception as e:
             logger.error("cancel_trigger_orders failed: %s", e)
             return {"success": False, "error": str(e), "digests": clean_digests}
+
+    @staticmethod
+    def _isolated_trigger_refusal(product_id: int) -> dict:
+        """gridengine-11: the SDK's price-trigger call cannot carry the isolated
+        flag or its margin, so the order went out as CROSS margin on a market that
+        only takes isolated orders. Refuse rather than sign something else."""
+        logger.warning("trigger order refused: product_id=%s is isolated-margin only", product_id)
+        return {
+            "success": False,
+            "isolated_unsupported": True,
+            "error": "Trigger orders are not supported on this market because it only "
+                     "allows isolated margin.",
+        }
+
+    async def _send_price_trigger(self, trigger_client, order, *, product_id: int, **kwargs) -> dict:
+        """Send one price-trigger order; the single home of its outcome handling.
+
+        A trigger IS its order, so it is known to the venue by that order's
+        digest. Nonce and expiry are passed explicitly (they were the SDK's own
+        defaults) so the digest can be computed here: ``local_digest`` on
+        success, ``digest`` when the reply was lost."""
+        from nado_protocol.utils.execute import OrderParams
+        from nado_protocol.utils.expiration import OrderType as _SdkOrderType
+        from nado_protocol.utils.expiration import get_expiration_timestamp
+        from nado_protocol.utils.order import OrderAppendixTriggerType, build_appendix
+
+        sent = OrderParams(
+            sender=self.subaccount_hex,
+            priceX18=int(order.priceX18),
+            amount=int(order.amount),
+            expiration=get_expiration_timestamp(60 * 60 * 24 * 7),
+            nonce=int(order.nonce),
+            appendix=build_appendix(
+                order_type=kwargs.get("order_type", _SdkOrderType.DEFAULT),
+                reduce_only=bool(kwargs["reduce_only"]),
+                trigger_type=OrderAppendixTriggerType.PRICE,
+            ),
+        )
+        digest = await run_blocking_exec(_order_digest, trigger_client, sent, product_id)
+        try:
+            resp = await run_blocking_exec(
+                _send_execute, trigger_client.place_price_trigger_order,
+                product_id=int(product_id),
+                price_x18=str(int(order.priceX18)),
+                amount_x18=str(int(order.amount)),
+                sender=self.subaccount_hex,
+                nonce=sent.nonce,
+                expiration=sent.expiration,
+                **kwargs,
+            )
+        except ExecuteOutcomeUnknown as e:
+            logger.error("trigger placement outcome UNKNOWN product_id=%s digest=%s: %s", product_id, digest, e)
+            return _unknown_outcome_result(
+                "trigger order", digest=digest, accepts_until=_order_accepts_until(sent),
+            )
+        return {"success": True, "local_digest": digest, "response": self._to_plain(resp)}
 
     async def place_reduce_only_stop(
         self,
@@ -2049,13 +2366,17 @@ class NadoClient:
 
         Returns ``{"success": bool, ...}``; never raises.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized"}
         trigger_client = getattr(getattr(self.client, "context", None), "trigger_client", None)
         if not trigger_client:
             return {"success": False, "error": "Trigger client not initialized"}
         if not (product_id and close_size and close_size > 0 and stop_price and stop_price > 0):
             return {"success": False, "error": "invalid stop parameters"}
+
+        if isolated:
+            return self._isolated_trigger_refusal(product_id)
+        from nado_protocol.utils.expiration import OrderType as SdkOrderType
 
         # Close direction: closing a long is a SELL, a short is a BUY. Price the
         # limit aggressively PAST the stop so it fills on trigger.
@@ -2067,50 +2388,57 @@ class NadoClient:
 
         # Reuse the single order-construction home for aligned, reduce-only x18
         # amount+price (increment alignment, min-notional, never-grow all applied).
-        params, _tag, _size, _price, err = self._prepare_place_order_params(
-            product_id=int(product_id),
-            size=float(close_size),
-            price=float(order_price),
-            order_type="default",
-            is_buy=close_is_buy,
-            isolated_only=bool(isolated),
-            isolated_margin=None,
-            reduce_only=True,
-            sender=None,
-            client_id=client_id,
-            never_grow=True,
-        )
+        def _prepare(order_type: str):
+            return self._prepare_place_order_params(
+                product_id=int(product_id),
+                size=float(close_size),
+                price=float(order_price),
+                order_type=order_type,
+                is_buy=close_is_buy,
+                isolated_only=False,
+                isolated_margin=None,
+                reduce_only=True,
+                sender=None,
+                client_id=client_id,
+                never_grow=True,
+            )
+
+        params, _tag, _size, _price, err = await run_blocking_exec(_prepare, "default")
+        sdk_type = SdkOrderType.DEFAULT
+        if err is not None and err.get("min_notional_block"):
+            # gridengine-8: the minimum applies to RESTING orders, and a stop priced
+            # under entry on a minimum-size long is always below it, so the position
+            # had no venue stop at all. Send it marketable instead (fill what it can
+            # when it fires); the size stays exactly what the caller asked to close.
+            params, _tag, _size, _price, err = await run_blocking_exec(_prepare, "ioc")
+            sdk_type = SdkOrderType.IOC
         if err is not None:
             return err
-        amount_x18 = int(params.order.amount)
-        price_x18 = int(params.order.priceX18)
         trigger_price_x18 = self._to_x18_int(float(stop_price))
         price_increment_x18 = _price_increment_x18_cache.get((self.network, int(product_id)))
         if price_increment_x18 and price_increment_x18 > 0:
             trigger_price_x18 = self._align_x18_to_increment(trigger_price_x18, int(price_increment_x18))
         trigger_type = "mid_price_below" if position_is_long else "mid_price_above"
 
-        if not self._gateway_allowed(
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=5, kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
         try:
-            resp = await run_blocking_exec(
-                trigger_client.place_price_trigger_order,
+            res = await self._send_price_trigger(
+                trigger_client, params.order,
                 product_id=int(product_id),
-                price_x18=str(price_x18),
-                amount_x18=str(amount_x18),
                 trigger_price_x18=str(trigger_price_x18),
                 trigger_type=trigger_type,
                 reduce_only=True,
-                sender=self.subaccount_hex,
+                order_type=sdk_type,
             )
             return {
-                "success": True,
+                **res,
                 "trigger_type": trigger_type,
                 "stop_price": float(stop_price),
-                "amount_x18": str(amount_x18),
-                "response": self._to_plain(resp),
+                "amount_x18": str(int(params.order.amount)),
             }
         except Exception as e:  # noqa: BLE001 - venue-write guard: never raise into a rail
             logger.error("place_reduce_only_stop failed: %s", _format_sdk_error(e))
@@ -2159,13 +2487,16 @@ class NadoClient:
 
         Returns ``{"success": bool, ...}``; never raises.
         """
-        if not self._ensure_sdk_client():
+        if not await run_blocking_exec(self._ensure_sdk_client):
             return {"success": False, "error": "Client not initialized"}
         trigger_client = getattr(getattr(self.client, "context", None), "trigger_client", None)
         if not trigger_client:
             return {"success": False, "error": "Trigger client not initialized"}
         if not (product_id and size and size > 0 and trigger_price and trigger_price > 0):
             return {"success": False, "error": "invalid trigger parameters"}
+
+        if isolated:
+            return self._isolated_trigger_refusal(product_id)
 
         # Price the limit THROUGH the level so the triggered order crosses and
         # fills: a buy rung rests a touch ABOVE its level, a sell rung a touch BELOW.
@@ -2180,23 +2511,23 @@ class NadoClient:
         _otype = str(order_type or "ioc").strip().lower()
         if _otype not in ("ioc", "default"):
             return {"success": False, "error": f"unsupported trigger order_type {order_type!r}"}
-        params, _tag, _size, _price, err = self._prepare_place_order_params(
-            product_id=int(product_id),
-            size=float(size),
-            price=float(order_price),
-            order_type=_otype,
-            is_buy=bool(direction_is_buy),
-            isolated_only=bool(isolated),
-            isolated_margin=None,
-            reduce_only=False,
-            sender=None,
-            client_id=client_id,
-            never_grow=False,
+        params, _tag, _size, _price, err = await run_blocking_exec(
+            lambda: self._prepare_place_order_params(
+                product_id=int(product_id),
+                size=float(size),
+                price=float(order_price),
+                order_type=_otype,
+                is_buy=bool(direction_is_buy),
+                isolated_only=False,
+                isolated_margin=None,
+                reduce_only=False,
+                sender=None,
+                client_id=client_id,
+                never_grow=False,
+            )
         )
         if err is not None:
             return err
-        amount_x18 = int(params.order.amount)
-        price_x18 = int(params.order.priceX18)
         trigger_price_x18 = self._to_x18_int(float(trigger_price))
         price_increment_x18 = _price_increment_x18_cache.get((self.network, int(product_id)))
         if price_increment_x18 and price_increment_x18 > 0:
@@ -2204,7 +2535,8 @@ class NadoClient:
         # BUY rung fires on a RISE (mid_price_above); SELL rung on a FALL (mid_price_below).
         trigger_type = "mid_price_above" if direction_is_buy else "mid_price_below"
 
-        if not self._gateway_allowed(
+        if not await run_blocking_exec(
+            self._gateway_allowed,
             weight=5, kind="execute", wallet=self.subaccount_hex, user_scoped=False
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
@@ -2213,26 +2545,22 @@ class NadoClient:
 
             kwargs = dict(
                 product_id=int(product_id),
-                price_x18=str(price_x18),
-                amount_x18=str(amount_x18),
                 trigger_price_x18=str(trigger_price_x18),
                 trigger_type=trigger_type,
                 reduce_only=False,
-                sender=self.subaccount_hex,
                 # The execution type the venue applies WHEN the trigger fires
                 # (encoded in the order appendix by the SDK).
                 order_type=(_SdkOrderType.IOC if _otype == "ioc" else _SdkOrderType.DEFAULT),
             )
             if dependency is not None:
                 kwargs["dependency"] = dependency
-            resp = await run_blocking_exec(trigger_client.place_price_trigger_order, **kwargs)
+            res = await self._send_price_trigger(trigger_client, params.order, **kwargs)
             return {
-                "success": True,
+                **res,
                 "trigger_type": trigger_type,
                 "trigger_price": float(trigger_price),
-                "amount_x18": str(amount_x18),
+                "amount_x18": str(int(params.order.amount)),
                 "order_type": _otype,
-                "response": self._to_plain(resp),
             }
         except Exception as e:  # noqa: BLE001 - venue-write guard: never raise
             logger.error("place_entry_trigger_order failed: %s", _format_sdk_error(e))
@@ -3432,7 +3760,18 @@ class NadoClient:
                     "ws v2 send failed (%s); falling back to REST: %s",
                     op, _format_sdk_error(exc),
                 )
-                return send_rest(params)
+                may_have_landed = is_place and not isinstance(exc, ConnectionRefusedError) and (
+                    isinstance(exc, (TimeoutError, ConnectionError))
+                    or "closed" in f"{type(exc).__name__} {exc}".lower()
+                )
+                if not may_have_landed:
+                    return send_rest(params)
+                # The socket may have delivered it: a REST refusal of the SAME
+                # signed order (e.g. a duplicate digest) then proves nothing.
+                try:
+                    return send_rest(params)
+                except Exception as rest_exc:
+                    raise ExecuteOutcomeUnknown(_format_sdk_error(rest_exc)) from rest_exc
         return send_rest(params)
 
     def _prepare_place_order_params(
@@ -3659,7 +3998,9 @@ class NadoClient:
         side outright. A close must shrink or fail, never grow.
         Note reduce_only cannot carry this: the engine adapter STRIPS it for spot
         because the venue rejects reduce-only spot orders (error_code 5000)."""
-        if not self._initialized or not self.client:
+        # A strategy keeps one client for its whole run: build it now if the build
+        # failed when the run started, instead of refusing every order until restart.
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized. Please try /start again."}
 
         # Per-wallet execute budget (600 weight/min). Place w/ spot leverage = 1.
@@ -3680,7 +4021,7 @@ class NadoClient:
             )
             if _prep_err is not None:
                 return _prep_err
-            result = self._dispatch_execute(params, "place_order", product_id=product_id)
+            result = _send_execute(self._dispatch_execute, params, "place_order", product_id=product_id)
 
             if hasattr(result, 'data') and result.data:
                 if hasattr(result.data, 'digest') and result.data.digest:
@@ -3753,12 +4094,15 @@ class NadoClient:
             if is_blocked_result:
                 return {"success": False, "error": self._friendly_error(result_str)}
 
-            return {
-                "success": False,
-                "error": self._friendly_error(
-                    "Exchange did not confirm order acceptance (missing digest/status)."
-                ),
-            }
+            # Neither a digest nor a refusal: the venue may well have taken it.
+            raise ExecuteOutcomeUnknown("reply carried neither a digest nor a failure status")
+        except ExecuteOutcomeUnknown as e:
+            # Before every retry ladder below: re-sending an order that may be
+            # live is a second order.
+            res = self._unknown_place_result(params, product_id, size, price, is_buy, tag)
+            logger.error("place_order outcome UNKNOWN product_id=%s digest=%s: %s",
+                         product_id, res["digest"], e)
+            return res
         except Exception as e:
             err_str = str(e)
 
@@ -3916,7 +4260,7 @@ class NadoClient:
                             never_grow=never_grow,
                             _retry_count=_retry_count + 1,
                         )
-                        if retry_result.get("success"):
+                        if retry_result.get("success") or retry_result.get("outcome_unknown"):
                             return retry_result
                     except Exception as retry_e:
                         logger.error("place_order fallback retry failed: %s", retry_e)
@@ -3955,6 +4299,21 @@ class NadoClient:
             logger.error("place_order failed: %s", err_str)
             return {"success": False, "error": self._friendly_error(err_str)}
 
+    def _unknown_place_result(self, params, product_id, size, price, is_buy, tag) -> dict:
+        """Everything a caller needs to find, track and cancel an order whose
+        placement was sent but never confirmed."""
+        engine = getattr(getattr(self.client, "context", None), "engine_client", None)
+        return _unknown_outcome_result(
+            "order",
+            digest=_order_digest(engine, params.order, product_id),
+            accepts_until=_order_accepts_until(params.order),
+            product_id=product_id,
+            size=size,
+            price=price,
+            side="LONG" if is_buy else "SHORT",
+            client_id=tag,
+        )
+
     def cancel_and_place(
         self,
         *,
@@ -3982,12 +4341,12 @@ class NadoClient:
         ``market.cancel_and_place`` signs the cancel and the place separately
         and submits them as one atomic engine request.
 
-        Failure is TOTAL, never partial: the venue processes the request
-        atomically, so a rejection places nothing and cancels nothing (the SDK
-        raises or returns a failure status). That is what lets the caller fall
-        back to the classic stop-then-spawn safely — this can never leave a
-        half-done state, so it can only ever be as good as, never worse than,
-        cancelling and placing separately.
+        A REJECTION is total, never partial: the venue processes the request
+        atomically, so it places nothing and cancels nothing (the SDK raises or
+        returns a failure status). That is what lets the caller fall back to the
+        classic stop-then-spawn safely. A LOST REPLY is not a rejection: both
+        legs or neither were applied, and the result says ``outcome_unknown``
+        with the new order's ``digest``.
 
         Returns a dict shaped like :meth:`place_order` (``success`` / ``digest``
         / ``client_id`` …) plus ``cancelled`` (the digests requested).
@@ -3997,7 +4356,9 @@ class NadoClient:
             # Nothing to cancel — this is a plain placement; do NOT invent an
             # empty-digest cancel_and_place (the venue would reject it).
             return {"success": False, "error": "cancel_and_place requires at least one digest"}
-        if not self._initialized or not self.client:
+        # A strategy keeps one client for its whole run: build it now if the build
+        # failed when the run started, instead of refusing every order until restart.
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized. Please try /start again."}
 
         # One execute-budget charge for BOTH legs: cancel weight == #digests,
@@ -4038,8 +4399,9 @@ class NadoClient:
                 digests=clean_digests,
             )
             # REST directly — see the transport note above. Not _dispatch_execute.
-            result = self.client.market.cancel_and_place(
-                CancelAndPlaceParams(cancel_orders=cancel_params, place_order=place_params)
+            result = _send_execute(
+                self.client.market.cancel_and_place,
+                CancelAndPlaceParams(cancel_orders=cancel_params, place_order=place_params),
             )
 
             if hasattr(result, "data") and result.data:
@@ -4077,8 +4439,17 @@ class NadoClient:
                 return {"success": False, "rate_limited": True, "ip_query_only": True,
                         "error": self._friendly_error(str(result)), "cancelled": clean_digests}
 
-            return {"success": False, "cancelled": clean_digests,
-                    "error": self._friendly_error(str(result))}
+            lowered = str(result).lower()
+            if ("failure" in lowered) or ("blocked" in lowered) or ("reason" in lowered):
+                return {"success": False, "cancelled": clean_digests,
+                        "error": self._friendly_error(str(result))}
+            raise ExecuteOutcomeUnknown("reply carried neither a digest nor a failure status")
+        except ExecuteOutcomeUnknown as e:
+            res = self._unknown_place_result(place_params, product_id, size, price, is_buy, tag)
+            res["cancelled"] = clean_digests
+            logger.error("cancel_and_place outcome UNKNOWN product_id=%s digest=%s: %s",
+                         product_id, res["digest"], e)
+            return res
         except Exception as e:  # noqa: BLE001 - normalize venue errors for the caller
             err_str = str(e)
             compact_err = err_str.lower().replace("_", "").replace("-", "")
@@ -4205,7 +4576,7 @@ class NadoClient:
         is the venue's own confirmation that those products hold no orders for
         this sender — it does not assume an unreadable book is empty.
         Wallet execute budget; never touches positions."""
-        if not self._initialized or not self.client:
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized"}
         pids = sorted({int(p) for p in (product_ids or []) if p is not None})
         if not pids:
@@ -4290,7 +4661,7 @@ class NadoClient:
     def cancel_order(
         self, product_id: int, digest: str, sender: Optional[str] = None, _retry_count: int = 0
     ) -> dict:
-        if not self._initialized or not self.client:
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized"}
 
         eff_sender = (sender or "").strip() or self.subaccount_hex
@@ -4640,7 +5011,7 @@ class NadoClient:
                 quoteAmount=quote_amount_x18,
                 spot_leverage=bool(spot_leverage),
             )
-            resp = self.client.market.mint_nlp(params)
+            resp = _send_execute(self.client.market.mint_nlp, params)
             digest = getattr(resp, "digest", None) or getattr(resp, "tx_hash", None)
             return {
                 "success": True,
@@ -4648,6 +5019,9 @@ class NadoClient:
                 "quote_amount_x18": quote_amount_x18,
                 "digest": digest,
             }
+        except ExecuteOutcomeUnknown as e:
+            logger.error("mint_nlp outcome UNKNOWN user=%s: %s", _mask_address(self.address or ""), e)
+            return _unknown_outcome_result("vault deposit", digest=None)
         except Exception as e:
             logger.error("mint_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
             result = {"success": False, "error": self._friendly_error(str(e))}
@@ -4684,7 +5058,7 @@ class NadoClient:
             if nlp_amount_x18 <= 0:
                 return {"success": False, "error": "Withdraw amount rounds to zero. Try a larger amount."}
             params = BurnNlpParams(sender=sender_hex, nlpAmount=nlp_amount_x18)
-            resp = self.client.market.burn_nlp(params)
+            resp = _send_execute(self.client.market.burn_nlp, params)
             digest = getattr(resp, "digest", None) or getattr(resp, "tx_hash", None)
             return {
                 "success": True,
@@ -4692,6 +5066,9 @@ class NadoClient:
                 "nlp_amount_x18": nlp_amount_x18,
                 "digest": digest,
             }
+        except ExecuteOutcomeUnknown as e:
+            logger.error("burn_nlp outcome UNKNOWN user=%s: %s", _mask_address(self.address or ""), e)
+            return _unknown_outcome_result("vault withdrawal", digest=None)
         except Exception as e:
             logger.error("burn_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
             result = {"success": False, "error": self._friendly_error(str(e))}
@@ -5057,8 +5434,9 @@ def get_nado_client(private_key: str, network: str = "testnet", main_address: st
     # Keep the legacy address-keyed dict populated so existing
     # ``clear_client_cache(address=...)`` consumers still flush correctly.
     signer_address = client.address
-    if signer_address:
-        _client_cache[_cache_key_for(signer_address, network)] = client
+    if signer_address and client._initialized:
+        with _NADO_CLIENT_CACHE_LOCK:
+            _client_cache[_cache_key_for(signer_address, network)] = client
     if main_address and client.main_address != main_address:
         # Subaccount can drift if the caller re-uses the same signer with a
         # different main wallet (sub-account on a different account).
@@ -5068,31 +5446,36 @@ def get_nado_client(private_key: str, network: str = "testnet", main_address: st
 
 
 def clear_client_cache(address: str = None, network: str = None):
-    """Legacy clear by address/network. Also reaches into the digest cache
-    by walking the user index — but since we don't have the user_id here,
-    we do a best-effort scan of the digest cache for matching addresses."""
-    if address and network:
-        cache_key = _cache_key_for(address, network)
-        cached = _client_cache.pop(cache_key, None)
-        if cached is not None:
-            # Best-effort: remove from the digest cache too. The digest key
-            # is keyed by sha256(private_key); we don't have the pk here,
-            # so we scan the small cache for instances pointing at this
-            # address.
-            with _NADO_CLIENT_CACHE_LOCK:
-                stale = [
-                    k for k, v in _NADO_CLIENT_CACHE.items()
-                    if k[0] == "signer"
-                    and k[2] == network
-                    and getattr(v, "address", "").lower() == str(address).lower()
-                ]
-                for k in stale:
-                    _NADO_CLIENT_CACHE.pop(k, None)
-    else:
-        _client_cache.clear()
-        with _NADO_CLIENT_CACHE_LOCK:
+    """Drop one wallet's signing clients (or, with no arguments, everything).
+
+    ``address`` may be the main wallet or the linked signer: the unlink and
+    network-switch paths pass the MAIN address, while these caches are keyed by
+    signer, so matching the signer alone evicted nothing."""
+    global _NADO_CLIENT_CACHE_EPOCH
+    with _NADO_CLIENT_CACHE_LOCK:
+        _NADO_CLIENT_CACHE_EPOCH += 1
+        if not (address and network):
+            _client_cache.clear()
             _NADO_CLIENT_CACHE.clear()
             _NADO_CLIENT_CACHE_USER_INDEX.clear()
+            return
+        target = str(address).lower()
+
+        def _owned(client) -> bool:
+            return target in {
+                str(getattr(client, "address", "") or "").lower(),
+                str(getattr(client, "main_address", "") or "").lower(),
+            }
+
+        _client_cache.pop(_cache_key_for(address, network), None)
+        suffix = f"_{network}"
+        for legacy_key in [k for k, v in _client_cache.items() if k.endswith(suffix) and _owned(v)]:
+            _client_cache.pop(legacy_key, None)
+        for key in [
+            k for k, v in _NADO_CLIENT_CACHE.items()
+            if k[0] == "signer" and k[2] == network and _owned(v)
+        ]:
+            _NADO_CLIENT_CACHE.pop(key, None)
 
 
 def clear_linked_signer_cache(

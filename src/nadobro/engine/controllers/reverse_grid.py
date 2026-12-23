@@ -80,7 +80,7 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from typing import List, Optional
 
-from src.nadobro.engine.adapter.base import AdapterError
+from src.nadobro.engine.adapter.base import AdapterError, AdapterOutcomeUnknown
 from src.nadobro.engine.controllers.controller_base import Controller
 from src.nadobro.engine.routines import variance_regime
 from src.nadobro.engine.types import OrderType, TradeType, _as_bool, _dec
@@ -779,6 +779,14 @@ class ReverseGridController(Controller):
                         # IOC: fill on fire or vanish — never rest as an untracked limit.
                         order_type="ioc",
                     )
+                except AdapterOutcomeUnknown as exc:
+                    # The rung may be live (its reply was lost): track it like a
+                    # placed one, or the re-lay below arms a second and Stop
+                    # misses the first.
+                    if exc.order is None:
+                        failed = True
+                        continue
+                    order = exc.order
                 except AdapterError:
                     logger.warning(
                         "revgrid rung place failed side=%s level=%s (user=%s pair=%s)",
@@ -1023,6 +1031,14 @@ class ReverseGridController(Controller):
             order = await self.adapter.place_stop_order(
                 self.trading_pair, size, level, long, slippage_pct=self.stop_slippage_pct,
             )
+        except AdapterOutcomeUnknown as exc:
+            # The new stop may or may not be live. Keep the old one armed, queue
+            # the uncertain one for cancel, and arm a fresh one next tick.
+            if exc.order is not None:
+                self._stale_stops.append(exc.order.id)
+            logger.warning("revgrid stop arm UNCONFIRMED size=%s level=%s — retrying next tick "
+                           "(user=%s pair=%s)", size, level, self.user_id, self.trading_pair)
+            return
         except AdapterError:
             logger.warning(
                 "revgrid stop arm FAILED size=%s level=%s long=%s — the session rail "

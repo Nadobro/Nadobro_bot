@@ -13,7 +13,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, AsyncIterator, Callable, Deque, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Deque, Dict, List, Optional
 
 from src.nadobro.engine.adapter.base import AdapterThrottled
 from src.nadobro.engine.executor_base import Executor, ExecutorFailed, TradeRecorder
@@ -84,6 +84,17 @@ def _is_transient_error(exc: BaseException) -> bool:
     text = str(exc).lower()
     compact = text.replace("_", "").replace("-", "")
     return any(m in text or m in compact for m in _TRANSIENT_ERROR_MARKERS)
+
+
+def _is_stopped(controller: "Controller") -> bool:
+    # By value: importing ControllerState here would be an import cycle.
+    return controller.state.value == "STOPPED"
+
+
+# How long Stop waits for the tick (or start) in progress before it sweeps. Entries
+# are already refused by then, so this only covers the one order in flight. Must
+# leave room for the sweep inside NADO_ENGINE_STOP_TIMEOUT_SECONDS (30s).
+STOP_TICK_WAIT_S = 10.0
 
 
 # BUG-ORC-1 fix: cap the orchestrator's in-memory event_log and event queue.
@@ -185,6 +196,10 @@ class ExecutorOrchestrator:
         # can report WHY spawn returned False instead of guessing. Cleared on a
         # successful spawn.
         self._last_spawn_reason: Dict[str, str] = {}
+        # controller id -> the task running its on_start / on_tick right now.
+        self._busy: Dict[str, Optional["asyncio.Task[Any]"]] = {}
+        # Executors whose on_stop is running right now (see stop).
+        self._stopping: set[str] = set()
 
     @property
     def event_log(self) -> List[ExecutorEvent]:
@@ -299,6 +314,13 @@ class ExecutorOrchestrator:
                 )
             )
             return False
+        except asyncio.CancelledError:
+            # The cycle was cut short (a timeout, SIGTERM) before the order came
+            # back. The adapter cancels it; an ACTIVE executor without an order
+            # would never end and would hold its slot for good.
+            if getattr(executor, "orders_placed", 1) == 0:
+                self._executors.pop(executor.id, None)
+            raise
         except ExecutorFailed as exc:
             self._last_spawn_reason[executor.controller_id] = f"executor_failed:{exc}"
             self._emit(
@@ -359,7 +381,17 @@ class ExecutorOrchestrator:
         ex = self._executors.get(executor_id)
         if ex is None:
             return False
-        await ex.on_stop(close_type)
+        # One stop at a time per executor. The sweep of a Stop and that of the tick
+        # it interrupted can overlap, and a second on_stop does not see the close
+        # the first is still sending: it would send another at full size. Polls,
+        # because the two may run on different event loops.
+        while executor_id in self._stopping:
+            await asyncio.sleep(0.02)
+        self._stopping.add(executor_id)
+        try:
+            await ex.on_stop(close_type)
+        finally:
+            self._stopping.discard(executor_id)
         self._emit(
             ExecutorEvent(
                 kind="stopped",
@@ -436,6 +468,10 @@ class ExecutorOrchestrator:
         # the controller managed to spawn before bailing — otherwise the
         # failed controller leaves live orders on the venue with no owner.
         self._controllers[controller.id] = controller
+        reopen = getattr(getattr(controller, "adapter", None), "open_openings", None)
+        if callable(reopen):
+            reopen()
+        self._busy[controller.id] = asyncio.current_task()
         try:
             await controller.on_start()
         except Exception as exc:  # noqa: BLE001
@@ -459,6 +495,12 @@ class ExecutorOrchestrator:
                         controller.id, exc_info=True,
                     )
             self._emit(ExecutorEvent(kind="controller_failed", controller_id=controller.id, reason=str(exc)))
+            return False
+        finally:
+            self._busy.pop(controller.id, None)
+        if _is_stopped(controller):
+            # Stop gave up waiting for this start. Never revive the controller.
+            await self._stop_executors(controller.id, CloseType.EARLY_STOP)
             return False
         controller._set_active()
         self._emit(ExecutorEvent(kind="controller_spawned", controller_id=controller.id))
@@ -485,11 +527,18 @@ class ExecutorOrchestrator:
         # Executors already terminated BEFORE this tick: the controller gets this
         # tick to read them (fills, anchors, counts); after it they are prunable.
         terminated_before = {e.id for e in self.list(controller_id) if e.is_terminated}
+        self._busy[controller_id] = asyncio.current_task()
         try:
             await controller.on_tick()
         except Exception as exc:  # noqa: BLE001
-            self._handle_controller_tick_error(controller, controller_id, exc)
+            if not _is_stopped(controller):
+                self._handle_controller_tick_error(controller, controller_id, exc)
             return
+        finally:
+            self._busy.pop(controller_id, None)
+            if _is_stopped(controller):
+                # This tick outlived a Stop: sweep what it spawned after it.
+                await self._stop_executors(controller_id, CloseType.EARLY_STOP)
         # Success: clear any transient-failure state and resume normally.
         self._controller_fail_counts.pop(controller_id, None)
         self._controller_backoff_until.pop(controller_id, None)
@@ -613,9 +662,25 @@ class ExecutorOrchestrator:
         reason: str = "stopped",
     ) -> int:
         """Stop a controller (if registered) and batch-cancel all of its
-        active executors concurrently. Returns the executors stopped."""
+        active executors concurrently. Returns the executors stopped.
+
+        Stop does not hold the cycle lock, so a tick may be laying a ladder right
+        now. Refuse its remaining entries first, let it finish, THEN sweep: the
+        other order left everything placed after the sweep with no owner."""
         controller = self._controllers.get(controller_id)
+        adapter = getattr(controller, "adapter", None)
         if controller is not None:
+            close = getattr(adapter, "close_openings", None)
+            if callable(close):
+                close()
+            if not await self._wait_idle(controller_id):
+                logger.warning(
+                    "controller %s: the cycle in progress did not end within %.0fs of the "
+                    "stop; sweeping now and again when it does", controller_id, STOP_TICK_WAIT_S,
+                )
+            disown = getattr(adapter, "disown_late_openings", None)
+            if callable(disown):
+                disown()
             try:
                 await controller.on_stop(reason)
             except Exception as exc:  # noqa: BLE001
@@ -624,10 +689,26 @@ class ExecutorOrchestrator:
                     controller_id, exc,
                 )
             controller._set_stopped()
+        stopped = await self._stop_executors(controller_id, close_type)
+        self._emit(ExecutorEvent(kind="controller_stopped", controller_id=controller_id, reason=reason))
+        return stopped
+
+    async def _stop_executors(self, controller_id: str, close_type: CloseType) -> int:
         targets = self.list(controller_id, active_only=True)
         await asyncio.gather(*(self.stop(e.id, close_type) for e in targets))
-        self._emit(ExecutorEvent(kind="controller_stopped", controller_id=controller_id, reason=reason))
         return len(targets)
+
+    async def _wait_idle(self, controller_id: str) -> bool:
+        """Wait for the controller's running on_start / on_tick. Polls, because the
+        stop may run on another event loop. False = still running at the bound."""
+        deadline = time.monotonic() + STOP_TICK_WAIT_S
+        while controller_id in self._busy:
+            if self._busy[controller_id] is asyncio.current_task():
+                return True                       # stopping itself from its own tick
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
 
     # -- events -----------------------------------------------------------
     def _emit(self, event: ExecutorEvent) -> None:

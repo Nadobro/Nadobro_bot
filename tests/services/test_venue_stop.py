@@ -211,3 +211,24 @@ def test_orphan_sweep_runs_once_per_session_on_first_manage(monkeypatch):
     assert len(c.listed) == 1                             # reconciled on first manage
     _run(sync_session_venue_stop(c, _snap(size=2.0), 10.0, state, now=2.0))
     assert len(c.listed) == 1                             # not re-listed on later syncs
+
+
+def test_stop_with_a_lost_reply_is_cancelled_before_the_next_one(monkeypatch):
+    """unknownoutcomesiblings-04: a timed-out stop may be live. Forgetting its digest
+    left it resting while the next poll armed another one beside it."""
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    c = _MockClient(digest="0xsecond")
+    confirmed = c.place_reduce_only_stop
+
+    async def lost_reply(**kw):
+        c.placed.append(kw)
+        return {"success": False, "outcome_unknown": True, "digest": "0xmaybe", "error": "timed out"}
+
+    state: dict = {}
+    c.place_reduce_only_stop = lost_reply
+    assert asyncio.run(sync_session_venue_stop(c, _snap(), 10.0, state, now=1000.0)) is True
+    c.place_reduce_only_stop = confirmed
+    asyncio.run(sync_session_venue_stop(c, _snap(), 10.0, state, now=1001.0))
+    assert [d for row in c.cancelled for d in row["digests"]] == ["0xmaybe"]
+    assert len(c.placed) == 2, "an unconfirmed stop is not relied on: a fresh one is armed"
+    assert state["_venue_stop"]["digests"] == ["0xsecond"]

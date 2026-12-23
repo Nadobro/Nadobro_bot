@@ -12,10 +12,10 @@ import asyncio
 import time
 import uuid
 from decimal import Decimal
-from typing import Awaitable, Callable, Dict, Optional, Protocol, TypeVar
+from typing import Awaitable, Callable, Dict, Optional, Protocol, TypeVar, cast
 
 from src.nadobro.engine.adapter.base import (
-    AdapterError, AdapterThrottled, Fill, NadoAdapterBase, NadoOrder,
+    AdapterError, AdapterOutcomeUnknown, AdapterThrottled, Fill, NadoAdapterBase, NadoOrder,
 )
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.types import CloseType, ExecutorState, OrderType, TradeType
@@ -137,9 +137,14 @@ class Executor(abc.ABC):
         }
 
     # -- helpers ----------------------------------------------------------
-    async def _guard(self, op: Callable[[], Awaitable[T]], *, label: str = "") -> T:
+    async def _guard(
+        self, op: Callable[[], Awaitable[T]], *, label: str = "", fatal: bool = True,
+    ) -> T:
         """Run an async adapter op with retry + exponential backoff. On
-        exhaustion, terminate the executor FAILED and raise ExecutorFailed."""
+        exhaustion, terminate the executor FAILED and raise ExecutorFailed.
+
+        ``fatal=False`` raises without terminating, for an op the executor can
+        live without (one rung of a ladder)."""
         last_exc: Optional[Exception] = None
         for attempt in range(self.MAX_ATTEMPTS):
             try:
@@ -151,12 +156,21 @@ class Executor(abc.ABC):
                 # deferred to a later cycle. Re-raise WITHOUT retrying or terminating;
                 # the orchestrator treats it as a deferral, not a FAILED.
                 raise
+            except AdapterOutcomeUnknown as exc:
+                # The order may be LIVE: a retry would be a second one. The adapter
+                # tracks it, so carry on with it like any placed order — on_tick
+                # polls it and on_stop cancels it.
+                if exc.order is not None:
+                    return cast(T, exc.order)
+                self._terminate(CloseType.FAILED)
+                raise ExecutorFailed(f"{label or 'adapter op'} not retried: {exc}") from exc
             except AdapterError as exc:
                 last_exc = exc
                 self.retries += 1
                 if attempt < self.MAX_ATTEMPTS - 1:
                     await asyncio.sleep(self.BASE_BACKOFF * (2 ** attempt))
-        self._terminate(CloseType.FAILED)
+        if fatal:
+            self._terminate(CloseType.FAILED)
         raise ExecutorFailed(
             f"{label or 'adapter op'} failed after {self.MAX_ATTEMPTS} attempts: {last_exc}"
         )
