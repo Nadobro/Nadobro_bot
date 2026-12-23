@@ -4606,7 +4606,11 @@ async def _run_cycle(
         await _stop_run_of_other_wallet(telegram_id, network, state)
         return True, None
 
-    if is_trading_paused():
+    # A global pause suspends TRADING. The rails below still run: closing is always
+    # allowed, and a stop-loss an admin switched off is no stop-loss
+    # (lifecycle-pause-disables-stoploss).
+    paused = await run_blocking_db(is_trading_paused)
+    if paused:
         state["last_action"] = "maintenance_pause"
         state["last_action_detail"] = "Global trading pause active. Strategy execution is suspended."
         if str(state.get("strategy", "")).lower() == "dn" and float(state.get("auto_close_on_maintenance") or 0) >= 0.5:
@@ -4635,9 +4639,8 @@ async def _run_cycle(
                     state.get("strategy_session_id"),
                 ),
             )
-        else:
-            await _save_cycle_state(telegram_id, network, state)
-        return True, "maintenance_pause"
+            return True, "maintenance_pause"
+        await _save_cycle_state(telegram_id, network, state)
     user = await run_blocking(get_user, telegram_id)
     if not user:
         if not await _claim_run_stop(telegram_id, network, state):
@@ -4686,7 +4689,7 @@ async def _run_cycle(
     # interval gate — its whole purpose is to check the rail BETWEEN normal
     # cycles — and it must not update last_run_ts (it returns before the trading
     # tick), so the strategy's own cadence is unchanged.
-    if not safety_only and last_run > 0 and time.time() - last_run < gate_seconds:
+    if not paused and not safety_only and last_run > 0 and time.time() - last_run < gate_seconds:
         return True, "skipped_interval"
 
     product = state.get("product", "BTC")
@@ -4820,6 +4823,9 @@ async def _run_cycle(
         return await _run_sltp_safety_rails(
             telegram_id, network, state, strategy, product, client
         )
+    if paused:
+        ok, detail = await _run_sltp_safety_rails(telegram_id, network, state, strategy, product, client)
+        return ok, ("maintenance_pause" if _is_quiet_safety_pass(ok, detail) else detail)
 
     # Per-cycle reads: the mid always; the product's open orders ONLY for the
     # legacy dispatch path (the one consumer of the list), fetched lazily right

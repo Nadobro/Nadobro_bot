@@ -1895,3 +1895,17 @@ def test_no_strategy_cleanup_cancels_orders_on_other_markets():
     assert calls
     for call in calls:
         assert "only_pid" in {kw.arg for kw in call.keywords}, call.lineno
+
+
+def test_a_trading_pause_never_skips_the_stop_loss():
+    """lifecycle-pause-disables-stoploss: the admin pause used to return from the
+    cycle before any SL/TP rail. Every pause exit after the Delta Neutral auto-close
+    goes through the rails. Behaviour: tests/strategy/test_pause_keeps_stops.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    cycle = text[text.index("async def _run_cycle("):]
+    pause = cycle[cycle.index("is_trading_paused"):cycle.index("run_engine_cycle(")]
+    before_rails = pause[:pause.index("_run_sltp_safety_rails(")]
+    assert before_rails.count('return True, "maintenance_pause"') == 1
+    assert '"maintenance_pause"' in pause[pause.rindex("_run_sltp_safety_rails("):]
