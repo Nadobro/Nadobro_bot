@@ -1,0 +1,197 @@
+"""Ledger review fixes (2026-10) against a REAL Postgres.
+
+Each test cites its finding id. The venue client is a stub; every database read
+and write is the real one, because the defects live in the SQL (what gets
+closed, re-stamped, de-duplicated or skipped), not in the Python around it.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+
+def _db_reachable() -> bool:
+    if not (os.environ.get("DATABASE_URL") or os.environ.get("SUPABASE_DATABASE_URL")):
+        return False
+    try:
+        import psycopg2
+
+        psycopg2.connect(os.environ.get("SUPABASE_DATABASE_URL") or os.environ["DATABASE_URL"]).close()
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not _db_reachable(), reason="no reachable Postgres (DATABASE_URL)")
+
+U1, U2 = 990_101, 990_102
+SUB_A, SUB_B = "0x" + "aa" * 32, "0x" + "bb" * 32
+X18 = 10 ** 18
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _schema():
+    from src.nadobro.db import init_db
+
+    init_db()
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    from src.nadobro.db import execute
+    from src.nadobro.venue import nado_sync
+
+    def wipe():
+        nado_sync.clear_cache()
+        for u in (U1, U2):
+            for t in ("trades_mainnet", "trades_testnet", "venue_positions", "positions", "open_orders",
+                      "strategy_sessions", "fill_sync_queue", "sync_log"):
+                execute(f"DELETE FROM {t} WHERE user_id = %s", (u,))
+            execute("DELETE FROM bot_state WHERE key LIKE %s", (f"%:{u}%",))
+        execute("DELETE FROM order_intents WHERE order_digest LIKE %s", ("0xledger%",))
+
+    wipe()
+    for u in (U1, U2):
+        execute("INSERT INTO users (telegram_id) VALUES (%s) ON CONFLICT DO NOTHING", (u,))
+    yield
+    wipe()
+    for u in (U1, U2):
+        execute("DELETE FROM users WHERE telegram_id = %s", (u,))
+
+
+def _one(sql, *params):
+    from src.nadobro.db import query_one
+
+    return query_one(sql, params)
+
+
+def _exec(sql, *params):
+    from src.nadobro.db import execute
+
+    execute(sql, params)
+
+
+class VenueClient:
+    """Minimal venue stub: a book of matches, a summary that may be denied."""
+
+    network = "testnet"
+
+    def __init__(self, sub=SUB_A, matches=(), summary=None):
+        self.subaccount_hex = sub
+        self.matches = sorted(matches, key=lambda m: -int(m["submission_idx"]))
+        self.summary = summary
+        self.match_calls: list = []
+        self.deny_matches = False
+
+    async def calculate_account_summary(self, ts=None):
+        if self.summary is None:
+            raise RuntimeError("venue throttled: account summary budget denied")
+        return self.summary
+
+    def get_all_open_orders(self, *_a, **_k):
+        return []
+
+    async def get_trigger_orders(self, limit=200, **_k):
+        return []
+
+    def get_balance(self):
+        return {"exists": True, "balances": {0: "100"}}
+
+    async def get_matches(self, limit=200, idx=None):
+        self.match_calls.append(idx)
+        if self.deny_matches:
+            return None
+        pool = [m for m in self.matches if idx is None or int(m["submission_idx"]) <= int(idx)]
+        return [dict(m) for m in pool[:limit]]
+
+    async def get_interest_and_funding_payments(self, limit=200):
+        return []
+
+
+def _match(idx, *, base="1", price="100", product_id=2, digest=None, ts=None):
+    b = float(base)
+    return {
+        "submission_idx": str(idx), "product_id": product_id, "product_name": "BTC-PERP",
+        "digest": digest or f"0xledger{idx}", "base_filled": str(int(b * X18)),
+        "quote_filled": str(int(-b * float(price) * X18)), "fee": "0", "builder_id": 0,
+        "timestamp": int(ts if ts is not None else time.time() - 3600), "isolated": False,
+    }
+
+
+def _sync(client, *, user=U1, reason="heavy", windows=None):
+    """One real sync round (real DB). ``windows`` is the archive's position list."""
+    from src.nadobro.venue import nado_archive, nado_sync
+
+    def _query_positions(network, sub, *, limit=25, idx=None, open=None, product_id=None, **_k):  # noqa: A002
+        rows = sorted((w for w in (windows or []) if w["subaccount"] == sub), key=lambda w: -w["open_id"])
+        rows = [w for w in rows if (idx is None or w["open_id"] <= int(idx))
+                and (product_id is None or w["product_id"] == int(product_id))
+                and (open is None or w["is_open"] == open)]
+        return [dict(w) for w in rows[:limit]]
+
+    async def _run():
+        nado_sync._inflight.clear()
+        return await nado_sync.sync_user(user, network="testnet", reason=reason, max_age_ms=0)
+
+    with ExitStack() as st:
+        st.enter_context(patch.object(nado_sync, "get_user", return_value=SimpleNamespace(
+            network_mode=SimpleNamespace(value="testnet"))))
+        st.enter_context(patch.object(nado_sync, "get_user_nado_client", return_value=client))
+        st.enter_context(patch.object(nado_sync, "_gateway_circuit_open", return_value=False))
+        st.enter_context(patch.object(nado_sync, "fill_nudge_enabled", return_value=False))
+        st.enter_context(patch.object(nado_sync, "portfolio_ws_enabled", return_value=False))
+        st.enter_context(patch.object(nado_sync, "_resolve_product_names"))
+        st.enter_context(patch("src.nadobro.config.get_product_name", return_value="BTC-PERP"))
+        st.enter_context(patch.object(nado_archive, "query_positions", side_effect=_query_positions))
+        out = asyncio.run(_run())
+    assert out.get("error") is None, out.get("error")
+    return out
+
+
+def _open_row(user=U1, *, size="1", entry="3000", pnl="0", age_s=600):
+    _exec(
+        "INSERT INTO positions (user_id, network, product_id, isolated, pair, side, size, avg_entry_price, "
+        "est_pnl, status, opened_at, synced_at) VALUES (%s,'testnet',2,false,'BTC-PERP','long',%s,%s,%s,'open',"
+        "now() - interval '1 hour', now() - (%s * interval '1 second'))",
+        user, size, entry, pnl, age_s,
+    )
+
+
+def _summary(size="1", entry="3000", pnl="0"):
+    return {"cross_positions": [{
+        "product_id": 2, "symbol": "BTC-PERP", "position_size": size, "notional_value": "3000",
+        "avg_entry_price": entry, "est_pnl": pnl, "unsettled": pnl, "margin_used": "30",
+    }], "isolated_positions": []}
+
+
+# --- unknownoutcomesiblings-01 / -02 ----------------------------------------
+
+def test_a_throttled_summary_never_closes_the_open_position_rows():
+    """unknownoutcomesiblings-01: no cached summary (restart) + denied summary."""
+    _open_row()
+    out = _sync(VenueClient(summary=None), reason="poll")
+    assert out["venue_throttled"] is True
+    row = _one("SELECT status, closed_at FROM positions WHERE user_id = %s", U1)
+    assert row["status"] == "open" and row["closed_at"] is None
+
+
+def test_a_throttled_summary_does_not_restamp_old_rows_as_fresh():
+    """unknownoutcomesiblings-02: a frozen row must keep its age so the SL/TP
+    rail falls through to its own live read."""
+    _sync(VenueClient(summary=_summary(pnl="7")), reason="poll")
+    _exec("UPDATE positions SET synced_at = now() - interval '10 minutes' WHERE user_id = %s", U1)
+    _sync(VenueClient(summary=None), reason="poll")
+    row = _one("SELECT EXTRACT(EPOCH FROM now() - synced_at) AS age, est_pnl FROM positions WHERE user_id = %s", U1)
+    assert float(row["age"]) > 500 and float(row["est_pnl"]) == 7
+
+
+def test_a_successful_empty_summary_still_closes_the_rows():
+    _open_row()
+    _sync(VenueClient(summary={"cross_positions": [], "isolated_positions": []}), reason="poll")
+    assert _one("SELECT status FROM positions WHERE user_id = %s", U1)["status"] == "closed"

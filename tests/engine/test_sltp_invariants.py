@@ -1726,3 +1726,77 @@ def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
     cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=5)
     assert cfg["max_base_quote"] == Decimal("100.0")
     assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")
+
+
+# --------------------------------------------------------------------------- #
+# unknownoutcomesiblings-01 / -02 — a DENIED venue position read is unknown,    #
+# never flat. The rail subtracted the run's baseline from an unreadable         #
+# position, invented a -baseline loss and flattened a user-owned long that was  #
+# in profit; and it trusted a frozen uPnL while the price kept moving.          #
+# --------------------------------------------------------------------------- #
+class _PositionsDenied:
+    def __init__(self, mark):
+        self.mark = mark
+
+    def get_all_positions(self):
+        raise RuntimeError("positions read budget-denied")
+
+    def get_market_price(self, _pid):
+        return {"mid": self.mark}
+
+    def get_open_orders(self, _pid):
+        return None
+
+
+def _snapshot_with_denied_positions(monkeypatch, *, rows, mark, session=None):
+    pytest.importorskip("psycopg2")
+    from src.nadobro.models import database as dbm
+    from src.nadobro.trading import live_session
+
+    monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a, **_k: rows)
+    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: {})
+    monkeypatch.setattr(dbm, "get_session_turnover", lambda *_a, **_k: {})
+    monkeypatch.setattr(dbm, "count_open_orders_for_product", lambda *_a, **_k: 1)
+    return live_session.get_live_session_snapshot(
+        7, "mainnet", {"id": 77, "product_id": 2, "status": "running", **(session or {})},
+        state={"notional_usd": 100.0}, client=_PositionsDenied(mark),
+    )
+
+
+def _stale_row(**over):
+    return {"side": "long", "size": "0.02", "avg_entry_price": "60000", "est_liq_price": None,
+            "est_pnl": "0", "margin_used": "30", "leverage": 12, "isolated": False,
+            "synced_ts": 1.0, **over}
+
+
+def test_an_unreadable_position_is_not_a_loss_and_stops_nothing(monkeypatch):
+    """unknownoutcomesiblings-01: the user's own 1 ETH long is the baseline, the
+    run traded nothing and price ROSE. Nothing is stored and the read is denied."""
+    snap = _snapshot_with_denied_positions(
+        monkeypatch, rows=[], mark=3050.0,
+        session={"config_snapshot": {"baseline_size": 1.0, "baseline_entry": 3000.0}},
+    )
+    assert snap["net_base"] == 0 and snap["session_pnl_net"] == 0
+    assert snap["position_known"] is False
+    assert _run_rail_once(snap, sl=10.0, tp=20.0) == (None, None)
+    # and the rail itself refuses any figure read off an unknown position
+    bad = {**_calm_snap(-50.0), "position_known": False}
+    assert _run_rail_once(bad, sl=10.0, tp=20.0) == (None, None)
+
+
+def test_a_stale_position_is_revalued_at_the_live_mark_when_the_venue_read_fails(monkeypatch):
+    """unknownoutcomesiblings-02: 0.02 BTC @60000 with BTC at 57000 is -$60, not
+    the $0 the last sync stored; a 10% SL on $100 must fire."""
+    snap = _snapshot_with_denied_positions(monkeypatch, rows=[_stale_row()], mark=57000.0)
+    assert snap["session_pnl_net"] == pytest.approx(-60.0)
+    assert snap["position_known"] is True and snap["position_estimated"] is True
+    assert snap["entry_price"] == pytest.approx(60000.0)
+    assert _run_rail_once(snap, sl=10.0, tp=0.0) == ((True, None), "sl_hit")
+
+
+def test_a_take_profit_never_fires_on_an_estimated_position(monkeypatch):
+    """unknownoutcomesiblings-02: a position closed since the last sync would
+    count its gain twice (realized + stale uPnL)."""
+    snap = _snapshot_with_denied_positions(monkeypatch, rows=[_stale_row()], mark=63000.0)
+    assert snap["session_pnl_net"] == pytest.approx(60.0)
+    assert _run_rail_once(snap, sl=10.0, tp=20.0) == (None, None)

@@ -555,7 +555,9 @@ async def sync_user(
             # error: keep the prior summary/positions and flag the round
             # "Cached · venue throttled" instead of failing the whole sync and
             # discarding the other three reads (review 2026-09-16). Any other
-            # failure still takes the error path below.
+            # failure still takes the error path below. The prior summary is for
+            # DISPLAY only: ``positions_unknown`` keeps the DB writer from closing
+            # or re-stamping position rows off it (see _write_snapshot).
             summary_throttled = False
             if isinstance(summary, BaseException):
                 if "venue throttled" in str(summary):
@@ -653,6 +655,7 @@ async def sync_user(
                 "network": network,
                 "summary": summary or {},
                 "positions": positions,
+                "positions_unknown": summary_throttled,
                 "open_orders": all_orders,
                 "open_orders_unknown": open_orders_unknown,
                 "open_orders_scope": open_orders_scope,
@@ -892,7 +895,18 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     matches = list(snapshot.get("matches") or [])
     funding = list(snapshot.get("funding_payments") or [])
 
-    _write_positions(user_id, network, positions)
+    # DENIED-vs-EMPTY for positions: on a throttled account summary ``positions``
+    # is the last known list (or empty when nothing is cached), NOT this round's
+    # venue state. Writing it closed every open row, or stamped old PnL
+    # ``synced_at = now()`` so the session SL/TP rail never re-read the venue.
+    positions_unknown = bool(snapshot.get("positions_unknown"))
+    if positions_unknown:
+        logger.warning(
+            "portfolio sync: account summary throttled this round — position rows left as they are "
+            "user=%s network=%s", user_id, network,
+        )
+    else:
+        _write_positions(user_id, network, positions)
     if snapshot.get("open_orders_unknown"):
         # The venue book could not be read this round (see sync_user): ``orders``
         # is the last KNOWN list, so neither sweep nor re-upsert against it.
@@ -913,7 +927,8 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     # fill stream (the phantom-trade / 1x-leverage fix, 2026-08-29). Best-effort.
     try:
         from src.nadobro.models.database import settle_closed_manual_positions
-        settle_closed_manual_positions(user_id, network)
+        if not positions_unknown:
+            settle_closed_manual_positions(user_id, network)
     except Exception:  # policy: degrade-ok(settlement is best-effort; a miss retries next sync)
         logger.warning("settle_closed_manual_positions failed user=%s", user_id, exc_info=True)
 

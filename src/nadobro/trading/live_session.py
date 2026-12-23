@@ -99,11 +99,17 @@ def _aggregate_position_rows(rows: list) -> dict:
     dominant = None
     dominant_abs = -1.0
     newest_sync = 0.0
+    # Signed entry cost (sum of signed size x entry), so a stale view can be
+    # re-valued at a live mark. ``None`` as soon as one lot has no known entry
+    # (isolated rows never carry one).
+    entry_cost: Optional[float] = 0.0
     for r in rows:
         size = abs(_f(r.get("size")))
         side = str(r.get("side") or "").lower()
         signed = size if side == "long" else -size
         net_signed += signed
+        row_entry = _f(r.get("avg_entry_price"))
+        entry_cost = entry_cost + signed * row_entry if (entry_cost is not None and row_entry > 0) else None
         # Isolated rows carry est_pnl NULL (the venue's IsolatedPositionMetrics
         # has no PnL field), so this used to add 0.0 and the SL/TP rail was
         # blind to open isolated losses — DN and copy trading both run isolated.
@@ -122,6 +128,7 @@ def _aggregate_position_rows(rows: list) -> dict:
         "margin_used": margin_used,
         "upnl": upnl,
         "synced_ts": newest_sync,
+        "entry_cost": entry_cost,
     }
 
 
@@ -180,7 +187,15 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
 def _venue_position(telegram_id: int, network: str, product_id, client) -> dict:
     """The live venue position for ``product_id`` — the SAME source Portfolio
     uses (the nado_sync-maintained ``positions`` table), with a direct client
-    read when the DB row is stale or missing. Best-effort; flat on failure."""
+    read when the DB row is stale or missing. Best-effort, never raises.
+
+    A venue read that FAILED is never reported as flat (DENIED-vs-EMPTY):
+
+    * ``known`` is False when there is no DB row AND the live read failed — the
+      size/uPnL zeros are placeholders, not a flat account;
+    * ``estimated`` is True when the live read failed but an old DB row exists —
+      the last known size/entry, to be re-valued at a live mark by the caller.
+    """
     flat = {"size_signed": 0.0, "entry": 0.0, "liq": 0.0, "leverage": 0.0,
             "margin_used": 0.0, "upnl": 0.0, "synced_ts": 0.0}
     if product_id is None:
@@ -199,6 +214,9 @@ def _venue_position(telegram_id: int, network: str, product_id, client) -> dict:
         live = _live_position_from_client(client, int(product_id))
         if live is not None:
             return live
+        if db_view is None:
+            return {**flat, "known": False}
+        return {**db_view, "estimated": True}
     return db_view or flat
 
 
@@ -294,7 +312,11 @@ def get_live_session_snapshot(
     pos = _venue_position(telegram_id, network, product_id, client)
     total_size = _f(pos.get("size_signed"))
     total_upnl = _f(pos.get("upnl"))
-    baseline_size, baseline_entry = _session_baseline(session)
+    position_known = bool(pos.get("known", True))
+    position_estimated = bool(pos.get("estimated"))
+    # An unreadable position is not a flat one: subtracting the baseline from it
+    # invented a -baseline position and its phantom PnL.
+    baseline_size, baseline_entry = _session_baseline(session) if position_known else (0.0, 0.0)
 
     # Live mark for valuing the position / deriving entry.
     mark_f = _f(mark, 0.0)
@@ -304,6 +326,10 @@ def get_live_session_snapshot(
             mark_f = _f(mp.get("mid"), 0.0)
         except Exception:  # noqa: BLE001 - display/guard path must never raise
             logger.debug("live mark read failed pid=%s", product_id, exc_info=True)
+    if position_estimated and mark_f > 0 and pos.get("entry_cost") is not None:
+        # The venue position could not be read but the price could: value the last
+        # known size/entry at the live mark instead of trusting a frozen uPnL.
+        total_upnl = total_size * mark_f - _f(pos.get("entry_cost"))
     if mark_f <= 0 and abs(total_size) > 1e-12 and _f(pos.get("entry")) > 0:
         # Derive mark from the venue position: uPnL = size*(mark - entry).
         mark_f = _f(pos.get("entry")) + total_upnl / total_size
@@ -388,4 +414,9 @@ def get_live_session_snapshot(
         "leverage": _f(pos.get("leverage")) or _f((state or {}).get("leverage"), 0.0),
         "margin_used": _f(pos.get("margin_used")),
         "net_base": run_size,
+        # False: the venue position could not be read and nothing is stored, so
+        # every position/uPnL figure above is a placeholder (never "flat").
+        "position_known": position_known,
+        # True: the figures come from an old stored row, not a current read.
+        "position_estimated": position_estimated,
     }
