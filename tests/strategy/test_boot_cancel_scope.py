@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from _life_rig import NET, UID, rig  # noqa: F401 - rig is a fixture
+from _life_rig import NET, OTHER_WALLET, UID, WALLET, rig  # noqa: F401 - rig is a fixture
 from src.nadobro.strategy import pending_cleanup
 
 PERP = {"BTC": 2, "ETH": 4, "SOL": 8}
@@ -66,3 +66,19 @@ def test_a_run_without_a_market_never_locks_the_network_switch(boot):
     assert len(_boot(boot, "grid", "MULTI")) == 4
     assert any("could not be confirmed cancelled" in n for n in boot.notes)
     assert pending_cleanup.list_entries(UID, NET) == []
+
+
+@pytest.mark.parametrize("known,wallet", [(True, WALLET), (False, WALLET), (True, OTHER_WALLET)])
+def test_an_engine_stop_without_a_controller_is_scoped_too(boot, known, wallet):
+    """Stop finalizes the session before it stops the engine, so the 'running'
+    session lookup found nothing and the cancel went account-wide."""
+    boot.run_state("dn", session_status="stopped", wallet_address=wallet)
+    known_run = known and wallet == WALLET
+    p = boot.mp.setattr
+    p("src.nadobro.trading.engine_persistence.resolve_running_session_id", lambda *_a: None)
+    p("src.nadobro.trading.engine_persistence.resolve_stopping_session_id", lambda *_a: 1 if known else None)
+    res = boot.er._cancel_resting_for_stop(UID, NET, "dn")
+    left = [o["digest"] for o in boot.venue.orders]
+    assert res["success"] is known_run
+    assert left == (["0xsol_take_profit", "0xeth_bid"] if known_run
+                    else ["0xspot", "0xperp", "0xsol_take_profit", "0xeth_bid"])

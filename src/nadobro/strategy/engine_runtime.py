@@ -179,20 +179,27 @@ def build_controller(
 # --------------------------------------------------------------------------
 def _cancel_resting_for_stop(user_id: int, network: str, strategy: str) -> dict:
     """Blocking: cancel the strategy's resting venue orders when the engine stop
-    has no local controller. Scoped to the running session's product when it can
-    be resolved, else to every product the user has open rows/positions on."""
-    only_pid = None
-    try:
-        from src.nadobro.models.database import get_strategy_session_by_id
-        from src.nadobro.trading.engine_persistence import resolve_running_session_id
-        sid = resolve_running_session_id(strategy, user_id, network)
-        row = get_strategy_session_by_id(int(sid)) if sid else None
-        if row and row.get("product_id") is not None:
-            only_pid = int(row["product_id"])
-    except Exception:  # policy: degrade-ok(scope only; falls back to every known product)
-        only_pid = None
-    from src.nadobro.trading.trade_service import cancel_resting_orders_for_user
-    return cancel_resting_orders_for_user(int(user_id), network, only_pid=only_pid)
+    has no local controller. Scoped to the products of the session being stopped
+    (every stop path finalizes it BEFORE the engine stop, so it is usually no
+    longer 'running'); unresolvable means not cancelled, never account-wide - that
+    also took the user's own orders on other markets (bootshutdownwindow-06)."""
+    from src.nadobro.models.database import get_strategy_session_by_id
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.strategy.pending_cleanup import product_ids_for
+    from src.nadobro.trading.engine_persistence import (
+        resolve_running_session_id, resolve_stopping_session_id,
+    )
+
+    wallet = bot_runtime._load_state(int(user_id), network).get("wallet_address")
+    if bot_runtime._is_other_wallet(int(user_id), wallet):
+        return {"success": False, "error": "the run belongs to a wallet that is no longer linked"}
+    sid = (resolve_running_session_id(strategy, user_id, network)
+           or resolve_stopping_session_id(strategy, user_id, network))
+    row = (get_strategy_session_by_id(int(sid)) if sid else None) or {}
+    pids = product_ids_for(strategy, str(row.get("product_name") or ""), network)
+    if not pids and row.get("product_id") is not None:
+        pids = [int(row["product_id"])]
+    return bot_runtime.cancel_orders_on_products(int(user_id), network, pids)
 
 
 async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) -> dict:
