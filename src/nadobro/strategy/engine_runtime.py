@@ -721,6 +721,29 @@ def _grid_bounds_for_side(configs: Dict[str, object], side: TradeType, mid: obje
     }
 
 
+def _cap_grid_levels(strategy: str, configs: Dict[str, object], min_notional: object, mid: object) -> None:
+    """GRID-MIN-NOTIONAL-INFLATE: no more rungs than the ladder's size can fund.
+
+    A rung is ``total_amount_quote / levels`` and the client grows any opening order
+    under the venue minimum UP to it, so a small many-level grid would rest more than
+    the configured (and risk-approved) size. Runs on EVERY cycle, before the live
+    config comparison: capped only at build, the next cycle re-quoted the uncapped
+    ladder (gridengine-6). The card shows the same count."""
+    if strategy not in ("grid", "rgrid", "dgrid") or not configs.get("max_open_orders"):
+        return
+    from src.nadobro.quant.ladder import max_levels
+
+    wanted = int(_dec(configs["max_open_orders"]))
+    capped = max(1, min(wanted, max_levels(configs.get("total_amount_quote"), min_notional)))
+    if capped == wanted:
+        return
+    configs["max_open_orders"] = configs["levels_count"] = capped
+    # The band was mapped for the uncapped count and would sit too far from price.
+    configs.update(_grid_bounds_for_side(configs, TradeType.BUY, mid))
+    logger.debug("grid level cap: %s -> %s levels (total=%s min_notional=%s) strategy=%s",
+                 wanted, capped, configs.get("total_amount_quote"), min_notional, strategy)
+
+
 def _apply_mid_controller_config(controller: Controller, configs: Dict[str, object]) -> None:
     """Refresh MarketMakingController attrs read only at __init__."""
     controller.trading_pair = str(configs["trading_pair"])  # type: ignore[attr-defined]
@@ -3373,29 +3396,7 @@ async def _run_engine_cycle_locked(
             from src.nadobro.engine.adapter.nado import ProductMeta
 
             meta[product] = ProductMeta(int(product_id), _dec("0.01"), _dec("0.001"), _dec("1"))
-        # GRID-MIN-NOTIONAL-INFLATE fix: each grid level is sized
-        # total_amount_quote / levels, but the venue bumps any sub-min-notional
-        # order UP to its minimum — so a small/many-level grid silently deploys
-        # MORE than the configured (and risk-approved) size. Cap the level count
-        # so each level is at least the venue minimum. Conservative: only ever
-        # REDUCES the level count, never raises it.
-        if strategy in ("grid", "rgrid", "dgrid"):
-            try:
-                _mn = float(getattr(meta.get(product), "min_notional", 0) or 0)
-                _tot = float(configs.get("total_amount_quote") or 0)
-                if _mn > 0 and _tot > 0:
-                    _max_levels = max(1, int(_tot // _mn))
-                    _cur = int(configs.get("max_open_orders") or 1)
-                    if _cur > _max_levels:
-                        configs["max_open_orders"] = _max_levels
-                        configs["levels_count"] = _max_levels
-                        logger.info(
-                            "grid level cap (min-notional): %s -> %s levels "
-                            "(total=%.2f min_notional=%.2f) user=%s strategy=%s",
-                            _cur, _max_levels, _tot, _mn, telegram_id, strategy,
-                        )
-            except Exception:  # noqa: BLE001 - cap is best-effort, never block start
-                logger.debug("grid min-notional level cap skipped", exc_info=True)
+        _cap_grid_levels(strategy, configs, meta[product].min_notional, mid)
         # NO_ORDERS_AUDIT-FIX-R1: DN needs metadata for BOTH legs (spot long +
         # perp short), each with its OWN product_id. The old fallback keyed both
         # legs to the SAME ``product_id`` — which would have traded the perp
@@ -3685,6 +3686,12 @@ async def _run_engine_cycle_locked(
         controller = RUNTIME._controllers.get((telegram_id, network, strategy))  # noqa: SLF001
         orch = RUNTIME._orchestrators.get((telegram_id, network, strategy))      # noqa: SLF001
         if controller is not None and orch is not None:
+            if strategy in ("grid", "rgrid", "dgrid"):
+                try:
+                    _floor: object = controller.adapter.min_notional(product)
+                except Exception:  # noqa: BLE001 - a pair the adapter does not know cannot be ordered either
+                    _floor = 0
+                _cap_grid_levels(strategy, configs, _floor, mid)
             old_sig = _live_config_signature(controller.configs, controller.limits)
             new_sig = _live_config_signature(configs, limits)
             if old_sig != new_sig:

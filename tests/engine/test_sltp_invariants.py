@@ -2491,3 +2491,25 @@ def test_a_profit_tier_is_not_sold_twice_while_its_fill_is_unknown():
         assert ex.take_settled_exit() == Decimal(1) and not ex.exit_pending
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
+@pytest.mark.parametrize("levels", [2, 4, 10, 20])
+def test_every_rung_of_the_ladder_is_worth_the_venue_minimum(strategy, levels):
+    """gridengine-6 (DGRID-/GRID-MINNOTIONAL-CAP-LOST): the client grows a rung under
+    the venue minimum up to it, so rungs x minimum must stay within the approved size,
+    and a fresh map of the same settings must give the same ladder every cycle.
+    The real two-cycle run: tests/strategy/test_grid_level_cap.py."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    def cycle():
+        settings = {"notional_usd": 100.0, "levels": levels, "mm_leverage_override": 3.0}
+        cfg = er.map_strategy_config(strategy, settings, Decimal(100), product="BTC", leverage=3)
+        er._cap_grid_levels(strategy, cfg, Decimal(100), Decimal(100))
+        return cfg, er.map_risk_limits(settings, strategy, leverage=3)
+
+    (cfg, limits), again = cycle(), cycle()
+    rungs = int(cfg["max_open_orders"])
+    assert rungs == cfg["levels_count"] == min(levels, 3)
+    assert rungs * 100 <= cfg["total_amount_quote"]
+    assert er._live_config_signature(cfg, limits) == er._live_config_signature(*again)
