@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import pytest
 
-from src.nadobro import i18n
-from tests.handlers.md2 import find_problems
 from tests.handlers.strategy_card_rig import MM, cards  # noqa: F401
+from tests.handlers.md2 import find_problems
+from src.nadobro import i18n  # after the rig, which installs the test stubs
 
 LANGS = ("en", "zh", "fr", "ar", "ru", "ko")
 

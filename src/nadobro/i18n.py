@@ -3851,6 +3851,63 @@ _TEXTS = {
         "ru": "{spread} bp (работает с {step} bp, минимальный шаг)",
         "ko": "{spread} bp (최소 간격인 {step} bp로 실행)",
     },
+    # -- strategy cards: what a config button changed, and what a start needs --
+    "⚠️ Start needs about *{total}* available \\({margin} margin \\+ {buffer} buffer\\)\\.": {
+        "zh": "⚠️ 启动需要约 *{total}* 可用余额 \\(保证金 {margin} \\+ 缓冲 {buffer}\\)。",
+        "fr": "⚠️ Le démarrage demande environ *{total}* disponibles \\({margin} de marge \\+ {buffer} de réserve\\)\\.",
+        "ar": "⚠️ يحتاج البدء إلى نحو *{total}* متاحة \\({margin} هامش \\+ {buffer} احتياطي\\)\\.",
+        "ru": "⚠️ Для запуска нужно около *{total}* доступных средств \\({margin} маржи \\+ {buffer} запаса\\)\\.",
+        "ko": "⚠️ 시작하려면 약 *{total}* 의 사용 가능 잔액이 필요합니다 \\(마진 {margin} \\+ 여유분 {buffer}\\)\\.",
+    },
+    "{interval} (runs every {pace})": {
+        "zh": "{interval}（实际每 {pace} 运行一次）",
+        "fr": "{interval} (s'exécute toutes les {pace})",
+        "ar": "{interval} (يعمل كل {pace})",
+        "ru": "{interval} (работает каждые {pace})",
+        "ko": "{interval} (실제 {pace} 마다 실행)",
+    },
+    "Interval: *{interval}*": {
+        "zh": "间隔：*{interval}*",
+        "fr": "Intervalle : *{interval}*",
+        "ar": "الفاصل الزمني: *{interval}*",
+        "ru": "Интервал: *{interval}*",
+        "ko": "간격: *{interval}*",
+    },
+    "Fast\\-move pause: *off*": {
+        "zh": "急变暂停：*关闭*",
+        "fr": "Pause sur mouvement rapide : *désactivée*",
+        "ar": "الإيقاف المؤقت عند الحركة السريعة: *متوقف*",
+        "ru": "Пауза при резком движении: *выкл\\.*",
+        "ko": "급변동 일시정지: *꺼짐*",
+    },
+    "Fast\\-move pause: *{move}* in one cycle": {
+        "zh": "急变暂停：单个周期内波动 *{move}*",
+        "fr": "Pause sur mouvement rapide : *{move}* en un cycle",
+        "ar": "الإيقاف المؤقت عند الحركة السريعة: *{move}* في دورة واحدة",
+        "ru": "Пауза при резком движении: *{move}* за один цикл",
+        "ko": "급변동 일시정지: 한 사이클에 *{move}*",
+    },
+    "Curve: *{curve}* \\(used in Fill\\-anchored mode only\\)": {
+        "zh": "曲线：*{curve}* \\(仅用于 Fill\\-anchored 模式\\)",
+        "fr": "Courbe : *{curve}* \\(uniquement en mode Fill\\-anchored\\)",
+        "ar": "المنحنى: *{curve}* \\(يُستخدم في وضع Fill\\-anchored فقط\\)",
+        "ru": "Кривая: *{curve}* \\(только в режиме Fill\\-anchored\\)",
+        "ko": "커브: *{curve}* \\(Fill\\-anchored 모드에서만 사용\\)",
+    },
+    "Starting spread: *{spread}*": {
+        "zh": "起始价差：*{spread}*",
+        "fr": "Spread de départ : *{spread}*",
+        "ar": "السبريد الابتدائي: *{spread}*",
+        "ru": "Начальный спред: *{spread}*",
+        "ko": "시작 스프레드: *{spread}*",
+    },
+    "Target volume: *{target}*": {
+        "zh": "目标交易量：*{target}*",
+        "fr": "Volume cible : *{target}*",
+        "ar": "الحجم المستهدف: *{target}*",
+        "ru": "Целевой объём: *{target}*",
+        "ko": "목표 거래량: *{target}*",
+    },
 }
 
 

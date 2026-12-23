@@ -286,6 +286,26 @@ def _ladder_spread_text(strategy_id: str, conf: dict) -> str:
         spread=f"{raw:.1f}", step=f"{step:.1f}")
 
 
+def _interval_text(strategy_id: str, seconds: int) -> str:
+    """The cycle interval as set and, when the scheduler runs it faster, its real pace."""
+    from src.nadobro.core.cadence import effective_interval_seconds
+    from src.nadobro.i18n import localize_text
+
+    pace = effective_interval_seconds(strategy_id, seconds)
+    if abs(pace - seconds) < 0.5:
+        return f"{seconds}s"
+    # Plain text: every caller escapes it.
+    return localize_text("{interval} (runs every {pace})").format(interval=f"{seconds}s", pace=f"{pace:g}s")
+
+
+def _pause_line(conf: dict) -> str:
+    """The Grid / D-Grid fast-move pause (bot_runtime._twap_should_pause)."""
+    move_bp = float(conf.get("twap_pause_move_bp") or 0.0)
+    if move_bp <= 0:
+        return _loc_fmt("Fast\\-move pause: *off*") + "\n"
+    return _loc_fmt("Fast\\-move pause: *{move}* in one cycle", move=f"{move_bp / 100.0:.2f}%") + "\n"
+
+
 def _preset_values_line(strategy_id: str, conf: dict) -> str:
     """The stop, target, levels and spread that are in force after a preset change."""
     from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
@@ -1331,7 +1351,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             "session_notional_cap_usd": "Enter optional session cap in USD \\(example: `5000`, or `0` to disable\\)",
             "inventory_soft_limit_usd": "Enter inventory soft limit in USD \\(example: `45`\\)",
             "inventory_hard_limit_usd": "Enter inventory hard limit in USD \\(example: `60`\\)",
-            "expected_budget_usd": "Enter expected loss-and-cost budget in USD \\(example: `10`, or `0` to disable\\)",
+            "expected_budget_usd": "Enter expected loss\\-and\\-cost budget in USD \\(example: `10`, or `0` to disable\\)",
             "quote_ttl_seconds": "Enter quote TTL seconds \\(example: `90`\\)",
             "min_spread_bp": "Enter minimum spread in bps \\(example: `2`\\)",
             "max_spread_bp": "Enter maximum spread in bps \\(example: `20`\\)",
@@ -2378,7 +2398,9 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             "⚙️ *Vol Bot · TP / SL*\n\n"
             f"Execution: *{escape_md(_algo_label)}*\n"
             f"Current TP/SL: *{escape_md(f'{tp_pct:.2f}% / {sl_pct:.2f}%')}*\n"
-            f"Margin per cycle: {_leg_size_display(_vol_margin, str(conf.get('product') or ''), network)}\n\n"
+            f"Margin per cycle: {_leg_size_display(_vol_margin, str(conf.get('product') or ''), network)}\n"
+            + _loc_fmt("Target volume: *{target}*", target=f"${float(conf.get('target_volume_usd') or 0.0):,.0f}")
+            + "\n\n"
             "Choose quick presets or set custom values\\."
         )
 
@@ -2435,6 +2457,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         _mode_line = (
             f"Mode: *Fill\\-anchored ladder*\n{_ladder_line(conf)}\n" if _fa
             else f"Mode: *Classic band* \\({escape_md(str(int(conf.get('levels', 2) or 2)))} levels\\)\n"
+            + _loc_fmt("Curve: *{curve}* \\(used in Fill\\-anchored mode only\\)",
+                       curve=str(conf.get("size_curve") or "flat").upper()) + "\n"
         )
         _mode_help = (
             "Quotes step away from the LAST FILL, never buying above the last sell "
@@ -2447,11 +2471,12 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         )
         return (
             "⚙️ *GRID · Core*\n\n"
-            f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
+            f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(_interval_text(strategy, interval_seconds))}*\n"
             f"Spread: *{escape_md(_ladder_spread_text('grid', conf))}* \\| Bias: *{escape_md(g_bias_str)}*\n"
             f"{_mode_line}"
             f"POV: *{escape_md(pov_label)}* \\(per\\-cycle pacing from Nado 24h volume\\)\n"
             f"{_mm_sizing_line(conf)}\n"
+            f"{_pause_line(conf)}"
             f"{_run_duration_line(conf, 'grid')}\n\n"
             f"{_mode_help}"
         )
@@ -2531,7 +2556,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         _chop = "On" if float(conf.get("rgrid_chop_stand_down", 1) or 0) >= 0.5 else "Off"
         return (
             "⚙️ *Reverse GRID · Core*\n\n"
-            f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
+            f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(_interval_text(strategy, interval_seconds))}*\n"
             f"Rungs: *{escape_md(_levels_lbl)}* \\| Spread: *{escape_md(rgrid_spread)}*{_step_note}\n"
             f"Per rung: *{escape_md(rgrid_rung_usd_text(float(_plan.rung_quote)))}* \\| "
             f"Chop guard: *{escape_md(_chop)}* \\| POV: *{escape_md(pov_label)}*\n"
@@ -2572,6 +2597,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
                 f"Switch to GRID: *{escape_md(f'{range_on:.2f}')}* variance ratio{_inverted}\n"
                 f"Trend drift: *{escape_md(_drift_lbl)}* over the long window \\| "
                 f"Confirm: *{escape_md(str(confirm))}* ticks\n"
+                + _loc_fmt("Starting spread: *{spread}*", spread=_ladder_spread_text("dgrid", conf)) + "\n"
                 f"Spread band: *{escape_md(f'{min_spread:.1f} - {max_spread:.1f} bp')}*\n"
                 f"Trend phase: *{escape_md(f'{_trend_plan.levels} rungs/side x {_trend_step_bp:.0f} bp')}* "
                 f"trigger ladder\n\n"
@@ -2602,10 +2628,11 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         _mode = "Auto-switch" if _auto_switch else "Grid only"
         return (
             "⚡ *Dynamic GRID · Core*\n\n"
-            f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
+            f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(_interval_text(strategy, interval_seconds))}*\n"
             f"Levels: *{escape_md(levels)}* \\| Starting spread: *{escape_md(_ladder_spread_text('dgrid', conf))}*\n"
             f"Mode: *{escape_md(_mode)}* \\| POV: *{escape_md(pov_label)}*\n"
             f"{_mm_sizing_line(conf)}\n"
+            f"{_pause_line(conf)}"
             f"{_run_duration_line(conf, 'dgrid')}\n\n"
             "In ranges DGRID rests a maker ladder below the mid and sells each fill "
             "one step up; when the regime turns to a trend it flips to the Reverse "
@@ -2661,6 +2688,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             f"Spread: *{escape_md(f'{spread_bp:+.1f} bp')}*\n"
             f"{_ladder_line(conf)}\n"
             f"Execution: *{escape_md(execution_mode)}*\n"
+            + _loc_fmt("Interval: *{interval}*", interval=_interval_text("mid", interval_seconds)) + "\n"
             f"Bias: *{escape_md(bias_str)}*\n"
             f"{_run_duration_line(conf, 'mid')}\n\n"
             "Mid Mode keeps two\\-sided post\\-only quotes around the market mid\\. "
@@ -3405,7 +3433,7 @@ def _build_bro_preview_text(telegram_id: int) -> str:
         f"• Open Positions: *{escape_md(str(active_positions))}*\n"
         f"• PnL: *{escape_md(f'{session_pnl:+,.2f} USD')}*\n\n"
         "ℹ️ *How it works*\n"
-        "Scans supported markets, scores setups with AI and sentiment, then opens only high-confidence trades under risk guardrails\\."
+        "Scans supported markets, scores setups with AI and sentiment, then opens only high\\-confidence trades under risk guardrails\\."
         + (f"\n\n{warning}" if warning else "")
     )
 
@@ -3519,6 +3547,8 @@ def _build_strategy_preview_text(
     # follow-up call from _append_mm_pretrade_breakdown reuses this fetch.
     bal = _cached_user_balance(telegram_id)
     available_margin = _wallet_collateral_usd_from_balance(bal)
+    # {} = no answer yet (the cache is warming): unknown, never "$0.00".
+    balance_txt = escape_md(f"${available_margin:,.2f}" if bal else "updating…")
     client = get_user_readonly_client(telegram_id)
 
     # CEO directive (2026-05): MM family and Volume Perp run at per-asset MAX
@@ -3610,15 +3640,32 @@ def _build_strategy_preview_text(
         wallet_short = f"{wallet_addr[:6]}...{wallet_addr[-4:]}" if len(wallet_addr) >= 10 else wallet_addr
     account_status = "✅ Connected" if wallet_ready else "⚠️ Setup Needed"
 
-    cycle_notional = (
-        max(cycle_notional_cfg, margin_usd * max(1.0, leverage))
-        if strategy_id in ("grid", "rgrid", "mid")
-        else cycle_notional_cfg
-    )
-    required_margin = margin_usd if strategy_id in ("grid", "rgrid", "mid") else (cycle_notional / leverage if leverage > 0 else cycle_notional)
-    inventory_soft_limit = float(conf.get("inventory_soft_limit_usd") or margin_usd * 0.6)
-    recommended_buffer = max(5.0, required_margin * 0.20)
-    recommended_available = required_margin + (inventory_soft_limit / max(leverage, 1.0)) + recommended_buffer
+    warning = ""
+    if strategy_id in ("grid", "rgrid", "dgrid", "mid"):
+        # The start guard's own sum (bot_runtime._run_mm_start_guard refuses below
+        # it), for all four: D-Grid used to divide its margin by the leverage and
+        # say $37 where the start wanted $132, and the others warned only below the
+        # margin itself (ui-dgrid-required-margin-understated).
+        # tests/handlers/test_start_card_margin_and_markup.py holds the two together.
+        required_margin = margin_usd if margin_usd > 0 else cycle_notional_cfg / max(1.0, leverage)
+        inventory_soft_limit = float(conf.get("inventory_soft_limit_usd") or margin_usd * 0.6)
+        recommended_available = (
+            required_margin + inventory_soft_limit / max(leverage, 1.0) + max(5.0, required_margin * 0.20)
+        )
+        if not wallet_ready:
+            warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
+        elif available_margin + 1e-9 < recommended_available:
+            warning = _loc_fmt(
+                "⚠️ Start needs about *{total}* available \\({margin} margin \\+ {buffer} buffer\\)\\.",
+                total=_fmt_usd(recommended_available), margin=_fmt_usd(required_margin),
+                buffer=_fmt_usd(recommended_available - required_margin),
+            )
+        if not mm_budget_ok:
+            warning += ("\n" if warning else "") + (
+                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
+                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
+                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
+            )
     mid_str = f"${fmt_price(mid, product)}" if mid > 0 else "N/A"
 
     # Stats belong to the ONE strategy currently held in bot_status. Only show
@@ -3697,7 +3744,7 @@ def _build_strategy_preview_text(
         warning = ""
         if not wallet_ready:
             warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
-        elif available_margin < session_margin:
+        elif bal and available_margin < session_margin:
             warning = (
                 f"⚠️ Add margin before starting "
                 f"\\(need {escape_md(_fmt_usd(session_margin))}\\)\\."
@@ -3708,7 +3755,7 @@ def _build_strategy_preview_text(
             "🔑 *Account*\n"
             f"• Status: *{escape_md(account_status)}*\n"
             f"• Wallet: `{escape_md(wallet_short)}`\n"
-            f"• Balance: *{escape_md(_fmt_usd(available_margin))}*\n\n"
+            f"• Balance: *{balance_txt}*\n\n"
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(market_label)}*\n"
             f"• Session margin: *{escape_md(_fmt_usd(session_margin))}*\n"
@@ -3753,27 +3800,13 @@ def _build_strategy_preview_text(
         if _stats_owner and not _snapshot_applied:
             session_volume = float(bot_status.get("session_notional_done_usd") or session_volume)
             session_pnl = float(bot_status.get("rgrid_last_cycle_pnl_usd") or session_pnl)
-        warning = ""
-        if not wallet_ready:
-            warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
-        elif available_margin < required_margin:
-            warning = (
-                f"⚠️ Recommended available margin {escape_md(_fmt_usd(recommended_available))} "
-                f"\\(trade {escape_md(_fmt_usd(required_margin))} + buffer {escape_md(_fmt_usd(recommended_available - required_margin))}\\)\\."
-            )
-        if not mm_budget_ok:
-            warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
-            )
         return (
             "⚡ *Dynamic GRID Dashboard*\n"
             f"Status: {status_emoji} *{status_label}*\n\n"
             "🔑 *Account*\n"
             f"• Status: *{escape_md(account_status)}*\n"
             f"• Wallet: `{escape_md(wallet_short)}`\n"
-            f"• Balance: *{escape_md(_fmt_usd(available_margin))}*\n\n"
+            f"• Balance: *{balance_txt}*\n\n"
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
@@ -3806,27 +3839,13 @@ def _build_strategy_preview_text(
         reset_timeout = int(conf.get("grid_reset_timeout_seconds", 120))
         if _stats_owner and not _snapshot_applied:
             session_volume = float(bot_status.get("session_notional_done_usd") or session_volume)
-        warning = ""
-        if not wallet_ready:
-            warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
-        elif available_margin < required_margin:
-            warning = (
-                f"⚠️ Recommended available margin {escape_md(_fmt_usd(recommended_available))} "
-                f"\\(trade {escape_md(_fmt_usd(required_margin))} + buffer {escape_md(_fmt_usd(recommended_available - required_margin))}\\)\\."
-            )
-        if not mm_budget_ok:
-            warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
-            )
         return (
             "📊 *GRID Dashboard*\n"
             f"Status: {status_emoji} *{status_label}*\n\n"
             "🔑 *Account*\n"
             f"• Status: *{escape_md(account_status)}*\n"
             f"• Wallet: `{escape_md(wallet_short)}`\n"
-            f"• Balance: *{escape_md(_fmt_usd(available_margin))}*\n\n"
+            f"• Balance: *{balance_txt}*\n\n"
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
@@ -3836,7 +3855,7 @@ def _build_strategy_preview_text(
             f"• Levels: *{escape_md(str(levels))}*\n"
             f"• Spread: *{escape_md(_ladder_spread_text('grid', run_conf))}* \\| "
             f"Band: *{escape_md(f'{min_spread:.0f}bp - {max_spread:.0f}bp')}*\n"
-            f"• Timing: *{escape_md(f'{interval_seconds}s')}*\n"
+            f"• Timing: *{escape_md(_interval_text(strategy_id, interval_seconds))}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"
             f"• Reset: *{escape_md(f'{reset_threshold:.2f}% / {reset_timeout}s')}*\n"
             f"• TP/SL: *{escape_md(f'{tp_pct:.1f}% / {sl_pct:.1f}%')}*\n\n"
@@ -3867,27 +3886,13 @@ def _build_strategy_preview_text(
         if _stats_owner and not _snapshot_applied:
             session_volume = float(bot_status.get("session_notional_done_usd") or session_volume)
             session_pnl = float(bot_status.get("rgrid_last_cycle_pnl_usd") or session_pnl)
-        warning = ""
-        if not wallet_ready:
-            warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
-        elif available_margin < required_margin:
-            warning = (
-                f"⚠️ Recommended available margin {escape_md(_fmt_usd(recommended_available))} "
-                f"\\(trade {escape_md(_fmt_usd(required_margin))} + buffer {escape_md(_fmt_usd(recommended_available - required_margin))}\\)\\."
-            )
-        if not mm_budget_ok:
-            warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
-            )
         return (
             "🧮 *Reverse GRID Dashboard*\n"
             f"Status: {status_emoji} *{status_label}*\n\n"
             "🔑 *Account*\n"
             f"• Status: *{escape_md(account_status)}*\n"
             f"• Wallet: `{escape_md(wallet_short)}`\n"
-            f"• Balance: *{escape_md(_fmt_usd(available_margin))}*\n\n"
+            f"• Balance: *{balance_txt}*\n\n"
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
@@ -3898,7 +3903,7 @@ def _build_strategy_preview_text(
             + (f" \\(spread {escape_md(f'{spread_bp:.0f}bp')} floored\\)" if _rg_plan.step_floored else "")
             + "\n"
             f"• Per rung: *{escape_md(rgrid_rung_usd_text(float(_rg_plan.rung_quote)))}*\n"
-            f"• Timing: *{escape_md(f'{interval_seconds}s')}*\n"
+            f"• Timing: *{escape_md(_interval_text(strategy_id, interval_seconds))}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"
             f"• Stop / Trail: *{escape_md(f'{_rg_stop_pct:.2f}% / {_rg_trail_pct:.2f}%')}*"
             + (" \\(auto\\)" if (_rg_plan.stop_is_auto and _rg_plan.trail_is_auto) else "")
@@ -3929,27 +3934,13 @@ def _build_strategy_preview_text(
             bias_label = f"SHORT {directional_bias:+.2f}"
         else:
             bias_label = "NEUTRAL"
-        warning = ""
-        if not wallet_ready:
-            warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
-        elif available_margin < required_margin:
-            warning = (
-                f"⚠️ Recommended available margin {escape_md(_fmt_usd(recommended_available))} "
-                f"\\(trade {escape_md(_fmt_usd(required_margin))} + buffer {escape_md(_fmt_usd(recommended_available - required_margin))}\\)\\."
-            )
-        if not mm_budget_ok:
-            warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
-            )
         return (
             "📈 *Mid Mode Dashboard*\n"
             f"Status: {status_emoji} *{status_label}*\n\n"
             "🔑 *Account*\n"
             f"• Status: *{escape_md(account_status)}*\n"
             f"• Wallet: `{escape_md(wallet_short)}`\n"
-            f"• Balance: *{escape_md(_fmt_usd(available_margin))}*\n\n"
+            f"• Balance: *{balance_txt}*\n\n"
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
@@ -3958,7 +3949,7 @@ def _build_strategy_preview_text(
             f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
             f"• Spread: *{escape_md(f'{spread_bp:.0f}bp')}*\n"
             f"• Directional bias: *{escape_md(bias_label)}*\n"
-            f"• Timing: *{escape_md(f'{interval_seconds}s')}*\n"
+            f"• Timing: *{escape_md(_interval_text(strategy_id, interval_seconds))}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"
             f"• TP/SL: *{escape_md(f'{tp_pct:.2f}% / {sl_pct:.2f}%')}*\n\n"
             "📊 *Statistics*\n"
@@ -4027,7 +4018,7 @@ def _build_strategy_preview_text(
         "🔑 *Exchange Account*\n"
         f"• Status: *{escape_md(account_status)}*\n"
         f"• Wallet: `{escape_md(wallet_short)}`\n"
-        f"• Balance: *{escape_md(_fmt_usd(available_margin))}*\n\n"
+        f"• Balance: *{balance_txt}*\n\n"
         "⚙️ *Current Settings*\n"
         f"• Market: *{escape_md(dn_market_label)}*\n"
         # Last screen before capital is committed — it must show the size that
