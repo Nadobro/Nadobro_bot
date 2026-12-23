@@ -757,7 +757,15 @@ def _create_session(telegram_id: int, strategy: str, product: str, network: str,
     """Create a strategy_sessions row and return the session_id."""
     try:
         product_id = get_product_id(product, network=network) if product != "MULTI" else None
-        baseline = _capture_position_baseline(telegram_id, network, product_id)
+        # The maker strategies start only when the start guard has just read the
+        # VENUE flat, so they have no baseline. The synced positions table can
+        # still show the position the user closed a moment ago; frozen in as a
+        # baseline it is a phantom loss or gain on the SL/TP rail for the whole
+        # run (accounting-stale-baseline-phantom-pnl).
+        baseline = (
+            {} if strategy in ("grid", "rgrid", "dgrid", "mid")
+            else _capture_position_baseline(telegram_id, network, product_id)
+        )
         snapshot = {
             k: v for k, v in state.items()
             if k in (
@@ -3584,6 +3592,14 @@ async def _evaluate_session_pnl_rail(
         get_live_session_snapshot, telegram_id, network, sess,
         state=state, client=client,
     )
+    if snap.get("position_unknown"):
+        # Unknown is not flat: judging it would read an open loss (or gain) as 0.
+        # The next pass re-reads.
+        logger.warning(
+            "session rail skipped this pass: live position unreadable user=%s network=%s strategy=%s",
+            telegram_id, network, strategy,
+        )
+        return None
     if float(snap.get("margin") or 0.0) <= 0:
         # No margin basis to measure a % against — skip rather than divide by zero.
         return None

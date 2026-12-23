@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from src.nadobro.quant.portfolio_calculator import derive_unrealized_pnl
@@ -47,6 +48,12 @@ logger = logging.getLogger(__name__)
 # the snapshot prefers a direct venue read instead. ~2 portfolio-sync ticks.
 _POSITION_STALE_SECONDS = 90.0
 
+# A positions row synced before the run started describes the account BEFORE the
+# run: a position the user closed just before Start stays "open" there until the
+# next sync (accounting-stale-baseline-phantom-pnl). The margin covers a sync
+# already in flight at Start, which stamps a pre-close read with a later time.
+_PRE_START_SYNC_MARGIN_SECONDS = 30.0
+
 
 def _f(value: Any, default: float = 0.0) -> float:
     try:
@@ -55,6 +62,20 @@ def _f(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _epoch(value: Any) -> Optional[float]:
+    """Epoch seconds of a DB timestamp (datetime or ISO text), None when unknown."""
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if not isinstance(value, datetime):
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.timestamp()
+    except ValueError:
+        return None
 
 
 def _resolve_margin(state: Optional[dict], session: Optional[dict]) -> float:
@@ -99,6 +120,7 @@ def _aggregate_position_rows(rows: list) -> dict:
     dominant = None
     dominant_abs = -1.0
     newest_sync = 0.0
+    oldest_sync: Optional[float] = None
     for r in rows:
         size = abs(_f(r.get("size")))
         side = str(r.get("side") or "").lower()
@@ -110,7 +132,9 @@ def _aggregate_position_rows(rows: list) -> dict:
         row_upnl = derive_unrealized_pnl(r)
         upnl += float(row_upnl) if row_upnl is not None else 0.0
         margin_used += _f(r.get("margin_used"))
-        newest_sync = max(newest_sync, _f(r.get("synced_ts")))
+        synced = _f(r.get("synced_ts"))
+        newest_sync = max(newest_sync, synced)
+        oldest_sync = synced if oldest_sync is None else min(oldest_sync, synced)
         if size > dominant_abs:
             dominant_abs = size
             dominant = r
@@ -122,6 +146,7 @@ def _aggregate_position_rows(rows: list) -> dict:
         "margin_used": margin_used,
         "upnl": upnl,
         "synced_ts": newest_sync,
+        "oldest_synced_ts": oldest_sync or 0.0,
     }
 
 
@@ -139,6 +164,7 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
     dominant = None
     dominant_abs = -1.0
     matched = False
+    unknown = False
     # get_all_positions() rows carry NO ``unrealized_pnl`` key (they hold
     # amount / signed_amount / entry_price / v_quote_balance), so reading it
     # yielded 0.0 for EVERY position — cross included — whenever the DB row was
@@ -158,6 +184,7 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
         signed = _f(p.get("signed_amount"), size if str(p.get("side")).upper() == "LONG" else -size)
         net_signed += signed
         row_upnl = derive_unrealized_pnl(p, mark_price=mark)
+        unknown = unknown or (row_upnl is None and abs(signed) > 0)
         upnl += float(row_upnl) if row_upnl is not None else 0.0
         if size > dominant_abs:
             dominant_abs = size
@@ -174,13 +201,19 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
         "margin_used": 0.0,
         "upnl": upnl,
         "synced_ts": time.time(),
+        "unknown": unknown,
     }
 
 
-def _venue_position(telegram_id: int, network: str, product_id, client) -> dict:
+def _venue_position(
+    telegram_id: int, network: str, product_id, client, *, started_ts: Optional[float] = None,
+) -> dict:
     """The live venue position for ``product_id`` — the SAME source Portfolio
     uses (the nado_sync-maintained ``positions`` table), with a direct client
-    read when the DB row is stale or missing. Best-effort; flat on failure."""
+    read when the DB row is stale, missing, or older than the run. Never raises.
+
+    ``unknown`` is set when nothing usable could be read: a denied read is not a
+    flat position, and the session rail must not judge it as one."""
     flat = {"size_signed": 0.0, "entry": 0.0, "liq": 0.0, "leverage": 0.0,
             "margin_used": 0.0, "upnl": 0.0, "synced_ts": 0.0}
     if product_id is None:
@@ -194,11 +227,20 @@ def _venue_position(telegram_id: int, network: str, product_id, client) -> dict:
             db_view = _aggregate_position_rows(rows)
     except Exception:  # noqa: BLE001
         logger.debug("db position read failed pid=%s", product_id, exc_info=True)
+    if (
+        db_view is not None and started_ts is not None
+        and _f(db_view.get("oldest_synced_ts")) < started_ts + _PRE_START_SYNC_MARGIN_SECONDS
+    ):
+        db_view, pre_start = None, True
+    else:
+        pre_start = False
     stale = (db_view is None) or ((time.time() - _f(db_view.get("synced_ts"))) > _POSITION_STALE_SECONDS)
     if stale and client is not None:
         live = _live_position_from_client(client, int(product_id))
         if live is not None:
             return live
+    if db_view is None and (client is not None or pre_start):
+        return {**flat, "unknown": True}
     return db_view or flat
 
 
@@ -291,7 +333,9 @@ def get_live_session_snapshot(
     funding_paid = _f(session.get("total_funding_paid"))
 
     # Live venue position (authoritative uPnL) + the run's starting baseline.
-    pos = _venue_position(telegram_id, network, product_id, client)
+    pos = _venue_position(
+        telegram_id, network, product_id, client, started_ts=_epoch(session.get("started_at")),
+    )
     total_size = _f(pos.get("size_signed"))
     total_upnl = _f(pos.get("upnl"))
     baseline_size, baseline_entry = _session_baseline(session)
@@ -388,4 +432,5 @@ def get_live_session_snapshot(
         "leverage": _f(pos.get("leverage")) or _f((state or {}).get("leverage"), 0.0),
         "margin_used": _f(pos.get("margin_used")),
         "net_base": run_size,
+        "position_unknown": bool(pos.get("unknown")),
     }

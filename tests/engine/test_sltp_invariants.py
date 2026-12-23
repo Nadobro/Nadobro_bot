@@ -1756,3 +1756,44 @@ def test_session_rails_never_close_the_whole_account():
         assert "only_product" in {kw.arg for kw in call.keywords}, (
             f"bot_runtime.py:{call.lineno} closes the whole account"
         )
+
+
+def test_a_position_closed_before_start_is_never_the_runs_pnl(monkeypatch):
+    """accounting-stale-baseline-phantom-pnl: the positions table still shows a
+    position the user closed just before Start. It is neither a baseline nor this
+    run's PnL, and when the venue cannot be read the position is unknown - not
+    the old row, not flat."""
+    pytest.importorskip("psycopg2")
+    import time
+
+    from src.nadobro.models import database as dbm
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.trading import live_session
+
+    stale = {"side": "long", "size": 0.01, "avg_entry_price": 70000.0, "est_pnl": -100.0,
+             "synced_ts": time.time() - 40}
+    monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a: [dict(stale)])
+    created = []
+    monkeypatch.setattr(bot_runtime, "insert_strategy_session", lambda d: created.append(d) or 1)
+    for strategy in ("grid", "rgrid", "dgrid", "mid"):
+        bot_runtime._create_session(1, strategy, "BTC", "mainnet", {})
+        assert "baseline_size" not in created[-1]["config_snapshot"], strategy
+
+    class _Venue:
+        denied = False
+
+        def get_all_positions(self):
+            if self.denied:
+                raise RuntimeError("denied")
+            return []
+
+        def get_market_price(self, _pid):
+            return {"mid": 60000.0}
+
+    venue = _Venue()
+    now = time.time()
+    flat = live_session._venue_position(1, "mainnet", 2, venue, started_ts=now)
+    assert flat["size_signed"] == 0.0 and not flat.get("unknown")
+    venue.denied = True
+    unread = live_session._venue_position(1, "mainnet", 2, venue, started_ts=now)
+    assert unread["upnl"] == 0.0 and unread["unknown"] is True

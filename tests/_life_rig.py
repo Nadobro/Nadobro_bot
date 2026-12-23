@@ -129,6 +129,7 @@ class Rig:
         p(ts, "_get_post_fill_price", lambda *a, **k: 100.0)
         p(ts, "_record_close_in_db", lambda *a, **k: None)
         p(oi, "link_digest_intent", lambda *a, **k: True)
+        self.real_snapshot = ls.get_live_session_snapshot
         p(ls, "get_live_session_snapshot", lambda *a, **k: dict(self.snap))
         p(br, "_sweep_bot_trigger_orders_sync", lambda *a, **k: {"success": True, "cancelled": 0})
 
