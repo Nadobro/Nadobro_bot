@@ -226,3 +226,11 @@ def test_the_same_sized_close_waits_until_the_lost_one_has_expired(wire, monkeyp
     now = ts.time.time()
     monkeypatch.setattr(ts.time, "time", lambda: now + 60)
     assert ts.close_position(1, "BTC", size=0.5)["success"] is True
+
+
+def test_a_close_off_the_size_step_is_complete_once_the_aligned_part_filled(wire, monkeypatch):
+    w = wire(Venue({BTC: 2.0}))
+    real = w.v.place_market_order
+    monkeypatch.setattr(w.v, "place_market_order", lambda pid, size, **k: real(pid, round(size - size % 0.05, 8), **k))
+    res = ts.close_position(1, "BTC", size=0.53)
+    assert res["success"] is True and res["cancelled"] == pytest.approx(0.5) and len(w.v.orders) == 1

@@ -1167,6 +1167,8 @@ def execute_market_order(
                 update_order_intent(intent_id, status="recorded", error=unknown_msg, trade_id=trade_id)
             except Exception as e:
                 logger.debug("order-intent %s unknown-submit marker not written: %s", intent_id, e)
+        if tp_price is not None or sl_price is not None:
+            unknown_msg += " " + _loc("Your take profit and stop loss were not set.")
         return {"success": False, "pending": True, "outcome_unknown": True, "trade_id": trade_id, "error": unknown_msg}
     result = submit_result
     if _may_be_live(result):
@@ -3120,9 +3122,9 @@ def _close_leg(
             )
             out["filled"] += filled
         if not short:
-            break
+            return out  # what is left, if anything, is under one size step
         open_now = left
-    if target - out["filled"] > max(1e-9, target * 1e-4) and "error" not in out:
+    if min(target - out["filled"], open_now) > 1e-9:
         out["error"] = "the book did not have enough size at this price"
     return out
 

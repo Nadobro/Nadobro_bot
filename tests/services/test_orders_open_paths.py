@@ -310,3 +310,9 @@ def test_a_small_take_profit_never_closes_more_than_its_own_trade(wire, held, ok
     res = _market(size=0.0017, is_long=False, tp_price=50_000.0)
     assert res["success"] is True and res["tp_set"] is ok
     assert len(w.v.limits) == int(ok)
+
+
+def test_a_submit_timeout_says_the_tp_and_sl_were_not_set(wire, monkeypatch):
+    w = wire(Venue())
+    monkeypatch.setattr(ts, "_submit_with_timeout", lambda *a, **k: (False, "timed out"))
+    assert "were not set" in _market(sl_price=59_000.0)["error"] and w.rules == []
