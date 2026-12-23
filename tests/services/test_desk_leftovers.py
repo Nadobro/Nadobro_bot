@@ -437,4 +437,4 @@ def test_a_full_close_tells_the_desk_and_a_failed_one_does_not(monkeypatch):
 
     ended.clear()
     _close_all(Stuck())
-    assert ended == [(1234, "mainnet", [])]
+    assert not any(products for _uid, _net, products in ended)

@@ -1381,8 +1381,8 @@ def execute_market_order(
             "digest": result.get("digest"),
             "network": network,
             "trade_id": trade_id,
-            # "size" is what was asked for. The client may have sent more (it raises an
-            # order to the market minimum) and an IOC may have filled less.
+            # For a caller that must account for the whole order: the client may send more
+            # than was asked (it raises an order to the market minimum), an IOC fills less.
             "sent_size": result.get("size") or size,
         }
         if float(update_data.get("fill_size") or 0.0) > 0:

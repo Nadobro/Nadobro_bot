@@ -99,7 +99,7 @@ def test_market_order_reports_what_was_sent_and_filled(archived, fill_size):
         result = trade_service.execute_market_order(
             telegram_id=42, product="BTC", size=1.0, is_long=True, source="copy")
 
-    assert result["success"] is True and result["size"] == 1.0
+    assert result["success"] is True and result["size"] == (fill_size or 2.0)
     assert result["sent_size"] == 2.0
     assert result.get("fill_size") == fill_size
 

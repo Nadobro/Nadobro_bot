@@ -20,6 +20,7 @@ Run just these::
 
 No DB or network required — these exercise pure config/resolution logic.
 """
+
 from __future__ import annotations
 
 from decimal import Decimal
@@ -30,15 +31,18 @@ from src.nadobro.strategy.engine_runtime import (
     ENGINE_MAPPED_STRATEGIES,
     map_risk_limits, map_strategy_config,
 )
+
 from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
 
 MID = Decimal("100")
+
 PRODUCT = "BTC-PERP"
 
 
 # --------------------------------------------------------------------------- #
 # Green invariants — must always hold (guard against regression)              #
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "strategy,conf,expected",
@@ -75,6 +79,7 @@ def test_every_engine_strategy_resolves_some_sltp_without_crashing():
 # xfail invariants — known bugs from the audit. Fix the code, then delete the  #
 # marker (strict=True makes an unexpected pass fail CI).                       #
 # --------------------------------------------------------------------------- #
+
 
 def test_vol_uses_user_session_margin():
     """A user's vol 'Session margin' must size the run. (VOL-MARGIN fixed:
@@ -116,6 +121,7 @@ def test_vol_target_volume_and_cap_reach_the_controller():
 # distance check; these pin that the guard blocks the dangerous configs and    #
 # leaves normal ones alone.                                                     #
 # --------------------------------------------------------------------------- #
+
 
 def test_liq_guard_blocks_loose_and_disarmed_high_lev_but_not_tight():
     """LIQ-GUARD-SAFE-SL-MATH + LIQ-GUARD-DISARMED-SL-HIGH-LEV: at pair-max
@@ -324,6 +330,7 @@ def test_classic_ladder_does_not_turn_a_margin_percent_into_a_level_barrier():
 #     half its budget — reserving for an overshoot that was not happening).        #
 # --------------------------------------------------------------------------- #
 
+
 def test_sltp_overshoot_buffer_only_ever_tightens_the_stop():
     """The effective SL trigger is <= the user's sl_pct at every leverage (fires
     at/before the user's number, never after), equals it EXACTLY when the market is
@@ -480,6 +487,7 @@ def test_venue_stop_is_gated_off_and_wired_as_a_reduce_only_backstop():
 # docs/audit/SELF_REVIEW_WORKFLOW.md and should get dedicated integration tests
 # when the fixes land. The cheapest structural guard ships below.
 
+
 def test_dn_is_an_engine_mapped_strategy_so_a_rail_can_target_it():
     """DN must be a recognized engine strategy (precondition for a session rail).
 
@@ -502,6 +510,7 @@ def test_dn_is_an_engine_mapped_strategy_so_a_rail_can_target_it():
 # `unrealized_pnl` key at all (they carry amount / signed_amount /
 # entry_price / v_quote_balance), so that path returned 0.0 for CROSS
 # positions too whenever the DB row was stale.
+
 
 def test_isolated_position_upnl_is_derived_not_dropped():
     """An isolated position with no venue est_pnl must still yield real uPnL."""
@@ -853,6 +862,7 @@ def test_the_dgrid_tier_denominator_is_the_margin_the_rail_measures():
 # When one is fixed, strict mode turns the XPASS into a failure — delete the
 # marker in the same PR as the fix.
 
+
 @pytest.mark.xfail(strict=True, reason="ADVISOR-SIZE-SIGN: confidence is a magnitude "
                                       "multiplier on a SIGNED scale, so LOWERING it "
                                       "weakens a trim instead of deepening it")
@@ -1012,7 +1022,6 @@ def test_the_trail_giveback_tracks_the_clamped_arm():
     c.trading_pair = "BTC-PERP"
 
     assert c._trail_giveback() == c._arm_pct()
-
 
 
 def test_dgrid_reversal_flip_respects_the_classifier_hysteresis():
@@ -2197,84 +2206,6 @@ def test_the_volume_rail_is_measured_against_the_users_margin(monkeypatch):
     assert _resolve_margin(state, None) == 500.0
 
 
-@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, monkeypatch):
-    """config-standard-preset-keeps-turbo-leverage: the merge only assigned keys that
-    were present, so Standard during a 50x Turbo run showed 5x and kept 50x live."""
-    pytest.importorskip("psycopg2")
-    from src.nadobro.strategy import bot_runtime
-    from src.nadobro.strategy.engine_runtime import _effective_leverage
-    from src.nadobro.strategy.strategy_registry import DEFAULT_MM_LEVERAGE, SETTINGS_STRATEGY_DEFAULTS
-    from src.nadobro.users import settings_service
-
-    saved = dict(SETTINGS_STRATEGY_DEFAULTS[strategy], mm_preset="standard")
-    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", saved))
-    state = {**saved, "strategy": strategy, "leverage": 50.0, "pair_max_leverage": 50.0,
-             "mm_leverage_override": 50, "mm_quote_mode": "touch", "max_net_exposure_pct": 100.0}
-    bot_runtime._merge_saved_settings(1, state)
-    assert _effective_leverage(state) == DEFAULT_MM_LEVERAGE
-    assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
-
-
-@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_a_paced_run_never_orders_more_than_its_current_deployed_size(strategy):
-    """config-standard-preset-keeps-turbo-leverage: POV pacing freezes the cycle size
-    at start. When the leverage falls during the run, the per-order risk cap follows
-    it at once; the frozen size did not, so every new order was refused."""
-    settings = {"notional_usd": 100.0, "leverage": 5.0, "levels": 1, "mm_cycle_notional_usd": 5000.0}
-    cfg = map_strategy_config(strategy, settings, Decimal(100), product="BTC-PERP", leverage=5)
-    cap = map_risk_limits(settings, strategy, leverage=5).max_single_order_quote
-    assert cap == Decimal(500)
-    assert Decimal(str(cfg.get("total_amount_quote") or cfg["order_amount_quote"])) <= cap
-
-
-def _needs_the_handlers():
-    """Skip in the pytest-only CI job. psycopg2 alone does not tell: an earlier test in
-    this file may have put a stub of it in sys.modules. cryptography is never stubbed."""
-    pytest.importorskip("psycopg2")
-    pytest.importorskip("cryptography")
-
-
-@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
-    """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
-    a $3.75 stop while the card said 5% of $250."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
-    from src.nadobro.trading.live_session import _resolve_margin
-
-    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
-    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
-    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
-
-
-def test_a_ladder_card_names_the_spread_key_its_engine_reads():
-    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
-    the engine quoted ``dgrid_spread_bp``."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
-    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
-
-    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
-    for strategy, key in keys.items():
-        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
-        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
-
-
-def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
-    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
-    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
-
-    for field in ("sl_pct", "tp_pct"):
-        assert _zero_turns_it_off("mid", field, 0.0)
-        assert not _zero_turns_it_off("mid", field, 0.01)
-        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
-    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
-    assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
-
-
 def test_a_cycle_can_never_bring_a_stopped_run_back():
     """lifecycle-stop-undone-by-inflight-cycle: Stop does not wait for a cycle
     that is working, so nothing inside a cycle may save its copy of the run
@@ -2508,6 +2439,11 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
     assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
 
 
+# --------------------------------------------------------------------------- #
+# Desk plan exits. Behaviour in full: tests/engine/controllers/test_desk_exit_safety.py
+# --------------------------------------------------------------------------- #
+
+
 def test_the_copy_budget_caps_all_copied_positions_together():
     """copydesk-08-copy-budget-not-a-cap: the stop is a percentage of the budget, so margin
     beyond the budget made every loss larger than the percentage the user set.
@@ -2626,10 +2562,6 @@ def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
     assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)
 
 
-# --------------------------------------------------------------------------- #
-# Desk plan exits. Behaviour in full: tests/engine/controllers/test_desk_exit_safety.py
-# --------------------------------------------------------------------------- #
-
 def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
     """Fill a 1 ETH Desk buy at 100 with a 5% stop, then trade at 94 for one tick
     and at 99 after it. ``refuse``: what the next closes meet, an exception (an
@@ -2639,128 +2571,6 @@ def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
     from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, NadoOrder, OrderState
     from src.nadobro.engine.controllers.desk import DeskController
     from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan
-
-
-def test_a_lost_requote_reply_never_leaves_an_unowned_quote():
-    """unknownoutcomesiblings-05: Mid read a timed-out cancel_and_place as "nothing
-    happened" and placed again over a quote that had landed.
-    Behaviour: tests/engine/controllers/test_mm_cancel_and_place.py."""
-    import inspect
-
-    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
-
-    src = inspect.getsource(MM._replace_quote)
-    unknown = src.index("except AdapterOutcomeUnknown")
-    assert unknown < src.index("except Exception")
-    assert "return True" in src[unknown:src.index("except Exception")]
-
-
-def test_reweighting_the_ladder_never_pulls_a_quote_or_adds_size():
-    """midhlsignalpath-sr-shaping-cancels-quotes: a rung planned larger was judged
-    against the other rungs' old sizes and cancelled. It takes what is left instead,
-    and filled inventory over the cap still refuses it."""
-    from types import SimpleNamespace
-
-    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
-    from src.nadobro.engine.types import TradeType
-
-    def rung(inventory):
-        c = SimpleNamespace(
-            order_amount_quote=Decimal(500), trading_pair="P",
-            adapter=SimpleNamespace(min_notional=lambda _p: Decimal(10)),
-            _quoting_cap_quote=lambda _m: Decimal(500), _base_value=lambda _m: Decimal(inventory),
-            _resting_side_notional=lambda *_a: Decimal(250), _slot_order_live=lambda _s: True)
-        return MM._clamped_rung_quote(
-            c, TradeType.BUY, Decimal(100), Decimal(259), SimpleNamespace(size_quote=Decimal(250)), 0)
-
-    assert rung(0) == Decimal(250)
-    assert rung(400) == 0
-
-
-def test_a_rebuilt_mid_run_keeps_the_position_it_holds():
-    """mmengine-mid-rebuild-resets-exposure: the rebuild after a venue outage cleared
-    the run's inventory and Mid quoted a fresh full deployment on top of it.
-    Behaviour: tests/strategy/test_mm_run_continuity.py."""
-    import inspect
-
-    from src.nadobro.strategy import engine_runtime as er
-
-    start = inspect.getsource(er.EngineRuntime.start)
-    assert "if callable(clear_inv) and not keep_inventory:" in start
-    cycle = inspect.getsource(er._run_engine_cycle_locked)
-    assert 'keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0' in cycle
-
-
-def test_mid_never_quotes_more_than_the_deployed_size_per_side():
-    """mmengine-mid-aggressive-over-cap: Aggressive maps 1.25x and only a live overlay
-    signal clamped it, so without one the risk engine refused every order."""
-    from src.nadobro.strategy import engine_runtime as er
-
-    settings = {"notional_usd": 100.0, "cycle_notional_usd": 100.0, "mid_execution_mode": "aggressive"}
-    cfg = er.map_strategy_config("mid", settings, Decimal(100), product="BTC-PERP", leverage=5)
-    limits = er.map_risk_limits(settings, "mid", leverage=5)
-    er._cap_mid_order_to_deployment(cfg, limits)
-    assert cfg["order_amount_quote"] == limits.max_single_order_quote == Decimal("500.0")
-
-
-def test_a_live_edit_never_drops_mids_fee_floor():
-    """mmengine-mid-fee-floor-lost: re-applying the config put the half-spread floor
-    back to the unprofiled one, so a SPREAD session quoted inside its own fees."""
-    from src.nadobro.engine.controllers.market_making import MarketMakingController
-    from src.nadobro.engine.inventory import InventoryRepository
-    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
-    from src.nadobro.strategy import engine_runtime as er
-
-    cfg = er.map_strategy_config(
-        "mid", {"notional_usd": 100.0, "spread_bp": 1.0}, Decimal(100), product="BTC-PERP")
-    c = MarketMakingController(
-        user_id=1, orchestrator=ExecutorOrchestrator(), adapter=None,
-        inventory=InventoryRepository(), configs=dict(cfg))
-    c.profile = "spread"
-    c.apply_profile_floor()
-    floor = c.spread_floor_half_pct
-    er._apply_mid_controller_config(c, dict(cfg))
-    assert floor > Decimal(str(cfg["spread_floor_half_pct"]))
-    assert min(c.spread_floor_half_pct, c.spread_bid_pct, c.spread_ask_pct) >= floor
-
-
-def test_a_hedge_never_opens_over_an_account_it_could_not_read():
-    """unknownoutcomesiblings-11: a denied position read fell back to the book, which a
-    rebuild has just cleared, so a second hedge opened on top of the first.
-    Behaviour: tests/engine/controllers/test_dn_double_open.py."""
-    import inspect
-
-    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
-
-    admission = inspect.getsource(DN._open_cycle)
-    assert admission.index("_wait_for_a_readable_account(_unread)") < admission.index("_spawn_leg(")
-    read = inspect.getsource(DN._account_net_base)
-    assert "if self.adapter.balance_not_listed(pair) else None" in read
-
-
-def test_an_edit_never_loosens_a_running_volume_stop():
-    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to a target and a
-    stop. An edit during the run may tighten them, never loosen them, and what the run
-    uses is what /status reads. Behaviour: tests/strategy/test_mm_run_continuity.py."""
-    from src.nadobro.strategy import engine_runtime as er
-
-    state = {"target_volume_usd": 10_000.0, "sl_pct": 5.0}
-    er._hold_vol_run_terms(state)
-    for sl, target, want in ((10.0, 100_000.0, (5.0, 10_000.0)), (0.0, 0.0, (5.0, 0.0)),
-                             (2.0, 2_000.0, (2.0, 2_000.0)), (5.0, 10_000.0, (5.0, 10_000.0))):
-        state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
-        er._hold_vol_run_terms(state)
-        assert (state["sl_pct"], state["target_volume_usd"]) == want
-
-
-def test_mid_never_opens_against_a_position_the_user_already_closed():
-    """sameproductcontention-5-manual-close-desyncs-inventory: Mid knows only its own
-    fills, so after a hand close it rested ordinary asks against nothing and built a real
-    short up to twice its cap. Behaviour: tests/strategy/test_mm_run_continuity.py."""
-    import asyncio
-    import time
-
-    from src.nadobro.engine.controllers.market_making import MarketMakingController
     from src.nadobro.engine.inventory import InventoryRepository
     from src.nadobro.engine.orchestrator import ExecutorOrchestrator
     from src.nadobro.engine.types import TradeType
@@ -2874,6 +2684,7 @@ def test_a_desk_stop_does_not_close_a_position_it_does_not_own():
 # PositionExecutor exits. In full: tests/engine/executors/test_position_executor_exits.py
 # --------------------------------------------------------------------------- #
 
+
 def _held_long(venue, **barriers):
     from src.nadobro.engine.executors.order_executor import OrderExecutorConfig
     from src.nadobro.engine.executors.position_executor import PositionExecutor, PositionExecutorConfig
@@ -2932,6 +2743,7 @@ def test_a_price_outage_does_not_end_a_leg_and_its_stop_still_fires():
 # --------------------------------------------------------------------------- #
 # Desk TWAPs and exit prices. In full: tests/engine/controllers/test_desk_slices.py
 # --------------------------------------------------------------------------- #
+
 
 def _run_twap(venue, quote, n, mode="TAKER", during=None):
     """Work ``quote`` USD in ``n`` slices, calling ``during(slot)`` before each."""
@@ -3003,6 +2815,84 @@ def test_a_desk_stop_on_the_wrong_side_of_the_entry_is_refused():
     assert problems("buy", sl_price=110.0) and problems("sell", sl_price=90.0)
     assert problems("buy", tp_price=90.0) and problems("sell", tp_price=110.0)
     assert not problems("buy", sl_price=90.0, tp_price=110.0)
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, monkeypatch):
+    """config-standard-preset-keeps-turbo-leverage: the merge only assigned keys that
+    were present, so Standard during a 50x Turbo run showed 5x and kept 50x live."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.strategy.engine_runtime import _effective_leverage
+    from src.nadobro.strategy.strategy_registry import DEFAULT_MM_LEVERAGE, SETTINGS_STRATEGY_DEFAULTS
+    from src.nadobro.users import settings_service
+
+    saved = dict(SETTINGS_STRATEGY_DEFAULTS[strategy], mm_preset="standard")
+    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", saved))
+    state = {**saved, "strategy": strategy, "leverage": 50.0, "pair_max_leverage": 50.0,
+             "mm_leverage_override": 50, "mm_quote_mode": "touch", "max_net_exposure_pct": 100.0}
+    bot_runtime._merge_saved_settings(1, state)
+    assert _effective_leverage(state) == DEFAULT_MM_LEVERAGE
+    assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_paced_run_never_orders_more_than_its_current_deployed_size(strategy):
+    """config-standard-preset-keeps-turbo-leverage: POV pacing freezes the cycle size
+    at start. When the leverage falls during the run, the per-order risk cap follows
+    it at once; the frozen size did not, so every new order was refused."""
+    settings = {"notional_usd": 100.0, "leverage": 5.0, "levels": 1, "mm_cycle_notional_usd": 5000.0}
+    cfg = map_strategy_config(strategy, settings, Decimal(100), product="BTC-PERP", leverage=5)
+    cap = map_risk_limits(settings, strategy, leverage=5).max_single_order_quote
+    assert cap == Decimal(500)
+    assert Decimal(str(cfg.get("total_amount_quote") or cfg["order_amount_quote"])) <= cap
+
+
+def _needs_the_handlers():
+    """Skip in the pytest-only CI job. psycopg2 alone does not tell: an earlier test in
+    this file may have put a stub of it in sys.modules. cryptography is never stubbed."""
+    pytest.importorskip("psycopg2")
+    pytest.importorskip("cryptography")
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
+    """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
+    a $3.75 stop while the card said 5% of $250."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
+    from src.nadobro.trading.live_session import _resolve_margin
+
+    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
+    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
+    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
+
+
+def test_a_ladder_card_names_the_spread_key_its_engine_reads():
+    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
+    the engine quoted ``dgrid_spread_bp``."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
+    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
+
+    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
+    for strategy, key in keys.items():
+        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
+        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
+
+
+def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
+    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
+    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
+
+    for field in ("sl_pct", "tp_pct"):
+        assert _zero_turns_it_off("mid", field, 0.0)
+        assert not _zero_turns_it_off("mid", field, 0.01)
+        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
+    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
+    assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
 
 def test_a_stop_that_cannot_name_its_market_closes_nothing(monkeypatch):
@@ -3134,6 +3024,131 @@ def test_a_wallet_switch_does_not_end_a_stop():
     src = inspect.getsource(sl._position_closed_since)
     assert "IS DISTINCT FROM 'wallet_switch'" in src and "c.subaccount" in src
 
+
+def test_a_lost_requote_reply_never_leaves_an_unowned_quote():
+    """unknownoutcomesiblings-05: Mid read a timed-out cancel_and_place as "nothing
+    happened" and placed again over a quote that had landed.
+    Behaviour: tests/engine/controllers/test_mm_cancel_and_place.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+
+    src = inspect.getsource(MM._replace_quote)
+    unknown = src.index("except AdapterOutcomeUnknown")
+    assert unknown < src.index("except Exception")
+    assert "return True" in src[unknown:src.index("except Exception")]
+
+
+def test_reweighting_the_ladder_never_pulls_a_quote_or_adds_size():
+    """midhlsignalpath-sr-shaping-cancels-quotes: a rung planned larger was judged
+    against the other rungs' old sizes and cancelled. It takes what is left instead,
+    and filled inventory over the cap still refuses it."""
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+    from src.nadobro.engine.types import TradeType
+
+    def rung(inventory):
+        c = SimpleNamespace(
+            order_amount_quote=Decimal(500), trading_pair="P",
+            adapter=SimpleNamespace(min_notional=lambda _p: Decimal(10)),
+            _quoting_cap_quote=lambda _m: Decimal(500), _base_value=lambda _m: Decimal(inventory),
+            _resting_side_notional=lambda *_a: Decimal(250), _slot_order_live=lambda _s: True)
+        return MM._clamped_rung_quote(
+            c, TradeType.BUY, Decimal(100), Decimal(259), SimpleNamespace(size_quote=Decimal(250)), 0)
+
+    assert rung(0) == Decimal(250)
+    assert rung(400) == 0
+
+
+def test_a_rebuilt_mid_run_keeps_the_position_it_holds():
+    """mmengine-mid-rebuild-resets-exposure: the rebuild after a venue outage cleared
+    the run's inventory and Mid quoted a fresh full deployment on top of it.
+    Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import inspect
+
+    from src.nadobro.strategy import engine_runtime as er
+
+    start = inspect.getsource(er.EngineRuntime.start)
+    assert "if callable(clear_inv) and not keep_inventory:" in start
+    cycle = inspect.getsource(er._run_engine_cycle_locked)
+    assert 'keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0' in cycle
+
+
+def test_mid_never_quotes_more_than_the_deployed_size_per_side():
+    """mmengine-mid-aggressive-over-cap: Aggressive maps 1.25x and only a live overlay
+    signal clamped it, so without one the risk engine refused every order."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    settings = {"notional_usd": 100.0, "cycle_notional_usd": 100.0, "mid_execution_mode": "aggressive"}
+    cfg = er.map_strategy_config("mid", settings, Decimal(100), product="BTC-PERP", leverage=5)
+    limits = er.map_risk_limits(settings, "mid", leverage=5)
+    er._cap_mid_order_to_deployment(cfg, limits)
+    assert cfg["order_amount_quote"] == limits.max_single_order_quote == Decimal("500.0")
+
+
+def test_a_live_edit_never_drops_mids_fee_floor():
+    """mmengine-mid-fee-floor-lost: re-applying the config put the half-spread floor
+    back to the unprofiled one, so a SPREAD session quoted inside its own fees."""
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.strategy import engine_runtime as er
+
+    cfg = er.map_strategy_config(
+        "mid", {"notional_usd": 100.0, "spread_bp": 1.0}, Decimal(100), product="BTC-PERP")
+    c = MarketMakingController(
+        user_id=1, orchestrator=ExecutorOrchestrator(), adapter=None,
+        inventory=InventoryRepository(), configs=dict(cfg))
+    c.profile = "spread"
+    c.apply_profile_floor()
+    floor = c.spread_floor_half_pct
+    er._apply_mid_controller_config(c, dict(cfg))
+    assert floor > Decimal(str(cfg["spread_floor_half_pct"]))
+    assert min(c.spread_floor_half_pct, c.spread_bid_pct, c.spread_ask_pct) >= floor
+
+
+def test_a_hedge_never_opens_over_an_account_it_could_not_read():
+    """unknownoutcomesiblings-11: a denied position read fell back to the book, which a
+    rebuild has just cleared, so a second hedge opened on top of the first.
+    Behaviour: tests/engine/controllers/test_dn_double_open.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
+
+    admission = inspect.getsource(DN._open_cycle)
+    assert admission.index("_wait_for_a_readable_account(_unread)") < admission.index("_spawn_leg(")
+    read = inspect.getsource(DN._account_net_base)
+    assert "if self.adapter.balance_not_listed(pair) else None" in read
+
+
+def test_an_edit_never_loosens_a_running_volume_stop():
+    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to a target and a
+    stop. An edit during the run may tighten them, never loosen them, and what the run
+    uses is what /status reads. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    state = {"target_volume_usd": 10_000.0, "sl_pct": 5.0}
+    er._hold_vol_run_terms(state)
+    for sl, target, want in ((10.0, 100_000.0, (5.0, 10_000.0)), (0.0, 0.0, (5.0, 0.0)),
+                             (2.0, 2_000.0, (2.0, 2_000.0)), (5.0, 10_000.0, (5.0, 10_000.0))):
+        state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
+        er._hold_vol_run_terms(state)
+        assert (state["sl_pct"], state["target_volume_usd"]) == want
+
+
+def test_mid_never_opens_against_a_position_the_user_already_closed():
+    """sameproductcontention-5-manual-close-desyncs-inventory: Mid knows only its own
+    fills, so after a hand close it rested ordinary asks against nothing and built a real
+    short up to twice its cap. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import asyncio
+    import time
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
 
     adapter, hold = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False), InventoryRepository()
     orch = ExecutorOrchestrator()
