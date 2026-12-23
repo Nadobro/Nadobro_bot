@@ -1951,6 +1951,8 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         )
         return True
 
+    from src.nadobro.handlers.strategy_handler import _align_session_size, _next_start_note
+
     def _mutate(s):
         strategies = s.setdefault("strategies", {})
         cfg = strategies.setdefault(strategy, {})
@@ -1963,8 +1965,6 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
             cfg[field] = int(value)
         else:
             cfg[field] = value
-        from src.nadobro.handlers.strategy_handler import _align_session_size
-
         _align_session_size(strategies, strategy, field)
 
     network, settings = update_user_settings(telegram_id, _mutate)
@@ -1975,7 +1975,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     if section:
         continue_callback = f"strategy:config_section:{strategy}:{section}"
     await _reply_loc(update.message, 
-        fmt_strategy_update(strategy, network, conf),
+        fmt_strategy_update(strategy, network, conf) + _next_start_note(field),
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⚙️ Continue Editing", callback_data=continue_callback)],

@@ -37,7 +37,8 @@ def test_typing_zero_takes_the_run_duration_off(cards, strategy):
     assert "0 runs until you stop it" in plain(prompt) and not find_problems(prompt)
     assert cards.say("0")
     assert _engine_minutes(cards.conf(strategy)) == 0
-    assert "updated" in cards.replies[-1]
+    assert "updated" in cards.replies[-1] and "from the next Start" in plain(cards.replies[-1])
+    assert not find_problems(cards.replies[-1])
 
 
 def test_a_fraction_of_a_minute_is_refused_not_stored_as_a_30_second_run(cards):

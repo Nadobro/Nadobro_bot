@@ -4006,16 +4006,16 @@ def _build_strategy_preview_text(
     warning = ""
     if not wallet_ready:
         warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
+    elif strategy_id == "dn" and dn_pair and not bool(dn_pair.get("entry_allowed", True)):
+        warning = f"⚠️ {escape_md(str(dn_pair.get('entry_block_reason') or 'This DN pair is not currently tradable.'))}"
+    elif strategy_id == "dn" and not dn_pair:
+        warning = "⚠️ This DN pair is not currently available\\."
     elif available_margin < dn_recommended:
         warning = _loc_fmt(
             "⚠️ Recommended balance: about *{total}* \\({leg} to buy the spot leg plus {leg} margin "
             "for the 1x short\\)\\. With less, one of the legs may not open\\.",
             total=_fmt_usd(dn_recommended), leg=_fmt_usd(dn_leg_run),
         )
-    elif strategy_id == "dn" and dn_pair and not bool(dn_pair.get("entry_allowed", True)):
-        warning = f"⚠️ {escape_md(str(dn_pair.get('entry_block_reason') or 'This DN pair is not currently tradable.'))}"
-    elif strategy_id == "dn" and not dn_pair:
-        warning = "⚠️ This DN pair is not currently available\\."
     return (
         "⚖️ *Delta Neutral Dashboard*\n"
         f"Strategy Status: {status_emoji} *{status_label}*\n\n"

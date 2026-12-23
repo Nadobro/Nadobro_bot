@@ -184,3 +184,12 @@ def test_a_start_card_with_a_thin_wallet_still_renders(cards, strategy):
     cards.balance = 1.0
     text = cards.tap(f"strategy:preview:{strategy}")
     assert "⚠️" in text and not find_problems(text), find_problems(text)[:2]
+
+
+def test_a_pair_that_cannot_be_traded_is_said_before_the_balance(dn, monkeypatch):
+    """The larger recommendation must not hide the reason the start will be refused."""
+    monkeypatch.setattr(dn.sh, "get_dn_pair", lambda *a, **k: {
+        "spot_symbol": "KBTC", "entry_allowed": False, "entry_block_reason": "Spot book is closed."})
+    dn.balance = 1.0
+    text = plain(dn.tap("strategy:preview:dn"))
+    assert "Spot book is closed." in text and "Recommended balance" not in text
