@@ -230,6 +230,8 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ), patch.object(
             bot_runtime, "_save_state", side_effect=lambda _uid, _network, state: saved_states.append(dict(state))
         ), patch.object(
+            bot_runtime, "_load_state", return_value={"running": False}
+        ), patch.object(
             bot_runtime, "_ensure_task"
         ):
             ok, msg = bot_runtime.start_user_bot(

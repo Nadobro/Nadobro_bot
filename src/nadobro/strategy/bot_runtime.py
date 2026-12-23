@@ -1,7 +1,9 @@
 import asyncio
+import functools
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -591,7 +593,9 @@ def _mark_previous_sessions_superseded(telegram_id: int, network: str) -> None:
         rows = get_running_strategy_sessions(telegram_id, network)
         for row in rows:
             sid = row.get("id")
-            if not sid:
+            # Copy mirrors share this table (strategy='copy') and run alongside a
+            # strategy: starting one never supersedes the other.
+            if not sid or str(row.get("strategy") or "").lower() == "copy":
                 continue
             update_strategy_session(int(sid), {
                 "status": "stopped",
@@ -1247,6 +1251,60 @@ def _venue_requote_budget_note(strategy: str, state: dict) -> str | None:
     )
 
 
+def _user_text(template: str, **fmt) -> str:
+    """Localize a reply returned to a handler (it carries the user's language)."""
+    from src.nadobro.i18n import localize_text
+
+    text = localize_text(template)
+    return text.format(**fmt) if fmt else text
+
+
+def _refuse_start_over_running_state(telegram_id: int, network: str) -> str | None:
+    """Why a new run may not start over the stored one, or None when it may.
+
+    There is ONE run-state row per user and network: saving a new run over a live
+    one abandons its resting orders and position with no rail and no Stop
+    (lifecycle-start-over-running-orphans)."""
+    try:
+        current = _load_state(telegram_id, network)
+    except Exception:  # noqa: BLE001 - unknown is not "nothing running"
+        logger.warning("start refused: run state unreadable user=%s", telegram_id, exc_info=True)
+        return _user_text(
+            "Could not check whether a strategy is already running. Nothing was started - please try again."
+        )
+    if not current.get("running"):
+        return None
+    running_product = str(current.get("product") or "").upper() or "?"
+    return _user_text(
+        "{strategy} is already running on {product} ({network}). "
+        "Stop {strategy} on {product} first, then start the new one.",
+        strategy=_strategy_display_name(str(current.get("strategy") or "")),
+        product=running_product, network=network,
+    )
+
+
+_starts_in_progress: set[int] = set()
+_starts_guard = threading.Lock()
+
+
+def _one_start_per_user(func):
+    """Two quick Start taps run on two worker threads; without this both read
+    "nothing running" and the second overwrites the first."""
+    @functools.wraps(func)
+    def _wrapped(telegram_id, *args, **kwargs):
+        with _starts_guard:
+            if telegram_id in _starts_in_progress:
+                return False, _user_text("A strategy start is already in progress. Give it a few seconds.")
+            _starts_in_progress.add(telegram_id)
+        try:
+            return func(telegram_id, *args, **kwargs)
+        finally:
+            with _starts_guard:
+                _starts_in_progress.discard(telegram_id)
+    return _wrapped
+
+
+@_one_start_per_user
 def start_user_bot(
     telegram_id: int,
     strategy: str,
@@ -1402,7 +1460,9 @@ def start_user_bot(
         # Preserve the original lazy settings lookup for non-Mid strategies:
         # leverage validation above must be able to return without a database.
         _, strat_cfg = get_strategy_settings(telegram_id, strategy)
-    _mark_previous_sessions_superseded(telegram_id, network)
+    refusal = _refuse_start_over_running_state(telegram_id, network)
+    if refusal is not None:
+        return False, refusal
     state = _default_state()
     state.update(_strategy_defaults(strategy))
     state.update(strat_cfg)
@@ -1533,6 +1593,9 @@ def start_user_bot(
     from src.nadobro.runtime.runtime_supervisor import strategy_worker_group
 
     state["worker_group"] = strategy_worker_group(strategy)
+    # Only once every guard that can refuse this Start has passed: a refused Start
+    # must leave existing rows alone (lifecycle-refused-start-kills-running).
+    _mark_previous_sessions_superseded(telegram_id, network)
     session_id = _create_session(
         telegram_id,
         strategy,
