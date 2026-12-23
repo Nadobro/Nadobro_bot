@@ -2220,6 +2220,19 @@ def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strat
     assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
 
 
+def test_a_ladder_card_names_the_spread_key_its_engine_reads():
+    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
+    the engine quoted ``dgrid_spread_bp``."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
+    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
+
+    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
+    for strategy, key in keys.items():
+        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
+        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
+
+
 def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
     """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
     refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
