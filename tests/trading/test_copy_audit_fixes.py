@@ -67,6 +67,43 @@ def test_flatten_does_not_settle_a_duplicate_close():
     close_row.assert_not_called()
 
 
+@pytest.mark.parametrize("archived, fill_size", [({"fill_size": 1.5, "fill_price": 100.0}, 1.5), (None, None)])
+def test_market_order_reports_what_was_sent_and_filled(archived, fill_size):
+    """copydesk-06 / copydesk-18: a caller that books the size it asked for loses track
+    of what the client added to reach the market minimum, or of what never filled."""
+    from types import SimpleNamespace
+    from src.nadobro.trading import trade_service
+
+    with patch.object(trade_service, "_builder_route_payload", return_value={}), \
+         patch.object(trade_service, "validate_trade", return_value=(True, "")), \
+         patch.object(trade_service, "get_user",
+                      return_value=SimpleNamespace(network_mode=SimpleNamespace(value="mainnet"))), \
+         patch.object(trade_service, "get_product_id", return_value=1), \
+         patch.object(trade_service, "get_product_name", return_value="BTC-PERP"), \
+         patch.object(trade_service, "get_user_nado_client",
+                      return_value=SimpleNamespace(get_market_price=lambda _p: {"mid": 100.0},
+                                                   place_market_order=None)), \
+         patch.object(trade_service, "get_trades_by_user", return_value=[]), \
+         patch.object(trade_service, "is_product_isolated_only", return_value=False), \
+         patch.object(trade_service, "insert_trade", return_value=99), \
+         patch.object(trade_service, "update_trade"), \
+         patch.object(trade_service, "update_trade_stats"), \
+         patch.object(trade_service, "_resolve_fill_data", return_value=archived), \
+         patch.object(trade_service, "_resolve_fill_data_retry", return_value=None), \
+         patch.object(trade_service, "_enqueue_fill_sync"), \
+         patch.object(trade_service, "_submit_with_timeout",
+                      return_value=(True, {"success": True, "digest": "0xd", "size": 2.0, "price": 100.0})), \
+         patch("src.nadobro.trading.order_intents.reserve_order_intent",
+               return_value=(True, {"intent_id": "intent"})), \
+         patch("src.nadobro.trading.order_intents.update_order_intent"):
+        result = trade_service.execute_market_order(
+            telegram_id=42, product="BTC", size=1.0, is_long=True, source="copy")
+
+    assert result["success"] is True and result["size"] == 1.0
+    assert result["sent_size"] == 2.0
+    assert result.get("fill_size") == fill_size
+
+
 def test_market_order_releases_the_intent_on_definite_reject():
     # BEHAVIORAL: without the release the deterministic (nonce-free) copy close
     # intent stays 'recorded' for 120s and a legit retry gets a phantom

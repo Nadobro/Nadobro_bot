@@ -85,6 +85,7 @@ def _run_add(existing, leader, *, margin=100.0, max_lev=20.0, leader_max_notiona
     with patch.object(cs, "execute_market_order", recorder), \
          patch.object(cs, "grow_copy_position", lambda *a: grown.append(a)), \
          patch.object(cs, "get_product_max_leverage", lambda *a, **k: 20.0), \
+         patch.object(cs, "get_product_min_quote_notional_usd", lambda *a, **k: 10.0), \
          patch.object(cs, "get_product_name", lambda *a, **k: "HYPE-PERP"), \
          patch.object(cs, "get_copy_mirror",
                       lambda *_a, **_k: (mirror_live if mirror_live is not None

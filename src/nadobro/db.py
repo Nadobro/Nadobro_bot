@@ -1551,6 +1551,11 @@ def init_db():
                 ALTER TABLE copy_mirrors ADD COLUMN IF NOT EXISTS last_unrealized_pnl_usd DOUBLE PRECISION DEFAULT 0;
                 ALTER TABLE copy_mirrors ADD COLUMN IF NOT EXISTS last_rail_checked_at TIMESTAMPTZ;
                 ALTER TABLE copy_mirrors ADD COLUMN IF NOT EXISTS strategy_session_id BIGINT;
+                -- The wallet the mirror was started on. NULL on older rows: unknown.
+                ALTER TABLE copy_mirrors ADD COLUMN IF NOT EXISTS follower_address TEXT;
+                -- The user (or a bracket) closed this copy on the venue: the leader's
+                -- position is not copied again until the leader has left it.
+                ALTER TABLE copy_positions ADD COLUMN IF NOT EXISTS reentry_blocked BOOLEAN DEFAULT false;
 
                 ALTER TABLE copy_trades ADD COLUMN IF NOT EXISTS original_trade_digest TEXT;
                 ALTER TABLE copy_trades ADD COLUMN IF NOT EXISTS copied_order_digest TEXT;

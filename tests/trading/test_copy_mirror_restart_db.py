@@ -88,3 +88,58 @@ def test_restart_resets_accounting_and_session(trader_id):
     # the rail must NOT fire on a fresh run.
     net = float(row["cumulative_pnl"]) + 0.0 - float(row["cumulative_fees_usd"])
     assert _rail_decision(net, float(row["total_allocated_usd"]), 10.0, 0.0) is None
+
+
+def _mirror(trader_id, **over):
+    from src.nadobro.models.database import create_copy_mirror_v2
+
+    return create_copy_mirror_v2(**{**dict(
+        user_id=_USER, trader_id=trader_id, network="mainnet", margin_per_trade=100.0,
+        max_leverage=5.0, total_allocated_usd=500.0,
+    ), **over})
+
+
+def test_the_wallet_is_recorded_and_only_a_missing_one_is_filled_in(trader_id):
+    """walletrelinkstalestate-copy-acts-on-new-wallet"""
+    from src.nadobro.models.database import get_copy_mirror, set_mirror_follower, stop_copy_mirror
+
+    mirror_id = _mirror(trader_id)
+    assert get_copy_mirror(mirror_id)["follower_address"] is None
+    set_mirror_follower(mirror_id, "0xAAAA")
+    set_mirror_follower(mirror_id, "0xBBBB")
+    assert get_copy_mirror(mirror_id)["follower_address"] == "0xaaaa"
+    stop_copy_mirror(mirror_id)
+    assert _mirror(trader_id, follower_address="0xbbbb") == mirror_id
+    assert get_copy_mirror(mirror_id)["follower_address"] == "0xbbbb"
+
+
+def test_a_manual_exit_blocks_reentry_for_this_run_only(trader_id):
+    """copydesk-17-copy-reopens-manual-close"""
+    from src.nadobro.models.database import (
+        clear_reentry_block,
+        close_copy_position,
+        get_reentry_blocks,
+        insert_copy_position,
+        stop_copy_mirror,
+    )
+
+    mirror_id = _mirror(trader_id)
+
+    def closed(pid, **kw):
+        row = insert_copy_position({
+            "mirror_id": mirror_id, "user_id": _USER, "product_id": pid, "product_name": f"P{pid}-PERP",
+            "side": "long", "entry_price": 100.0, "size": 1.0, "leverage": 1.0,
+        })
+        close_copy_position(row, **kw)
+
+    closed(2, reason="external_close", block_reentry=True)
+    closed(4, reason="leader_closed")
+    blocks = [(r["product_id"], r["side"]) for r in get_reentry_blocks(mirror_id)]
+    assert blocks == [(2, "long")]
+    clear_reentry_block(mirror_id, 2)
+    assert get_reentry_blocks(mirror_id) == []
+
+    closed(2, reason="external_close", block_reentry=True)
+    stop_copy_mirror(mirror_id)
+    assert _mirror(trader_id) == mirror_id
+    assert get_reentry_blocks(mirror_id) == [], "copying again is the user's new decision"

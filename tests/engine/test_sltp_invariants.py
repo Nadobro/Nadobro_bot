@@ -2419,3 +2419,37 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
     # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
     assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
     assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
+
+
+def test_the_copy_budget_caps_all_copied_positions_together():
+    """copydesk-08-copy-budget-not-a-cap: the stop is a percentage of the budget, so margin
+    beyond the budget made every loss larger than the percentage the user set.
+    Behaviour: tests/trading/test_copy_money_guards.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    # $500 budget, one $400 position open: $100 is left, whatever the trade size asks for.
+    held = [{"size": 8.0, "entry_price": 100.0, "leverage": 2.0}]
+    left = 500.0 - cs._committed_margin(990_001, held, 250.0)
+    assert left == pytest.approx(100.0)
+    assert cs._fit_to_budget(5.0, 100.0, 2.0, left, 100.0) * 100.0 / 2.0 == pytest.approx(100.0)
+    # A sub-minimum rest is not raised to the minimum past the budget: nothing is opened.
+    assert cs._fit_to_budget(5.0, 100.0, 1.0, 50.0, 100.0) == 0.0
+
+
+def test_a_copy_never_acts_on_a_wallet_it_was_not_started_on(monkeypatch):
+    """walletrelinkstalestate-copy-acts-on-new-wallet: the flatten (user stop, SL/TP rail)
+    sold positions of the wallet linked later. Behaviour: tests/trading/test_copy_money_guards.py."""
+    pytest.importorskip("psycopg2")
+    from types import SimpleNamespace
+
+    from src.nadobro.trading import copy_service as cs
+
+    sent = []
+    monkeypatch.setattr(cs, "get_user", lambda _u: SimpleNamespace(main_address="0xBBBB"))
+    monkeypatch.setattr(cs, "get_copy_mirror", lambda _m: {"id": 5, "follower_address": "0xaaaa"})
+    monkeypatch.setattr(cs, "get_open_copy_positions", lambda _m: [
+        {"id": 1, "product_id": 2, "product_name": "BTC-PERP", "side": "long", "size": 1.0}])
+    monkeypatch.setattr(cs, "execute_market_order", lambda **k: sent.append(k) or {"success": True})
+    closed, _pnl, _notional, errors = cs._flatten_mirror_positions(5, 42, "mainnet")
+    assert sent == [] and closed == 0 and errors

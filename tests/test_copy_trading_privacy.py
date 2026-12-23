@@ -321,7 +321,9 @@ class CopyServiceNetworkTests(unittest.IsolatedAsyncioTestCase):
             copy_service, "get_product_name", return_value="BTC-PERP"
         ) as product_name_spy, patch.object(
             copy_service, "get_product_max_leverage", return_value=5.0
-        ), patch.object(copy_service, "_execute_maker_open", side_effect=_capture_maker), patch.object(
+        ), patch.object(
+            copy_service, "get_product_min_quote_notional_usd", return_value=10.0
+        ), patch.object(copy_service, "get_reentry_blocks", return_value=[]), patch.object(copy_service, "_execute_maker_open", side_effect=_capture_maker), patch.object(
             copy_service, "update_mirror_accounting"
         ), patch.object(
             copy_service, "insert_copy_position", return_value=123
