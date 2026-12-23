@@ -1618,6 +1618,7 @@ class NadoClient:
                         "side": "LONG" if float(amount) > 0 else "SHORT",
                         "product_id": product_id,
                         "product_name": get_product_name(product_id),
+                        **self._open_order_filled(o.amount, getattr(o, "unfilled_amount", None)),
                     })
                 with _caches_lock:
                     _open_orders_cache[cache_key] = {"data": orders, "ts": time.time()}
@@ -1670,6 +1671,7 @@ class NadoClient:
                             ),
                             "product_id": product_id,
                             "product_name": get_product_name(product_id),
+                            **self._open_order_filled(o.get("amount"), o.get("unfilled_amount")),
                         }
                     )
                 with _caches_lock:
@@ -1683,6 +1685,16 @@ class NadoClient:
         # poisoned ``[]`` — every resting quote then read as "gone". The cache
         # keeps its last SUCCESSFUL snapshot; the caller learns the read failed.
         return None if refresh else []
+
+    @staticmethod
+    def _open_order_filled(amount, unfilled) -> dict:
+        """``{"filled": <human base>}`` for an open-order row, or ``{}`` when the
+        venue did not say. The engine cannot see a partial fill without it."""
+        try:
+            total, rest = abs(int(amount)), abs(int(unfilled))
+        except (TypeError, ValueError):
+            return {}
+        return {"filled": max(0, total - rest) / 1e18}
 
     def _open_orders_for_sender_batched(
         self,
@@ -1764,6 +1776,7 @@ class NadoClient:
                         "side": "LONG" if float(amount) > 0 else "SHORT",
                         "product_id": pid,
                         "product_name": get_product_name(pid, network=self.network, client=self),
+                        **self._open_order_filled(o.amount, getattr(o, "unfilled_amount", None)),
                     }
                 )
             cache_key = (self.network, str(sender), pid)
