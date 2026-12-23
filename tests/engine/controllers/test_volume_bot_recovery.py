@@ -259,6 +259,49 @@ def test_a_cross_never_buys_more_than_the_cycle_size(clock):
     asyncio.run(body())
 
 
+def test_one_failed_book_read_during_a_cross_loses_no_volume(clock):
+    """The cross reads the book, takes the maker order off, and reads it again."""
+    async def body():
+        venue = Venue()
+        c, orch = _bot(venue)
+        await orch.spawn_controller(c)
+        venue.fill_order(venue.placed[0].id, amount=D("0.3"), partial=True)
+        real, reads = venue.order_book, []
+
+        async def second_read_fails(pair):
+            reads.append(pair)
+            if len(reads) == 2:
+                raise AdapterError("no book")
+            return await real(pair)
+        venue.order_book = second_read_fails
+        await _tick(c, clock, 400)
+        assert len(reads) == 2 and not _open_orders(venue)
+        while not c.cycles_completed:
+            for order in _open_orders(venue):
+                venue.fill_order(order.id)
+            await _tick(c, clock, 2)
+            assert len(venue.placed) < 10
+        traded = sum(o.filled_quote for o in venue.placed)
+        assert c.session_volume_usd == traded and traded > D(190)
+    asyncio.run(body())
+
+
+def test_a_cross_that_is_refused_every_time_sells_what_was_bought(clock):
+    async def body():
+        venue = Venue()
+        c, orch = _bot(venue)
+        await orch.spawn_controller(c)
+        venue.fill_order(venue.placed[0].id, amount=D("0.3"), partial=True)
+        venue.refuse = 3 * Executor.MAX_ATTEMPTS
+        await _tick(c, clock, 400)
+        for _ in range(4):
+            await _tick(c, clock, 15)
+        assert not c.completed, c.stop_reason
+        assert [o.amount_base for o in venue.side(TradeType.SELL)] == [D("0.3")]
+        assert c.session_volume_usd == c.entry_quote > 0
+    asyncio.run(body())
+
+
 # -- the cancelled order's fill is not listed yet -------------------------------------
 def test_a_leg_is_not_bought_again_before_the_last_word_on_its_cancel(clock):
     async def body():
@@ -362,6 +405,15 @@ async def _cut(step, venue):
     return venue.placed[-1]
 
 
+async def _finished(orch, c):
+    """Wait until the placement that was cut short is finished, however slow the machine."""
+    for _ in range(10_000):
+        if not orch.finishing(c.id):
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("the interrupted placement never finished")
+
+
 @pytest.mark.parametrize("algo", ["taker", "twap"])
 def test_a_buy_cut_short_is_not_bought_twice(clock, algo):
     async def body():
@@ -373,7 +425,7 @@ def test_a_buy_cut_short_is_not_bought_twice(clock, algo):
         assert len(venue.placed) == 1, "placed again with the first one in the air"
         venue.fill_order(order.id)
         venue.gate.set()
-        await asyncio.sleep(0.01)
+        await _finished(orch, c)
         venue.gate = None
         await _tick(c, clock, 1)
         await _tick(c, clock, 1)
@@ -388,7 +440,7 @@ def test_a_resting_buy_cut_short_is_taken_off_and_placed_again(clock):
         c, orch = _bot(venue)
         order = await _cut(orch.spawn_controller(c), venue)
         venue.gate.set()
-        await asyncio.sleep(0.01)
+        await _finished(orch, c)
         venue.gate = None
         await _tick(c, clock, 1)
         assert venue._orders[order.id].state is OrderState.CANCELLED
@@ -407,7 +459,7 @@ def test_a_sell_cut_short_is_not_sold_twice(clock):
         order = await _cut(orch.tick_controller(c.id), venue)
         venue.fill_order(order.id)
         venue.gate.set()
-        await asyncio.sleep(0.01)
+        await _finished(orch, c)
         venue.gate = None
         await _tick(c, clock, 1)
         assert len(venue.side(TradeType.SELL)) == 1
@@ -432,7 +484,7 @@ def test_a_placement_cut_short_and_then_refused_is_placed_again(clock):
         with pytest.raises(asyncio.CancelledError):
             await task
         go.set()
-        await asyncio.sleep(0.01)
+        await _finished(orch, c)
         venue.place_order = real
         assert not orch.list(c.id, active_only=True)
         await _tick(c, clock, 1)

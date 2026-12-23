@@ -53,9 +53,14 @@ async def _cut(step, venue):
         await task
 
 
-async def _reply(venue):
+async def _reply(venue, orch, c):
+    """Let the hanging placement answer, and wait until it is finished."""
     venue.go.set()
-    await asyncio.sleep(0.05)
+    for _ in range(10_000):
+        if not orch.finishing(c.id):
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("the interrupted placement never finished")
 
 
 def test_long_leg_cut_short_is_closed_again():
@@ -65,7 +70,7 @@ def test_long_leg_cut_short_is_closed_again():
         await _cut(orch.spawn_controller(c), venue)
         await orch.tick_controller(c.id)
         assert venue.calls == 1, "nothing may be placed while the first leg is in the air"
-        await _reply(venue)
+        await _reply(venue, orch, c)
         for _ in range(4):
             await orch.tick_controller(c.id)
         assert venue.venue_held["L"] == 0, "the long leg was left naked"
@@ -79,7 +84,7 @@ def test_short_leg_cut_short_completes_the_hedge():
         venue = SlowVenue(slow=2)
         orch, c = _dn(venue, InventoryRepository())
         await _cut(orch.spawn_controller(c), venue)
-        await _reply(venue)
+        await _reply(venue, orch, c)
         await orch.tick_controller(c.id)
         assert c.phase is DNPhase.HOLDING and c.opened_at is not None
         assert venue.venue_held["L"] == -venue.venue_held["S"] != 0
@@ -95,8 +100,7 @@ def test_an_open_that_placed_nothing_is_tried_again(monkeypatch):
         orch, c = _dn(venue, InventoryRepository())
         await _cut(orch.spawn_controller(c), venue)
         venue.fail_on, venue.fail_remaining = {"place_order"}, 9
-        await _reply(venue)
-        await asyncio.sleep(1)               # the executor's own retries run out
+        await _reply(venue, orch, c)         # after the executor's own retries ran out
         venue.fail_remaining = 0
         for _ in range(3):
             await orch.tick_controller(c.id)
@@ -112,7 +116,7 @@ def test_a_close_cut_short_is_not_sent_twice():
         await orch.spawn_controller(c)
         await _cut(orch.tick_controller(c.id), venue)
         assert c.phase is DNPhase.CLOSING
-        await _reply(venue)
+        await _reply(venue, orch, c)
         for _ in range(4):
             await orch.tick_controller(c.id)
         assert c.phase is DNPhase.DONE and c.cycles_completed == 1
@@ -128,7 +132,7 @@ def test_a_stop_during_the_open_leaves_nothing_behind():
         await _cut(orch.spawn_controller(c), venue)
         stop = asyncio.ensure_future(orch.stop_controller(c.id))
         await asyncio.sleep(0.05)
-        await _reply(venue)
+        await _reply(venue, orch, c)
         await stop
         assert venue.venue_held == {"L": 0, "S": 0}
     asyncio.run(body())

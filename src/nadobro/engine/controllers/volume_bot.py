@@ -647,6 +647,10 @@ class VolumeBotController(Controller):
             # loss limit was reached: nobody else watches what is held.
             if self._refusals < bound or (not buying and self._emergency_exit_reason):
                 return
+            if buying and self.entry_base > 0:
+                self._refusals = 0
+                self._leg_next = "requote"       # no more of it: sell what was bought
+                return
         self._complete("buy_spawn_failed" if buying else "sell_spawn_failed")
 
     def _claim_unclaimed(self) -> None:
@@ -920,7 +924,9 @@ class VolumeBotController(Controller):
 
     def _enter_market_closed(self) -> None:
         self.market_closed = True
-        if self.phase not in ("done",):
+        # A buy that is part filled goes on with its leg when the book is back: the
+        # resume from "market_closed" sells what is held without booking the buy.
+        if self.phase != "done" and not (self.phase == "pending_fill" and self.entry_base > 0):
             self.phase = "market_closed"
         if not self._market_closed_logged:
             self._market_closed_logged = True
