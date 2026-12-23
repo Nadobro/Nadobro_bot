@@ -713,8 +713,10 @@ def _parse_match(match: dict) -> dict:
 # Public API
 # ---------------------------------------------------------------------------
 
-def query_orders_by_digests(network: str, digests: list[str]) -> dict[str, dict]:
-    """Batch lookup of order fill data keyed by digest."""
+def query_orders_by_digests(network: str, digests: list[str], *, strict: bool = False) -> dict[str, dict]:
+    """Batch lookup of order fill data keyed by digest. ``strict`` raises
+    :class:`ArchiveReadUnavailable` when the archive could not be read, so "no
+    such fill" can be told apart from "no answer"."""
     unique: list[str] = []
     seen: set[str] = set()
     for digest in digests or []:
@@ -729,6 +731,8 @@ def query_orders_by_digests(network: str, digests: list[str]) -> dict[str, dict]
     url = archive_url_for_network(network)
     payload = {"orders": {"digests": unique}}
     result = _post(url, payload)
+    if result is None and strict:
+        raise ArchiveReadUnavailable("orders-by-digest read unavailable")
     if not result:
         return {}
 

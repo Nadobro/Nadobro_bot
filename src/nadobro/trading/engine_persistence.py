@@ -423,6 +423,7 @@ class DbTradeRecorder:
             pass
         if session_id is not None:
             data["strategy_session_id"] = int(session_id)
+        already_synced = False
         if order_id:
             data["order_digest"] = str(order_id)
             # Idempotency: if venue-sync already recorded this fill authoritatively
@@ -433,20 +434,39 @@ class DbTradeRecorder:
             # (not duplicated); when venue-sync runs first (it can beat the
             # executor's fill detection by tens of seconds), this guard stops the
             # recorder from double-counting the fill.
-            from src.nadobro.db import query_one as _qone
+            from src.nadobro.db import execute as _exec, query_one as _qone
             _tbl = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
             try:
-                if _qone(
+                already_synced = bool(_qone(
                     f"SELECT 1 FROM {_tbl} WHERE order_digest = %s "
-                    f"AND submission_idx IS NOT NULL LIMIT 1",
-                    (str(order_id),),
-                ):
-                    return
+                    f"AND user_id = %s AND submission_idx IS NOT NULL LIMIT 1",
+                    (str(order_id), int(user_id)),
+                ))
             except Exception:  # noqa: BLE001 - dedupe probe is best-effort
                 pass
+            if already_synced and session_id is not None:
+                return
+            if already_synced:
+                # Desk fill: only the ROW is a duplicate. Its volume is credited
+                # below and nowhere else, once per call (each call is one new
+                # fill increment). Give the synced row what only we know.
+                try:
+                    _exec(
+                        f"""
+                        UPDATE {_tbl}
+                           SET via_nadobro = TRUE,
+                               product_name = CASE WHEN COALESCE(product_id, 0) = 0 THEN %s ELSE product_name END,
+                               product_id = COALESCE(NULLIF(product_id, 0), %s)
+                         WHERE order_digest = %s AND user_id = %s AND submission_idx IS NOT NULL
+                        """,
+                        (product_name, int(product_id), str(order_id), int(user_id)),
+                    )
+                except Exception:  # noqa: BLE001 - labels only; the credit below must still run
+                    _recorder_logger.debug("synced desk row not labelled digest=%s", order_id, exc_info=True)
         if realized_pnl is not None:
             data["realized_pnl"] = str(_dec(realized_pnl))
-        insert_trade(data, network=network)
+        if not already_synced:
+            insert_trade(data, network=network)
 
         if session_id is None:
             # Desk volume counts toward the user's volume counters + referral

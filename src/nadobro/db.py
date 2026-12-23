@@ -845,6 +845,9 @@ def init_db():
             # fallback for rows synced before these columns existed.
             ("builder_id", "INT"),
             ("builder_fee_x18", "NUMERIC(78,0)"),
+            # The venue subaccount the fill belongs to: a user can link another
+            # wallet later. NULL = written before this column existed.
+            ("subaccount", "TEXT"),
         ]
         with conn.cursor() as cur:
             for net in ("testnet", "mainnet"):
@@ -857,14 +860,21 @@ def init_db():
                     except Exception:
                         conn.rollback()
                 # Unique index used by nado_sync._write_matches to dedupe fills.
+                # Per user AND order: both sides of one venue match carry the same
+                # submission_idx. Every row the old global index allowed satisfies
+                # this one, so the swap never touches data. Both statements share a
+                # transaction: the old guard goes only once the new one exists.
                 try:
                     cur.execute(
-                        f"CREATE UNIQUE INDEX IF NOT EXISTS trades_{net}_submission_idx "
-                        f"ON trades_{net} (submission_idx) WHERE submission_idx IS NOT NULL"
+                        f"CREATE UNIQUE INDEX IF NOT EXISTS trades_{net}_user_submission_idx "
+                        f"ON trades_{net} (user_id, submission_idx, COALESCE(order_digest, '')) "
+                        f"WHERE submission_idx IS NOT NULL"
                     )
+                    cur.execute(f"DROP INDEX IF EXISTS trades_{net}_submission_idx")
                     conn.commit()
                 except Exception:
                     conn.rollback()
+                    logger.warning("fill dedupe index swap failed on trades_%s", net, exc_info=True)
             # Also add to the legacy trades table for backwards compat
             for col, col_type in _NEW_TRADE_COLS:
                 try:
@@ -1023,6 +1033,11 @@ def init_db():
                     ADD COLUMN IF NOT EXISTS venue_realized_pnl DOUBLE PRECISION;
                 ALTER TABLE strategy_sessions
                     ADD COLUMN IF NOT EXISTS venue_trade_count INT;
+                -- The wallet the run traded on (owner address or subaccount hex),
+                -- so another linked wallet's fills are never credited to it.
+                -- NULL = unknown (started before this column existed).
+                ALTER TABLE strategy_sessions
+                    ADD COLUMN IF NOT EXISTS subaccount TEXT;
                 CREATE INDEX IF NOT EXISTS idx_strategy_sessions_user
                     ON strategy_sessions (user_id, network, strategy);
                 CREATE INDEX IF NOT EXISTS idx_strategy_sessions_status
@@ -1297,6 +1312,7 @@ def init_db():
                 ALTER TABLE positions ADD COLUMN IF NOT EXISTS close_price NUMERIC(38,18);
                 ALTER TABLE positions ADD COLUMN IF NOT EXISTS close_realized_pnl NUMERIC(38,18);
                 ALTER TABLE positions ADD COLUMN IF NOT EXISTS synced_at TIMESTAMPTZ;
+                ALTER TABLE positions ADD COLUMN IF NOT EXISTS subaccount TEXT;
                 -- migrations/0010_portfolio_workflow.sql: Nado summary often
                 -- omits leverage on cross/isolated rows; accept NULL to avoid
                 -- portfolio sync write failures.
@@ -1357,6 +1373,19 @@ def init_db():
                     ON venue_positions (user_id, network, update_ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_venue_positions_session
                     ON venue_positions (strategy_session_id);
+
+                -- When a window's realized PnL happened (one row per window and
+                -- hour): what it had realized by its previous change, booked as
+                -- the window changes again. The rest (realized_pnl minus these)
+                -- belongs to its last change, so rows without bookings read as
+                -- before and nothing is backfilled.
+                CREATE TABLE IF NOT EXISTS venue_pnl_bookings (
+                    venue_position_id BIGINT NOT NULL REFERENCES venue_positions(id) ON DELETE CASCADE,
+                    hour TIMESTAMPTZ NOT NULL,
+                    booked_at TIMESTAMPTZ NOT NULL,
+                    pnl NUMERIC(38,18) NOT NULL,
+                    PRIMARY KEY (venue_position_id, hour)
+                );
 
                 CREATE TABLE IF NOT EXISTS open_orders (
                     id BIGSERIAL PRIMARY KEY,
@@ -1551,6 +1580,12 @@ def init_db():
                     resolved_at TIMESTAMPTZ
                 );
                 ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+                -- Rotation key for claim_pending_fill_syncs (survives release,
+                -- unlike claimed_at): NULL = never tried yet, claimed first.
+                ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
+                -- Base size already credited to the user's volume (and referrer).
+                -- NULL = queued before the column existed.
+                ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS credited_fill_size DOUBLE PRECISION;
                 CREATE INDEX IF NOT EXISTS idx_fill_sync_pending
                     ON fill_sync_queue (status) WHERE status = 'pending';
                 CREATE INDEX IF NOT EXISTS idx_fill_sync_processing

@@ -2511,7 +2511,9 @@ def _record_close_in_db(
             else:
                 insert_trade(close_trade_data, network=selected_network)
             try:
-                if fill_data:
+                if close_trade_id:
+                    pass  # a queued limit close: sync_pending_fills credits it as it fills
+                elif fill_data:
                     update_trade_stats(telegram_id, close_size * close_price, increment_trade_count=True, network=selected_network)
                 else:
                     update_trade_stats(telegram_id, 0.0, increment_trade_count=True, network=selected_network)
@@ -2573,7 +2575,9 @@ def _record_close_in_db(
             else:
                 insert_trade(close_trade_data, network=selected_network)
             try:
-                if fill_data:
+                if close_trade_id:
+                    pass  # a queued limit close: sync_pending_fills credits it as it fills
+                elif fill_data:
                     update_trade_stats(telegram_id, close_size * close_price, increment_trade_count=True, network=selected_network)
                 else:
                     update_trade_stats(telegram_id, 0.0, increment_trade_count=True, network=selected_network)

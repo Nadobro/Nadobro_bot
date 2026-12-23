@@ -3510,6 +3510,17 @@ async def _evaluate_session_pnl_rail(
     if float(snap.get("margin") or 0.0) <= 0:
         # No margin basis to measure a % against — skip rather than divide by zero.
         return None
+    # POSITION-UNKNOWN (unknownoutcomesiblings-01): the venue position could not be
+    # read and no stored row exists. That is not "flat" and not a loss, so nothing
+    # may fire on it, and the resting venue stop must stay where it is. Vol trades
+    # spot, which never appears in the perp position read, so it is unaffected.
+    if snap.get("position_known") is False and strategy != "vol":
+        logger.warning(
+            "session SL/TP skipped this poll: venue position unreadable user=%s network=%s strategy=%s session=%s",
+            telegram_id, network, strategy, sess.get("id"),
+        )
+        return None
+    position_estimated = bool(snap.get("position_estimated"))
     # Gross figures kept ONLY as the price-vs-fees breakdown for the log/message.
     pnl_gross = float(snap.get("session_pnl") or 0.0)
     pct_gross = float(snap.get("session_pnl_pct") or 0.0)
@@ -3610,7 +3621,8 @@ async def _evaluate_session_pnl_rail(
         # -sl_pct they set (their real loss is price - fees - funding). The buffer
         # above targets the realized net loss at -sl_pct.
         reason = "sl_hit"
-    elif not reason and tp_pct > 0 and pct_net - close_cost >= tp_pct:
+    elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost >= tp_pct:
+        # Never on an estimate: profit is only taken on a position actually read.
         # Symmetric: the TP also clears NET (profit is what the user actually nets)
         # — including the flatten's own fee (GRIDFAM-2026-09-27-SL-CLOSE-FEE).
         reason = "tp_hit"
@@ -3638,7 +3650,8 @@ async def _evaluate_session_pnl_rail(
         # when it actually changed, so a steady position adds no per-poll DB write.
         try:
             from src.nadobro.strategy.venue_stop import sync_session_venue_stop
-            if await sync_session_venue_stop(client, snap, sl_pct, state):
+            # Not off an estimate: the stop already resting was priced from a real read.
+            if not position_estimated and await sync_session_venue_stop(client, snap, sl_pct, state):
                 await _save_state_async(telegram_id, network, state)
         except Exception:  # noqa: BLE001 - backstop must never break the rail
             logger.debug("venue stop sync failed", exc_info=True)
