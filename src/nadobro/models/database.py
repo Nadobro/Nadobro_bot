@@ -683,6 +683,21 @@ def pause_copy_mirror(mirror_id: int):
     )
 
 
+def pause_copy_mirrors(mirror_ids: list[int]) -> list[int]:
+    """Pause these mirrors in one statement and return the ones that are paused now. Safe
+    to repeat after a lost connection."""
+    def _pause(cur):
+        cur.execute(
+            """UPDATE copy_mirrors SET paused = true
+               WHERE id = ANY(%s) AND active = true AND NOT stop_requested
+               RETURNING id""",
+            ([int(i) for i in mirror_ids],),
+        )
+        return [int(r["id"]) for r in cur.fetchall()]
+
+    return run_transaction(_pause)
+
+
 def resume_copy_mirror(mirror_id: int):
     execute(
         "UPDATE copy_mirrors SET paused = false WHERE id = %s AND active = true",
@@ -812,10 +827,11 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
         # owns this mirror until it has flattened. A restart must never reset
         # accounting and resume new opens over a tracked copy position.
         cur.execute(
-            """SELECT id FROM copy_mirrors
+            """SELECT id, active, stop_requested FROM copy_mirrors
                WHERE user_id = %s AND trader_id = %s AND network = %s
                  AND (
-                   stop_requested = true
+                   active = true
+                   OR stop_requested = true
                    OR EXISTS (
                      SELECT 1 FROM copy_positions p
                      WHERE p.mirror_id = copy_mirrors.id AND p.status = 'open'
@@ -825,6 +841,10 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
             (int(user_id), int(trader_id), network),
         )
         pending = cur.fetchone()
+        if pending and pending.get("active") and not pending.get("stop_requested"):
+            # A healthy copy, running or paused. Stopping it is the user's decision, and
+            # the upsert below would reset its accounting under the open positions.
+            return None
         if pending:
             # Rehydrate a legacy inactive orphan into the same flatten-only
             # retry path as a current failed stop. This query is under the

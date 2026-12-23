@@ -485,6 +485,9 @@ def start_copy(
         for m in existing
     ):
         return False, "Your earlier copy is still closing positions. Wait for it to finish before restarting."
+    refusal = _already_copying(telegram_id, trader_id, existing)
+    if refusal:
+        return False, refusal
 
     if margin_per_trade < MIN_MARGIN_PER_TRADE or margin_per_trade > MAX_MARGIN_PER_TRADE:
         return False, f"Margin per trade must be between ${MIN_MARGIN_PER_TRADE} and ${MAX_MARGIN_PER_TRADE}."
@@ -505,7 +508,9 @@ def start_copy(
         follower_address=str(getattr(user, "main_address", None) or "").lower() or None,
     )
     if not mirror_id:
-        return False, "Trader is no longer available, or an earlier copy is still closing."
+        # Another tap may have started it in the meantime.
+        refusal = _already_copying(telegram_id, trader_id, get_user_active_mirrors_v2(telegram_id, network))
+        return False, refusal or "Trader is no longer available, or an earlier copy is still closing."
 
     label = trader.get("label") or trader["wallet_address"][:10]
     # COPY-SESSION: every mirror run is a strategy_sessions row (strategy=
@@ -541,6 +546,28 @@ def start_copy(
         f"📊 Max Leverage: {max_leverage}x\n"
         f"🛑 Stop Loss: {cumulative_stop_loss_pct}% of ${total_allocated_usd:.0f}\n"
         f"🎯 Take Profit: {cumulative_take_profit_pct}% of ${total_allocated_usd:.0f}"
+    )
+
+
+def _already_copying(telegram_id: int, trader_id: int, mirrors) -> Optional[str]:
+    """Why this trader cannot be started: a copy of it exists. Starting over it would
+    reset its accounting under the open positions, so changing settings needs a stop."""
+    mirror = next((
+        m for m in mirrors or []
+        if int(m.get("trader_id") or 0) == int(trader_id) and not m.get("stop_requested")
+    ), None)
+    if mirror is None:
+        return None
+    if mirror.get("paused"):
+        return _user_text(
+            telegram_id,
+            "You already copy this trader and the copy is paused. Tap Resume in My Copies to go on, "
+            "or stop it first to start again with new settings. Nothing was changed.",
+        )
+    return _user_text(
+        telegram_id,
+        "You already copy this trader. Stop that copy first to start again with new settings. "
+        "Nothing was changed.",
     )
 
 
