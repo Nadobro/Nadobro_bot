@@ -17,6 +17,7 @@ from src.nadobro.handlers.formatters import escape_md, fmt_price
 from src.nadobro.utils.visual import money
 from src.nadobro.handlers.keyboards import back_kb, dn_funding_rates_kb, strategy_action_kb, strategy_product_picker_kb
 from src.nadobro.core.async_utils import run_blocking
+from src.nadobro.core.cadence import effective_interval_seconds
 from src.nadobro.handlers.network_guard import (
     active_network,
     bind_cb,
@@ -2946,8 +2947,11 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("20bp", callback_data="strategy:set:rgrid:rgrid_spread_bp:20"),
                 ],
                 [
-                    InlineKeyboardButton("60s", callback_data="strategy:set:rgrid:interval_seconds:60"),
-                    InlineKeyboardButton("120s", callback_data="strategy:set:rgrid:interval_seconds:120"),
+                    # R-Grid never runs slower than the fast cadence, so nothing above
+                    # it is offered (config-interval-buttons-capped-8s).
+                    InlineKeyboardButton("Interval 5s" if sec == 5 else f"{sec}s",
+                                         callback_data=f"strategy:set:rgrid:interval_seconds:{sec}")
+                    for sec in sorted({5, max(5, int(effective_interval_seconds("rgrid", 3600)))})
                 ],
                 # No mode toggle: Reverse Grid has exactly one engine (the venue
                 # price-trigger ladder). The old "Discretion" row drove the retired
