@@ -207,17 +207,93 @@ def _loc_fmt(template: str, **values: object) -> str:
     return localize_text(template).format(**{k: escape_md(str(v)) for k, v in values.items()})
 
 
+def _align_session_size(strategies: dict, strategy_id: str, field: str) -> None:
+    """Keep the margin and the cycle size one number for the maker family.
+
+    The engine deploys on ``cycle_notional_usd`` while the stop, the take profit
+    and the start check measure against ``notional_usd``. A Cycle button moved
+    only the first, so a $250 cycle kept the $3.75 stop of a $75 margin
+    (config-cycle-size-sl-basis). Shared by the tapped and the typed path.
+    """
+    from src.nadobro.strategy.strategy_registry import MARKET_MAKING_STRATEGIES
+    from src.nadobro.users.settings_service import sync_cycle_notional_with_margin
+
+    cfg = strategies.get(strategy_id)
+    if field == "cycle_notional_usd" and strategy_id in MARKET_MAKING_STRATEGIES and isinstance(cfg, dict):
+        cfg["notional_usd"] = cfg["cycle_notional_usd"]
+    if field in ("notional_usd", "cycle_notional_usd"):
+        sync_cycle_notional_with_margin(strategies, strategy_id)
+
+
+def _size_mismatch_note(conf: dict) -> str:
+    """Said only for settings saved with two different sizes (the old Cycle button)."""
+    from src.nadobro.strategy.strategy_registry import session_margin_usd
+
+    cycle, margin = _effective_margin_usd(conf), session_margin_usd(conf)
+    if margin <= 0 or abs(cycle - margin) < 0.005:
+        return ""
+    return _loc_fmt(
+        "⚠️ Cycle size *{cycle}* opens up to *{position}*, but the stop, take profit and start "
+        "check use your *{margin}* margin\\. Set the margin again to make them match\\.",
+        cycle=f"${cycle:,.0f}", position=f"${cycle * _mm_effective_leverage(conf):,.0f}",
+        margin=f"${margin:,.0f}",
+    ) + "\n"
+
+
+def _stop_money_line(strategy_id: str, conf: dict) -> str:
+    """The session stop in dollars, on the margin the rail measures."""
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct, session_margin_usd
+
+    sl, margin = effective_sl_tp_pct(strategy_id, conf)[0], session_margin_usd(conf)
+    if sl <= 0 or margin <= 0:
+        return _size_mismatch_note(conf)
+    return _loc_fmt(
+        "Stops at a net loss of *{loss}* \\({pct} of {margin} margin\\)",
+        loss=f"${margin * sl / 100.0:,.2f}", pct=f"{sl:.2f}%", margin=f"${margin:,.0f}",
+    ) + "\n" + _size_mismatch_note(conf)
+
+
+def _running_step_bp(strategy_id: str, conf: dict) -> float:
+    """The distance between ladder levels the run will use, in bp (0 = unknown).
+
+    Read back from the engine's own mapping, so the fee floor, the user's own
+    D-Grid minimum and the fill-anchored mode (which quotes the raw spread) can
+    never be described differently here (config-grid-spread-floor-undisclosed).
+    """
+    from decimal import Decimal
+
+    try:
+        from src.nadobro.strategy.engine_runtime import map_strategy_config
+
+        cfg = map_strategy_config(
+            strategy_id, dict(conf), Decimal(100), product=str(conf.get("product") or "BTC"))
+        return float(cfg.get("ladder_step_bp") or float(cfg.get("step_pct") or 0.0) * 10000.0)
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(display only: show the setting itself)
+        logger.warning("effective step unavailable for the %s card", strategy_id, exc_info=True)
+        return 0.0
+
+
+def _ladder_spread_text(strategy_id: str, conf: dict) -> str:
+    """The Grid / D-Grid spread as set and, when the engine raises it, the step that runs."""
+    key = "dgrid_spread_bp" if strategy_id == "dgrid" else "spread_bp"
+    raw, step = float(conf.get(key, conf.get("spread_bp", 5.0)) or 0.0), _running_step_bp(strategy_id, conf)
+    return f"{raw:.1f} bp" + (f" (runs at {step:.1f} bp, the minimum step)" if step > raw + 0.05 else "")
+
+
 def _preset_values_line(strategy_id: str, conf: dict) -> str:
     """The stop, target, levels and spread that are in force after a preset change."""
     from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
 
     sl, tp = effective_sl_tp_pct(strategy_id, conf)
-    spread_key = {"rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}.get(strategy_id, "spread_bp")
+    if strategy_id in ("grid", "dgrid"):
+        spread = _ladder_spread_text(strategy_id, conf)
+    else:
+        spread = f"{float(conf.get('rgrid_spread_bp' if strategy_id == 'rgrid' else 'spread_bp') or 0.0):.1f} bp"
     return _loc_fmt(
         "Now in force: stop *{sl}* and take profit *{tp}* of margin, levels *{levels}*, "
         "spread *{spread}*\\.",
         sl=f"{sl:.2f}%", tp=f"{tp:.2f}%", levels=int(float(conf.get("levels") or 0)),
-        spread=f"{float(conf.get(spread_key, conf.get('spread_bp', 0.0)) or 0.0):.1f} bp",
+        spread=spread,
     )
 
 
@@ -588,7 +664,9 @@ async def _handle_strategy(query, data, context, telegram_id):
         selected_product = str(context.user_data.get(f"strategy_pair:{strategy_id}", available_pairs[0]) or available_pairs[0]).upper()
         if selected_product not in available_pairs:
             selected_product = available_pairs[0]
-            context.user_data[f"strategy_pair:{strategy_id}"] = selected_product
+        # Always remembered (and re-checked above on every open), so the config
+        # cards price the pair this card offers to start.
+        context.user_data[f"strategy_pair:{strategy_id}"] = selected_product
         vkb_prev = _vol_market_pref(context) if strategy_id == "vol" else None
         with timed_metric("cb.strategy.preview"):
             preview_text, mid_bias = await run_blocking(
@@ -796,7 +874,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             conf = _conf_for_card(settings, strategy_id, context, network)
             section = "setup"
             context.user_data[f"strategy_config_section:{strategy_id}"] = section
-            margin_t = float(conf.get("notional_usd", 100.0) or 0.0)
+            margin_t = _effective_margin_usd(conf)
             lev_t = int(turbo_cfg["mm_leverage_override"])
             deployed_t = margin_t * lev_t
             # The stop key differs by strategy (mid/grid: sl_pct; rgrid/dgrid:
@@ -805,10 +883,13 @@ async def _handle_strategy(query, data, context, telegram_id):
                 turbo_cfg.get("sl_pct", turbo_cfg.get("rgrid_stop_loss_pct", 0.0)) or 0.0
             )
             move_t = sl_t / max(lev_t, 1)
-            mode_note = (
-                "touch\\-joined quotes \\(fills at organic flow\\)" if strategy_id == "mid"
-                else "tight 3bp quoting"
-            )
+            if strategy_id == "mid":
+                mode_note = "touch\\-joined quotes \\(fills at organic flow\\)"
+            else:
+                # The step that runs, not the 3bp the preset writes: Grid and
+                # D-Grid are floored at the round-trip fee, R-Grid at 15bp.
+                step_t = _running_step_bp(strategy_id, conf) or turbo_cfg["spread_bp"]
+                mode_note = f"{escape_md(f'{step_t:.1f} bp')} steps"
             turbo_note = (
                 f"*🚀 Turbo Volume preset applied for {escape_md(selected_product)}*\n"
                 f"⚡ {lev_t}x leverage \\(pair max\\): \\${escape_md(f'{margin_t:,.0f}')} margin quotes "
@@ -1123,10 +1204,7 @@ async def _handle_strategy(query, data, context, telegram_id):
                 cfg[field] = int(value)
             else:
                 cfg[field] = value
-            if field == "notional_usd":
-                from src.nadobro.users.settings_service import sync_cycle_notional_with_margin
-
-                sync_cycle_notional_with_margin(strategies, strategy_id)
+            _align_session_size(strategies, strategy_id, field)
 
         network, settings = update_user_settings(telegram_id, _mutate)
         conf = _conf_for_card(settings, strategy_id, context, network)
@@ -1831,6 +1909,19 @@ def _mm_effective_leverage(conf: dict) -> float:
     return _effective_leverage(conf, 1.0)
 
 
+def _pair_max_leverage(product: str | None, network: str | None) -> float | None:
+    """The pair's leverage ceiling, or None when there is no pair or no answer.
+    Never asked for a missing pair: the lookup answers 1x for an unknown name."""
+    if not product:
+        return None
+    try:
+        from src.nadobro.config import get_product_max_leverage as _gpml
+
+        return max(1.0, float(_gpml(str(product), network=network)))
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown cap -> no cap shown)
+        return None
+
+
 def _start_leverage_for_card(
     settings: dict, strategy_id: str, product: str | None, network: str | None,
 ) -> float:
@@ -1856,20 +1947,11 @@ def _start_leverage_for_card(
         default_lev = 3.0
     if strategy_id == "dn":
         return max(1.0, min(default_lev, 5.0))
-    if strategy_id in ("grid", "rgrid", "dgrid", "mid") and product:
-        try:
-            from src.nadobro.config import get_product_max_leverage as _gpml
+    if strategy_id in ("grid", "rgrid", "dgrid", "mid"):
+        from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
 
-            from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
-
-            strategy_cfg = settings.get("strategies", {}).get(strategy_id, {}) or {}
-            try:
-                pair_max = max(1.0, float(_gpml(str(product), network=network)))
-            except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown cap -> the default alone)
-                pair_max = None
-            return resolve_mm_session_leverage(strategy_cfg, pair_max)
-        except Exception:  # noqa: BLE001  # policy: degrade-ok(card falls back to the user default)
-            return max(1.0, default_lev)
+        strategy_cfg = settings.get("strategies", {}).get(strategy_id, {}) or {}
+        return resolve_mm_session_leverage(strategy_cfg, _pair_max_leverage(product, network))
     return max(1.0, default_lev)
 
 
@@ -2073,6 +2155,7 @@ def _mm_sizing_line(conf: dict) -> str:
         f"Leverage: *{escape_md(f'{eff_lev:.0f}x')}* \\({escape_md(src)}\\) \\| "
         f"Position: *{escape_md(f'${deployed:,.0f}')}* \\(margin×lev\\)\n"
         f"Preset: *{escape_md(preset_label)}*"
+        + (f"\n{mismatch}" if (mismatch := _size_mismatch_note(conf).rstrip()) else "")
     )
 
 
@@ -2216,11 +2299,30 @@ def _conf_for_card(
     # stop-budget cap and its four warning tiers) was computed at a hardcoded 3x
     # while the engine ran at up to 50x. setdefault, so a stored value or an
     # explicit mm_leverage_override still wins, exactly as in the engine.
-    conf.setdefault(
-        "leverage",
-        _start_leverage_for_card(settings, strategy_id, conf.get("product"), network),
-    )
+    product = conf.get("product")
+    if strategy_id in MARKET_MAKING_STRATEGIES:
+        # BTC is what every other reader of an unset pair assumes. Not for vol/dn:
+        # their product feeds a spot-book lookup, where BTC is not a listed name.
+        product = product or "BTC"
+        pair_max = _pair_max_leverage(product, network)
+        if pair_max:
+            conf["pair_max_leverage"] = pair_max     # the engine caps an override with it
+    conf.setdefault("leverage", _start_leverage_for_card(settings, strategy_id, product, network))
     return conf
+
+
+def _effective_leg_usd(user_leg_usd: float, spot_base: str | None, network: str) -> tuple[float, float]:
+    """``(size that will be bought, venue minimum behind it)`` for one spot leg."""
+    if not spot_base or user_leg_usd <= 0:
+        return user_leg_usd, 0.0
+    try:
+        from src.nadobro.quant.mm_quote_math import min_closeable_entry_notional
+        from src.nadobro.venue.product_catalog import spot_min_notional_cached
+
+        floor = float(spot_min_notional_cached(spot_base, network) or 0.0)
+        return max(float(user_leg_usd), float(min_closeable_entry_notional(floor))), floor
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(display only: show the size as typed)
+        return user_leg_usd, 0.0
 
 
 def _leg_size_display(user_leg_usd: float, spot_base: str | None, network: str) -> str:
@@ -2236,16 +2338,7 @@ def _leg_size_display(user_leg_usd: float, spot_base: str | None, network: str) 
     value rather than blocking the tap on a venue read.
     """
     plain = f"${user_leg_usd:,.0f}"
-    if not spot_base or user_leg_usd <= 0:
-        return escape_md(plain)
-    try:
-        from src.nadobro.venue.product_catalog import spot_min_notional_cached
-        from src.nadobro.quant.mm_quote_math import min_closeable_entry_notional
-
-        floor = spot_min_notional_cached(spot_base, network)
-        effective = min_closeable_entry_notional(floor or 0.0)
-    except Exception:  # noqa: BLE001 - display only, never break the card
-        return escape_md(plain)
+    effective, floor = _effective_leg_usd(user_leg_usd, spot_base, network)
     if effective <= user_leg_usd:
         return escape_md(plain)
     return (
@@ -2310,7 +2403,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         if section == "risk":
             return (
                 "⚙️ *GRID · Risk*\n\n"
-                f"PnL TP/SL: *{escape_md(f'{tp_pct:.2f}% / {sl_pct:.2f}%')}* of margin\n\n"
+                f"PnL TP/SL: *{escape_md(f'{tp_pct:.2f}% / {sl_pct:.2f}%')}* of margin\n"
+                f"{_stop_money_line(strategy, conf)}\n"
                 "Judged NET of fees on live PnL including unrealised\\.\n\n"
                 "The net\\-exposure cap governs FILLED inventory: once a side is "
                 "over the cap only the reducing side keeps quoting\\. Resting "
@@ -2339,7 +2433,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         return (
             "⚙️ *GRID · Core*\n\n"
             f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
-            f"Spread: *{escape_md(f'{spread_bp:.1f} bp')}* \\| Bias: *{escape_md(g_bias_str)}*\n"
+            f"Spread: *{escape_md(_ladder_spread_text('grid', conf))}* \\| Bias: *{escape_md(g_bias_str)}*\n"
             f"{_mode_line}"
             f"POV: *{escape_md(pov_label)}* \\(per\\-cycle pacing from Nado 24h volume\\)\n"
             f"{_mm_sizing_line(conf)}\n"
@@ -2367,7 +2461,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
                 "⚙️ *Reverse GRID · Risk*\n\n"
                 f"PnL stop: *{escape_md(pnl_sl)}* \\| "
                 f"PnL take profit: *{escape_md(pnl_tp)}*\n"
-                f"{_budget_line}\n"
+                f"{_budget_line}{_size_mismatch_note(conf)}\n"
                 "Both are % of MARGIN, measured on live PnL \\(realized \\+ open\\) "
                 "NET of fees — the session rail behind every position\\. Every rung "
                 "fills as a TAKER when its trigger fires and the trailing stop crosses "
@@ -2480,7 +2574,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             return (
                 "⚡ *Dynamic GRID · Risk*\n\n"
                 f"PnL stop: *{escape_md(pnl_sl)}* \\| PnL take profit: *{escape_md(pnl_tp)}*\n"
-                f"Trend stop: *{escape_md(_stop_lbl)}* \\| Trend trail: *{escape_md(_trail_lbl)}*\n\n"
+                f"Trend stop: *{escape_md(_stop_lbl)}* \\| Trend trail: *{escape_md(_trail_lbl)}*\n"
+                f"{_stop_money_line(strategy, conf)}\n"
                 "PnL stop/TP are % of MARGIN on live PnL \\(realized \\+ open\\) NET of "
                 "fees, and run in BOTH phases\\. On top: the GRID phase scales out in tiers "
                 "up to the take profit, and the RGRID phase runs the trigger ladder's "
@@ -2493,7 +2588,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         return (
             "⚡ *Dynamic GRID · Core*\n\n"
             f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
-            f"Levels: *{escape_md(levels)}* \\| Starting spread: *{escape_md(f'{spread_bp:.1f} bp')}*\n"
+            f"Levels: *{escape_md(levels)}* \\| Starting spread: *{escape_md(_ladder_spread_text('dgrid', conf))}*\n"
             f"Mode: *{escape_md(_mode)}* \\| POV: *{escape_md(pov_label)}*\n"
             f"{_mm_sizing_line(conf)}\n"
             f"{_run_duration_line(conf, 'dgrid')}\n\n"
@@ -2535,7 +2630,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             return (
                 "⚙️ *MID MODE · Risk*\n\n"
                 f"Take profit: *{escape_md(f'{tp_pct:.2f}%')}* of margin\n"
-                f"Stop loss: *{escape_md(f'{sl_pct:.2f}%')}* of margin\n\n"
+                f"Stop loss: *{escape_md(f'{sl_pct:.2f}%')}* of margin\n"
+                f"{_stop_money_line(strategy, conf)}\n"
                 f"Inventory protection: *{escape_md(f'${soft_limit:,.0f} soft / ${hard_limit:,.0f} hard{_inv_auto_tag}')}*\n"
                 f"Expected budget: *{escape_md(_budget_str)}*\n\n"
                 "Soft inventory widens and rebalances both sides\\. Hard inventory leaves only "
@@ -3415,6 +3511,11 @@ def _build_strategy_preview_text(
         except Exception:
             _pair_max = None
         leverage = resolve_mm_session_leverage(conf, _pair_max)
+        # What the run will hand the engine. A copy: ``conf`` is the stored settings
+        # and also goes to the session snapshot below.
+        run_conf = {**conf, "product": product, "leverage": leverage, "pair_max_leverage": _pair_max or 0.0}
+        size_note = _size_mismatch_note(run_conf)
+        size_note = f"• {size_note}" if size_note else ""
     elif strategy_id == "vol":
         if (vol_market or "perp").lower() == "spot":
             leverage = 1.0
@@ -3618,7 +3719,7 @@ def _build_strategy_preview_text(
         max_spread = float(conf.get("dgrid_max_spread_bp", 50.0))
         _dg_sl = float(conf.get("rgrid_stop_loss_pct", conf.get("sl_pct", _default_sl_pct("dgrid"))) or 0.0)
         _dg_spread_key = "rgrid_spread_bp" if float(conf.get("rgrid_spread_bp", 0) or 0) > 0 else "dgrid_spread_bp"
-        _dg_plan = rgrid_trigger_plan(conf, _dg_sl, spread_key=_dg_spread_key)
+        _dg_plan = rgrid_trigger_plan(run_conf, _dg_sl, spread_key=_dg_spread_key)
         _dg_trend_lbl = (
             f"{_dg_plan.levels} rungs/side x {float(_dg_plan.step_pct) * 10000.0:.0f}bp"
             if float(conf.get("dgrid_trend_follow", 1) or 0) >= 0.5 else "off (Grid only)"
@@ -3640,9 +3741,9 @@ def _build_strategy_preview_text(
             )
         if not mm_budget_ok:
             warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order ~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need ~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
+                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
+                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
+                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
             )
         return (
             "⚡ *Dynamic GRID Dashboard*\n"
@@ -3654,9 +3755,11 @@ def _build_strategy_preview_text(
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
+            f"{size_note}"
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
-            f"*~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
-            f"• Levels: *{escape_md(str(levels))}*\n"
+            f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
+            f"• Levels: *{escape_md(str(levels))}* \\| "
+            f"Starting spread: *{escape_md(_ladder_spread_text('dgrid', run_conf))}*\n"
             f"• Phase: *{escape_md(phase)}* \\| Variance: *{escape_md(f'{variance:.2f}')}*\n"
             f"• Realized move: *{escape_md(f'{realized_move:.1f}bp')}* \\| Reset: *{escape_md(f'{reset_bp:.1f}bp')}*\n"
             f"• Hysteresis: *{escape_md(f'{range_on:.2f} / {trend_on:.2f}')}* \\| Spread: *{escape_md(f'{min_spread:.0f}-{max_spread:.0f}bp')}*\n"
@@ -3691,9 +3794,9 @@ def _build_strategy_preview_text(
             )
         if not mm_budget_ok:
             warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order ~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need ~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
+                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
+                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
+                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
             )
         return (
             "📊 *GRID Dashboard*\n"
@@ -3705,10 +3808,12 @@ def _build_strategy_preview_text(
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
+            f"{size_note}"
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
-            f"*~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
+            f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
             f"• Levels: *{escape_md(str(levels))}*\n"
-            f"• Spread: *{escape_md(f'{min_spread:.0f}bp - {max_spread:.0f}bp')}*\n"
+            f"• Spread: *{escape_md(_ladder_spread_text('grid', run_conf))}* \\| "
+            f"Band: *{escape_md(f'{min_spread:.0f}bp - {max_spread:.0f}bp')}*\n"
             f"• Timing: *{escape_md(f'{interval_seconds}s')}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"
             f"• Reset: *{escape_md(f'{reset_threshold:.2f}% / {reset_timeout}s')}*\n"
@@ -3720,7 +3825,7 @@ def _build_strategy_preview_text(
             f"• PnL: *{escape_md(f'{session_pnl:+,.2f} USD')}*\n"
             f"• Est\\. quote depth cap: *{escape_md(str(mm_max_quotes_est))}* resting \\(wallet \\& collateral limited\\)\n\n"
             "ℹ️ *How it works*\n"
-            "Places maker-only bids and asks around the market to harvest spread\\."
+            "Places maker\\-only bids and asks around the market to harvest spread\\."
             + (f"\n\n{warning}" if warning else "")
         )
 
@@ -3729,7 +3834,7 @@ def _build_strategy_preview_text(
         grid_tp = float(conf.get("rgrid_take_profit_pct", conf.get("grid_take_profit_pct", tp_pct)))
         max_loss_pct = float(conf.get("rgrid_stop_loss_pct", conf.get("grid_stop_loss_pct", sl_pct)))
         # What the trigger engine will actually run (one plan with the mapper).
-        _rg_plan = rgrid_trigger_plan(conf, max_loss_pct)
+        _rg_plan = rgrid_trigger_plan(run_conf, max_loss_pct)
         _rg_step_bp = float(_rg_plan.step_pct) * 10000.0
         _rg_stop_pct = float(_rg_plan.stop_pct) * 100.0
         _rg_trail_pct = float(_rg_plan.trail_arm_pct) * 100.0
@@ -3750,9 +3855,9 @@ def _build_strategy_preview_text(
             )
         if not mm_budget_ok:
             warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order ~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need ~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
+                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
+                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
+                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
             )
         return (
             "🧮 *Reverse GRID Dashboard*\n"
@@ -3764,8 +3869,9 @@ def _build_strategy_preview_text(
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
+            f"{size_note}"
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
-            f"*~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
+            f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
             f"• Rungs: *{escape_md(_rg_rungs)}* \\| Step: *{escape_md(f'{_rg_step_bp:.0f}bp')}*"
             + (f" \\(spread {escape_md(f'{spread_bp:.0f}bp')} floored\\)" if _rg_plan.step_floored else "")
             + "\n"
@@ -3811,9 +3917,9 @@ def _build_strategy_preview_text(
             )
         if not mm_budget_ok:
             warning = (
-                f"⚠️ Collateral looks tight for MM quoting \\(each resting order ~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
-                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need ~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
-                f"\\(~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
+                f"⚠️ Collateral looks tight for MM quoting \\(each resting order \\~*{escape_md(_fmt_usd(mm_min_order_notional))}* notional\\)\\.\n"
+                f"Budget after wallet cap: *{escape_md(_fmt_usd(mm_collateral_budget))}* · Need \\~*{escape_md(_fmt_usd(mm_required_min_collateral))}* for one quote "
+                f"\\(\\~*{escape_md(_fmt_usd(mm_margin_per_quote_est))}* est\\. margin at *{escape_md(f'{leverage:.0f}x')}*\\)\\."
             )
         return (
             "📈 *Mid Mode Dashboard*\n"
@@ -3825,8 +3931,9 @@ def _build_strategy_preview_text(
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(product)}\\-PERP*\n"
             f"• Margin \\(collateral cap\\): *{escape_md(_fmt_usd(margin_usd))}*\n"
+            f"{size_note}"
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
-            f"*~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
+            f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
             f"• Spread: *{escape_md(f'{spread_bp:.0f}bp')}*\n"
             f"• Directional bias: *{escape_md(bias_label)}*\n"
             f"• Timing: *{escape_md(f'{interval_seconds}s')}*\n"
@@ -3868,11 +3975,21 @@ def _build_strategy_preview_text(
     dn_est_fees = 4.0 * dn_leg_size * EST_FEE_RATE * dn_cycles
     dn_est_net = dn_est_funding - dn_est_fees
     dn_net_dot = "🟢" if dn_est_net >= 0 else "🟠"
+    # Full spot cost plus the 1x short's margin, at the size that will be bought.
+    # The generic figure above is built from the maker settings and the user's
+    # default leverage: it said $16.67 for any leg (ui-dn-required-margin-understated).
+    # A recommendation, not a block: the venue may accept less under cross margin.
+    dn_leg_run = _effective_leg_usd(dn_leg_size, dn_spot_symbol, network)[0]
+    dn_recommended = 2.0 * dn_leg_run
     warning = ""
     if not wallet_ready:
         warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
-    elif available_margin < required_margin:
-        warning = f"⚠️ Add margin before starting \\(need {escape_md(_fmt_usd(required_margin))}\\)\\."
+    elif available_margin < dn_recommended:
+        warning = _loc_fmt(
+            "⚠️ Recommended balance: about *{total}* \\({leg} to buy the spot leg plus {leg} margin "
+            "for the 1x short\\)\\. With less, one of the legs may not open\\.",
+            total=_fmt_usd(dn_recommended), leg=_fmt_usd(dn_leg_run),
+        )
     elif strategy_id == "dn" and dn_pair and not bool(dn_pair.get("entry_allowed", True)):
         warning = f"⚠️ {escape_md(str(dn_pair.get('entry_block_reason') or 'This DN pair is not currently tradable.'))}"
     elif strategy_id == "dn" and not dn_pair:

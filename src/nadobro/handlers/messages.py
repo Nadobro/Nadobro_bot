@@ -1928,10 +1928,9 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
             cfg[field] = int(value)
         else:
             cfg[field] = value
-        if field == "notional_usd":
-            from src.nadobro.users.settings_service import sync_cycle_notional_with_margin
+        from src.nadobro.handlers.strategy_handler import _align_session_size
 
-            sync_cycle_notional_with_margin(strategies, strategy)
+        _align_session_size(strategies, strategy, field)
 
     network, settings = update_user_settings(telegram_id, _mutate)
     conf = settings.get("strategies", {}).get(strategy, {})

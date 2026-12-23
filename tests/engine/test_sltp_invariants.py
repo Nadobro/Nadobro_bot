@@ -2207,6 +2207,19 @@ def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, mon
     assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
 
 
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
+    """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
+    a $3.75 stop while the card said 5% of $250."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
+    from src.nadobro.trading.live_session import _resolve_margin
+
+    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
+    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
+    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
+
+
 def test_a_cycle_can_never_bring_a_stopped_run_back():
     """lifecycle-stop-undone-by-inflight-cycle: Stop does not wait for a cycle
     that is working, so nothing inside a cycle may save its copy of the run
