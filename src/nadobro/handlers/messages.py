@@ -67,6 +67,7 @@ from src.nadobro.strategy.strategy_pending_input import (
     clear_strategy_pending_input,
     load_strategy_pending_input,
 )
+from src.nadobro.users.wallet_handover import detach_previous_accounts, read_signer_registration
 from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 from src.nadobro.users.referral_service import (
     auto_generate_referral_code,
@@ -1507,21 +1508,33 @@ def _is_valid_main_address(text: str) -> bool:
 _SIGNER_CHECK_CEILING_SECONDS = 10.0
 
 
-def _read_signer_registration(telegram_id: int, main_addr: str, signer: str, network: str) -> bool | None:
-    """Does Nado list ``signer`` as the linked signer of ``main_addr``?
-
-    None means the check could not be read, which is not a "no"."""
-    from src.nadobro.venue.nado_client import get_or_create_readonly_client
-
+async def _hand_over_wallet(update, context, telegram_id: int, main_addr: str, network: str) -> None:
+    """Detach the accounts this wallet moved away from, and tell both sides."""
     try:
-        client = get_or_create_readonly_client(main_addr, network, user_id=int(telegram_id))
-        check = client.verify_linked_signer(signer, use_cache=False)
-    except Exception:
-        logger.warning("wallet link: signer check failed uid=%s", telegram_id, exc_info=True)
-        return None
-    if check.get("verified"):
-        return True
-    return None if check.get("error") else False
+        detached = await run_blocking(detach_previous_accounts, telegram_id, main_addr, network)
+    except Exception:  # policy: degrade-ok(the new link is already saved)
+        logger.warning("wallet handover failed uid=%s", telegram_id, exc_info=True)
+        return
+    for account in detached:
+        try:
+            await context.bot.send_message(
+                chat_id=account["telegram_id"],
+                text=localize_text(
+                    "🔑 The trading key this account used on Nado {network} was replaced from another "
+                    "Telegram account. This account can no longer trade that wallet there, and any "
+                    "strategy it was running there was stopped. If this was not you, check your "
+                    "1-Click Trading settings on Nado now.",
+                    account["language"],
+                ).format(network=network),
+            )
+        except Exception as exc:
+            logger.warning("wallet handover: notice not delivered uid=%s: %s", account["telegram_id"], exc)
+    if any(account["was_running"] for account in detached):
+        await _reply_loc(
+            update.message,
+            "⚠️ Another Telegram account was running a strategy on this wallet. It was stopped, but it could "
+            "not cancel its orders or close its position. Check your open orders and positions now.",
+        )
 
 
 async def _handle_wallet_flow(update, context, telegram_id, text):
@@ -1555,7 +1568,7 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
         registered = None
         if network:
             registered = await run_blocking_sdk_capped(
-                _read_signer_registration, telegram_id, main_addr, linked_addr, network,
+                read_signer_registration, telegram_id, main_addr, linked_addr, network,
                 timeout_seconds=_SIGNER_CHECK_CEILING_SECONDS, default=None,
             )
         if registered is None:
@@ -1597,6 +1610,7 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=persistent_menu_kb(),
         )
+        await _hand_over_wallet(update, context, telegram_id, main_addr, network)
         return True
 
     return False
@@ -2245,8 +2259,8 @@ async def _handle_pending_text_close_all_confirmation(update, context, telegram_
     confirm_words = ("confirm", "yes", "y", "execute", "close all")
     if isinstance(pending, dict) and pending_expired(pending, TEXT_CLOSE_ALL_PENDING_TTL_SECONDS):
         context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
-        if normalized not in confirm_words:
-            return False  # nothing is pending any more: let the message through
+        if normalized not in confirm_words or normalized == "close all":
+            return False  # nothing is pending any more: "close all" asks afresh
         await _reply_loc(update.message,
             "⌛ That close\\-all request expired\\. Nothing was sent\\. Send it again if you still want it\\.",
             parse_mode=ParseMode.MARKDOWN_V2,

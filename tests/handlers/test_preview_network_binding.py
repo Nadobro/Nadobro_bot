@@ -1387,6 +1387,21 @@ def test_an_expired_typed_preview_stops_answering_ordinary_messages(h, monkeypat
     assert asyncio.run(scenario()) == [False, False]
 
 
+def test_close_all_typed_after_an_expired_prompt_opens_a_new_one(h, monkeypatch):
+    """The expired prompt swallowed the fresh command and delayed the exit."""
+    async def scenario() -> None:
+        await _build_text_close_all(h)
+        real_time = time.time
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
+        await h.say("close all")
+        _assert_nothing_executed(h)
+        assert h.ctx.user_data.get(messages.PENDING_TEXT_CLOSE_ALL_KEY)
+        await h.say("confirm")
+
+    asyncio.run(scenario())
+    _assert_executed_on_testnet(h, "close_all_positions")
+
+
 def test_a_preview_reloaded_after_a_restart_keeps_its_original_age(h, monkeypatch):
     """bot_state enforces the limit on every read; caching the reloaded copy
     would start a new one."""
