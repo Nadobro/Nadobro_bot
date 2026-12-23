@@ -66,7 +66,7 @@ def _get_sentiment(products: list[str]) -> Optional[str]:
         if not api_key:
             return None
 
-        client = OpenAI(api_key=api_key, base_url="https://api.x.ai/v1")
+        client = OpenAI(api_key=api_key, base_url="https://api.x.ai/v1", timeout=60.0, max_retries=1)
         now = datetime.now(timezone.utc)
         symbols_str = ", ".join(products)
 

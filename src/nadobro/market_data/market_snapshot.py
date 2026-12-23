@@ -63,13 +63,13 @@ def _build_row_from_stats(symbol: str, stats: dict) -> SnapshotRow:
 
 
 def _augment_with_cmc(rows: list[SnapshotRow]) -> None:
-    """Fill missing 24h change / mid from CoinMarketCap when available."""
+    """Fill a missing 24h change from CoinMarketCap, for the same asset only."""
     try:
         from src.nadobro.llm.knowledge_service import _is_cmc_available
 
         if not _is_cmc_available():
             return
-        from src.nadobro.market_data.cmc_client import get_crypto_quotes
+        from src.nadobro.market_data.cmc_client import get_crypto_quotes, quote_is_same_asset
 
         symbols = [r.symbol for r in rows]
         if not symbols:
@@ -80,18 +80,10 @@ def _augment_with_cmc(rows: list[SnapshotRow]) -> None:
         return
 
     for row in rows:
-        cmc_row = (data.get(row.symbol) or {}) if isinstance(data, dict) else {}
-        quote = ((cmc_row.get("quote") or {}).get("USD") or {})
-        if row.change_24h_pct is None and quote.get("percent_change_24h") is not None:
-            try:
-                row.change_24h_pct = float(quote.get("percent_change_24h"))
-            except Exception:
-                pass
-        if (row.mid is None or row.mid <= 0) and quote.get("price") is not None:
-            try:
-                row.mid = float(quote.get("price"))
-            except Exception:
-                pass
+        cmc_row = data.get(row.symbol.upper()) or {}
+        change = cmc_row.get("change_24h")
+        if row.change_24h_pct is None and change is not None and quote_is_same_asset(cmc_row, row.mid):
+            row.change_24h_pct = float(change)
 
 
 def _gather_sync(network: str) -> SnapshotPayload:
