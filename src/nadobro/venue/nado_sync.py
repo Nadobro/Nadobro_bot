@@ -307,79 +307,173 @@ def _safe_idx(value: Any) -> Optional[int]:
         return None
 
 
+def _ledger_cursor_key(name: str, network: str, user_id: int, client: Any) -> str:
+    """bot_state key of one ledger walk. Per WALLET: with a per-user key, linking
+    another wallet inherited the first one's 'done' flag (or its cursor) and the
+    new wallet's older history was never imported."""
+    key = f"{name}:{network}:{int(user_id)}"
+    wallet = str(getattr(client, "subaccount_hex", None) or "").strip().lower()
+    return f"{key}:{wallet}" if wallet else key
+
+
+async def _read_ledger_state(name: str, network: str, user_id: int, client: Any) -> tuple[str, dict[str, Any], bool]:
+    """``(key, state, repairing)``. ``repairing``: this wallet has no walk yet but
+    the old per-user walk ran, so the walk is a repair re-read and goes one page
+    per pass: at a deploy every existing user starts one at the same time."""
+    from src.nadobro.models.database import get_bot_state
+
+    key = _ledger_cursor_key(name, network, user_id, client)
+    state = dict(await run_blocking_db(get_bot_state, key) or {})
+    legacy = f"{name}:{network}:{int(user_id)}"
+    if not state and key != legacy and await run_blocking_db(get_bot_state, legacy):
+        state["repairing"] = True
+    return key, state, bool(state.get("repairing"))
+
+
+async def _walk_ledger(
+    state: dict[str, Any], *, seed: int | None, pages: int, limit: int, idx_field: str,
+    read: Any, write: Any = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Page a venue ledger backwards (newest to oldest) within ``pages`` reads.
+
+    Two kinds of stretch are walked: the ``gaps`` between two newest-page reads
+    (see ``_note_ledger_page``), then the first full history from ``oldest_idx``
+    (or ``seed``) to the start. ``state`` is updated in place. A page counts only
+    once it has been read AND ``write`` stored it; a denied page (``None``) or a
+    failure leaves the cursor where it was for the next pass. Returns the rows
+    read and whether ``state`` changed.
+    """
+    stretches = [dict(g) for g in state.get("gaps") or []]
+    if not state.get("done"):
+        cursor = _safe_idx(state.get("oldest_idx"))
+        if cursor is None:
+            cursor = seed
+        if cursor is not None:
+            stretches.append({"hi": cursor, "lo": -1, "stalls": int(state.get("stalls") or 0), "history": True})
+    collected: list[dict[str, Any]] = []
+    changed = blocked = False
+    for part in stretches:
+        while not part.get("closed") and not blocked:
+            hi, lo = int(part["hi"]), int(part["lo"])
+            if hi - 1 <= lo:
+                part["closed"] = changed = True
+                break
+            if pages <= 0:
+                break
+            pages -= 1
+            try:
+                page = await read(hi - 1)
+                ids = [i for i in (_safe_idx(r.get(idx_field)) for r in (page or [])) if i is not None]
+                if ids and write is not None:
+                    await write(page)
+            except Exception:  # policy: degrade-ok(one page failure; the cursor stays put and the next pass retries)
+                logger.debug("ledger page idx=%s failed", hi - 1, exc_info=True)
+                blocked = True
+                break
+            if page is None:
+                # DENIED-vs-EMPTY: a throttle, not evidence of the true start.
+                blocked = True
+                break
+            changed = True
+            if not ids:
+                # Empty page: a feed hiccup OR the true start. Conclude only
+                # after a few in a row.
+                part["stalls"] = int(part.get("stalls") or 0) + 1
+                part["closed"] = part["stalls"] >= _BACKFILL_MAX_STALLS
+                blocked = not part["closed"]
+                break
+            part["stalls"] = 0
+            collected.extend(page)
+            part["hi"] = min(hi, min(ids))
+            part["closed"] = min(ids) >= hi or min(ids) <= lo or len(page) < limit
+    state["gaps"] = [
+        {k: v for k, v in p.items() if k != "closed"}
+        for p in stretches if not p.get("history") and not p.get("closed")
+    ]
+    for p in stretches:
+        if p.get("history"):
+            state.update(oldest_idx=int(p["hi"]), done=bool(p.get("closed")), stalls=int(p.get("stalls") or 0))
+    return collected, changed
+
+
+async def _note_ledger_page(
+    name: str, client: Any, user_id: int, network: str, rows: list[dict[str, Any]] | None, idx_field: str,
+) -> None:
+    """After the newest page was STORED: move this wallet's high-water mark, and
+    when the page does not reach down to the previous mark, record the stretch in
+    between. It fell out of the venue's newest page while the sync was not
+    looking (bot down, circuit open, user inactive, a very fast strategy) and
+    nothing would ever read it again."""
+    from src.nadobro.models.database import set_bot_state
+
+    ids = [i for i in (_safe_idx(r.get(idx_field)) for r in (rows or [])) if i is not None]
+    if not ids:
+        return
+    key, state, _ = await _read_ledger_state(name, network, user_id, client)
+    seen = _safe_idx(state.get("newest_idx"))
+    if seen is not None and max(ids) <= seen:
+        return
+    if seen is not None and min(ids) > seen:
+        state["gaps"] = [{"hi": min(ids), "lo": seen}, *(state.get("gaps") or [])]
+        logger.info("%s: gap (%s, %s) to fill user=%s network=%s", name, seen, min(ids), user_id, network)
+    state["newest_idx"] = max(ids)
+    await run_blocking_db(set_bot_state, key, state)
+
+
 async def _backfill_older_matches(
-    client: Any, user_id: int, network: str, newest_matches: list[dict[str, Any]] | None,
+    client: Any, user_id: int, network: str, newest_matches: list[dict[str, Any]] | None, *, write: Any = None,
 ) -> list[dict[str, Any]]:
     """Bounded backward catch-up of the match history so the account realized-PnL
-    replay has full basis. Returns the OLDER matches to persist (deduped by the
-    caller's ``_write_matches``); ``[]`` in steady state. Best-effort: never
-    raises — a hiccup must not break the sync.
+    replay has full basis. Returns the OLDER matches read (``write`` stores each
+    page before the cursor moves past it); ``[]`` in steady state. Best-effort:
+    never raises — a hiccup must not break the sync.
     """
     from src.nadobro.core.feature_flags import match_ledger_backfill_enabled
-    from src.nadobro.models.database import get_bot_state, set_bot_state
+    from src.nadobro.models.database import set_bot_state
 
     if not match_ledger_backfill_enabled():
         return []
-    key = f"match_backfill:{network}:{int(user_id)}"
     try:
-        state = await run_blocking_db(get_bot_state, key) or {}
-    except Exception:  # policy: degrade-ok(cursor read best-effort)
-        state = {}
-    if state.get("done"):
+        key, state, repairing = await _read_ledger_state("match_backfill", network, user_id, client)
+    except Exception:  # policy: degrade-ok(cursor unreadable; next heavy pass retries)
         return []
+    ids = [i for i in (_safe_idx(m.get("submission_idx")) for m in (newest_matches or [])) if i is not None]
 
-    cursor = _safe_idx(state.get("oldest_idx"))
-    stalls = int(state.get("stalls") or 0)
-    if cursor is None:
-        seed = [i for i in (_safe_idx(m.get("submission_idx")) for m in (newest_matches or [])) if i is not None]
-        if not seed:
-            return []                       # nothing to page from yet
-        cursor = min(seed)
+    async def _read(idx: int) -> list[dict[str, Any]] | None:
+        return await client.get_matches(limit=_BACKFILL_PAGE_LIMIT, idx=str(idx))
 
-    collected: list[dict[str, Any]] = []
-    done = False
-    for _ in range(_BACKFILL_PAGES_PER_SYNC):
-        next_idx = cursor - 1
-        if next_idx < 0:
-            done = True
-            break
+    collected, changed = await _walk_ledger(
+        state, seed=min(ids) if ids else None, pages=1 if repairing else _BACKFILL_PAGES_PER_SYNC,
+        limit=_BACKFILL_PAGE_LIMIT, idx_field="submission_idx", read=_read, write=write,
+    )
+    if changed:
+        if state.get("done"):
+            state.pop("repairing", None)
         try:
-            page = await client.get_matches(limit=_BACKFILL_PAGE_LIMIT, idx=str(next_idx))
-        except Exception:  # policy: degrade-ok(one page failure; retry next sync)
-            break
-        if page is None:
-            # DENIED-vs-EMPTY: the archive budget denied this page (or the feed
-            # failed). That is a KNOWN throttle, not evidence of the true start —
-            # retry next sync without counting a stall, so a denial storm can
-            # never persist done=True and truncate the ledger for good.
-            break
-        page_idxs = [i for i in (_safe_idx(m.get("submission_idx")) for m in (page or [])) if i is not None]
-        if not page_idxs:
-            # Empty page: a transient gateway throttle OR the true start. Count a
-            # stall so a throttle merely delays us; only conclude "done" after a
-            # few (or on a partial page below).
-            stalls += 1
-            if stalls >= _BACKFILL_MAX_STALLS:
-                done = True
-            break
-        stalls = 0
-        collected.extend(page)
-        new_cursor = min(page_idxs)
-        if new_cursor >= cursor:            # no progress (all deduped) → stop
-            done = True
-            break
-        cursor = new_cursor
-        if len(page) < _BACKFILL_PAGE_LIMIT:  # partial page → earliest fill reached
-            done = True
-            break
-
-    try:
-        await run_blocking_db(
-            set_bot_state, key, {"oldest_idx": cursor, "done": done, "stalls": stalls}
-        )
-    except Exception:  # policy: degrade-ok(cursor write best-effort)
-        pass
+            await run_blocking_db(set_bot_state, key, state)
+        except Exception:  # policy: degrade-ok(cursor write best-effort)
+            pass
     return collected
+
+
+def _store_older_matches(user_id: int, network: str, page: list[dict[str, Any]]) -> None:
+    """``_write_matches`` for a page of old history, minus the rows the ledger
+    already holds in full: a re-read page is mostly those, and one query settles
+    them instead of one per fill."""
+    idxs = [str(m.get("submission_idx")) for m in page if _safe_idx(m.get("submission_idx")) is not None]
+    rows = query_all(
+        f"SELECT submission_idx, lower(COALESCE(order_digest, '')) AS digest FROM trades_{_network_table_suffix(network)} "
+        f"WHERE user_id = %s AND submission_idx = ANY(%s::numeric[]) "
+        f"AND COALESCE(product_id, 0) <> 0 AND builder_id IS NOT NULL",
+        (int(user_id), idxs),
+    )
+    held = {(int(r["submission_idx"]), r["digest"]) for r in rows or []}
+    fresh = [
+        m for m in page
+        if (_safe_idx(m.get("submission_idx")), str(m.get("digest") or "").strip().lower()) not in held
+    ]
+    if fresh:
+        _write_matches(int(user_id), network, fresh)
 
 
 async def sync_user(
@@ -596,11 +690,13 @@ async def sync_user(
                 _fetch_venue_positions, client, network, bool(need_heavy),
             )
 
+            newest_matches: list[dict[str, Any]] | None = None
             if need_heavy:
                 matches, funding = await asyncio.gather(
                     client.get_matches(limit=200),
                     client.get_interest_and_funding_payments(limit=200),
                 )
+                newest_matches = matches
                 if matches is None:
                     # DENIED-vs-EMPTY: the fills feed could not be read this round
                     # (archive budget denied / feed down). Serve the LAST KNOWN
@@ -616,9 +712,10 @@ async def sync_user(
                 # straight to trades (not into the cached snapshot, which stays the
                 # newest-200 view). Bounded per sync + best-effort.
                 try:
-                    older = await _backfill_older_matches(client, int(user_id), network, matches)
-                    if older:
-                        await run_blocking_db(_write_matches, int(user_id), network, older)
+                    async def _store(page: list[dict[str, Any]]) -> None:
+                        await run_blocking_db(_store_older_matches, int(user_id), network, page)
+
+                    await _backfill_older_matches(client, int(user_id), network, newest_matches, write=_store)
                 except Exception:  # a backfill hiccup must never break the sync
                     logger.debug("match ledger backfill skipped user=%s network=%s",
                                  user_id, network, exc_info=True)
@@ -630,7 +727,8 @@ async def sync_user(
                 except Exception:  # policy: degrade-ok(best-effort; resumes next heavy pass)
                     logger.debug("venue fill stamp pass skipped user=%s", user_id, exc_info=True)
                 try:
-                    await _backfill_venue_positions(client, int(user_id), network)
+                    await _backfill_venue_positions(client, int(user_id), network, venue_windows)
+                    await _refresh_open_windows(client, int(user_id), network, venue_windows)
                 except Exception:  # policy: degrade-ok(best-effort; resumes next heavy pass)
                     logger.debug("venue positions backfill skipped user=%s", user_id, exc_info=True)
             else:
@@ -677,6 +775,14 @@ async def sync_user(
                 "reason": reason,
             }
             await run_blocking_db(_write_snapshot, snapshot, int((time.perf_counter() - started) * 1000))
+            if need_heavy:
+                try:
+                    await _note_ledger_page(
+                        "match_backfill", client, int(user_id), network, newest_matches, "submission_idx")
+                    await _note_ledger_page(
+                        "venue_positions_backfill", client, int(user_id), network, venue_windows, "open_id")
+                except Exception:  # policy: degrade-ok(the mark stays behind; the next heavy pass moves it)
+                    logger.debug("ledger high-water mark not saved user=%s", user_id, exc_info=True)
             _snapshot_cache[key] = deepcopy(snapshot)
             return deepcopy(snapshot)
         except Exception as exc:
@@ -692,6 +798,7 @@ _VENUE_POSITIONS_LIGHT_LIMIT = 25
 _VENUE_POSITIONS_HEAVY_LIMIT = 200
 _VENUE_POSITIONS_BACKFILL_PAGE = 500
 _VENUE_POSITIONS_BACKFILL_PAGES = 2
+_VENUE_WINDOW_REREADS = 10      # still-open windows re-read per heavy pass (weight 3 each)
 _FILL_STAMP_PAGE = 500
 _FILL_STAMP_PAGES = 2
 
@@ -715,85 +822,107 @@ def _fetch_venue_positions(client: Any, network: str, heavy: bool) -> list[dict[
     except Exception:  # policy: degrade-ok(read failure = unknown this round)
         logger.debug("venue positions read failed", exc_info=True)
         return None
+    return _name_windows(rows, network)
+
+
+def _name_windows(rows: list[dict[str, Any]], network: str) -> list[dict[str, Any]]:
+    from src.nadobro.config import get_product_name
+
     for r in rows:
         try:
-            from src.nadobro.config import get_product_name
             r["product_name"] = get_product_name(int(r.get("product_id") or 0), network=network)
         except Exception:  # policy: degrade-ok(name is display-only)
             r["product_name"] = None
     return rows
 
 
-async def _backfill_venue_positions(client: Any, user_id: int, network: str) -> None:
-    """Page older venue position windows in once (newest -> oldest), a few pages
-    per heavy pass, with a persisted cursor. Idempotent upserts."""
+async def _backfill_venue_positions(
+    client: Any, user_id: int, network: str, newest: list[dict[str, Any]] | None = None,
+) -> None:
+    """Page older venue position windows in (newest -> oldest), a few pages per
+    heavy pass, with a persisted per-wallet cursor. Idempotent upserts."""
+    from src.nadobro.models.database import set_bot_state, upsert_venue_positions
+    from src.nadobro.venue.nado_archive import query_positions
+
+    wallet = getattr(client, "subaccount_hex", None)
+    if not wallet:
+        return
+    key, state, repairing = await _read_ledger_state("venue_positions_backfill", network, user_id, client)
+    ids = [i for i in (_safe_idx(r.get("open_id")) for r in (newest or [])) if i]
+
+    async def _read(idx: int) -> list[dict[str, Any]]:
+        # ArchiveReadUnavailable (denied) propagates: the walk stops, never 'done'.
+        return await run_blocking_sdk(
+            query_positions, network, wallet, limit=_VENUE_POSITIONS_BACKFILL_PAGE, idx=idx,
+        )
+
+    async def _write(page: list[dict[str, Any]]) -> None:
+        await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(page, network))
+
+    _, changed = await _walk_ledger(
+        state, seed=min(ids) if ids else None, pages=1 if repairing else _VENUE_POSITIONS_BACKFILL_PAGES,
+        limit=_VENUE_POSITIONS_BACKFILL_PAGE, idx_field="open_id", read=_read, write=_write,
+    )
+    if changed:
+        if state.get("done"):
+            state.pop("repairing", None)
+        await run_blocking_db(set_bot_state, key, state)
+
+
+async def _refresh_open_windows(
+    client: Any, user_id: int, network: str, newest: list[dict[str, Any]] | None,
+) -> None:
+    """Re-read the windows the ledger still holds as OPEN but the newest page no
+    longer returns. A position held while a strategy opened 200 newer windows was
+    never read again, so its close (and realized PnL) never arrived. A few per
+    heavy pass, least recently read first; an unreadable window is left as is."""
+    if newest is None or len(newest) < _VENUE_POSITIONS_HEAVY_LIMIT:
+        return                                  # unknown, or the page held every window
     from src.nadobro.models.database import (
-        get_bot_state,
-        get_venue_positions_oldest_open_id,
-        set_bot_state,
+        get_stale_open_venue_windows,
+        touch_venue_window,
         upsert_venue_positions,
     )
     from src.nadobro.venue.nado_archive import ArchiveReadUnavailable, query_positions
 
-    sub = getattr(client, "subaccount_hex", None)
-    if not sub:
+    wallet = getattr(client, "subaccount_hex", None)
+    if not wallet:
         return
-    key = f"venue_positions_backfill:{network}:{int(user_id)}"
-    state = await run_blocking_db(get_bot_state, key) or {}
-    if state.get("done"):
-        return
-    cursor = _safe_idx(state.get("oldest_idx"))
-    if cursor is None:
-        oldest = await run_blocking_db(get_venue_positions_oldest_open_id, int(user_id), network)
-        if oldest is None:
-            return                              # nothing synced yet; the round fetch seeds it
-        cursor = int(oldest)
-    done = False
-    for _ in range(_VENUE_POSITIONS_BACKFILL_PAGES):
-        next_idx = cursor - 1
-        if next_idx < 0:
-            done = True
-            break
+    returned = [int(r.get("open_id") or 0) for r in newest]
+    stale = await run_blocking_db(
+        get_stale_open_venue_windows, int(user_id), network, wallet, returned, _VENUE_WINDOW_REREADS,
+    )
+    for row in stale:
+        open_id = int(row["open_id"])
         try:
             page = await run_blocking_sdk(
-                query_positions, network, sub, limit=_VENUE_POSITIONS_BACKFILL_PAGE, idx=next_idx,
+                query_positions, network, wallet, limit=1, idx=open_id, product_id=int(row["product_id"]),
             )
         except ArchiveReadUnavailable:
-            break                               # denied: retry next pass, never 'done'
-        except Exception:  # policy: degrade-ok(one page failure; retry next pass)
-            break
-        if not page:
-            done = True
-            break
-        for r in page:
-            try:
-                from src.nadobro.config import get_product_name
-                r["product_name"] = get_product_name(int(r.get("product_id") or 0), network=network)
-            except Exception:  # policy: degrade-ok(name is display-only)
-                r["product_name"] = None
-        await run_blocking_db(upsert_venue_positions, int(user_id), network, page)
-        ids = [int(r.get("open_id") or 0) for r in page if r.get("open_id")]
-        new_cursor = min(ids) if ids else cursor
-        if new_cursor >= cursor:
-            done = True
-            break
-        cursor = new_cursor
-        if len(page) < _VENUE_POSITIONS_BACKFILL_PAGE:
-            done = True
-            break
-    await run_blocking_db(set_bot_state, key, {"oldest_idx": cursor, "done": done})
+            return                              # denied: unknown, retry next pass
+        found = [r for r in page if int(r.get("open_id") or 0) == open_id]
+        if found:
+            await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(found, network))
+        else:
+            await run_blocking_db(touch_venue_window, int(row["id"]))
 
 
 async def _stamp_older_fills(client: Any, user_id: int, network: str) -> None:
     """One-time walk over the venue match history (newest -> oldest) so every
     fill row carries the venue product / builder id / fill time — the columns
     the SDK match model dropped. Runs through ``_write_matches`` (existing rows
-    are stamped, missing ones inserted). A few pages per heavy pass."""
+    are stamped, missing ones inserted). A few pages per heavy pass.
+
+    An account that finished it under the old per-user key does not repeat it:
+    what is missing there is read by ``_backfill_older_matches``."""
     from src.nadobro.models.database import get_bot_state, set_bot_state
 
-    key = f"venue_fill_stamp:{network}:{int(user_id)}"
+    key = _ledger_cursor_key("venue_fill_stamp", network, user_id, client)
     state = await run_blocking_db(get_bot_state, key) or {}
     if state.get("done"):
+        return
+    legacy = await run_blocking_db(get_bot_state, f"venue_fill_stamp:{network}:{int(user_id)}") or {}
+    if legacy.get("done"):
         return
     cursor = _safe_idx(state.get("oldest_idx"))
     done = False

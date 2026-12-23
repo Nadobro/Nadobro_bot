@@ -312,3 +312,125 @@ def test_init_db_replaces_the_global_submission_index_without_touching_rows():
     assert _one("SELECT count(*) AS n FROM trades_testnet WHERE submission_idx = 558")["n"] == 1
     # an old row without a digest is the same fill, not a second one
     assert _write(U1, [_match(558)]) == 0
+
+
+# --- accounting-ledger-gap-after-backfill ------------------------------------
+
+def _window(open_id, *, sub=SUB_A, product_id=2, is_open=False, realized=1.0, ts=None, **kw):
+    ts = int(ts if ts is not None else time.time() - 3600)
+    return {
+        "subaccount": sub, "product_id": product_id, "isolated": False, "is_long": True, "open_id": open_id,
+        "close_id": None if is_open else open_id, "submission_idx": open_id, "amount": 1 if is_open else 0,
+        "realized_pnl": 0 if is_open else realized, "open_ts": ts, "update_ts": ts, "open_reason": "match_orders",
+        "close_reason": "", "open_digest": f"0xledgerw{open_id}", "close_digest": None, "is_open": is_open, **kw,
+    }
+
+
+def _count(table, user=U1):
+    return _one(f"SELECT count(*) AS n FROM {table} WHERE user_id = %s", user)["n"]
+
+
+def _flat(sub=SUB_A, matches=()):
+    return VenueClient(sub, matches=matches, summary={"cross_positions": []})
+
+
+def test_more_than_a_page_of_fills_between_two_heavy_syncs_leaves_no_gap():
+    client = _flat(matches=[_match(i) for i in range(1, 51)])
+    windows = [_window(i) for i in range(1, 51)]
+    for _ in range(2):
+        _sync(client, windows=windows)
+    client.matches = [_match(i) for i in range(550, 0, -1)]
+    windows += [_window(i) for i in range(51, 551)]
+    for _ in range(4):
+        _sync(client, windows=windows)
+    assert _count("trades_testnet") == 550
+    assert _count("venue_positions") == 550
+    client.match_calls.clear()
+    _sync(client, windows=windows)
+    assert client.match_calls == [None], "steady state reads only the newest page"
+
+
+def test_a_gap_survives_a_denied_page_and_a_restart():
+    from src.nadobro.venue import nado_sync
+
+    client = _flat(matches=[_match(i) for i in range(1, 51)])
+    _sync(client)
+    client.matches = [_match(i) for i in range(1200, 0, -1)]
+    _sync(client)                                   # sees 1001..1200: the gap is recorded
+    real = client.get_matches
+
+    async def deny_older(limit=200, idx=None):
+        return None if idx is not None else await real(limit=limit, idx=idx)
+
+    client.get_matches = deny_older
+    for _ in range(4):
+        _sync(client)
+    assert _count("trades_testnet") == 250
+    client.get_matches = real
+    nado_sync.clear_cache()
+    for _ in range(4):
+        _sync(client)
+    assert _count("trades_testnet") == 1200
+
+
+def test_a_page_that_could_not_be_stored_is_read_again():
+    from src.nadobro.venue import nado_sync
+
+    client = _flat(matches=[_match(i) for i in range(1, 451)])
+    real, failed = nado_sync._write_matches, []
+
+    def flaky(user, network, page, **kw):
+        if not failed and page and int(page[0]["submission_idx"]) <= 250:
+            failed.append(1)
+            raise RuntimeError("db hiccup")
+        return real(user, network, page, **kw)
+
+    with patch.object(nado_sync, "_write_matches", side_effect=flaky):
+        for _ in range(3):
+            _sync(client)
+    assert failed and _count("trades_testnet") == 450
+
+
+def test_a_gap_left_by_the_old_one_time_backfill_is_repaired():
+    from src.nadobro.models.database import set_bot_state
+
+    for name in ("match_backfill", "venue_positions_backfill", "venue_fill_stamp"):
+        set_bot_state(f"{name}:testnet:{U1}", {"oldest_idx": 1, "done": True})
+    client = _flat(matches=[_match(i) for i in range(1, 601)])
+    windows = [_window(i) for i in range(1, 601)]
+    for _ in range(4):
+        _sync(client, windows=windows)
+    assert _count("trades_testnet") == 600 and _count("venue_positions") == 600
+
+
+# --- accounting-venue-window-never-closes ------------------------------------
+
+def test_a_long_held_window_outside_the_newest_page_is_marked_closed():
+    from src.nadobro.models import database as dbm
+
+    client = _flat()
+    windows = [_window(1, product_id=4, is_open=True)]
+    _sync(client, windows=windows)
+    windows += [_window(i, realized=0.0) for i in range(2, 300)]
+    _sync(client, windows=windows)
+    windows[0] = _window(1, product_id=4, realized=500.0, ts=time.time())
+    _sync(client, windows=windows)
+    row = _one("SELECT is_open, realized_pnl FROM venue_positions WHERE user_id = %s AND open_id = 1", U1)
+    assert row["is_open"] is False and float(row["realized_pnl"]) == 500.0
+    assert float(dbm.get_venue_pnl_windows(U1, "testnet")["pnl_windows"]["24h"]) == 500.0
+
+
+def test_a_denied_window_read_never_closes_anything():
+    from src.nadobro.venue import nado_archive, nado_sync
+
+    windows = [_window(1, product_id=4, is_open=True)] + [_window(i) for i in range(2, 300)]
+    _sync(_flat(), windows=windows)
+    from src.nadobro.models.database import upsert_venue_positions
+    upsert_venue_positions(U1, "testnet", windows[:1])
+
+    def denied(*_a, **_k):
+        raise nado_archive.ArchiveReadUnavailable("budget")
+
+    with patch.object(nado_archive, "query_positions", side_effect=denied):
+        asyncio.run(nado_sync._refresh_open_windows(_flat(), U1, "testnet", windows[-200:]))
+    assert _one("SELECT is_open FROM venue_positions WHERE user_id = %s AND open_id = 1", U1)["is_open"] is True

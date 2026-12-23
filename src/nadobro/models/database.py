@@ -1985,16 +1985,26 @@ def count_venue_positions(user_id: int, network: str, *, session_id: int | None 
         return 0
 
 
-def get_venue_positions_oldest_open_id(user_id: int, network: str) -> Optional[int]:
-    try:
-        row = query_one(
-            "SELECT MIN(open_id) AS oldest FROM venue_positions WHERE user_id = %s AND network = %s",
-            (int(user_id), network),
-        )
-        val = (row or {}).get("oldest")
-        return int(val) if val is not None else None
-    except Exception:
-        return None
+def get_stale_open_venue_windows(
+    user_id: int, network: str, subaccount: str, returned: list[int], limit: int,
+) -> list[dict]:
+    """Windows of this wallet the ledger holds as open and the venue's newest
+    page (``returned`` open ids) did not include, least recently read first."""
+    return query_all(
+        """
+        SELECT id, open_id, product_id FROM venue_positions
+         WHERE user_id = %s AND network = %s AND is_open = true
+           AND (COALESCE(subaccount, '') = '' OR left(lower(subaccount), 42) = left(lower(%s), 42))
+           AND NOT (open_id = ANY(%s::numeric[]))
+         ORDER BY synced_at ASC NULLS FIRST, id
+         LIMIT %s
+        """,
+        (int(user_id), network, str(subaccount), [int(i) for i in returned], int(limit)),
+    )
+
+
+def touch_venue_window(row_id: int) -> None:
+    execute("UPDATE venue_positions SET synced_at = now() WHERE id = %s", (int(row_id),))
 
 
 def get_venue_pnl_windows(user_id: int, network: str) -> dict:
