@@ -191,3 +191,43 @@ def test_stop_while_a_hedge_opens_ends_flat_on_both_legs():
         await start
         assert a.venue_held == {"L": 0, "S": 0}
     asyncio.run(body())
+
+
+def test_overlapping_sweeps_close_a_position_once(monkeypatch):
+    """The tick ends while the stop's sweep is still sending the close; its own sweep
+    sent a second full-size market close."""
+    from src.nadobro.engine.executors.order_executor import OrderExecutorConfig
+    from src.nadobro.engine.executors.position_executor import (
+        PositionExecutor, PositionExecutorConfig,
+    )
+    from src.nadobro.engine.types import ExecutionStrategy, TripleBarrierConfig
+
+    monkeypatch.setattr(orch_mod, "STOP_TICK_WAIT_S", 0.02)
+
+    async def body():
+        a, orch = _Slow(mid=D(100)), ExecutorOrchestrator()
+        c = _grid(a, orch)
+
+        async def nothing():
+            pass
+        c.on_start = nothing
+        await orch.spawn_controller(c)
+        ex = PositionExecutor(
+            PositionExecutorConfig(
+                order_config=OrderExecutorConfig(PAIR, TradeType.BUY, D(1), ExecutionStrategy.MARKET),
+                barriers=TripleBarrierConfig()),
+            user_id=1, controller_id=c.id, adapter=a, inventory=c.inventory)
+        await orch.spawn(ex)
+        ticking = asyncio.Event()
+        c.on_tick = ticking.wait
+        a.delay = 0.15
+        tick = asyncio.create_task(orch.tick_controller(c.id))
+        await asyncio.sleep(0)
+        stop = asyncio.create_task(orch.stop_controller(c.id))
+        await asyncio.sleep(0.1)                  # the wait ran out; the close is in flight
+        ticking.set()
+        await asyncio.gather(tick, stop)
+        closes = [o for o in a.placed if o.side is TradeType.SELL]
+        assert len(closes) == 1, f"{len(closes)} full-size closes were sent"
+        assert ex.is_terminated
+    asyncio.run(body())

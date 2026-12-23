@@ -198,6 +198,8 @@ class ExecutorOrchestrator:
         self._last_spawn_reason: Dict[str, str] = {}
         # controller id -> the task running its on_start / on_tick right now.
         self._busy: Dict[str, Optional["asyncio.Task[Any]"]] = {}
+        # Executors whose on_stop is running right now (see stop).
+        self._stopping: set[str] = set()
 
     @property
     def event_log(self) -> List[ExecutorEvent]:
@@ -379,7 +381,17 @@ class ExecutorOrchestrator:
         ex = self._executors.get(executor_id)
         if ex is None:
             return False
-        await ex.on_stop(close_type)
+        # One stop at a time per executor. The sweep of a Stop and that of the tick
+        # it interrupted can overlap, and a second on_stop does not see the close
+        # the first is still sending: it would send another at full size. Polls,
+        # because the two may run on different event loops.
+        while executor_id in self._stopping:
+            await asyncio.sleep(0.02)
+        self._stopping.add(executor_id)
+        try:
+            await ex.on_stop(close_type)
+        finally:
+            self._stopping.discard(executor_id)
         self._emit(
             ExecutorEvent(
                 kind="stopped",
