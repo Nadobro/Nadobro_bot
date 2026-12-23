@@ -149,6 +149,8 @@ class Rig:
         async def _engine_stop(*a, **_k):
             self.engine_stops.append(a)
 
+        # Its database half is proven in tests/strategy/test_stop_during_open.py.
+        p(br, "cleanup_after_late_cycle", lambda *a: br.cleanup_strategy_positions(*a), raising=False)
         p(br, "_sweep_session_triggers_async", _triggers)
         p(er.RUNTIME, "stop", _engine_stop)
         p(br, "get_product_max_leverage", lambda *a, **k: 50)

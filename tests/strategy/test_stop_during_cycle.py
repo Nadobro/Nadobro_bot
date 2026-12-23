@@ -76,6 +76,19 @@ def test_a_position_found_after_the_stop_is_reported_not_closed(rig, cycle):  # 
     assert any("position" in n for n in rig.notes)
 
 
+def test_a_position_that_cannot_be_read_after_the_stop_is_not_flat(rig, cycle, pending_cleanup_store):  # noqa: F811
+    rig.run_state("mid")
+
+    def _late():
+        rig.venue.pos.update({2: 0.02})
+        rig.venue.positions_error = RuntimeError("denied")
+
+    cycle(lambda: _stop(rig), then=_late)
+    entry, = pending_cleanup_store.scan("strategy_cleanup:")
+    assert entry[1]["flatten_unconfirmed"] is True
+    assert any("could not be confirmed" in n for n in rig.notes), rig.notes
+
+
 def test_the_rail_does_not_stop_a_run_the_user_already_stopped(rig, cycle):  # noqa: F811
     rig.run_state("mid")
     rig.venue.pos = {2: 0.01}

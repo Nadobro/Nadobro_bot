@@ -185,6 +185,9 @@ class ExecutorOrchestrator:
         # can report WHY spawn returned False instead of guessing. Cleared on a
         # successful spawn.
         self._last_spawn_reason: Dict[str, str] = {}
+        # Controllers a stop has begun for. Their code may still be running (a stop
+        # can land while on_start waits for the venue) and must not open anything more.
+        self._stopping: set[str] = set()
 
     @property
     def event_log(self) -> List[ExecutorEvent]:
@@ -249,6 +252,17 @@ class ExecutorOrchestrator:
                     executor_id=executor.id,
                     controller_id=executor.controller_id,
                     reason="kill_switch",
+                )
+            )
+            return False
+        if executor.controller_id in self._stopping:
+            self._last_spawn_reason[executor.controller_id] = "controller_stopped"
+            self._emit(
+                ExecutorEvent(
+                    kind="spawn_rejected",
+                    executor_id=executor.id,
+                    controller_id=executor.controller_id,
+                    reason="controller_stopped",
                 )
             )
             return False
@@ -436,9 +450,13 @@ class ExecutorOrchestrator:
         # the controller managed to spawn before bailing — otherwise the
         # failed controller leaves live orders on the venue with no owner.
         self._controllers[controller.id] = controller
+        self._stopping.discard(controller.id)
         try:
             await controller.on_start()
         except Exception as exc:  # noqa: BLE001
+            if controller.id in self._stopping:
+                logger.info("controller %s stopped while starting: %s", controller.id, exc)
+                return False
             controller._set_failed()
             # Record why so callers (EngineRuntime.start → run_engine_cycle) can
             # surface a clear reason instead of a silent "LIVE but 0 orders".
@@ -460,6 +478,8 @@ class ExecutorOrchestrator:
                     )
             self._emit(ExecutorEvent(kind="controller_failed", controller_id=controller.id, reason=str(exc)))
             return False
+        if controller.id in self._stopping:
+            return False            # stopped while starting: it must never tick
         controller._set_active()
         self._emit(ExecutorEvent(kind="controller_spawned", controller_id=controller.id))
         return True
@@ -616,6 +636,7 @@ class ExecutorOrchestrator:
         active executors concurrently. Returns the executors stopped."""
         controller = self._controllers.get(controller_id)
         if controller is not None:
+            self._stopping.add(controller_id)
             try:
                 await controller.on_stop(reason)
             except Exception as exc:  # noqa: BLE001

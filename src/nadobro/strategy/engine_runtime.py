@@ -3325,12 +3325,13 @@ async def _run_engine_cycle_locked(
     )
     if _should_build:
         # Building opens exposure (Delta Neutral hedges at once), so the run must
-        # still be the live one NOW: a Stop can land while this cycle is working.
+        # still be the live one: a Stop can land while this cycle is working.
         from src.nadobro.core.async_utils import run_blocking_db as _run_db_live
         from src.nadobro.strategy.bot_runtime import is_run_live
+        _not_live = {"success": True, "action": "run_no_longer_live", "strategy": strategy}
         if not await _run_db_live(is_run_live, telegram_id, network, state):
             logger.info("engine build skipped: run no longer live user=%s strategy=%s", telegram_id, strategy)
-            return {"success": True, "action": "run_no_longer_live", "strategy": strategy}
+            return _not_live
         meta = build_product_meta_from_catalog(client)
         # ensure the traded pair has metadata (fallback to a permissive default)
         if product not in meta:
@@ -3576,6 +3577,10 @@ async def _run_engine_cycle_locked(
                 _placement_recorder.link_placement(_placement_cid, digest)
 
         adapter = build_adapter(client, meta, on_place=_link_placed_digest)
+        # Again, now that the reads above are done: from here to the controller being
+        # registered nothing waits, and a registered controller is one Stop can stop.
+        if not await _run_db_live(is_run_live, telegram_id, network, state):
+            return _not_live
         started_controller = await RUNTIME.start(
             telegram_id, network, strategy, configs, adapter, DbInventoryRepository(),
             limits=limits,
@@ -3591,6 +3596,8 @@ async def _run_engine_cycle_locked(
             started_controller is not None
             and started_controller.state is ControllerState.FAILED
         )
+        if start_failed and not await _run_db_live(is_run_live, telegram_id, network, state):
+            return _not_live            # stopped while it was starting, not a failure
         if start_failed:
             reason = (
                 getattr(started_controller, "_start_error", None)

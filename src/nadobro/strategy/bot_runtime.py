@@ -91,6 +91,7 @@ from src.nadobro.strategy.strategy_registry import (
     strategy_display_name,
 )
 from src.nadobro.strategy.strategy_lifecycle import (
+    cleanup_after_late_cycle,
     cleanup_strategy_positions,
     close_own_part_only,
     unresolved_close_product,
@@ -1774,6 +1775,23 @@ def _one_start_per_user(func):
     return _wrapped
 
 
+async def _kickoff_cycle(telegram_id: int, network: str, state: dict, cycle):
+    """Run a start's first cycle. Like a scheduled one it is settled when Stop landed
+    while it worked: Stop looked before this cycle's last orders reached the venue."""
+    try:
+        return await cycle()
+    finally:
+        try:
+            live = await run_blocking_db(is_run_live, telegram_id, network, state)
+        except Exception:  # noqa: BLE001 - settling checks again, and leaves a live run alone
+            live = False
+        if not live:
+            # Not awaited: it waits for this very start to return.
+            _spawn_stop_task(telegram_id, network, _settle_stopped_cycle(
+                telegram_id, network, state, _normalize_strategy_id(state.get("strategy")), None,
+            ))
+
+
 @_one_start_per_user
 def start_user_bot(
     telegram_id: int,
@@ -2168,13 +2186,20 @@ def start_user_bot(
                     mid_val = 0.0
                 # mid==0 is acceptable here for non-grid strategies; map_strategy_config
                 # caps the grid band to a minimum, and mm/vol get a fresh mid on tick.
-                ok, _result, err = _run_engine_start_sync(
-                    lambda: _er.run_engine_cycle(
+                def _first_cycle():
+                    return _kickoff_cycle(telegram_id, network, state, lambda: _er.run_engine_cycle(
                         telegram_id, network, state, user_client, mid_val,
                         str(state.get("product") or product), int(product_id),
-                    ),
-                    user_id=telegram_id, network=network, strategy=strategy,
+                    ))
+
+                ok, _result, err = _run_engine_start_sync(
+                    _first_cycle, user_id=telegram_id, network=network, strategy=strategy,
                 )
+                if ok and (_result or {}).get("action") == "run_no_longer_live":
+                    return False, _user_text(
+                        "{strategy} was stopped while it was starting.",
+                        strategy=_strategy_display_name(strategy),
+                    )
                 if ok:
                     logger.info(
                         "eager engine kickoff OK user=%s strategy=%s on %s mid=%s",
@@ -2190,11 +2215,7 @@ def start_user_bot(
                     # tick is a no-op the scheduler retries.
                     if strategy in _SPAWN_ON_TICK_STRATEGIES:
                         ok2, _r2, err2 = _run_engine_start_sync(
-                            lambda: _er.run_engine_cycle(
-                                telegram_id, network, state, user_client, mid_val,
-                                str(state.get("product") or product), int(product_id),
-                            ),
-                            user_id=telegram_id, network=network, strategy=strategy,
+                            _first_cycle, user_id=telegram_id, network=network, strategy=strategy,
                         )
                         logger.info(
                             "eager engine first-tick user=%s strategy=%s ok=%s err=%s",
@@ -2674,7 +2695,9 @@ async def _settle_stopped_cycle(
     """A cycle found that its run was stopped while it worked. Stop has already
     cancelled and closed; whatever this cycle put on the venue AFTER that is
     unowned, so cancel it. A position is only reported, never closed: by now it
-    may be one the user opened. A newer run is never touched.
+    may be one the user opened. Delta Neutral and Volume are the exception: what
+    they hold is known from the run's own fills, so that much is closed. A newer
+    run is never touched.
 
     Always runs inside ``_spawn_stop_task`` (which refuses a Start meanwhile)."""
     from src.nadobro.strategy import engine_runtime as er
@@ -2689,8 +2712,7 @@ async def _settle_stopped_cycle(
     newer = current if current.get("running") else {}
     if newer and str(newer.get("strategy") or "") == strategy:
         return                      # it owns the engine slot
-    late_controller = er.RUNTIME.has_local_active(telegram_id, network, strategy)
-    if late_controller:
+    if er.RUNTIME.has_local_active(telegram_id, network, strategy):
         try:
             await _stop_step(
                 telegram_id, network, er.RUNTIME.stop(telegram_id, network, strategy),
@@ -2698,30 +2720,35 @@ async def _settle_stopped_cycle(
             )
         except Exception:  # noqa: BLE001 - the sweep below reports what is left
             logger.warning("late engine stop failed user=%s strategy=%s", telegram_id, strategy, exc_info=True)
-    if newer and str(newer.get("product") or "").upper() == product:
+    own_fills = strategy in ("vol", "dn")
+    if not own_fills and newer and str(newer.get("product") or "").upper() == product:
         return                      # its orders rest on the same book
     errors: list[str] = []
     position: float | None = 0.0
     if await run_blocking_db(_is_other_wallet, telegram_id, state.get("wallet_address")):
         errors.append(_other_wallet_error(state))
         position = None
-    elif strategy in ("grid", "rgrid", "dgrid", "mid", "vol"):
+    elif own_fills:
+        try:
+            res = await run_blocking(cleanup_after_late_cycle, telegram_id, network, state)
+        except Exception as exc:  # noqa: BLE001 - an unfinished close is recorded and reported below
+            res = {"success": False, "error": _error_text(exc)}
+        if not res.get("success"):
+            errors.append(str(res.get("error") or res.get("errors") or "cleanup failed"))
+            position = None
+    elif strategy in ("grid", "rgrid", "dgrid", "mid"):
         pids = pending_cleanup.product_ids_for(strategy, product, network)
         swept = await run_blocking_sdk(cancel_orders_on_products, telegram_id, network, pids)
         if not swept.get("success"):
             errors.append(str(swept.get("error") or "orders not confirmed cancelled"))
-        if strategy != "vol" and pids:
+        if pids:
             if client is None:
                 client = await run_blocking_sdk(get_user_nado_client, telegram_id, network)
             position = await run_blocking_sdk(_active_position_size_for_product, client, pids[0])
+            if position is None:
+                errors.append("the position could not be read")
             if not await _clear_stopped_run_triggers(client, network, state, flat=position == 0.0):
                 errors.append("venue triggers not confirmed cancelled")
-    if not errors and late_controller and strategy in ("vol", "dn"):
-        # Both are sized from what the run itself bought, so closing is safe here.
-        res = await run_blocking(cleanup_strategy_positions, telegram_id, network, state)
-        if not res.get("success"):
-            errors.append(str(res.get("error") or "cleanup failed"))
-            position = None
     label = _strategy_display_name(strategy)
     if errors:
         await run_blocking_db(
@@ -2730,8 +2757,8 @@ async def _settle_stopped_cycle(
         )
         await _notify(
             telegram_id,
-            "⚠️ {strategy} on {product} ({network}) was stopped, but orders it was still placing "
-            "could not be confirmed cancelled. Tap Stop to retry, and check your positions.",
+            "⚠️ {strategy} on {product} ({network}) was stopped, but what it was still doing could not "
+            "be confirmed cancelled or closed. Tap Stop to retry, and check your positions.",
             strategy=label, product=product, network=network,
         )
     elif position:

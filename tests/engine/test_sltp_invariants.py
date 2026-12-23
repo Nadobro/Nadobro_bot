@@ -2016,3 +2016,48 @@ def test_a_foreign_position_is_neither_judged_nor_closed_by_the_rail():
         body = (root / name).read_text()
         body = body[body.index(func):]
         assert body.index("close_own_part_only") < body.index(whole), name
+
+
+def test_a_stopped_controller_cannot_open_another_leg():
+    """lifecycle-stop-undone-by-inflight-cycle: Stop landed while Delta Neutral waited
+    for its long leg, and the controller then opened the short on top of a confirmed
+    Stop. Behaviour: tests/strategy/test_stop_during_open.py."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+
+    async def body():
+        orch, states = ExecutorOrchestrator(), []
+
+        async def _stops_midway():
+            await orch.stop_controller("dn:1:mainnet")
+
+        async def _on_stop(_reason):
+            return None
+
+        controller = SimpleNamespace(
+            id="dn:1:mainnet", on_start=_stops_midway, on_stop=_on_stop,
+            _set_active=lambda: states.append("ACTIVE"), _set_stopped=lambda: states.append("STOPPED"),
+            _set_failed=lambda: states.append("FAILED"))
+        assert await orch.spawn_controller(controller) is False
+        assert states == ["STOPPED"]
+        leg = SimpleNamespace(id="leg", controller_id="dn:1:mainnet", is_terminated=False)
+        assert await orch.spawn(leg) is False and orch.list() == []
+
+    asyncio.run(body())
+
+
+def test_an_unread_position_after_a_stopped_cycle_is_not_flat():
+    """lifecycle-stop-undone-by-inflight-cycle: a failed read left no record and no
+    warning. Behaviour: tests/strategy/test_stop_during_cycle.py."""
+    import inspect
+
+    import pytest
+
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime as br
+
+    src = inspect.getsource(br._settle_stopped_cycle)
+    read = src.index("_active_position_size_for_product")
+    assert "if position is None:" in src[read:] and "errors.append" in src[src.index("if position is None:"):]
