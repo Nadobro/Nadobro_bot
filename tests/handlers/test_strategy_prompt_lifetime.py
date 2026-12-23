@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -162,3 +164,74 @@ def test_a_mistyped_number_is_asked_for_again(chat, text):
     assert "Invalid value" in chat.cards.replies[-1]
     assert not chat.commands and not chat.relayed
     assert _margin(chat) == margin and json.loads(chat.cards.kv[KEY])["field"] == "notional_usd"
+
+
+DESK_ORDERS = [
+    "twap buy 1 btc over 2h", "sell 0.5 eth at 3000", "long 0.01 btc if btc drops below 90000",
+    "Accumulate 5 ETH over 24h", "long btc 100 usdc at 5x", "please buy $50 of eth",
+]
+
+
+@pytest.fixture
+def desk(chat, monkeypatch):
+    """The desk parser over a fixed catalog; what reaches the desk is recorded."""
+    from src.nadobro.trading import desk_plans
+
+    taken = []
+
+    async def _takes(_u, _c, _t, text):
+        taken.append(text)
+        return True
+
+    monkeypatch.setattr("src.nadobro.handlers.messages.handle_position_management_intent", _declines)
+    monkeypatch.setattr("src.nadobro.handlers.desk_handler.handle_desk_text", _takes)
+    monkeypatch.setattr(desk_plans, "resolve_catalogs", lambda *_a, **_k: ({"BTC", "ETH"}, {"KBTC", "WETH"}))
+    chat.no_relay()
+    return taken
+
+
+@pytest.mark.parametrize("text", DESK_ORDERS)
+def test_a_desk_order_typed_at_a_prompt_reaches_the_desk(chat, desk, text):
+    margin = _margin(chat)
+    for prompt in ("strategy:input:grid:notional_usd", "alert:cond:BTC:above"):
+        chat.tap(prompt)
+        chat.say(text)
+        assert desk.pop() == text, prompt
+        assert "pending_strategy_input" not in chat.ctx.user_data and "pending_alert" not in chat.ctx.user_data
+    assert not chat.cards.replies and not chat.cards.alerts and _margin(chat) == margin
+
+
+@pytest.mark.parametrize("text", ["5 eth", "set sl 94000 btc", "should I buy btc at 90000?", "i would like to long at 5x please"])
+def test_a_text_that_is_not_a_whole_order_is_asked_for_again(chat, desk, text):
+    chat.tap("strategy:input:mid:directional_bias")
+    chat.say(text)
+    assert not desk and "Invalid value" in chat.cards.replies[-1]
+    assert "pending_strategy_input" in chat.ctx.user_data
+
+
+def test_a_slash_command_ends_the_typed_prompts(chat, desk):
+    """/desk used to leave the margin prompt armed, and the order typed next was refused."""
+    from src.nadobro.handlers.update_serialization import with_user_serialized
+
+    seen = []
+
+    async def _cmd_desk(_update, context):
+        seen.append((KEY in chat.cards.kv, "pending_alert" in context.user_data,
+                     context.user_data["trade_card_session"].get("text_input_paused")))
+
+    chat.tap("strategy:input:grid:notional_usd")
+    chat.ctx.user_data.update(pending_alert={"product": "BTC"}, trade_card_session={"state": "size_custom_input"})
+    update = SimpleNamespace(message=SimpleNamespace(text="/desk"), effective_user=SimpleNamespace(id=UID))
+    asyncio.run(with_user_serialized(_cmd_desk)(update, chat.ctx))
+    assert seen == [(False, False, True)] and "pending_strategy_input" not in chat.ctx.user_data
+    margin = _margin(chat)
+    chat.say("95000")
+    assert _margin(chat) == margin and not chat.cards.alerts
+
+
+def test_every_command_is_registered_behind_that_wrapper():
+    """Read, not imported: main.py loads the developer's .env."""
+    source = (Path(__file__).resolve().parents[2] / "main.py").read_text()
+    registered = re.findall(r"add_handler\(CommandHandler\((.*)\)\)$", source, re.MULTILINE)
+    assert len(registered) == source.count("CommandHandler(") >= 15
+    assert all("with_user_serialized(" in line for line in registered)

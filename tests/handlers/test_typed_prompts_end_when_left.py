@@ -146,6 +146,31 @@ def test_a_command_typed_at_the_card_is_obeyed(app):
     asyncio.run(go())
 
 
+def test_a_desk_order_typed_at_the_card_reaches_the_desk(app, monkeypatch):
+    from src.nadobro.trading import desk_plans
+
+    desk = []
+
+    async def _takes(_u, _c, _t, text):
+        desk.append(text)
+        return True
+
+    async def _no(*_a, **_k):
+        return False
+
+    monkeypatch.setattr(messages, "handle_position_management_intent", _no)
+    monkeypatch.setattr("src.nadobro.handlers.desk_handler.handle_desk_text", _takes)
+    monkeypatch.setattr(desk_plans, "resolve_catalogs", lambda *_a, **_k: ({"BTC", "ETH"}, {"KBTC", "WETH"}))
+
+    async def go():
+        await _to_text_step(app, "size_custom_input")
+        size = _session(app).get("size")
+        await app.say("twap buy 1 btc over 2h")
+        assert desk == ["twap buy 1 btc over 2h"] and _session(app).get("size") == size
+
+    asyncio.run(go())
+
+
 def test_an_expired_card_takes_nothing(app):
     async def go():
         await _to_text_step(app, "size_custom_input")

@@ -1701,7 +1701,7 @@ async def _handle_trade_card_text(update, context, telegram_id, text) -> bool:
         value = 0.0
     if math.isfinite(value) and value > 0:
         return await handle_trade_card_text_input(update, context, telegram_id, text)
-    if _is_chat_command(text, session.get("network") or "mainnet"):
+    if await run_blocking(_is_chat_command, text, session.get("network") or "mainnet"):
         pause_trade_card_input(context)
         return False
     await _reply_loc(update.message, CARD_WAITS_FOR_A_NUMBER, parse_mode=ParseMode.MARKDOWN_V2)
@@ -1718,7 +1718,7 @@ async def _handle_pending_alert(update, context, telegram_id, text):
     valid_conditions = ("above", "below", "funding_above", "funding_below", "pnl_above", "pnl_below")
     words = text.lower().split(maxsplit=1) or [""]
 
-    if words[0] not in valid_conditions and _is_chat_command(text, "mainnet"):
+    if words[0] not in valid_conditions and await run_blocking(_is_chat_command, text, "mainnet"):
         context.user_data.pop("pending_alert", None)
         return False
 
@@ -1785,7 +1785,9 @@ def _is_chat_command(text: str, network: str) -> bool:
 
     Deliberately narrow: whatever is not recognised is asked for again. Nothing
     that starts like a number passes, and neither does "sl 1.5", which the chat
-    would apply to a live position without a confirmation."""
+    would apply to a live position without a confirmation. A desk order counts when
+    it names a product and a size; the desk shows its own confirm card. Sync, and it
+    may load the product catalog: call it via run_blocking."""
     words = text.split()
     if not words or not words[0][0].isalpha():
         return False
@@ -1794,7 +1796,15 @@ def _is_chat_command(text: str, network: str) -> bool:
     managed = parse_position_management_intent(text, network=network)
     if managed:
         return managed.get("action") in ("close_all", "limit_close", "close_market")
-    return bool(parse_interaction_intent(text, network=network))
+    if parse_interaction_intent(text, network=network):
+        return True
+    from src.nadobro.trading import desk_parser, desk_plans
+
+    if not desk_parser.looks_like_desk_text(text):
+        return False
+    perps, spots = desk_plans.resolve_catalogs(network)
+    order = desk_parser.parse_desk_intent(text, perp_symbols=perps, spot_symbols=spots, allow_llm=False)
+    return order.plan is not None and not order.clarify
 
 
 async def _handle_pending_strategy_input(update, context, telegram_id, text):

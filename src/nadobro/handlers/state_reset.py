@@ -80,7 +80,7 @@ _STRATEGY_PROMPT_SYNCED = "_strategy_prompt_synced"
 async def leave_strategy_prompt(context: CallbackContext | None, telegram_user_id: int) -> None:
     """End a "type a number" strategy prompt: the user went somewhere else.
 
-    Called for every button. The prompt used to live an hour and take the next
+    Called for every button and slash command. The prompt used to live an hour and take the next
     number typed anywhere: a price typed for an alert became the strategy's margin
     (ui-strategy-input-survives-back). ``strategy:input`` arms its own prompt after
     this ran, so the prompt in memory is always the newest one."""
@@ -117,7 +117,7 @@ def pause_trade_card_input(context: CallbackContext | None, paused: bool = True)
 
 
 def leave_typed_prompts(context: CallbackContext | None, callback_data: str = "") -> None:
-    """A button was tapped: end the alert prompt, and pause the trade card's input
+    """A button or slash command was used: end the alert prompt, and pause the trade card's input
     unless the button is the card's own. ``alert:*`` arms its prompt after this."""
     if context is None:
         return
