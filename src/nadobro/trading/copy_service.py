@@ -2078,7 +2078,8 @@ async def _sync_mirror_positions(
                     accepts_until=_accepts_until(result),
                     cancel_confirmed=bool(result.get("cancel_confirmed")),
                 )
-                await run_blocking(_persist_pending_maker_opens)
+                # Registered again: a stop that finished meanwhile dropped the record.
+                await run_blocking(_register_pending_maker_open, mirror_id, pid, pending)
                 logger.warning(
                     "copy open PENDING for mirror %s product %s digest %s — "
                     "fate unresolved (%s); no new orders on this product until resolved",

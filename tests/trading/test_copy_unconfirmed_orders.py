@@ -334,6 +334,24 @@ def test_a_stop_during_the_maker_wait_is_not_reported_as_done(rig):
     assert rig.mirror["active"] is False and rig.venue.resting == []
 
 
+def test_a_stop_that_finished_during_the_open_does_not_lose_the_order(rig):
+    _resting(rig)
+    place = rig.maker_reply
+
+    def stopped_meanwhile(k):
+        cs.stop_copy_mirror(5)
+        cs._clear_mirror_runtime_state(5)
+        return place(k)
+
+    rig.maker_reply = stopped_meanwhile
+    rig.venue.cancel_result = {"success": False, "error": "Rate limited"}
+    rig.poll({1: 10.0})
+    assert rig.mirror["stop_requested"] is True and (5, 1) in cs._PENDING_MAKER_OPENS
+    rig.venue.cancel_result = {"success": True}
+    rig.poll({})
+    assert rig.venue.resting == [] and rig.mirror["active"] is False
+
+
 def test_a_finished_open_leaves_no_record(rig):
     rig.poll({1: 10.0})
     rig.maker_reply = lambda _k: {"success": False, "error": "post-only would cross"}
