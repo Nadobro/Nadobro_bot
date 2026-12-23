@@ -1495,7 +1495,7 @@ class NadoClient:
                 cached = self._read_balance_cache(redis_key)
                 if cached is not None:
                     return _cached_balance(cached, "venue_throttled")
-                return {"exists": False, "balances": {}}
+                return {"exists": False, "balances": {}, "unavailable": True}
             try:
                 from nado_protocol.utils.math import from_x18
                 info = self.client.context.engine_client.get_subaccount_info(self.subaccount_hex)
@@ -1539,7 +1539,8 @@ class NadoClient:
         cached = self._read_balance_cache(redis_key)
         if cached is not None:
             return _cached_balance(cached, "venue_error")
-        return {"exists": False, "balances": {}}
+        # ``unavailable``: the read failed. It says nothing about the account.
+        return {"exists": False, "balances": {}, "unavailable": True}
 
     def _read_balance_cache(self, cache_key: str) -> Optional[dict]:
         cached = _shared_cache_get(cache_key)

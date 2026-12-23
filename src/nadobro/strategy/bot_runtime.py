@@ -1522,6 +1522,8 @@ def _available_quote_balance_for_network(client) -> float | None:
     """
     try:
         bal = client.get_balance() or {}
+        if not bal or bal.get("unavailable"):
+            return None
         balances = bal.get("balances", {}) or {}
         return float(balances.get(0, balances.get("0", 0.0)) or 0.0)
     except Exception:  # noqa: BLE001 - intentional: surface read failures

@@ -59,6 +59,12 @@ def _order_submit_timeout_seconds() -> float:
 _SUBMIT_UNKNOWN_PREFIX = "Order submit status unknown"
 
 
+_BALANCE_UNREAD_MSG = (
+    "Could not read your balance from the exchange right now. Nothing was placed. "
+    "Please try again in a moment."
+)
+
+
 def _unknown_submit_retry_window_seconds() -> float:
     raw = (os.environ.get("NADO_UNKNOWN_SUBMIT_RETRY_WINDOW_SECONDS") or "120").strip()
     try:
@@ -789,6 +795,8 @@ def validate_trade(
 
     if not reduce_only:
         balance = client.get_balance()
+        if _balance_unread(balance):
+            return False, _BALANCE_UNREAD_MSG
         if not balance.get("exists"):
             return False, "Subaccount not found. Please deposit funds first on Nado."
 
@@ -1255,6 +1263,8 @@ def execute_spot_market_order(
         return {"success": False, "error": f"Minimum trade size is ${MIN_TRADE_SIZE_USD}."}
 
     balance = readonly.get_balance() or {}
+    if _balance_unread(balance):
+        return {"success": False, "error": _BALANCE_UNREAD_MSG}
     balances = balance.get("balances", {}) or {}
     usdt_balance = float(balances.get(0, balances.get("0", 0)) or 0.0)
     spot_balance = float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
@@ -1395,6 +1405,8 @@ def execute_spot_market_order(
             "asset": display_asset,
             "spot_symbol": spot_symbol,
             "size": size,
+            # None while the fill is not in the archive yet.
+            "filled_size": fill_size if fill_size > 0 else None,
             "price": post_px,
             "product_id": spot_product_id,
             "digest": digest,
@@ -1437,6 +1449,8 @@ def validate_spot_limit_order(
     if notional < MIN_TRADE_SIZE_USD:
         return False, f"Minimum trade size is ${MIN_TRADE_SIZE_USD}."
     balance = client.get_balance() or {}
+    if _balance_unread(balance):
+        return False, _BALANCE_UNREAD_MSG
     balances = balance.get("balances", {}) or {}
     usdt_balance = float(balances.get(0, balances.get("0", 0)) or 0.0)
     spot_balance = float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
@@ -1605,19 +1619,17 @@ def stop_volume_spot_cleanup(
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
     cancelled, order_errors = _cancel_open_orders_for_product(client, int(spot_product_id))
-    readonly = get_user_readonly_client(telegram_id, network=selected_network)
-    base = 0.0
-    if readonly:
-        bal = readonly.get_balance() or {}
-        balances = bal.get("balances", {}) or {}
-        base = float(balances.get(int(spot_product_id), balances.get(str(spot_product_id), 0)) or 0.0)
-    base_to_sell = base
+    cap: float | None = None
     if max_base_size is not None:
         try:
             cap = max(0.0, float(max_base_size or 0.0))
         except (TypeError, ValueError):
             cap = 0.0
-        base_to_sell = min(base, cap)
+    base: float | None = 0.0
+    if cap is None or cap > 1e-12:
+        readonly = get_user_readonly_client(telegram_id, network=selected_network)
+        base = _read_spot_balance(readonly, int(spot_product_id)) if readonly else None
+    base_to_sell = float(base or 0.0) if cap is None else min(float(base or 0.0), cap)
     spot_res: dict = {"success": True, "skipped": True}
     if base_to_sell > 1e-12:
         spot_res = execute_spot_market_order(
@@ -1637,8 +1649,21 @@ def stop_volume_spot_cleanup(
     hard_errors: list[str] = []
     if order_errors:
         hard_errors.extend(order_errors)
-    if base_to_sell > 1e-12 and not spot_res.get("success"):
-        hard_errors.append(str(spot_res.get("error") or "Spot flatten failed"))
+    if base is None:
+        spot_res = {"success": False, "balance_unknown": True}
+        hard_errors.append(
+            f"Could not read your {spot_symbol} balance, so nothing was sold. "
+            "Check Portfolio and sell what is left there."
+        )
+    if base_to_sell > 1e-12:
+        filled = spot_res.get("filled_size")
+        if not spot_res.get("success"):
+            hard_errors.append(str(spot_res.get("error") or "Spot flatten failed"))
+        elif filled is not None and base_to_sell - float(filled) > base_to_sell * 0.01:
+            hard_errors.append(
+                f"Only {float(filled):,.6f} of {base_to_sell:,.6f} {spot_symbol} was sold; "
+                f"{base_to_sell - float(filled):,.6f} is still held. Sell it from Portfolio."
+            )
     return {
         "success": len(hard_errors) == 0,
         "cancelled_orders": cancelled,
@@ -2875,9 +2900,34 @@ def close_position(
     return payload
 
 
-def _read_spot_balance(readonly, spot_product_id: int) -> float:
-    balances = (readonly.get_balance() or {}).get("balances", {}) or {}
-    return float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
+def _balance_unread(balance: dict | None) -> bool:
+    """True when the venue balance could not be read, so nothing in it means "zero"."""
+    return not balance or bool(balance.get("unavailable") or balance.get("pending"))
+
+
+_BALANCE_READ_ATTEMPTS = 3
+_BALANCE_READ_DELAY_SECONDS = 1.0
+
+
+def _read_spot_balance(readonly, spot_product_id: int) -> float | None:
+    """The wallet's holding of one spot product, or ``None`` when it could not be read.
+
+    Always a fresh venue read: the 30 s cache still holds the balance from before our own
+    sell. A denied read is retried for a couple of seconds, then reported as unknown.
+    """
+    for attempt in range(_BALANCE_READ_ATTEMPTS):
+        if attempt:
+            time.sleep(_BALANCE_READ_DELAY_SECONDS)
+        try:
+            balance = readonly.get_balance(force=True) or {}
+        except Exception as e:  # noqa: BLE001 - unknown, retried and then reported
+            logger.warning("spot balance read failed for product %s: %s", spot_product_id, e)
+            continue
+        if _balance_unread(balance) or balance.get("_cached") or balance.get("exists") is False:
+            continue
+        balances = balance.get("balances") or {}
+        return float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
+    return None
 
 
 def _spot_mid(readonly, spot_product_id: int) -> float:
@@ -2913,26 +2963,43 @@ def _close_spot_leg_with_sweep(
     sold as its own order, so it's treated as flat (dust). If a real position is
     still held after all rounds, returns success=False with the exact residual
     so the stop path surfaces the exposure instead of hiding it."""
+    if max_base is not None and float(max_base) <= 0:
+        return {"success": True, "spot_size": 0.0, "rounds": 0, "skipped": True}
     readonly = get_user_readonly_client(telegram_id, network=network)
     if not readonly:
         return {"success": False, "error": "Readonly client unavailable for spot close."}
 
+    def _unread(rounds: int) -> dict:
+        return {
+            "success": False,
+            "balance_unknown": True,
+            "error": (
+                f"Could not read your {spot_symbol} balance, so the spot leg is not confirmed "
+                "closed. Check Portfolio and close it there if it is still open."
+            ),
+            "rounds": rounds,
+        }
+
     last_sell: dict = {"success": True, "skipped": True, "spot_size": 0.0}
     rounds = 0
+    held = _read_spot_balance(readonly, spot_product_id)
+    if held is None:
+        return _unread(rounds)
     # The user's own balance: whatever the wallet holds beyond what this session
     # bought. Fixed ONCE from the first read so each round sells down to it.
-    floor = 0.0
-    if max_base is not None:
-        floor = max(0.0, _read_spot_balance(readonly, spot_product_id) - max(0.0, float(max_base)))
-    for _ in range(max_rounds):
-        size = _read_spot_balance(readonly, spot_product_id) - floor
-        if size <= 0:
-            return {"success": True, "spot_size": 0.0, "rounds": rounds, "skipped": rounds == 0}
+    floor = max(0.0, held - float(max_base)) if max_base is not None else 0.0
+    sold = 0.0
+    while rounds < max_rounds:
+        size = held - floor
+        if max_base is not None:
+            # Never more than the run bought in total, even if the wallet read lags
+            # our own sell: the difference would come out of the user's own coins.
+            size = min(size, float(max_base) - sold)
+        if size <= 1e-12:
+            break
         mid = _spot_mid(readonly, spot_product_id)
         if mid > 0 and size * mid < MIN_TRADE_SIZE_USD:
-            # Sub-minimum remainder — un-sellable as its own order; treat as flat.
-            return {"success": True, "spot_size": size, "residual_value_usd": size * mid,
-                    "rounds": rounds, "dust": True}
+            break  # un-sellable as its own order; the verification below calls it dust
         rounds += 1
         last_sell = execute_spot_market_order(
             telegram_id, asset, size, is_buy=False, enforce_rate_limit=False,
@@ -2940,16 +3007,27 @@ def _close_spot_leg_with_sweep(
             network=network, spot_product_id=int(spot_product_id), spot_symbol=spot_symbol,
             asset_label=spot_symbol,
         )
+        # A sell whose fill is not known yet counts in full.
+        filled = last_sell.get("filled_size")
+        sold += float(filled) if filled is not None else size
+        held = _read_spot_balance(readonly, spot_product_id)
+        if held is None:
+            return _unread(rounds)
         if not last_sell.get("success"):
-            break  # rejection (e.g. sub-min) — verify below, don't spin
+            break  # rejected or not confirmed — verify below, don't spin
 
     # Final verification — flat, dust-only, or genuinely still exposed.
-    final_size = max(0.0, _read_spot_balance(readonly, spot_product_id) - floor)
+    final_size = max(0.0, held - floor)
     mid = _spot_mid(readonly, spot_product_id)
     final_value = final_size * mid if mid > 0 else 0.0
-    if final_size <= 0 or (mid > 0 and final_value < MIN_TRADE_SIZE_USD):
-        return {"success": True, "spot_size": final_size, "residual_value_usd": final_value,
-                "rounds": rounds}
+    if final_size <= 1e-12 or (mid > 0 and final_value < MIN_TRADE_SIZE_USD):
+        out = {"success": True, "spot_size": final_size, "residual_value_usd": final_value,
+               "rounds": rounds}
+        if final_size > 1e-12:
+            out["dust"] = True
+        if rounds == 0:
+            out["skipped"] = True
+        return out
     return {
         "success": False,
         "error": (
