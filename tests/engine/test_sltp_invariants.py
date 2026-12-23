@@ -464,11 +464,14 @@ def test_venue_stop_is_gated_off_and_wired_as_a_reduce_only_backstop():
     #    lands where the rail also stands down (VENUE-STOP-REENTRY);
     #  - reconciles orphaned reduce-only stops by product (VENUE-STOP-ORPHAN);
     #  - min-reprice interval bounds churn (VENUE-STOP-CHURN);
-    #  - cancelled on the fired + duration-cap + stale-session exits (>=3 sites).
+    #  - cancelled on the fired + duration-cap + stale-session exits, which all
+    #    end through _stop_session_steps -> _clear_stopped_run_triggers.
     assert "_effective_leverage(" in vs
     assert "reconcile_venue_stops(" in vs
     assert "NADO_VENUE_STOP_MIN_REPRICE_SECONDS" in vs
-    assert br.count("cancel_session_venue_stop(") >= 3
+    steps = br[br.index("async def _stop_session_steps("):]
+    assert "_clear_stopped_run_triggers(" in steps[:steps.index("\nasync def ", 1)]
+    assert br.count("await _stop_session(") >= 3
 
 
 # Note on DN-RAIL (Critical) and SLTP-GROSS / GRID-TP-DEAD:
@@ -1629,6 +1632,7 @@ def _run_rail_once(snap, *, sl, tp):
          patch.object(engine_runtime.RUNTIME, "stop", new=AsyncMock()), \
          patch.object(bot_runtime, "_finalize_session") as fin, \
          patch.object(bot_runtime, "_save_state"), \
+         patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
          patch.object(bot_runtime, "_notify", new=AsyncMock()), \
          patch.object(bot_runtime, "_strategy_display_name", return_value="RGRID"):
         res = asyncio.run(bot_runtime._evaluate_session_pnl_rail(
@@ -1815,3 +1819,50 @@ def test_the_volume_rail_is_measured_against_the_users_margin(monkeypatch):
              "notional_usd": 500.0}
     bot_runtime._merge_saved_settings(1, state)
     assert _resolve_margin(state, None) == 500.0
+
+
+def test_a_cycle_can_never_bring_a_stopped_run_back():
+    """lifecycle-stop-undone-by-inflight-cycle: Stop does not wait for a cycle
+    that is working, so nothing inside a cycle may save its copy of the run
+    unconditionally - it would write running=True over the Stop. Behaviour:
+    tests/strategy/test_stop_during_cycle.py."""
+    import ast
+
+    cycle = {
+        "_run_cycle", "_run_sltp_safety_rails", "_evaluate_session_pnl_rail",
+        "_evaluate_mm_duration_rail", "_mark_cycle_error", "handle_strategy_job",
+    }
+    seen = set()
+    for fn in ast.walk(_bot_runtime_tree()):
+        if isinstance(fn, ast.AsyncFunctionDef) and fn.name in cycle:
+            seen.add(fn.name)
+            names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+            assert not names & {"_save_state", "_save_state_async"}, f"{fn.name} saves unconditionally"
+    assert seen == cycle
+
+
+def test_every_automatic_stop_runs_as_the_protected_sequence():
+    """lifecycle-cycle-timeout-aborts-stoploss / bootshutdownwindow-01: a stop that
+    clears ``running`` and then closes inside the cycle is cut in half by the
+    cycle timeout or a shutdown. Behaviour: tests/strategy/test_protected_stop.py."""
+    import ast
+
+    for fn in ast.walk(_bot_runtime_tree()):
+        if isinstance(fn, ast.AsyncFunctionDef) and fn.name in {
+            "_evaluate_session_pnl_rail", "_evaluate_mm_duration_rail",
+        }:
+            called = {n.func.id for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            assert "_stop_session" in called, fn.name
+            assert "close_coro" not in called, f"{fn.name} closes inside the cycle"
+
+
+def test_a_run_from_an_older_process_is_refused_before_any_rail_or_trade():
+    """bootshutdownwindow-02: a redeploy never trades or flattens a leftover run,
+    even when the boot stand-down could not reach its row. Behaviour:
+    tests/strategy/test_boot_database_error.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    job = text[text.index("async def handle_strategy_job("):]
+    assert job.index("_is_from_older_process(") < job.index("_run_cycle(")
+    assert '"boot_id": BOOT_ID' in text[text.index("def start_user_bot("):]

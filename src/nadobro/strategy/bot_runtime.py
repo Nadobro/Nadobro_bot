@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import functools
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -9,7 +11,7 @@ from datetime import datetime, timezone
 
 # Keys that must never be overwritten from persisted strategy *settings* into live runtime state.
 _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST = frozenset({
-    "running", "strategy", "strategy_id_v2", "product", "last_run_ts", "runs", "started_at",
+    "running", "boot_id", "strategy", "strategy_id_v2", "product", "last_run_ts", "runs", "started_at",
     "reference_price", "last_error", "error_streak", "last_action", "last_action_detail",
     "strategy_session_id", "bro_state", "mm_paused", "mm_pause_reason", "mm_last_metrics",
     "worker_group", "worker_last_heartbeat", "last_dispatch_ts", "last_cycle_ms",
@@ -61,7 +63,7 @@ from src.nadobro.models.database import (
     insert_strategy_session, update_strategy_session, increment_session_metrics,
     get_running_strategy_sessions, rollup_session_from_trades,
 )
-from src.nadobro.db import query_all
+from src.nadobro.db import execute_returning, query_all
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.users.settings_service import get_strategy_settings
 from src.nadobro.trading.trade_service import (
@@ -421,8 +423,61 @@ def _load_state(telegram_id: int, network: str) -> dict:
         return _default_state()
 
 
+# Every run is stamped with the process that started it. A run from an earlier
+# process is stood down, never traded or closed (redeploys never resume).
+BOOT_ID = pending_cleanup.BOOT_ID
+
+
+def _finite(value):
+    """``value`` with NaN/Infinity as None: json.dumps writes them as bare words
+    that Postgres rejects as JSON, which would fail every later conditional save."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
+
+
 def _save_state(telegram_id: int, network: str, state: dict):
-    set_bot_state(_state_key(telegram_id, network), state)
+    set_bot_state(_state_key(telegram_id, network), _finite(state))
+
+
+def _save_state_if_live(telegram_id: int, network: str, state: dict) -> bool:
+    """Save a CYCLE's copy of the run, but only while that same run is still the
+    live one; returns whether it was. One statement, so a Stop (or a Stop and a
+    new Start) that landed while the cycle was working is never overwritten with
+    the copy the cycle loaded before it (lifecycle-stop-undone-by-inflight-cycle).
+    Start and Stop themselves use the unconditional ``_save_state``."""
+    row = execute_returning(
+        """UPDATE bot_state SET value = %s, updated_at = %s
+           WHERE key = %s
+             AND value::jsonb ->> 'running' = 'true'
+             AND COALESCE(value::jsonb ->> 'strategy_session_id', '') = %s
+           RETURNING key""",
+        (
+            json.dumps(_finite(state)), datetime.now(timezone.utc).isoformat(),
+            _state_key(telegram_id, network), str(state.get("strategy_session_id") or ""),
+        ),
+    )
+    return row is not None
+
+
+def is_run_live(telegram_id: int, network: str, state: dict) -> bool:
+    """Whether the stored run is still the one ``state`` was loaded from. A row
+    that does not exist cannot contradict it; an unreadable one raises."""
+    raw = get_bot_state_raw(_state_key(telegram_id, network))
+    if not raw:
+        return True
+    stored = json.loads(raw)
+    return bool(stored.get("running")) and (
+        str(stored.get("strategy_session_id") or "") == str(state.get("strategy_session_id") or "")
+    )
+
+
+class _RunNoLongerLive(Exception):
+    """The run was stopped (and maybe replaced) while its cycle was working."""
 
 
 # ``bot_state`` is an uncached KV table: every _load_state/_save_state is a live
@@ -437,6 +492,115 @@ async def _load_state_async(telegram_id: int, network: str) -> dict:
 
 async def _save_state_async(telegram_id: int, network: str, state: dict) -> None:
     await run_blocking_db(_save_state, telegram_id, network, state)
+
+
+async def _save_cycle_state(telegram_id: int, network: str, state: dict) -> None:
+    """Save from inside a cycle; raises when the run is no longer this cycle's."""
+    if not await run_blocking_db(_save_state_if_live, telegram_id, network, state):
+        raise _RunNoLongerLive()
+
+
+async def _claim_run_stop(telegram_id: int, network: str, state: dict) -> bool:
+    """Persist ``running=False`` for this run. False when someone else already
+    stopped or replaced it. A database error does not hold back a stop-loss."""
+    state["running"] = False
+    try:
+        return await run_blocking_db(_save_state_if_live, telegram_id, network, state)
+    except Exception:  # noqa: BLE001 - closing the position matters more than the flag
+        logger.warning(
+            "could not persist the stop of user=%s network=%s - closing anyway",
+            telegram_id, network, exc_info=True,
+        )
+        return True
+
+
+# --- stops in progress ----------------------------------------------------------
+# An automatic stop (SL/TP, duration cap, ...) runs as its own task: the cycle
+# that decided it can time out, and a shutdown cancels the worker that ran the
+# cycle, but the position still has to be closed and the user told
+# (lifecycle-cycle-timeout-aborts-stoploss, bootshutdownwindow-01).
+_SESSION_ENGINE_STOP_SECONDS = 60.0
+_SESSION_CLOSE_SECONDS = 120.0
+_SETTLE_WAIT_SECONDS = 60.0
+# A stop that has been "in progress" this long is hung; it no longer blocks Start.
+_STOP_MARKER_MAX_SECONDS = 600.0
+_stop_tasks: set[asyncio.Task] = set()
+_active_stops: dict[str, list[float]] = {}
+_active_stops_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _stop_in_progress(telegram_id: int, network: str):
+    key, since = _task_key(telegram_id, network), time.monotonic()
+    with _active_stops_guard:
+        _active_stops.setdefault(key, []).append(since)
+    try:
+        yield
+    finally:
+        with _active_stops_guard:
+            held = _active_stops.get(key) or []
+            if since in held:
+                held.remove(since)
+            if not held:
+                _active_stops.pop(key, None)
+
+
+def _stops_running(telegram_id: int, network: str) -> int:
+    cutoff = time.monotonic() - _STOP_MARKER_MAX_SECONDS
+    with _active_stops_guard:
+        return sum(1 for t in _active_stops.get(_task_key(telegram_id, network), ()) if t > cutoff)
+
+
+def is_stop_in_progress(telegram_id: int, network: str) -> bool:
+    """A stop of this user's run is still cancelling or closing on ``network``."""
+    return _stops_running(telegram_id, network) > 0
+
+
+def _spawn_stop_task(telegram_id: int, network: str, awaitable) -> asyncio.Task:
+    async def _go():
+        with _stop_in_progress(telegram_id, network):
+            return await awaitable
+
+    def _done(task: asyncio.Task) -> None:
+        _stop_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("session stop task failed user=%s", telegram_id, exc_info=task.exception())
+
+    task = asyncio.create_task(_go())
+    _stop_tasks.add(task)            # the loop itself only keeps a weak reference
+    task.add_done_callback(_done)
+    return task
+
+
+async def _stop_step(telegram_id: int, network: str, awaitable, seconds: float):
+    """Await one step of a stop for at most ``seconds``. A step that overruns
+    raises TimeoutError here but is NOT cancelled: half a cancel sweep is worse
+    than a late one."""
+    task = _spawn_stop_task(telegram_id, network, awaitable)
+    done, _pending = await asyncio.wait({task}, timeout=seconds)
+    if not done:
+        raise TimeoutError(f"did not finish within {seconds:.0f}s")
+    return task.result()
+
+
+async def drain_session_stops(timeout: float = 40.0) -> bool:
+    """Shutdown: let stops that already started finish closing (bounded, inside
+    the platform's kill timeout). Whatever is left stays recorded and is reported
+    to its owner on the next boot."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while _stop_tasks or _active_stops:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            logger.error(
+                "shutdown: %d session stop(s) did not finish in %.0fs - reported on the next boot",
+                max(len(_stop_tasks), len(_active_stops)), timeout,
+            )
+            return False
+        if _stop_tasks:
+            await asyncio.wait(set(_stop_tasks), timeout=min(left, 1.0))
+        else:
+            await asyncio.sleep(min(left, 0.2))
+    return True
 
 
 def _engine_stop_timeout_seconds() -> float:
@@ -895,6 +1059,35 @@ def _finalize_session(state: dict, stop_reason: str = "stopped"):
         logger.warning("Failed to finalize session #%s: %s", session_id, e)
 
 
+# A write during boot fails when the database route flaps; the statements are
+# idempotent, so try again before giving up on the row.
+_BOOT_RETRY_DELAYS = (0.5, 1.0, 2.0)
+_BOOT_RETRY_SECONDS = 30.0      # the background pass over whatever is still left
+_boot_retry_tasks: set[asyncio.Task] = set()
+
+
+async def _boot_db(func, *args):
+    for delay in _BOOT_RETRY_DELAYS:
+        try:
+            return await run_blocking_db(func, *args)
+        except Exception:  # noqa: BLE001 - retried; the last attempt below raises
+            logger.warning("boot stand-down: %s failed, retrying", getattr(func, "__name__", func), exc_info=True)
+            await asyncio.sleep(delay)
+    return await run_blocking_db(func, *args)
+
+
+def _is_from_older_process(state: dict, strategy: str) -> bool:
+    """A run this process did not start. Always False with the boot stand-down
+    switched off: the operator then wants runs to survive a restart."""
+    from src.nadobro.strategy.engine_runtime import ENGINE_MAPPED_STRATEGIES
+
+    return (
+        strategy in ENGINE_MAPPED_STRATEGIES
+        and state.get("boot_id") != BOOT_ID
+        and env_bool("NADO_BOOT_STAND_DOWN_STRATEGIES", True)
+    )
+
+
 async def boot_stand_down_strategies() -> int:
     """Redeploy rule (prod 2026-09-03, session 312): boot NEVER auto-resumes a
     strategy. The engine controller already stands down (it is not rebuilt on
@@ -906,17 +1099,40 @@ async def boot_stand_down_strategies() -> int:
     user to manage), terminate its executor rows, finalize the session, clear the
     running flag, and notify the owner that resuming is user-initiated. Returns
     the number of sessions stood down.
+
+    A stop the old process never finished is reported to its owner. Rows a
+    database error kept from being handled are retried in the background; until
+    then ``handle_strategy_job`` refuses to run them (``BOOT_ID``).
     """
+    stood, complete = await _boot_pass()
+    if not complete:
+        logger.error("boot strategy stand-down incomplete - retrying every %.0fs", _BOOT_RETRY_SECONDS)
+        task = asyncio.create_task(_finish_boot_stand_down())
+        _boot_retry_tasks.add(task)
+        task.add_done_callback(_boot_retry_tasks.discard)
+    return stood
+
+
+async def _finish_boot_stand_down() -> None:
+    complete = False
+    while not complete:
+        await asyncio.sleep(_BOOT_RETRY_SECONDS)
+        _stood, complete = await _boot_pass()
+    logger.info("boot strategy stand-down completed in the background")
+
+
+async def _boot_pass() -> tuple[int, bool]:
+    """One pass over the previous process's rows: ``(stood down, complete)``."""
+    complete = await _report_interrupted_stops()
     if not env_bool("NADO_BOOT_STAND_DOWN_STRATEGIES", True):
-        return 0
+        return 0, complete
     try:
-        from src.nadobro.strategy.engine_runtime import ENGINE_MAPPED_STRATEGIES
-        rows = await run_blocking_db(
+        rows = await _boot_db(
             query_all, "SELECT key, value FROM bot_state WHERE key LIKE %s", (f"{STATE_PREFIX}%",)
         )
-    except Exception:  # noqa: BLE001 - boot must proceed even if the sweep can't enumerate
+    except Exception:  # noqa: BLE001 - boot must proceed; the background pass retries
         logger.warning("boot strategy stand-down: could not enumerate running sessions", exc_info=True)
-        return 0
+        return 0, False
     stood = 0
     for row in rows or []:
         try:
@@ -925,7 +1141,7 @@ async def boot_stand_down_strategies() -> int:
             if not isinstance(state, dict) or not state.get("running"):
                 continue
             strategy = str(state.get("strategy") or "").lower().strip()
-            if strategy not in ENGINE_MAPPED_STRATEGIES:
+            if not _is_from_older_process(state, strategy):
                 continue
             user_network = key.replace(STATE_PREFIX, "")
             telegram_id_str, network = user_network.split(":", 1)
@@ -936,11 +1152,59 @@ async def boot_stand_down_strategies() -> int:
             if await _boot_stand_down_one(telegram_id, network, state, strategy):
                 stood += 1
         except Exception:  # noqa: BLE001 - one user's failure must not block the rest
+            complete = False
             logger.warning("boot strategy stand-down failed for %s", key, exc_info=True)
-    return stood
+    return stood, complete
+
+
+async def _report_interrupted_stops() -> bool:
+    """A stop the previous process recorded but never finished (it was closing when
+    the process ended). Tell the owner their position may still be open and cancel
+    what the run left resting; NEVER close or resume anything here. Returns
+    whether every record was handled."""
+    try:
+        interrupted = await _boot_db(pending_cleanup.list_interrupted)
+    except Exception:  # noqa: BLE001 - boot must proceed; the background pass retries
+        logger.warning("boot: could not list interrupted stops", exc_info=True)
+        return False
+    complete = True
+    for telegram_id, network, key, entry in interrupted:
+        try:
+            await _notify(
+                telegram_id,
+                "⚠️ A restart interrupted the stop of {strategy} on {product} ({network}). "
+                "Its position may still be open — please check Nado and close it if needed. "
+                "Nothing is closed or restarted automatically.",
+                strategy=_strategy_display_name(str(entry.get("strategy") or "")),
+                product=str(entry.get("product") or "your market"), network=network,
+            )
+            # Told once: from here on it is an ordinary unconfirmed stop.
+            await _boot_db(pending_cleanup.mark_interrupted, key, entry)
+            await run_blocking(retry_pending_cleanups, telegram_id, network, key)
+        except Exception:  # noqa: BLE001 - one user's failure must not block the rest
+            complete = False
+            logger.warning("boot: interrupted stop %s not handled", key, exc_info=True)
+    return complete
 
 
 async def _boot_stand_down_one(telegram_id: int, network: str, state: dict, strategy: str) -> bool:
+    """Stand one run of the previous process down. The record and the cleared
+    flag are persisted BEFORE anything slow or fallible, so no later failure can
+    leave the row live. False when it was already stopped or replaced."""
+    with _stop_in_progress(telegram_id, network):
+        pending = await run_blocking_db(
+            pending_cleanup.begin, telegram_id, network, state, "redeploy_stand_down",
+        )
+        state["running"] = False
+        if not await _boot_db(_save_state_if_live, telegram_id, network, state):
+            if _stops_running(telegram_id, network) <= 1:      # not the record of a stop at work
+                await run_blocking_db(functools.partial(pending_cleanup.end, pending, ok=True))
+            return False
+        await _boot_stand_down_steps(telegram_id, network, state, strategy, pending)
+        return True
+
+
+async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, strategy: str, pending) -> None:
     from src.nadobro.strategy.engine_runtime import deterministic_controller_id
     from src.nadobro.trading.trade_service import cancel_resting_orders_for_user
 
@@ -961,10 +1225,14 @@ async def _boot_stand_down_one(telegram_id: int, network: str, state: dict, stra
                 only_pid = get_product_id(_product, network=network)
         except Exception:  # policy: degrade-ok(unresolved product -> unscoped cancel; still cancel-only)
             only_pid = None
-    cancel = await run_blocking_sdk(
-        cancel_resting_orders_for_user, telegram_id, network, only_pid=only_pid
-    )
-    order_ok = bool(cancel.get("success"))
+    try:
+        cancel = await run_blocking_sdk(
+            cancel_resting_orders_for_user, telegram_id, network, only_pid=only_pid
+        )
+        order_ok = bool(cancel.get("success"))
+    except Exception:  # noqa: BLE001 - reported below as not confirmed, and kept for a retry
+        logger.warning("boot stand-down: cancel failed user=%s", telegram_id, exc_info=True)
+        order_ok = False
     # 1b) VENUE TRIGGERS (2026-09-16): a Reverse Grid (rgrid, or D-Grid's trend
     #     phase) arms its entry rungs and trailing stop as venue TRIGGER orders,
     #     which the resting-order cancel above never sees. An armed entry rung is
@@ -1008,21 +1276,18 @@ async def _boot_stand_down_one(telegram_id: int, network: str, state: dict, stra
         await run_blocking_db(clear_controller_progress, cid)
     except Exception:  # noqa: BLE001 - best-effort DB cleanup
         logger.debug("boot stand-down executor cleanup failed user=%s", telegram_id, exc_info=True)
-    # 3) Finalize the session + clear the running flag so the SLTP safety poll and
-    #    the rail no longer treat it as live (the zombie's fuel).
-    state["running"] = False
+    # 3) Finalize the session (the running flag was cleared before the venue work).
     if not order_ok:
         state["last_error"] = (
             "Stopped by a restart. Some resting orders may remain on Nado — "
             "please check and cancel them. Tap Start to resume."
         )
-        # Retriable by Stop / /stop_all / the network switch (never re-arms).
-        await run_blocking_db(
-            pending_cleanup.record_failed, telegram_id, network, state,
-            "redeploy_stand_down", "resting orders not confirmed cancelled",
-        )
+        await _save_state_async(telegram_id, network, state)
+    # Not confirmed: kept for Stop / /stop_all / the network switch (never re-arms).
+    await run_blocking_db(functools.partial(
+        pending_cleanup.end, pending, ok=order_ok, error="resting orders not confirmed cancelled",
+    ))
     await run_blocking_db(_finalize_session, state, "redeploy_stand_down")
-    await _save_state_async(telegram_id, network, state)
     # 4) Notify the owner. Resuming is strictly user-initiated.
     product = str(state.get("product") or "").upper()
     if order_ok:
@@ -1044,7 +1309,6 @@ async def _boot_stand_down_one(telegram_id: int, network: str, state: dict, stra
         "boot stand-down: %s user=%s network=%s (orders_cancelled=%s)",
         strategy, telegram_id, network, order_ok,
     )
-    return True
 
 
 def _available_quote_balance_for_network(client) -> float | None:
@@ -1310,6 +1574,11 @@ def _refuse_start_over_running_state(telegram_id: int, network: str) -> str | No
             "Could not check whether a strategy is already running. Nothing was started - please try again."
         )
     if not current.get("running"):
+        if is_stop_in_progress(telegram_id, network):
+            return _user_text(
+                "The previous strategy is still being stopped (cancelling orders and closing its "
+                "position). Try again in a moment."
+            )
         return None
     running_product = str(current.get("product") or "").upper() or "?"
     return _user_text(
@@ -1506,6 +1775,7 @@ def start_user_bot(
     state.update(
         {
             "running": True,
+            "boot_id": BOOT_ID,
             "strategy": strategy,
             "strategy_id_v2": 1,
             "product": (product if (strategy == "vol" and vol_market_kw == "spot") else str(product).upper()),
@@ -1985,7 +2255,7 @@ def cancel_orders_on_products(telegram_id: int, network: str, product_ids) -> di
     return {"success": not errors, "cancelled_orders": cancelled, "error": "; ".join(errors) or None}
 
 
-def retry_pending_cleanups(telegram_id: int, network: str) -> list[dict]:
+def retry_pending_cleanups(telegram_id: int, network: str, only_key: str | None = None) -> list[dict]:
     """Retry every recorded pending stop cleanup on ``network``
     (``strategy/pending_cleanup.py``): a CANCEL-ONLY sweep of the products the
     stop recorded, plus the run's own entry triggers for the single-perp
@@ -1994,7 +2264,10 @@ def retry_pending_cleanups(telegram_id: int, network: str) -> list[dict]:
     entries cannot be listed. One result per entry: ``{"strategy", "product",
     "ok", "error", "cancelled_orders", "flatten_unconfirmed"}``."""
     results: list[dict] = []
+    stopping = is_stop_in_progress(telegram_id, network)
     for key, entry in pending_cleanup.list_entries(telegram_id, network):
+        if only_key is not None and key != only_key:
+            continue
         strategy = str(entry.get("strategy") or "")
         product = str(entry.get("product") or "")
         pids = entry.get("product_ids") or pending_cleanup.product_ids_for(
@@ -2002,8 +2275,15 @@ def retry_pending_cleanups(telegram_id: int, network: str) -> list[dict]:
         )
         res = {
             "strategy": strategy, "product": product, "ok": False, "error": None,
-            "cancelled_orders": 0, "flatten_unconfirmed": bool(entry.get("flatten_unconfirmed")),
+            "cancelled_orders": 0,
+            # A record whose stop never reported back may have left the position open.
+            "flatten_unconfirmed": bool(entry.get("flatten_unconfirmed"))
+            or entry.get("status") == pending_cleanup.IN_PROGRESS,
         }
+        if stopping and entry.get("status") == pending_cleanup.IN_PROGRESS:
+            res["error"] = "still being stopped"      # its own stop will settle the record
+            results.append(res)
+            continue
         if not pids:
             res["error"] = f"cannot resolve the {strategy or 'stopped run'} product to scope its cleanup"
             results.append(res)
@@ -2047,18 +2327,38 @@ def _retry_stop_leftovers(telegram_id: int, network: str, state: dict, strategy:
             "success": not errors,
             "cancelled_orders": sum(int(r["cancelled_orders"]) for r in results),
             "error": "; ".join(errors) or None,
+            "positions_unconfirmed": [
+                f"{_strategy_display_name(r['strategy'])} {r['product']}"
+                for r in results if r["flatten_unconfirmed"]
+            ],
         }
     return _cancel_leftover_resting_orders(telegram_id, network, state, strategy)
 
 
-async def _sweep_session_triggers_async(client, network: str, state: dict) -> bool:
+def _position_unconfirmed_note(labels: list[str]) -> str:
+    if not labels:
+        return ""
+    return _user_text(
+        "The position of {runs} may still be open: its last stop could not confirm the close. "
+        "Check your positions and use Close-All if needed.",
+        runs=", ".join(labels),
+    )
+
+
+async def _sweep_session_triggers_async(
+    client, network: str, state: dict, *, keep_protective: bool = False,
+) -> bool:
     """Cancel the run's own venue triggers after a session-end FLATTEN (rail
     SL/TP, duration cap, stale session): the position is gone, so the run's
-    protective stop and any leftover entry rung are stale. Best-effort; returns
-    whether the sweep is CONFIRMED (the caller keeps the stop retriable if not)."""
+    protective stop and any leftover entry rung are stale. ``keep_protective``
+    when the position may still be open: its reduce-only stop is all it has left.
+    Best-effort; returns whether the sweep is CONFIRMED (the caller keeps the stop
+    retriable if not)."""
     try:
         from src.nadobro.strategy.venue_triggers import cancel_session_trigger_orders_for_state
-        res = await cancel_session_trigger_orders_for_state(client, network, state, keep_protective=False)
+        res = await cancel_session_trigger_orders_for_state(
+            client, network, state, keep_protective=keep_protective,
+        )
         if not res.get("success"):
             logger.warning(
                 "session end: venue trigger sweep not confirmed user=? strategy=%s: %s",
@@ -2083,6 +2383,159 @@ async def _end_session_stop(pending, close_res, triggers_ok: bool) -> None:
         or "venue triggers not confirmed cancelled",
         flatten_unconfirmed=not close_ok,
     )
+
+
+async def _clear_stopped_run_triggers(client, network: str, state: dict, *, flat: bool) -> bool:
+    """Venue triggers after a session stop. Flat: every one of the run's triggers
+    is stale. Not flat (or unknown): the reduce-only stops stay armed and only the
+    entry rungs, which could open MORE, are cancelled."""
+    if _normalize_strategy_id(str(state.get("strategy") or "")) not in ("grid", "rgrid", "dgrid", "mid"):
+        return True
+    if not flat:
+        return await _sweep_session_triggers_async(client, network, state, keep_protective=True)
+    try:
+        from src.nadobro.strategy.venue_stop import cancel_session_venue_stop
+        await cancel_session_venue_stop(client, state)
+    except Exception:  # noqa: BLE001 - reduce-only; the sweep below still runs
+        logger.debug("venue stop cancel on session stop failed", exc_info=True)
+    return await _sweep_session_triggers_async(client, network, state)
+
+
+async def _stop_session(
+    telegram_id: int, network: str, state: dict, strategy: str, *, reason: str, close, report,
+    client=None, finalize: bool = True, finalize_after_close: bool = False,
+) -> None:
+    """Stop ONE run from inside its own cycle: claim it, stop the engine, close,
+    tell the user. ``close`` is a no-arg callable returning an awaitable close
+    result (None: nothing to close) and ``report(close_res)`` sends the message.
+
+    Runs as a protected task: the calling cycle may time out or be cancelled by a
+    shutdown while it works. Each step is bounded, a step that fails or hangs never
+    skips the next one, and the user is always told."""
+    task = _spawn_stop_task(telegram_id, network, _stop_session_steps(
+        telegram_id, network, state, strategy, reason=reason, close=close, report=report,
+        client=client, finalize=finalize, finalize_after_close=finalize_after_close,
+    ))
+    await asyncio.shield(task)
+
+
+async def _stop_session_steps(
+    telegram_id: int, network: str, state: dict, strategy: str, *, reason: str, close, report,
+    client, finalize: bool, finalize_after_close: bool,
+) -> None:
+    if not await _claim_run_stop(telegram_id, network, state):
+        await _settle_stopped_cycle(telegram_id, network, state, strategy, client)
+        return
+    if finalize and not finalize_after_close:
+        await run_blocking_db(_finalize_session, state, stop_reason=reason)
+    pending = await run_blocking_db(pending_cleanup.begin, telegram_id, network, state, reason)
+    # Stop the engine controller FIRST so its resting maker orders are cancelled
+    # before we flatten - otherwise the close races the still-live controller and
+    # leaves "1 open orders remain".
+    try:
+        from src.nadobro.strategy import engine_runtime as _er_stop
+        if strategy in _er_stop.ENGINE_MAPPED_STRATEGIES:
+            await _stop_step(
+                telegram_id, network, _er_stop.RUNTIME.stop(telegram_id, network, strategy),
+                _SESSION_ENGINE_STOP_SECONDS,
+            )
+    except Exception:  # noqa: BLE001 - the close below is the backstop
+        logger.warning("engine stop before %s close failed user=%s", reason, telegram_id, exc_info=True)
+    if close is None:
+        close_res: dict = {"success": True, "skipped": True}
+    else:
+        try:
+            close_res = await _stop_step(telegram_id, network, close(), _SESSION_CLOSE_SECONDS)
+            if not isinstance(close_res, dict):
+                close_res = {"success": False, "error": "the close returned no result"}
+        except Exception as exc:  # noqa: BLE001 - an unreadable or unfinished close is NOT closed
+            close_res = {"success": False, "error": _error_text(exc)}
+    closed = bool(close_res.get("success"))
+    if not closed:
+        logger.warning(
+            "session %s close failed user=%s network=%s strategy=%s: %s",
+            reason, telegram_id, network, strategy, close_res.get("error", "unknown"),
+        )
+    if finalize and finalize_after_close:
+        await run_blocking_db(_finalize_session, state, stop_reason=reason)
+    try:
+        await report(close_res)
+    except Exception:  # noqa: BLE001 - the record below must still be written
+        logger.warning("session %s report failed user=%s", reason, telegram_id, exc_info=True)
+    triggers_ok = await _clear_stopped_run_triggers(client, network, state, flat=closed)
+    await _end_session_stop(pending, close_res, triggers_ok)
+
+
+async def _settle_stopped_cycle(
+    telegram_id: int, network: str, state: dict, strategy: str, client,
+) -> None:
+    """A cycle found that its run was stopped while it worked. Stop has already
+    cancelled and closed; whatever this cycle put on the venue AFTER that is
+    unowned, so cancel it. A position is only reported, never closed: by now it
+    may be one the user opened. A newer run is never touched.
+
+    Always runs inside ``_spawn_stop_task`` (which refuses a Start meanwhile)."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    deadline = time.monotonic() + _SETTLE_WAIT_SECONDS
+    while _stops_running(telegram_id, network) > 1 or telegram_id in _starts_in_progress:
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.1)
+    current = await _load_state_async(telegram_id, network)
+    product = str(state.get("product") or "").upper()
+    newer = current if current.get("running") else {}
+    if newer and str(newer.get("strategy") or "") == strategy:
+        return                      # it owns the engine slot
+    late_controller = er.RUNTIME.has_local_active(telegram_id, network, strategy)
+    if late_controller:
+        try:
+            await _stop_step(
+                telegram_id, network, er.RUNTIME.stop(telegram_id, network, strategy),
+                _SESSION_ENGINE_STOP_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 - the sweep below reports what is left
+            logger.warning("late engine stop failed user=%s strategy=%s", telegram_id, strategy, exc_info=True)
+    if newer and str(newer.get("product") or "").upper() == product:
+        return                      # its orders rest on the same book
+    errors: list[str] = []
+    position: float | None = 0.0
+    if strategy in ("grid", "rgrid", "dgrid", "mid", "vol"):
+        pids = pending_cleanup.product_ids_for(strategy, product, network)
+        swept = await run_blocking_sdk(cancel_orders_on_products, telegram_id, network, pids)
+        if not swept.get("success"):
+            errors.append(str(swept.get("error") or "orders not confirmed cancelled"))
+        if strategy != "vol" and pids:
+            if client is None:
+                client = await run_blocking_sdk(get_user_nado_client, telegram_id, network)
+            position = await run_blocking_sdk(_active_position_size_for_product, client, pids[0])
+            if not await _clear_stopped_run_triggers(client, network, state, flat=position == 0.0):
+                errors.append("venue triggers not confirmed cancelled")
+    if late_controller and strategy in ("vol", "dn"):
+        # Both are sized from what the run itself bought, so closing is safe here.
+        res = await run_blocking(cleanup_strategy_positions, telegram_id, network, state)
+        if not res.get("success"):
+            errors.append(str(res.get("error") or "cleanup failed"))
+            position = None
+    label = _strategy_display_name(strategy)
+    if errors:
+        await run_blocking_db(
+            pending_cleanup.record_failed, telegram_id, network, state, "stopped_during_cycle",
+            "; ".join(errors), flatten_unconfirmed=position != 0.0,
+        )
+        await _notify(
+            telegram_id,
+            "⚠️ {strategy} on {product} ({network}) was stopped, but orders it was still placing "
+            "could not be confirmed cancelled. Tap Stop to retry, and check your positions.",
+            strategy=label, product=product, network=network,
+        )
+    elif position:
+        await _notify(
+            telegram_id,
+            "⚠️ {strategy} was stopped, but a {product} position is open on {network}. "
+            "It was left as it is - close it if you did not open it yourself.",
+            strategy=label, product=product, network=network,
+        )
 
 
 def _sweep_bot_trigger_orders_sync(
@@ -2134,23 +2587,37 @@ def _sweep_bot_trigger_orders_sync(
 def _stop_running_strategy(
     telegram_id: int, network: str, state: dict, *, stop_reason: str, cancel_orders: bool = True,
 ) -> dict:
+    """:func:`_stop_running_strategy_steps`, marked as a stop in progress so a new
+    Start cannot put orders on a book that is still being cleared."""
+    with _stop_in_progress(telegram_id, network):
+        return _stop_running_strategy_steps(
+            telegram_id, network, state, stop_reason=stop_reason, cancel_orders=cancel_orders,
+        )
+
+
+def _stop_running_strategy_steps(
+    telegram_id: int, network: str, state: dict, *, stop_reason: str, cancel_orders: bool = True,
+) -> dict:
     """Stop ONE running strategy on ``network`` with the Stop button's full
     semantics — the single implementation behind Stop, /stop_all and the network
     switch (the switch used to run a weaker copy that skipped the scheduler
     unregister and the venue trigger sweep, and only logged its failures).
 
-    ``running`` is cleared and saved FIRST so no further cycle re-places orders;
-    then the stop is recorded as a pending cleanup (``strategy/pending_cleanup``)
-    BEFORE its venue half runs — task / scheduler registration, engine stop,
+    Callers hold no lock: a cycle can be working while this runs. Its saves are
+    conditional (``_save_state_if_live``), so it cannot undo the stop.
+
+    The stop is recorded as a pending cleanup (``strategy/pending_cleanup``) and
+    ``running`` is cleared BEFORE its venue half runs, so no further cycle
+    re-places orders — task / scheduler registration, engine stop,
     flatten + order cancel, the run's trigger sweep — and the record is deleted
     only once all of it is confirmed. A crash or an unconfirmed venue half leaves
     it pending for Stop / /stop_all / the network switch to retry.
     Returns ``{"engine_ok", "engine_error", "cleanup_ok", "cleanup_error",
     "triggers_ok"}``."""
-    _finalize_session(state, stop_reason=stop_reason)
+    pending = pending_cleanup.begin(telegram_id, network, state, stop_reason) if cancel_orders else None
     state["running"] = False
     _save_state(telegram_id, network, state)
-    pending = pending_cleanup.begin(telegram_id, network, state, stop_reason) if cancel_orders else None
+    _finalize_session(state, stop_reason=stop_reason)
 
     tk = _task_key(telegram_id, network)
     task = _tasks.pop(tk, None)
@@ -2241,18 +2708,22 @@ def stop_user_bot(telegram_id: int, cancel_orders: bool = True) -> tuple[bool, s
             except Exception as exc:  # policy: degrade-ok(surfaced to the user as a stop-retry-failed message)
                 return False, f"Stop retry failed: {exc}"
             if res is not None:
+                note = _position_unconfirmed_note(res.get("positions_unconfirmed") or [])
                 if not res.get("success"):
                     return False, (
                         "Nothing was actively running, but leftover resting orders could not be "
                         "confirmed cancelled — the venue may be rate-limited. Try again in a moment, "
                         f"or check Orders/Positions. ({res.get('error', 'unknown')})"
+                        + (f"\n{note}" if note else "")
                     )
                 n = int(res.get("cancelled_orders") or 0)
                 if n > 0:
                     return True, (
                         f"No active loop was running — cancelled {n} leftover resting order(s) from a "
-                        "previous stop. Any open position is untouched; use Close-All to flatten it."
+                        "previous stop. " + (note or "Any open position is untouched; use Close-All to flatten it.")
                     )
+                if note:
+                    return False, note
         return False, "No running strategy bot found."
 
     res = _stop_running_strategy(telegram_id, network, state, stop_reason="user_stop", cancel_orders=cancel_orders)
@@ -2313,6 +2784,7 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
     stopped = 0
     residual_cancelled = 0
     residual_errors: list[str] = []
+    unconfirmed: list[str] = []
     close_errors: list[str] = []
     stop_errors: list[str] = []
     rows = query_all(
@@ -2340,10 +2812,12 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
                         res = _retry_stop_leftovers(telegram_id, network, state, strategy)
                         if res is None:
                             pass  # not safely scopeable (vol/dn/unresolvable) — skip, don't cancel network-wide
-                        elif res.get("success"):
-                            residual_cancelled += int(res.get("cancelled_orders") or 0)
                         else:
-                            residual_errors.append(f"{network}/{strategy}: {res.get('error', 'cancel failed')}")
+                            unconfirmed.extend(res.get("positions_unconfirmed") or [])
+                            if res.get("success"):
+                                residual_cancelled += int(res.get("cancelled_orders") or 0)
+                            else:
+                                residual_errors.append(f"{network}/{strategy}: {res.get('error', 'cancel failed')}")
                     except Exception as exc:  # policy: degrade-ok(recorded per-row; one row's cleanup must not block the rest)
                         residual_errors.append(f"{network}/{strategy}: {exc}")
                 continue
@@ -2362,8 +2836,9 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
             logger.warning("stop_all_user_bots failed for key=%s user=%s: %s", key, telegram_id, exc, exc_info=True)
             stop_errors.append(f"{key or 'unknown'}: {exc}")
             continue
+    note = _position_unconfirmed_note(unconfirmed)
     if stopped > 0:
-        all_errors = [*close_errors, *stop_errors, *residual_errors]
+        all_errors = [*close_errors, *stop_errors, *residual_errors, *([note] if note else [])]
         cleanup_note = ""
         if cancel_orders and not all_errors:
             cleanup_note = (
@@ -2378,7 +2853,7 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
         return True, f"Stopped {stopped} running strategy loop(s).{cleanup_note}"
     if stop_errors:
         return False, f"No strategy bot was fully stopped. Errors: {'; '.join(stop_errors)}"
-    if residual_cancelled > 0 or residual_errors:
+    if residual_cancelled > 0 or residual_errors or note:
         parts: list[str] = []
         if residual_cancelled > 0:
             parts.append(
@@ -2392,7 +2867,9 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
                 "Some leftover orders could not be confirmed cancelled — the venue may be rate-limited. "
                 "Try again in a moment, or check Orders/Positions: " + "; ".join(residual_errors[:4])
             )
-        return (len(residual_errors) == 0), " ".join(parts)
+        if note:
+            parts.append(note)
+        return (not residual_errors and not note), " ".join(parts)
     return False, "No running strategy bot found."
 
 
@@ -2843,7 +3320,7 @@ async def _bot_loop(telegram_id: int, network: str):
             except Exception as cycle_error:
                 logger.error("Cycle failure for user %s: %s", telegram_id, cycle_error, exc_info=True)
                 state["last_error"] = str(cycle_error)
-                await _save_state_async(telegram_id, network, state)
+                await run_blocking_db(_save_state_if_live, telegram_id, network, state)
             # Poll cadence: honor a configured interval FASTER than the base
             # runtime tick for ANY strategy (Turbo Volume writes 5s grid/dgrid
             # intervals; previously only the FAST_CADENCE set got this, so a
@@ -3023,6 +3500,14 @@ async def handle_strategy_job(payload: dict):
                 _job_pending_payloads.pop(key, None)
                 _job_coalesce_counts.pop(key, None)
                 return
+            _run_strategy = _normalize_strategy_id(state.get("strategy"))
+            if _is_from_older_process(state, _run_strategy):
+                # Boot could not handle this row yet. The poll and fill nudges read
+                # rows directly, so without this they would trade or flatten it.
+                _job_pending_payloads.pop(key, None)
+                _job_coalesce_counts.pop(key, None)
+                await _boot_stand_down_one(telegram_id, network, state, _run_strategy)
+                return
             try:
                 from src.nadobro.trading.execution_queue import get_queue_diagnostics
                 from src.nadobro.runtime.runtime_supervisor import (
@@ -3047,7 +3532,8 @@ async def handle_strategy_job(payload: dict):
                     worker_group = strategy_worker_group(strategy)
                     state["worker_group"] = worker_group
                     state["last_dispatch_ts"] = time.time()
-                    await _save_state_async(telegram_id, network, state)
+                    if not await run_blocking_db(_save_state_if_live, telegram_id, network, state):
+                        return
                     timeout_sec = _strategy_cycle_timeout_seconds() or 180.0
                     if str(strategy).lower().strip() == "vol":
                         timeout_sec = min(timeout_sec, 45.0)
@@ -3094,7 +3580,7 @@ async def handle_strategy_job(payload: dict):
                         refreshed["worker_last_heartbeat"] = time.time()
                         refreshed["last_cycle_ms"] = (time.perf_counter() - cycle_started) * 1000.0
                         refreshed["last_cycle_result"] = _cycle_result_label(ok, error_msg)
-                        await _save_state_async(telegram_id, network, refreshed)
+                        await run_blocking_db(_save_state_if_live, telegram_id, network, refreshed)
                     else:
                         ok = bool(delegated.get("ok", True))
                         error_msg = delegated.get("error")
@@ -3105,7 +3591,7 @@ async def handle_strategy_job(payload: dict):
                             refreshed["last_cycle_ms"] = float(delegated.get("elapsed_ms") or 0.0)
                             refreshed["last_cycle_result"] = _cycle_result_label(ok, error_msg)
                         refreshed["worker_pid"] = delegated.get("worker_pid")
-                        await _save_state_async(telegram_id, network, refreshed)
+                        await run_blocking_db(_save_state_if_live, telegram_id, network, refreshed)
                 else:
                     timeout_sec = _strategy_cycle_timeout_seconds()
                     strategy = str(state.get("strategy") or "").lower().strip()
@@ -3139,7 +3625,8 @@ async def handle_strategy_job(payload: dict):
                     if not _is_quiet_safety_pass(ok, error_msg):
                         hb_state["last_cycle_ms"] = (time.perf_counter() - cycle_started) * 1000.0
                         hb_state["last_cycle_result"] = _cycle_result_label(ok, error_msg)
-                    await _save_state_async(telegram_id, network, hb_state)
+                    # Conditional: a heartbeat never revives a run stopped meanwhile.
+                    await run_blocking_db(_save_state_if_live, telegram_id, network, hb_state)
                 if _is_quiet_safety_pass(ok, error_msg):
                     # The rails had nothing to do. That says nothing about the
                     # TRADING cycles, so it must not clear their error streak or
@@ -3159,7 +3646,7 @@ async def handle_strategy_job(payload: dict):
                             refreshed["error_streak"] = 0
                             refreshed["last_error"] = None
                             refreshed["last_error_category"] = ""
-                            await _save_state_async(telegram_id, network, refreshed)
+                            await run_blocking_db(_save_state_if_live, telegram_id, network, refreshed)
                 else:
                     _job_stats["cycles_failed"] += 1
                     try:
@@ -3229,7 +3716,8 @@ async def _mark_cycle_error(telegram_id: int, network: str, error_msg: str):
     state["last_error_category"] = _categorize_runtime_error(error_msg)
     streak = int(state.get("error_streak") or 0) + 1
     state["error_streak"] = streak
-    await _save_state_async(telegram_id, network, state)
+    if not await run_blocking_db(_save_state_if_live, telegram_id, network, state):
+        return
     if streak == STRATEGY_ERROR_ALERT_STREAK:
         strategy = str(state.get("strategy") or "").upper() or "STRATEGY"
         product = str(state.get("product") or "?")
@@ -3414,7 +3902,7 @@ async def _evaluate_mm_duration_rail(
         # the user once that the planned duration elapsed.
         if not state.get("mm_duration_target_notified"):
             state["mm_duration_target_notified"] = True
-            await _save_state_async(telegram_id, network, state)
+            await _save_cycle_state(telegram_id, network, state)
             await _notify(
                 telegram_id,
                 "⏱️ {strategy} on {market} ({network}): planned duration "
@@ -3425,45 +3913,34 @@ async def _evaluate_mm_duration_rail(
             )
         return None
     # Mid / D-Grid: hard cap — finalize, then stop + flatten.
-    _finalize_session(state, stop_reason="duration_reached")
-    state["running"] = False
     state["last_action"] = "mm_duration_reached"
-    await _save_state_async(telegram_id, network, state)
-    pending = await run_blocking_db(pending_cleanup.begin, telegram_id, network, state, "duration_reached")
-    # Stop the engine controller FIRST so its resting maker orders are cancelled
-    # before we flatten — otherwise close_all_positions races the still-live
-    # controller and leaves "1 open orders remain" (mirrors the SL/TP rail).
-    try:
-        from src.nadobro.strategy import engine_runtime as _er_dur
-        if strategy in _er_dur.ENGINE_MAPPED_STRATEGIES:
-            await _er_dur.RUNTIME.stop(telegram_id, network, strategy)
-    except Exception:  # noqa: BLE001 - close_all_positions is the backstop
-        logger.warning("engine stop before duration cap close failed user=%s", telegram_id, exc_info=True)
-    close_res = await _close_session_product(telegram_id, network, state)
-    if isinstance(close_res, dict) and not close_res.get("success"):
-        logger.warning(
-            "mm duration close failed user=%s network=%s strategy=%s: %s",
-            telegram_id, network, strategy, close_res.get("error", "unknown"),
+
+    async def _report(close_res: dict) -> None:
+        fmt = dict(
+            strategy=_strategy_display_name(strategy),
+            market=_market_label_for_strategy(strategy, product, state),
+            network=network, mins=dur,
         )
-    await _notify(
-        telegram_id,
-        "⏱️ {strategy} on {market} ({network}): run duration ({mins:.0f}m) reached — "
-        "orders cancelled and positions flattened.",
-        strategy=_strategy_display_name(strategy),
-        market=_market_label_for_strategy(strategy, product, state),
-        network=network, mins=dur,
+        if close_res.get("success"):
+            await _notify(
+                telegram_id,
+                "⏱️ {strategy} on {market} ({network}): run duration ({mins:.0f}m) reached — "
+                "orders cancelled and positions flattened.",
+                **fmt,
+            )
+        else:
+            await _notify(
+                telegram_id,
+                "⚠️ {strategy} on {market} ({network}): run duration ({mins:.0f}m) reached and the run "
+                "stopped, but closing it could not be confirmed. A position may still be open — "
+                "please check Nado. Error: {error}",
+                error=close_res.get("error", "unknown"), **fmt,
+            )
+
+    await _stop_session(
+        telegram_id, network, state, strategy, reason="duration_reached", client=client,
+        close=lambda: _close_session_product(telegram_id, network, state), report=_report,
     )
-    # VENUE-STOP-ORPHAN: the duration cap flattens without going through the SL
-    # rail, so cancel any resting venue-side reduce-only stop here too (gated OFF;
-    # best-effort) — a stale trigger left on the product could clip a later run.
-    triggers_ok = False
-    try:
-        from src.nadobro.strategy.venue_stop import cancel_session_venue_stop
-        await cancel_session_venue_stop(client, state)
-        triggers_ok = await _sweep_session_triggers_async(client, network, state)
-    except Exception:  # noqa: BLE001 - cleanup is best-effort; never mask the duration result
-        logger.debug("venue stop cancel on duration cap failed", exc_info=True)
-    await _end_session_stop(pending, close_res, triggers_ok)
     return True, None
 
 
@@ -3609,41 +4086,33 @@ async def _evaluate_session_pnl_rail(
             "state still running for non-running strategy session #%s user=%s network=%s strategy=%s; stopping",
             session_id, telegram_id, network, strategy,
         )
-        state["running"] = False
         state["last_error"] = (
             f"Stopped because strategy session #{session_id} is no longer running; "
             "orders were cleaned up to prevent untracked fills."
         )
-        await _save_state_async(telegram_id, network, state)
-        pending = await run_blocking_db(pending_cleanup.begin, telegram_id, network, state, "stale_session")
-        try:
-            from src.nadobro.strategy import engine_runtime as _er_stop
-            if strategy in _er_stop.ENGINE_MAPPED_STRATEGIES:
-                await _er_stop.RUNTIME.stop(telegram_id, network, strategy)
-        except Exception:  # noqa: BLE001 - close_coro still runs as the backstop
-            logger.warning("engine stop for stale session failed user=%s", telegram_id, exc_info=True)
-        close_res = await close_coro()
-        if not close_res.get("success"):
-            logger.warning(
-                "stale session close failed user=%s network=%s strategy=%s: %s",
-                telegram_id, network, strategy, close_res.get("error", "unknown"),
-            )
-        await _notify(
-            telegram_id,
-            "⚠️ {strategy} stopped on {network}: the tracked session was already closed, "
-            "so orders were cleaned up to prevent untracked fills.",
-            strategy=_strategy_display_name(strategy), network=network,
+
+        async def _report_stale(close_res: dict) -> None:
+            if close_res.get("success"):
+                await _notify(
+                    telegram_id,
+                    "⚠️ {strategy} stopped on {network}: the tracked session was already closed, "
+                    "so orders were cleaned up to prevent untracked fills.",
+                    strategy=_strategy_display_name(strategy), network=network,
+                )
+            else:
+                await _notify(
+                    telegram_id,
+                    "⚠️ {strategy} stopped on {network}: the tracked session was already closed, but its "
+                    "cleanup could not be confirmed. A position may still be open — please check Nado. "
+                    "Error: {error}",
+                    strategy=_strategy_display_name(strategy), network=network,
+                    error=close_res.get("error", "unknown"),
+                )
+
+        await _stop_session(
+            telegram_id, network, state, strategy, reason="stale_session", client=client,
+            close=close_coro, report=_report_stale, finalize=False,
         )
-        # VENUE-STOP-ORPHAN: stale-session teardown also flattens outside the SL
-        # rail — clear any resting venue-side reduce-only stop (gated OFF).
-        triggers_ok = False
-        try:
-            from src.nadobro.strategy.venue_stop import cancel_session_venue_stop
-            await cancel_session_venue_stop(client, state)
-            triggers_ok = await _sweep_session_triggers_async(client, network, state)
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            logger.debug("venue stop cancel on stale session failed", exc_info=True)
-        await _end_session_stop(pending, close_res, triggers_ok)
         _SLTP_MARK_CACHE.pop(int(sess.get("id") or 0), None)   # session over — drop its mark
         return True, None
 
@@ -3790,12 +4259,14 @@ async def _evaluate_session_pnl_rail(
         # enforced reduce-only stop in sync with the live position so it protects
         # even if the bot lags/disconnects. Idempotent + best-effort; persist only
         # when it actually changed, so a steady position adds no per-poll DB write.
+        venue_stop_changed = False
         try:
             from src.nadobro.strategy.venue_stop import sync_session_venue_stop
-            if await sync_session_venue_stop(client, snap, sl_pct, state):
-                await _save_state_async(telegram_id, network, state)
+            venue_stop_changed = await sync_session_venue_stop(client, snap, sl_pct, state)
         except Exception:  # noqa: BLE001 - backstop must never break the rail
             logger.debug("venue stop sync failed", exc_info=True)
+        if venue_stop_changed:
+            await _save_cycle_state(telegram_id, network, state)
         return None
 
     # Visibility: log the NET loss the stop judged (= the user's real loss) with the
@@ -3808,9 +4279,7 @@ async def _evaluate_session_pnl_rail(
         reason, strategy, telegram_id, pct_net, sl_pct, sl_trigger, pct_gross, fees_pct,
         close_cost, float(snap.get("fees") or 0.0), float(snap.get("margin") or 0.0),
     )
-    _finalize_session(state, stop_reason=reason)
     _SLTP_MARK_CACHE.pop(int(sess.get("id") or 0), None)   # session over — drop its mark
-    state["running"] = False
     if reason == "tp_hit":
         state["last_error"] = None
     elif reason == "overlay_drawdown":
@@ -3833,48 +4302,31 @@ async def _evaluate_session_pnl_rail(
             f"Stopped by session SL: PnL ${pnl:,.2f} ({pct:.2f}% of "
             f"${float(snap.get('margin') or 0.0):,.2f} margin)."
         )
-    await _save_state_async(telegram_id, network, state)
-    pending = await run_blocking_db(pending_cleanup.begin, telegram_id, network, state, reason)
-
     label = market_label or f"{product}-PERP"
     strategy_label = _strategy_display_name(strategy)
-    # Stop the engine controller FIRST so its resting maker orders are cancelled
-    # (GridExecutor._stop_out) before we flatten — otherwise close_all_positions
-    # races the still-live controller and leaves "1 open orders remain". Awaited
-    # on THIS cycle's loop (where the orchestrator was just ticked) so its
-    # loop-bound primitives are valid; close_coro is the backstop.
-    try:
-        from src.nadobro.strategy import engine_runtime as _er_stop
-        if strategy in _er_stop.ENGINE_MAPPED_STRATEGIES:
-            await _er_stop.RUNTIME.stop(telegram_id, network, strategy)
-    except Exception:  # noqa: BLE001 - close_coro still runs as the backstop
-        logger.warning("engine stop before SL/TP close failed user=%s", telegram_id, exc_info=True)
-    close_res = await close_coro()
-    if close_res.get("success"):
-        if reason == "tp_hit":
-            _msg = ("✅ {strategy} target reached on {market} ({network}) — session TP hit "
-                    "(PnL ${pnl} / {pct}% of margin).")
-        elif reason == "overlay_drawdown":
-            _msg = ("🛑 {strategy} stopped on {market} ({network}) — overlay drawdown "
-                    "kill-switch (PnL ${pnl} / {pct}% of margin).")
-        elif reason == "liq_guard":
-            _msg = ("🛡 {strategy} protectively flattened on {market} ({network}) — approaching "
-                    "venue liquidation; closed to avoid the liquidation penalty "
-                    "(PnL ${pnl} / {pct}% of margin).")
-        else:
-            _msg = ("🛑 {strategy} stopped on {market} ({network}) — session SL hit "
-                    "(PnL ${pnl} / {pct}% of margin).")
-        await _notify(
-            telegram_id,
-            _msg,
-            strategy=strategy_label, market=label, network=network,
-            pnl=f"{pnl:,.2f}", pct=f"{pct:.2f}",
-        )
-    else:
-        logger.warning(
-            "session %s close failed for user %s on %s: %s",
-            reason, telegram_id, network, close_res.get("error", "unknown"),
-        )
+
+    async def _report(close_res: dict) -> None:
+        if close_res.get("success"):
+            if reason == "tp_hit":
+                _msg = ("✅ {strategy} target reached on {market} ({network}) — session TP hit "
+                        "(PnL ${pnl} / {pct}% of margin).")
+            elif reason == "overlay_drawdown":
+                _msg = ("🛑 {strategy} stopped on {market} ({network}) — overlay drawdown "
+                        "kill-switch (PnL ${pnl} / {pct}% of margin).")
+            elif reason == "liq_guard":
+                _msg = ("🛡 {strategy} protectively flattened on {market} ({network}) — approaching "
+                        "venue liquidation; closed to avoid the liquidation penalty "
+                        "(PnL ${pnl} / {pct}% of margin).")
+            else:
+                _msg = ("🛑 {strategy} stopped on {market} ({network}) — session SL hit "
+                        "(PnL ${pnl} / {pct}% of margin).")
+            await _notify(
+                telegram_id,
+                _msg,
+                strategy=strategy_label, market=label, network=network,
+                pnl=f"{pnl:,.2f}", pct=f"{pct:.2f}",
+            )
+            return
         await _notify(
             telegram_id,
             "⚠️ {strategy} session {kind} triggered on {market} ({network}), but cleanup "
@@ -3887,17 +4339,11 @@ async def _evaluate_session_pnl_rail(
             ),
             market=label, network=network, error=close_res.get("error", "unknown"),
         )
-    # The position is being flattened, so any venue-side reduce-only stop is now
-    # stale — cancel it (gated OFF; best-effort). A lingering reduce-only trigger
-    # can only reduce, but a stale one could clip a future position, so clear it.
-    triggers_ok = False
-    try:
-        from src.nadobro.strategy.venue_stop import cancel_session_venue_stop
-        await cancel_session_venue_stop(client, state)
-        triggers_ok = await _sweep_session_triggers_async(client, network, state)
-    except Exception:  # noqa: BLE001 - cleanup is best-effort; never mask the stop result
-        logger.debug("venue stop cancel on session stop failed", exc_info=True)
-    await _end_session_stop(pending, close_res, triggers_ok)
+
+    await _stop_session(
+        telegram_id, network, state, strategy, reason=reason, client=client,
+        close=close_coro, report=_report,
+    )
     return True, None
 
 
@@ -3985,6 +4431,25 @@ def _merge_saved_settings(telegram_id: int, state: dict) -> None:
         state.update(dict.fromkeys(_VOL_MARGIN_KEYS, vol_margin))
 
 
+def _settle_when_stopped(cycle):
+    """End a cycle quietly when its run was stopped while it worked."""
+    @functools.wraps(cycle)
+    async def _wrapper(telegram_id: int, network: str, state: dict, **kwargs):
+        try:
+            return await cycle(telegram_id, network, state, **kwargs)
+        except _RunNoLongerLive:
+            logger.info(
+                "run stopped while its cycle was working user=%s network=%s strategy=%s",
+                telegram_id, network, state.get("strategy"),
+            )
+            await asyncio.shield(_spawn_stop_task(telegram_id, network, _settle_stopped_cycle(
+                telegram_id, network, state, _normalize_strategy_id(state.get("strategy")), None,
+            )))
+            return True, None
+    return _wrapper
+
+
+@_settle_when_stopped
 async def _run_cycle(
     telegram_id: int, network: str, state: dict, *, nudge: bool = False,
     safety_only: bool = False,
@@ -4001,44 +4466,45 @@ async def _run_cycle(
         state["last_action"] = "maintenance_pause"
         state["last_action_detail"] = "Global trading pause active. Strategy execution is suspended."
         if str(state.get("strategy", "")).lower() == "dn" and float(state.get("auto_close_on_maintenance") or 0) >= 0.5:
-            _finalize_session(state, stop_reason="maintenance_pause")
-            state["running"] = False
             state["last_error"] = "Auto-closed on maintenance pause."
-            await _save_state_async(telegram_id, network, state)
-            pending = await run_blocking_db(pending_cleanup.begin, telegram_id, network, state, "maintenance_pause")
-            close_res = await run_blocking(
-                close_delta_neutral_legs,
-                telegram_id,
-                str(state.get("product") or ""),
-                network,
-                float(state.get("slippage_pct") or 1.0),
-                "dn",
-                state.get("strategy_session_id"),
-            )
-            await _end_session_stop(pending, close_res, True)
-            if close_res.get("success"):
-                await _notify(telegram_id, "Delta Neutral stopped and auto-closed due to maintenance pause.")
-            else:
-                await _notify(
+
+            async def _report_pause(close_res: dict) -> None:
+                if close_res.get("success"):
+                    await _notify(telegram_id, "Delta Neutral stopped and auto-closed due to maintenance pause.")
+                else:
+                    await _notify(
+                        telegram_id,
+                        "Delta Neutral stop triggered, but auto-close cleanup failed. "
+                        "Please close manually and check open orders. Error: {error}",
+                        error=close_res.get('error', 'unknown'),
+                    )
+
+            await _stop_session(
+                telegram_id, network, state, "dn", reason="maintenance_pause", report=_report_pause,
+                close=lambda: run_blocking(
+                    close_delta_neutral_legs,
                     telegram_id,
-                    "Delta Neutral stop triggered, but auto-close cleanup failed. "
-                    "Please close manually and check open orders. Error: {error}",
-                    error=close_res.get('error', 'unknown'),
-                )
+                    str(state.get("product") or ""),
+                    network,
+                    float(state.get("slippage_pct") or 1.0),
+                    "dn",
+                    state.get("strategy_session_id"),
+                ),
+            )
         else:
-            await _save_state_async(telegram_id, network, state)
+            await _save_cycle_state(telegram_id, network, state)
         return True, "maintenance_pause"
     user = await run_blocking(get_user, telegram_id)
     if not user:
-        _finalize_session(state, stop_reason="user_deleted")
-        state["running"] = False
-        await _save_state_async(telegram_id, network, state)
+        if not await _claim_run_stop(telegram_id, network, state):
+            raise _RunNoLongerLive()
+        await run_blocking_db(_finalize_session, state, stop_reason="user_deleted")
         return True, None
     if user.network_mode.value != network:
-        _finalize_session(state, stop_reason="mode_switch")
-        state["running"] = False
         state["last_error"] = f"Stopped because active mode switched to {user.network_mode.value}"
-        await _save_state_async(telegram_id, network, state)
+        if not await _claim_run_stop(telegram_id, network, state):
+            raise _RunNoLongerLive()
+        await run_blocking_db(_finalize_session, state, stop_reason="mode_switch")
         # This stand-down cancels nothing on the venue (only reachable by racing
         # the fail-closed switch): record it so Stop / /stop_all / the next switch
         # sweep whatever the run left resting.
@@ -4107,7 +4573,7 @@ async def _run_cycle(
         state["last_action"] = bro_action
         state["last_action_detail"] = bro_detail[:200] if bro_detail else ""
         _update_order_observability(state, result)
-        await _save_state_async(telegram_id, network, state)
+        await _save_cycle_state(telegram_id, network, state)
         if prev_runs == 0 or bro_action in ("open_long", "open_short", "close", "emergency_flatten", "blocked"):
             if bro_action == "hold":
                 await _notify(
@@ -4254,7 +4720,7 @@ async def _run_cycle(
     reference_price = float(state.get("reference_price") or 0.0)
     if reference_price <= 0:
         state["reference_price"] = mid
-        await _save_state_async(telegram_id, network, state)
+        await _save_cycle_state(telegram_id, network, state)
         reference_price = mid
 
     # TWAP fast-move pause (Phase 3): for the passive quoting modes, skip this
@@ -4263,7 +4729,7 @@ async def _run_cycle(
     if strategy in _TWAP_PAUSE_STRATEGIES:
         _prev_twap_paused = bool(state.get("twap_paused"))
         mm_twap_paused = _twap_should_pause(state, strategy, mid)
-        await _save_state_async(telegram_id, network, state)
+        await _save_cycle_state(telegram_id, network, state)
         if mm_twap_paused and not _prev_twap_paused:
             await _notify(
                 telegram_id,
@@ -4307,6 +4773,8 @@ async def _run_cycle(
                     "strategy": strategy, "paused_reason": "fast_move",
                 }
             else:
+                if not await run_blocking_db(is_run_live, telegram_id, network, state):
+                    raise _RunNoLongerLive()       # stopped while we read the market
                 result = await run_engine_cycle(
                     telegram_id, network, state, client, mid, product, product_id
                 )
@@ -4405,7 +4873,7 @@ async def _run_cycle(
                        "grid_venue_baseline", "grid_stop_digest", "grid_trigger_digests"):
                 if _k in _telemetry:
                     state[_k] = _telemetry[_k]
-            await _save_state_async(telegram_id, network, state)
+            await _save_cycle_state(telegram_id, network, state)
         # Dynamic Grid flip: GRID<->RGRID is a directional change the user must
         # see — the old position was just closed (reduce-only) and the opposite
         # side armed. One message per flip.
@@ -4577,60 +5045,46 @@ async def _run_cycle(
         # sized from vol_open_base (what the bot actually still holds), so a
         # normal completion that ended flat is a no-op and can never touch the
         # user's own spot balance.
-        vol_sweep_error: str | None = None
         if strategy == "vol":
             _merge_vol_order_counters(state, result)
-            try:
-                _swept = await run_blocking(
-                    cleanup_strategy_positions, telegram_id, network, state
-                )
-                if isinstance(_swept, dict) and not _swept.get("skipped"):
-                    logger.warning(
-                        "vol completion (%s) held inventory — swept before "
-                        "finalizing user=%s result=%s",
-                        reason, telegram_id, _swept.get("success"),
-                    )
-                if isinstance(_swept, dict) and not _swept.get("success"):
-                    vol_sweep_error = str(_swept.get("error") or _swept.get("errors") or "vol sweep not confirmed")
-            except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(finalize still runs; sweep is logged + recorded pending)
-                vol_sweep_error = str(exc) or "vol sweep failed"
-                logger.error(
-                    "vol completion sweep FAILED user=%s reason=%s — a position "
-                    "may still be open", telegram_id, reason, exc_info=True,
-                )
-        _finalize_session(state, stop_reason=reason)
-        state["running"] = False
         state["last_action"] = "engine_completed"
-        await _save_state_async(telegram_id, network, state)
-        if vol_sweep_error:
-            await run_blocking_db(
-                pending_cleanup.record_failed, telegram_id, network, state, reason,
-                vol_sweep_error, flatten_unconfirmed=True,
-            )
-        try:
-            from src.nadobro.strategy import engine_runtime as _er_done
-            if strategy in _er_done.ENGINE_MAPPED_STRATEGIES:
-                await _er_done.RUNTIME.stop(telegram_id, network, strategy)
-        except Exception:  # noqa: BLE001 - finalize already persisted; stop is cleanup
-            logger.warning("engine stop after completion failed user=%s", telegram_id, exc_info=True)
         market_label = _market_label_for_strategy(strategy, product, state)
         vol_usd = result.get("session_volume_usd")
-        if vol_usd:
-            await _notify(
-                telegram_id,
-                "✅ {strategy} completed on {market} ({network}) — {reason}. "
-                "Volume traded: ${vol}.",
-                strategy=_strategy_display_name(strategy), market=market_label,
-                network=network, reason=reason.replace("_", " "),
-                vol=f"{float(vol_usd):,.0f}",
-            )
-        else:
-            await _notify(
-                telegram_id,
-                "✅ {strategy} completed on {market} ({network}) — {reason}.",
+
+        async def _report_done(close_res: dict) -> None:
+            fmt = dict(
                 strategy=_strategy_display_name(strategy), market=market_label,
                 network=network, reason=reason.replace("_", " "),
             )
+            if not close_res.get("success"):
+                await _notify(
+                    telegram_id,
+                    "⚠️ {strategy} completed on {market} ({network}) — {reason}, but selling what it still "
+                    "held could not be confirmed. Please check your balance on Nado. Error: {error}",
+                    error=str(close_res.get("error") or close_res.get("errors") or "unknown"), **fmt,
+                )
+            elif vol_usd:
+                await _notify(
+                    telegram_id,
+                    "✅ {strategy} completed on {market} ({network}) — {reason}. "
+                    "Volume traded: ${vol}.",
+                    vol=f"{float(vol_usd):,.0f}", **fmt,
+                )
+            else:
+                await _notify(
+                    telegram_id,
+                    "✅ {strategy} completed on {market} ({network}) — {reason}.",
+                    **fmt,
+                )
+
+        await _stop_session(
+            telegram_id, network, state, strategy, reason=reason, client=client, report=_report_done,
+            close=(
+                (lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state))
+                if strategy == "vol" else None
+            ),
+            finalize_after_close=True,
+        )
         return True, None
 
     prev_runs = int(state.get("runs") or 0)
@@ -4643,7 +5097,7 @@ async def _run_cycle(
     state["last_action_detail"] = str(result.get("detail", ""))[:200]
     _merge_vol_order_counters(state, result)
     _update_order_observability(state, result)
-    await _save_state_async(telegram_id, network, state)
+    await _save_cycle_state(telegram_id, network, state)
     drift_seconds = max(0.0, state["last_run_ts"] - last_run - interval) if last_run > 0 else 0.0
     if drift_seconds > 0:
         record_metric("runtime.cycle_drift_ms", drift_seconds * 1000.0)

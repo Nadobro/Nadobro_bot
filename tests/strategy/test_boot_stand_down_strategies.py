@@ -46,6 +46,10 @@ def _run(monkeypatch, *, cancel_success=True):
     async def _save(uid, network, state):
         calls["saved"].append((uid, network, dict(state)))
 
+    def _save_if_live(uid, network, state):
+        calls["saved"].append((uid, network, dict(state)))
+        return True
+
     def _finalize(state, reason="stopped"):
         calls["finalize"].append((dict(state), reason))
 
@@ -61,6 +65,7 @@ def _run(monkeypatch, *, cancel_success=True):
         p(mock.patch("src.nadobro.trading.engine_persistence.clear_controller_progress", lambda cid: None))
         p(mock.patch.object(br, "_finalize_session", _finalize))
         p(mock.patch.object(br, "_save_state_async", _save))
+        p(mock.patch.object(br, "_save_state_if_live", _save_if_live))
         p(mock.patch.object(br, "_notify", _notify))
         stood = asyncio.run(br.boot_stand_down_strategies())
     return stood, calls

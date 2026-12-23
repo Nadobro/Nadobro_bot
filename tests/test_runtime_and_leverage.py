@@ -864,7 +864,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ), patch.object(
             bot_runtime, "_finalize_session"
         ), patch.object(
-            bot_runtime, "_save_state"
+            bot_runtime, "_save_state_if_live", return_value=True
         ), patch.object(
             bot_runtime, "close_all_positions", return_value={"success": True}
         ) as close_mock, patch.object(

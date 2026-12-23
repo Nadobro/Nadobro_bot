@@ -37,7 +37,7 @@ class Book:
         sid = self.rig.br._create_session(UID, strategy, "BTC", "mainnet", {"notional_usd": 100})
         self.rig.sessions[sid]["started_at"] = datetime.fromtimestamp(self.started, timezone.utc)
         self.rig.kv["strategy_bot:42:mainnet"] = __import__("json").dumps({
-            "running": True, "strategy": strategy, "product": "BTC", "strategy_session_id": sid,
+            "running": True, "boot_id": self.rig.br.BOOT_ID, "strategy": strategy, "product": "BTC", "strategy_session_id": sid,
             "sl_pct": 5.0, "tp_pct": 5.0, "rgrid_stop_loss_pct": 5.0, "rgrid_take_profit_pct": 5.0,
             "notional_usd": 100.0,
         })

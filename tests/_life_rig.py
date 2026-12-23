@@ -95,6 +95,7 @@ class Rig:
         p(br, "get_bot_state_raw", lambda k: self.kv.get(k))
         p(br, "set_bot_state", self._set)
         p(br, "query_all", self._query_all)
+        p(br, "execute_returning", self._save_if_live, raising=False)
         p(br, "update_strategy_session", lambda sid, d: self.sessions[int(sid)].update(d))
         p(br, "insert_strategy_session", self._insert)
         p(br, "get_running_strategy_sessions", lambda u, n=None: [
@@ -151,6 +152,17 @@ class Rig:
     def _set(self, key, value):
         self.kv[key] = value if isinstance(value, str) else json.dumps(value)
 
+    def _save_if_live(self, sql, params):
+        """bot_runtime._save_state_if_live; the SQL itself is proven against real
+        Postgres in tests/strategy/test_stop_during_cycle.py."""
+        assert "UPDATE bot_state" in sql
+        value, _now, key, session = params
+        stored = json.loads(self.kv.get(key) or "{}")
+        if stored.get("running") is not True or str(stored.get("strategy_session_id") or "") != session:
+            return None
+        self.kv[key] = value
+        return {"key": key}
+
     def _query_all(self, _sql, params=()):
         prefix = str(params[0]).rstrip("%") if params else ""
         return [{"key": k, "value": v} for k, v in list(self.kv.items()) if k.startswith(prefix)]
@@ -173,8 +185,8 @@ class Rig:
             "status": session_status, "product_id": PIDS.get(product), "product_name": product,
         }
         state = {
-            "running": True, "strategy": strategy, "product": product,
-            "strategy_session_id": session, "sl_pct": 5.0, "tp_pct": 0.0,
+            "running": True, "boot_id": getattr(self.br, "BOOT_ID", None),
+            "strategy": strategy, "product": product, "strategy_session_id": session, "sl_pct": 5.0, "tp_pct": 0.0,
             "notional_usd": 100.0, "interval_seconds": 60, **extra,
         }
         if strategy == "vol":

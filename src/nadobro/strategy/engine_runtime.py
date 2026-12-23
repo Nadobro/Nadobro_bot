@@ -3317,6 +3317,13 @@ async def _run_engine_cycle_locked(
                     else RUNTIME.is_running(telegram_id, network, strategy)),
     )
     if _should_build:
+        # Building opens exposure (Delta Neutral hedges at once), so the run must
+        # still be the live one NOW: a Stop can land while this cycle is working.
+        from src.nadobro.core.async_utils import run_blocking_db as _run_db_live
+        from src.nadobro.strategy.bot_runtime import is_run_live
+        if not await _run_db_live(is_run_live, telegram_id, network, state):
+            logger.info("engine build skipped: run no longer live user=%s strategy=%s", telegram_id, strategy)
+            return {"success": True, "action": "run_no_longer_live", "strategy": strategy}
         meta = build_product_meta_from_catalog(client)
         # ensure the traded pair has metadata (fallback to a permissive default)
         if product not in meta:
