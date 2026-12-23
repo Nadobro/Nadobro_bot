@@ -235,6 +235,37 @@ def test_an_explicit_mid_inventory_limit_is_what_runs():
     assert cfg["max_base_quote"] == Decimal("200.0")
 
 
+@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
+@pytest.mark.parametrize("spread_factor", [0.75, 1.5, 2.0, 3.0])
+def test_the_overlay_never_changes_level_count_or_order_size(strategy, spread_factor):
+    """OVERLAY-REWRITES-LADDER: the grid derives its level count from
+    band / spacing and its per-level size from total / count. The overlay scaled
+    the spacing alone, so 4 x $1,250 became 3 x $1,667 and 2 levels became ONE
+    order of the whole side. Widening must keep the user's levels and size."""
+    from src.nadobro.engine.controllers.grid_trading import build_grid_config
+    from src.nadobro.engine.executors.grid_executor import generate_grid_levels
+    from src.nadobro.engine.types import TradeType
+    from src.nadobro.strategy.overlay_actuator import apply_overrides_to_configs
+    from src.nadobro.strategy.strategy_registry import runtime_strategy_default
+
+    for levels in (2, 4, 8):
+        state = dict(runtime_strategy_default(strategy), leverage=5, levels=levels)
+        cfg = map_strategy_config(strategy, state, Decimal("60000"), product="BTC", leverage=5)
+        before = generate_grid_levels(build_grid_config(cfg, TradeType.BUY))
+        total_before = cfg["total_amount_quote"]
+
+        apply_overrides_to_configs(
+            strategy, cfg, {"spread_factor": spread_factor, "size_factor": 1.25},
+        )
+        after = generate_grid_levels(build_grid_config(cfg, TradeType.BUY))
+
+        assert len(after) == len(before) == levels, (strategy, levels, spread_factor)
+        assert cfg["total_amount_quote"] == total_before
+        assert cfg["step_pct"] == cfg["min_spread_between_orders"]
+        # The near-mid edge does not move: a wider ladder steps AWAY from price.
+        assert max(l.open_price for l in after) == max(l.open_price for l in before)
+
+
 def test_default_mm_leverage_is_five_not_the_pair_maximum():
     """MM-DEFAULT-LEVERAGE-PAIR-MAX: with no leverage chosen the grid/MM family
     runs at 5x (capped by the pair); an explicit choice is honoured up to the

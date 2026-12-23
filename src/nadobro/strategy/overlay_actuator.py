@@ -254,6 +254,15 @@ def _mul_dec(configs: Dict[str, object], key: str, factor: float) -> bool:
         return False
 
 
+def _dec_or_none(value: object) -> Optional[Decimal]:
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value))
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(unparseable -> treated as absent)
+        return None
+
+
 def apply_overrides_to_configs(
     strategy: str, configs: Dict[str, object], overrides: Dict[str, object]
 ) -> Dict[str, object]:
@@ -263,13 +272,15 @@ def apply_overrides_to_configs(
     the existing net-exposure cap when suppressing."""
     changed: Dict[str, object] = {}
 
+    # OVERLAY-REWRITES-LADDER (2026-12-23): the overlay does NOT resize orders.
+    # ``size_factor`` (0.5x-1.25x) used to scale order_amount_quote /
+    # total_amount_quote, so the size on the venue was not the size the user set
+    # (and up to 25% larger on a "strong trend"). The user's margin x leverage is
+    # the size that runs; the overlay's risk levers are the spread, the
+    # reduce-only / regime-gate posture below and the tightened session rail.
     size_factor = float(overrides.get("size_factor", 1.0) or 1.0)
     if abs(size_factor - 1.0) > 1e-9:
-        # Grid family sizes the ladder via total_amount_quote; Mid + fill-anchored
-        # via order_amount_quote. Scale whichever the mapped config carries.
-        for key in ("order_amount_quote", "total_amount_quote"):
-            if _mul_dec(configs, key, size_factor):
-                changed[key] = str(configs[key])
+        changed["size_factor_not_applied"] = size_factor
 
     spread_factor = float(overrides.get("spread_factor", 1.0) or 1.0)
     if strategy == "rgrid" and spread_factor > _RGRID_SPREAD_FACTOR_CAP:
@@ -282,6 +293,7 @@ def apply_overrides_to_configs(
         # fall back to the fee-derived defaults.
         _side_floor = _floor_from(configs, "spread_floor_half_pct", _SPREAD_FLOOR_FRACTION)
         _step_floor = _floor_from(configs, "step_floor_pct", _STEP_FLOOR_FRACTION)
+        _step_before = _dec_or_none(configs.get("min_spread_between_orders"))
         for key, floor in (
             ("spread_bid_pct", _side_floor),
             ("spread_ask_pct", _side_floor),
@@ -295,6 +307,27 @@ def apply_overrides_to_configs(
                 except Exception:  # noqa: BLE001
                     pass
                 changed[key] = str(configs[key])
+        # OVERLAY-REWRITES-LADDER: the grid derives its level COUNT from
+        # band / spacing and its per-level size from total / count. Scaling the
+        # spacing alone therefore changed both — 4 x $1,250 became 3 x $1,667,
+        # 2 levels became one $3,750 order. Keep the user's levels and order size:
+        # stretch the band from its near-mid edge by the same ratio, and move
+        # ``step_pct`` (what the controllers re-centre and re-band with) with it.
+        _step_after = _dec_or_none(configs.get("min_spread_between_orders"))
+        if _step_before and _step_after and _step_before > 0 and _step_after != _step_before:
+            _ratio = _step_after / _step_before
+            _step_pct = _dec_or_none(configs.get("step_pct"))
+            if _step_pct is not None and _step_pct > 0:
+                configs["step_pct"] = max(_step_pct * _ratio, _step_floor)
+                changed["step_pct"] = str(configs["step_pct"])
+            _start = _dec_or_none(configs.get("start_price"))
+            _end = _dec_or_none(configs.get("end_price"))
+            if _start is not None and _end is not None and _start > 0 and _end > 0:
+                # ``end_price`` is the edge nearest mid (engine_runtime band).
+                _new_start = _end + (_start - _end) * _ratio
+                if _new_start > 0:
+                    configs["start_price"] = _new_start
+                    changed["start_price"] = str(_new_start)
         # LADDER: the level spacing is derived from the quoted spread at mapping
         # time, so widening the spread without widening the step leaves the
         # levels packed around a quote that has moved out — an internally

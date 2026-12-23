@@ -39,7 +39,8 @@ def test_mid_bias_and_size_scale_up_on_strong_trend():
            "spread_ask_pct": Decimal("0.0005"), "directional_bias": 0.0}
     oa.apply_overrides_to_configs("mid", cfg, ov)
     assert cfg["directional_bias"] == 0.7
-    assert Decimal(cfg["order_amount_quote"]) > Decimal("500")   # added on the trend
+    # OVERLAY-REWRITES-LADDER: the lean is applied, the user's size is not touched.
+    assert Decimal(cfg["order_amount_quote"]) == Decimal("500")
     assert Decimal(cfg["spread_bid_pct"]) > Decimal("0.0005")    # widened
 
 
@@ -365,24 +366,22 @@ def test_mid_and_rgrid_are_never_stood_down_by_the_overlay():
         assert float(overrides["size_factor"]) <= 1.0, "no size ADD while suppressing"
 
 
-def test_the_overlay_cannot_grow_the_rgrid_step_past_its_stop_budget():
-    """The step cap is a RISK bound (one taker round trip must fit inside the
-    session stop). The overlay's size_factor is applied after it, and was clamped
-    only to max_single_order_quote — far above the capped step."""
+def test_the_overlay_never_resizes_an_order():
+    """OVERLAY-REWRITES-LADDER: size_factor (0.5x-1.25x) used to scale the order
+    size after every other bound — past R-Grid's stop-budget step cap, and away
+    from the margin x leverage the user set. It is no longer applied at all."""
     from src.nadobro.strategy.overlay_actuator import apply_overrides_to_configs
 
-    cfg = {
-        "order_amount_quote": Decimal("307"),
-        "step_capped_quote": Decimal("307"),
-    }
-    apply_overrides_to_configs("rgrid", cfg, {"size_factor": 1.25})
-    grown = Decimal(str(cfg["order_amount_quote"]))
-    assert grown > Decimal("307"), "precondition: the overlay does scale it up"
-
-    # The runtime clamp is what puts it back — mirror it here so the contract is
-    # pinned even if the call site moves.
-    step_cap = Decimal(str(cfg["step_capped_quote"]))
-    assert min(grown, step_cap) == Decimal("307")
+    for factor in (0.5, 0.8, 1.25):
+        cfg = {
+            "order_amount_quote": Decimal("307"),
+            "total_amount_quote": Decimal("5000"),
+            "step_capped_quote": Decimal("307"),
+        }
+        changed = apply_overrides_to_configs("rgrid", cfg, {"size_factor": factor})
+        assert cfg["order_amount_quote"] == Decimal("307")
+        assert cfg["total_amount_quote"] == Decimal("5000")
+        assert changed["size_factor_not_applied"] == factor
 
 
 def test_mid_gets_the_regime_gate_under_suppression_and_rgrid_does_not():
