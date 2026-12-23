@@ -2,6 +2,7 @@
 
 copydesk-15-funding-alert-units, copydesk-16-alerts-dead-on-other-network,
 infra-12 / copydesk-23-alert-lost-on-send-failure, infra-04 (price source).
+Lives here because it needs the real telegram.error, which tests/services stubs out.
 """
 from __future__ import annotations
 
