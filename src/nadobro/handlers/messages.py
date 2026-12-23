@@ -50,7 +50,12 @@ from src.nadobro.handlers.home_card import (
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.state_reset import clear_pending_user_state
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
-from src.nadobro.handlers.wallet_view import build_wallet_view_payload, hydrate_wallet_flow_context
+from src.nadobro.handlers.wallet_view import (
+    build_wallet_view_payload,
+    hydrate_wallet_flow_context,
+    note_key_message,
+    remove_key_messages,
+)
 from src.nadobro.handlers.formatters import fmt_points_dashboard
 from src.nadobro.users.points_service import (
     get_points_dashboard,
@@ -62,6 +67,7 @@ from src.nadobro.strategy.strategy_pending_input import (
     clear_strategy_pending_input,
     load_strategy_pending_input,
 )
+from src.nadobro.users.wallet_handover import detach_previous_accounts, read_signer_registration
 from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 from src.nadobro.users.referral_service import (
     auto_generate_referral_code,
@@ -108,9 +114,11 @@ from src.nadobro.handlers.intent_handlers import (
     handle_pending_text_trade_confirmation,
     handle_position_management_intent,
     handle_trade_intent_message,
+    pending_expired,
 )
+from src.nadobro.trading.text_trade_pending import TEXT_CLOSE_ALL_PENDING_TTL_SECONDS
 from src.nadobro.handlers.intent_parser import parse_interaction_intent
-from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk, run_blocking_sdk_capped
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
 logger = logging.getLogger(__name__)
@@ -729,10 +737,14 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         await update.message.chat.send_action(ChatAction.TYPING)
         with timed_metric("msg.wallet.view"):
             msg, reply_markup = await run_blocking(build_wallet_view_payload, telegram_id, context, True)
-        await _reply_loc(update.message, 
+        sent = await _reply_loc(update.message,
             msg,
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(reply_markup, lang),
+        )
+        await note_key_message(
+            context, telegram_id, msg,
+            getattr(sent, "chat_id", None), getattr(sent, "message_id", None),
         )
         return
 
@@ -1493,6 +1505,38 @@ def _is_valid_main_address(text: str) -> bool:
     return len(t) == 40 and bool(re.fullmatch(r"[0-9a-fA-F]{40}", t))
 
 
+_SIGNER_CHECK_CEILING_SECONDS = 10.0
+
+
+async def _hand_over_wallet(update, context, telegram_id: int, main_addr: str, network: str) -> None:
+    """Detach the accounts this wallet moved away from, and tell both sides."""
+    try:
+        detached = await run_blocking(detach_previous_accounts, telegram_id, main_addr, network)
+    except Exception:  # policy: degrade-ok(the new link is already saved)
+        logger.warning("wallet handover failed uid=%s", telegram_id, exc_info=True)
+        return
+    for account in detached:
+        try:
+            await context.bot.send_message(
+                chat_id=account["telegram_id"],
+                text=localize_text(
+                    "🔑 The trading key this account used on Nado {network} was replaced from another "
+                    "Telegram account. This account can no longer trade that wallet there, and any "
+                    "strategy it was running there was stopped. If this was not you, check your "
+                    "1-Click Trading settings on Nado now.",
+                    account["language"],
+                ).format(network=network),
+            )
+        except Exception as exc:
+            logger.warning("wallet handover: notice not delivered uid=%s: %s", account["telegram_id"], exc)
+    if any(account["was_running"] for account in detached):
+        await _reply_loc(
+            update.message,
+            "⚠️ Another Telegram account was running a strategy on this wallet. It was stopped, but it could "
+            "not cancel its orders or close its position. Check your open orders and positions now.",
+        )
+
+
 async def _handle_wallet_flow(update, context, telegram_id, text):
     await run_blocking(hydrate_wallet_flow_context, context, int(telegram_id))
     flow = context.user_data.get("wallet_flow")
@@ -1517,28 +1561,45 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
             await run_blocking(clear_wallet_pending_flow, int(telegram_id))
             await _reply_loc(update.message, "⚠️ Session expired. Tap the Wallet button to start again.")
             return True
+        # The address is public, so a pasted one proves nothing. Only its owner
+        # can register this bot's signer on Nado. The pending signer is kept on
+        # a refusal, so sending the address again retries.
+        network = await active_network(telegram_id)
+        registered = None
+        if network:
+            registered = await run_blocking_sdk_capped(
+                read_signer_registration, telegram_id, main_addr, linked_addr, network,
+                timeout_seconds=_SIGNER_CHECK_CEILING_SECONDS, default=None,
+            )
+        if registered is None:
+            await _reply_loc(
+                update.message,
+                "⏳ Could not check your trading key on Nado right now. Nothing was linked. "
+                "Send your wallet address again in a minute.",
+            )
+            return True
+        if not registered:
+            await _reply_loc(
+                update.message,
+                "❌ Nado {network} does not show this bot's trading key for that address yet. "
+                "Nothing was linked. Check the address, save the key on Nado and confirm the "
+                "wallet transaction, then send the address again.",
+                network=network,
+            )
+            return True
         pk_bytes = pk_hex.encode("utf-8")
         ciphertext = encrypt_with_server_key(pk_bytes)
-        save_linked_signer(telegram_id, main_addr, linked_addr, ciphertext)
+        await run_blocking(save_linked_signer, telegram_id, main_addr, linked_addr, ciphertext)
         # SECURITY: append-only audit trail for a sensitive key event.
         try:
             from src.nadobro.users.audit_log import record_audit_event
 
-            record_audit_event(telegram_id, "wallet_linked", f"signer={linked_addr}")
+            await run_blocking(record_audit_event, telegram_id, "wallet_linked", f"signer={linked_addr}")
         except Exception:
             pass
-        # SECURITY: delete the chat message that displayed the 1CT private key —
-        # it's now encrypted at rest and registered on Nado, so leaving the
-        # plaintext key in chat history is pure downside.
-        connect_msg = context.user_data.pop("wallet_connect_msg", None)
-        if connect_msg:
-            try:
-                await context.bot.delete_message(
-                    chat_id=connect_msg.get("chat_id"),
-                    message_id=connect_msg.get("message_id"),
-                )
-            except Exception:
-                pass
+        # SECURITY: the signer is now encrypted at rest and registered on Nado,
+        # so leaving it readable in chat history is pure downside.
+        await remove_key_messages(context.bot, telegram_id)
         for key in ("wallet_flow", "wallet_linked_signer_pk", "wallet_main_address", "wallet_linked_signer_address"):
             context.user_data.pop(key, None)
         await run_blocking(clear_wallet_pending_flow, int(telegram_id))
@@ -1549,6 +1610,7 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=persistent_menu_kb(),
         )
+        await _hand_over_wallet(update, context, telegram_id, main_addr, network)
         return True
 
     return False
@@ -2194,6 +2256,17 @@ async def _handle_pending_text_close_all_confirmation(update, context, telegram_
         return False
 
     normalized = (text or "").strip().lower()
+    confirm_words = ("confirm", "yes", "y", "execute", "close all")
+    if isinstance(pending, dict) and pending_expired(pending, TEXT_CLOSE_ALL_PENDING_TTL_SECONDS):
+        context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
+        if normalized not in confirm_words or normalized == "close all":
+            return False  # nothing is pending any more: "close all" asks afresh
+        await _reply_loc(update.message,
+            "⌛ That close\\-all request expired\\. Nothing was sent\\. Send it again if you still want it\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+            reply_markup=persistent_menu_kb(),
+        )
+        return True
     if normalized in ("cancel", "no", "n", "abort"):
         context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
         await _reply_loc(update.message, 
@@ -2219,7 +2292,7 @@ async def _handle_pending_text_close_all_confirmation(update, context, telegram_
         )
         return True
 
-    if normalized not in ("confirm", "yes", "y", "execute", "close all"):
+    if normalized not in confirm_words:
         await _reply_loc(update.message, 
             "Type `confirm` to close all positions or `cancel` to discard\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -2257,7 +2330,7 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
 
     if action == "close_all":
         # Bound to the network this prompt was built on (PREVIEW-NETWORK-BIND).
-        context.user_data[PENDING_TEXT_CLOSE_ALL_KEY] = {"network": network}
+        context.user_data[PENDING_TEXT_CLOSE_ALL_KEY] = {"network": network, "_ts": time.time()}
         await _reply_loc(update.message, 
             fmt_close_all_confirm() + "\n\nType `confirm` to execute or `cancel` to discard\\.",
             parse_mode=ParseMode.MARKDOWN_V2,

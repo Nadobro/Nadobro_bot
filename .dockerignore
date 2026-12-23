@@ -6,3 +6,10 @@ __pycache__
 tests
 docs
 .claude
+# Logins, tokens and env files never belong in an image. The relay image is
+# built from this context too, so relay/.dockerignore does not protect it.
+**/*.session
+**/*.session-journal
+**/.env*
+**/.fly-bootstrap.env
+**/.relay_auth_token_generated

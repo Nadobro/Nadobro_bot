@@ -55,7 +55,7 @@ def _deposit(amount, snap, client=None):
         svc, "get_user_nado_client", return_value=client
     ), patch.object(svc, "get_user_vault_snapshot", return_value=snap), patch.object(
         svc, "_log_vault_event", lambda *a, **k: None
-    ):
+    ), patch.object(svc, "set_bot_state", lambda *a, **k: None):
         return svc.deposit_to_vault(1, amount), client
 
 

@@ -1038,7 +1038,7 @@ def test_vault_confirm_is_bound_to_the_network_it_was_rendered_on(h, build, exec
     mark = _drive(h, build, cross_network=cross_network)
     _verdict(h, mark, cross_network, executed)
     if cross_network:
-        assert "vault_op_inflight" not in h.ctx.user_data, "a refused confirm must not hold the in-flight lock"
+        assert "vault_confirm" in h.ctx.user_data, "a refused confirm must not use up the card"
 
 
 # --------------------------------------------------------------------------- #
@@ -1087,6 +1087,48 @@ async def _build_copy_leaderboard_follow(h: Harness):
     # The leaderboard's "Copy This Trader" seeds the same wizard slot.
     await h.tap("copy:lb:follow:0x" + "c" * 40)
     return await _copy_wizard_steps(h)
+
+
+async def _copy_wizard(h: Harness, *steps: str) -> None:
+    for data in steps:
+        await h.tap(data)
+
+
+# authz-stale-copy-confirm: the setup slot is single, so an older card on the
+# SAME network used to start whatever the newer wizard held.
+@pytest.mark.parametrize(
+    "newer",
+    [
+        ("copy:start:7", "copy:budget:1000", "copy:risk:2", "copy:lev:20", "copy:csl:0", "copy:ctp:0"),
+        ("copy:start:7",),
+        ("copy:start:7", "copy:budget:1000"),
+        # No new wizard: older step buttons edited the one this card showed.
+        ("copy:budget:1000", "copy:risk:2", "copy:lev:20", "copy:csl:0", "copy:ctp:0"),
+        ("copy:budget:1000",),
+    ],
+    ids=["finished_wizard", "new_wizard", "partial_wizard", "edited_setup", "partly_edited_setup"],
+)
+def test_an_older_copy_confirm_never_starts_a_newer_setup(h, newer):
+    async def scenario():
+        await _copy_wizard(h, "copy:start:7", "copy:budget:100", "copy:risk:0.5", "copy:lev:5", "copy:csl:10", "copy:ctp:10")
+        old_confirm = h.button("copy:confirm")
+        await _copy_wizard(h, *newer)
+        slot = dict(h.ctx.user_data["copy_setup"])
+        mark = h.screen.mark()
+        await h.tap(old_confirm)
+        return mark, slot
+
+    mark, slot = asyncio.run(scenario())
+    _assert_nothing_executed(h)
+    _assert_expired_notice(h, mark, names=False)
+    assert h.ctx.user_data["copy_setup"] == slot, "the newer setup must survive"
+
+
+@pytest.mark.parametrize("step", ["copy:risk:1", "copy:lev:5", "copy:csl:10", "copy:ctp:10"])
+def test_an_old_step_button_does_not_crash_a_newer_empty_wizard(h, step):
+    asyncio.run(_copy_wizard(h, "copy:start:7", step))
+    assert h.ctx.user_data["copy_setup"]["step"] == "budget"
+    assert "No setup in progress" in h.screen.texts()[-1]
 
 
 async def _open_legacy_custom_size(h: Harness) -> str:
@@ -1306,6 +1348,67 @@ def test_text_trade_preview_is_bound_to_its_network(h, change):
         assert f"text_trade_pending:{UID}" not in h.bot_state
     else:
         _assert_executed_on_testnet(h, "execute_market_order")
+
+
+# authz-text-confirm-no-expiry: the 10-minute limit only covered the bot_state
+# copy, which is read only when the in-memory one is gone.
+@pytest.mark.parametrize("later_text", ["confirm", "yes"])
+@pytest.mark.parametrize("build", [_build_text_trade, _build_text_close_all], ids=["trade", "close_all"])
+def test_a_typed_confirmation_hours_later_executes_nothing(h, monkeypatch, build, later_text):
+    async def scenario() -> int:
+        await build(h)
+        real_time = time.time
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
+        mark = h.screen.mark()
+        await h.say(later_text)
+        return mark
+
+    mark = asyncio.run(scenario())
+    _assert_nothing_executed(h)
+    _assert_expired_notice(h, mark, names=False)
+    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
+    assert messages.PENDING_TEXT_CLOSE_ALL_KEY not in h.ctx.user_data
+    assert f"text_trade_pending:{UID}" not in h.bot_state
+
+
+@pytest.mark.parametrize("build", [_build_text_trade, _build_text_close_all], ids=["trade", "close_all"])
+def test_an_expired_typed_preview_stops_answering_ordinary_messages(h, monkeypatch, build):
+    async def scenario() -> list[bool]:
+        await build(h)
+        real_time = time.time
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
+        text = "what moved the market today"
+        update = _text_trade_update(h, text)
+        return [
+            await intent_handlers.handle_pending_text_trade_confirmation(update, h.ctx, UID, text),
+            await messages._handle_pending_text_close_all_confirmation(update, h.ctx, UID, text),
+        ]
+
+    assert asyncio.run(scenario()) == [False, False]
+
+
+def test_close_all_typed_after_an_expired_prompt_opens_a_new_one(h, monkeypatch):
+    """The expired prompt swallowed the fresh command and delayed the exit."""
+    async def scenario() -> None:
+        await _build_text_close_all(h)
+        real_time = time.time
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
+        await h.say("close all")
+        _assert_nothing_executed(h)
+        assert h.ctx.user_data.get(messages.PENDING_TEXT_CLOSE_ALL_KEY)
+        await h.say("confirm")
+
+    asyncio.run(scenario())
+    _assert_executed_on_testnet(h, "close_all_positions")
+
+
+def test_a_preview_reloaded_after_a_restart_keeps_its_original_age(h, monkeypatch):
+    """bot_state enforces the limit on every read; caching the reloaded copy
+    would start a new one."""
+    asyncio.run(_build_text_trade(h))
+    h.ctx.user_data.clear()
+    asyncio.run(h.say("what?"))  # reloads it, does not answer it
+    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
 
 
 class _FlakyUserReads:

@@ -81,6 +81,10 @@ class WalletPendingFlowTests(unittest.TestCase):
                 or True
             )), patch.object(messages, "encrypt_with_server_key", return_value=b"cipher"), patch.object(
                 messages, "save_linked_signer"
+            ), patch.object(messages, "active_network", AsyncMock(return_value="mainnet")), patch.object(
+                messages, "read_signer_registration", return_value=True
+            ), patch.object(
+                messages, "detach_previous_accounts", return_value=[]
             ), patch.object(messages, "run_blocking", side_effect=lambda fn, *a, **k: fn(*a, **k)), patch.object(
                 messages, "clear_wallet_pending_flow"
             ), patch.object(messages, "_delete_user_message", AsyncMock()), patch.object(

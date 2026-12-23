@@ -1151,9 +1151,11 @@ def query_nlp_lp_events(
         },
     }
     result = _post(url, payload)
-    if not result or not isinstance(result, dict):
-        return {"events": [], "txs": []}
+    if not isinstance(result, dict) or "events" not in result:
+        # Rate-limited / failed: the empty lists do NOT mean "no history".
+        return {"ok": False, "events": [], "txs": []}
     return {
+        "ok": True,
         "events": [e for e in (result.get("events") or []) if isinstance(e, dict)],
         "txs": [t for t in (result.get("txs") or []) if isinstance(t, dict)],
     }

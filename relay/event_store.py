@@ -1,11 +1,14 @@
 import base64
 import logging
 import json
+import re
 from typing import Optional
 
 from relay.db import get_pool
 
 logger = logging.getLogger("relay.events")
+
+_WALLET_IN_TEXT_RE = re.compile(r"0x[a-fA-F0-9]{40}(?![a-fA-F0-9])")
 
 
 async def store_event(
@@ -135,20 +138,62 @@ async def poll_events(session_id: str, cursor: Optional[str] = None, limit: int 
     }
 
 
-async def find_session_for_incoming(sender_id: int) -> Optional[str]:
+async def find_session_for_incoming(sender_id: int, text: str = "") -> Optional[str]:
+    """The conversation an incoming message belongs to, or None when unknown.
+
+    Never guesses: a wrong pick shows one user another user's wallet report.
+    Call once per message: it also marks one sent message as answered, which is
+    what frees the channel after a cancelled conversation (see
+    ``session_manager._claim_conversation``)."""
     pool = get_pool()
+    named = sorted({w.lower() for w in _WALLET_IN_TEXT_RE.findall(text or "")})
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
+        # The oldest unanswered message, unless the text names a wallet we looked
+        # up: then only that wallet's. ``updated_at`` restarts the quiet period,
+        # for an image that follows its summary.
+        await conn.execute(
             """
-            SELECT id FROM relay_sessions
+            UPDATE relay_sessions SET awaiting_reply_since = NULL, updated_at = now()
+            WHERE id = (
+                SELECT id FROM relay_sessions
+                WHERE lowiqpts_chat_id = $1 AND awaiting_reply_since IS NOT NULL
+                  AND (lower(wallet) = ANY($2::text[]) OR NOT EXISTS (
+                      SELECT 1 FROM relay_sessions
+                      WHERE lowiqpts_chat_id = $1 AND lower(wallet) = ANY($2::text[])))
+                ORDER BY awaiting_reply_since
+                LIMIT 1
+            )
+            """,
+            sender_id,
+            named,
+        )
+        active = await conn.fetch(
+            """
+            SELECT id, wallet FROM relay_sessions
             WHERE lowiqpts_chat_id = $1
               AND status = 'active'
             ORDER BY updated_at DESC
-            LIMIT 1
             """,
             sender_id,
         )
-    return row["id"] if row else None
+        for row in active:
+            if row["wallet"].lower() in named:
+                return row["id"]
+        if named and await conn.fetchval(
+            """
+            SELECT 1 FROM relay_sessions
+            WHERE lowiqpts_chat_id = $1 AND lower(wallet) = ANY($2::text[])
+            LIMIT 1
+            """,
+            sender_id,
+            named,
+        ):
+            logger.info("Dropping a late LOWIQPTS reply for a finished conversation")
+            return None
+    if len(active) > 1:
+        logger.warning("Dropping a LOWIQPTS reply: %d conversations are open", len(active))
+        return None
+    return active[0]["id"] if active else None
 
 
 async def purge_old_relay_events(retention_days: int = 30) -> int:

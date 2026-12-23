@@ -911,3 +911,132 @@ def test_get_nlp_position_never_claims_unknown_balance_is_unlocked():
     assert pos["unlocked_known"] is False     # but NOT presented as burnable
     assert pos["lp_unlocked"] == 0.0
     assert pos["lp_unlocked_x18"] == 0
+
+
+def test_vault_position_read_that_did_not_answer_is_unknown_not_zero():
+    """unknownoutcomesiblings-15: denied reads and the HTTP-200 rate-limit body
+    both came back as "0 NLP worth $0"."""
+    from unittest.mock import patch
+
+    from src.nadobro.venue.nado_client import NadoClient
+
+    client = NadoClient.from_address("0x" + "1" * 40, "mainnet")
+    client._nlp_product_id = 11
+    limited = {"status": "failure", "error_code": 1000, "error": "Too Many Requests"}
+    for answer in (None, limited):
+        with patch.object(NadoClient, "_query_rest", return_value=answer):
+            pos = client.get_nlp_position()
+        assert pos["balance_known"] is False and pos["position_known"] is False
+
+    def _query(prices, spot_rows):
+        def _run(_self, query_type, _params=None):
+            if query_type == "subaccount_info":
+                return {"data": {"spot_balances": spot_rows}}
+            return prices if query_type == "all_products" else None
+        return _run
+
+    held = [{"product_id": 11, "balance": {"amount": str(300 * 10**18)}}]
+    prices = {"data": {"spot_products": [{"product_id": 11, "oracle_price_x18": str(10**18)}]}}
+    with patch.object(NadoClient, "_query_rest", _query(prices, held)):
+        pos = client.get_nlp_position()
+    assert pos["position_known"] is True and pos["lp_value_usdt0"] == 300.0
+    # Balance answered, price did not: the value is unknown, the balance is not.
+    with patch.object(NadoClient, "_query_rest", _query(None, held)):
+        pos = client.get_nlp_position()
+    assert (pos["balance_known"], pos["position_known"], pos["lp_balance"]) == (True, False, 300.0)
+    # A real empty position is known.
+    with patch.object(NadoClient, "_query_rest", _query(None, [])):
+        pos = client.get_nlp_position()
+    assert pos["position_known"] is True and pos["lp_balance"] == 0.0
+
+
+def test_zero_lock_rows_do_not_make_a_throttled_spot_read_a_known_zero():
+    """unknownoutcomesiblings-15: the venue can answer "nothing locked" for a
+    balance only the spot ledger still shows."""
+    from unittest.mock import patch
+
+    from src.nadobro.venue.nado_client import NadoClient
+
+    client = NadoClient.from_address("0x" + "1" * 40, "mainnet")
+    client._nlp_product_id = 11
+    zero = {"balance": {"amount": "0"}}
+    spot = None
+
+    def _query(_self, query_type, _params=None):
+        return {
+            "nlp_locked_balances": {"data": {"balance_locked": zero, "balance_unlocked": zero, "locked_balances": []}},
+            "subaccount_info": spot,
+            "all_products": {"data": {"spot_products": [{"product_id": 11, "oracle_price_x18": str(10**18)}]}},
+        }.get(query_type)
+
+    with patch.object(NadoClient, "_query_rest", _query):
+        pos = client.get_nlp_position()
+        assert pos["balance_known"] is False and pos["position_known"] is False
+        spot = {"data": {"spot_balances": [{"product_id": 11, "balance": {"amount": str(300 * 10**18)}}]}}
+        pos = client.get_nlp_position()
+        assert pos["position_known"] is True and pos["lp_balance"] == 300.0
+        spot = {"data": {"spot_balances": []}}
+        pos = client.get_nlp_position()
+        assert pos["position_known"] is True and pos["lp_balance"] == 0.0
+
+
+def test_vault_action_reports_a_lost_reply_as_unknown():
+    """unknownoutcomesiblings-06."""
+    import requests
+
+    from src.nadobro.venue.nado_client import _nlp_outcome_unknown
+
+    class ExecuteFailedException(Exception):
+        pass
+
+    class BadStatusCodeException(Exception):
+        pass
+
+    for lost in (
+        requests.exceptions.ReadTimeout("Read timed out."),
+        requests.exceptions.ConnectionError("Connection reset by peer"),
+        ExecuteFailedException("<html>half a rep"),
+        BadStatusCodeException("<html>502 Bad Gateway</html>"),
+        # JSON, but not a refusal: a gateway timeout, and a "success" body the
+        # SDK model could not parse.
+        BadStatusCodeException('{"message": "Endpoint request timed out"}'),
+        BadStatusCodeException('{"title": "Origin timeout", "status": 524, "error_code": 524}'),
+        ExecuteFailedException('{"status":"success","data":"0xdigest"}'),
+    ):
+        assert _nlp_outcome_unknown(lost) is True, lost
+    for definite in (
+        requests.exceptions.ConnectTimeout("connect timed out"),
+        ExecuteFailedException('{"status":"failure","error_code":2096,"error":"no"}'),
+        BadStatusCodeException("Too Many Requests"),
+        BadStatusCodeException('{"reason":"ip_query_only","blocked":true}'),
+        ValueError("bad params"),
+    ):
+        assert _nlp_outcome_unknown(definite) is False, definite
+
+
+def test_mint_and_burn_flag_a_read_timeout_as_outcome_unknown():
+    import sys
+    import types
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import requests
+
+    from src.nadobro.venue.nado_client import NadoClient
+
+    def _timeout(_params):
+        raise requests.exceptions.ReadTimeout("Read timed out. (read timeout=12)")
+
+    execute = types.ModuleType("nado_protocol.engine_client.types.execute")
+    execute.MintNlpParams = execute.BurnNlpParams = lambda **kw: kw
+    client = NadoClient.from_address("0x" + "1" * 40, "mainnet")
+    client._initialized = True
+    client.client = SimpleNamespace(market=SimpleNamespace(mint_nlp=_timeout, burn_nlp=_timeout))
+    with patch.dict(sys.modules, {
+        "nado_protocol": types.ModuleType("nado_protocol"),
+        "nado_protocol.engine_client": types.ModuleType("nado_protocol.engine_client"),
+        "nado_protocol.engine_client.types": types.ModuleType("nado_protocol.engine_client.types"),
+        "nado_protocol.engine_client.types.execute": execute,
+    }):
+        for result in (client.mint_nlp(300.0), client.burn_nlp(40.0)):
+            assert result["success"] is False and result["outcome_unknown"] is True

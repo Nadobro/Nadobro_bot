@@ -11,6 +11,7 @@ import logging
 from src.nadobro.handlers.formatters import escape_md, fmt_network_switch_result, fmt_wallet_balance_card, fmt_wallet_balance_error, fmt_wallet_connect_card, fmt_wallet_info, fmt_wallet_revoke_steps_card
 from src.nadobro.handlers.keyboards import wallet_kb, wallet_kb_not_linked, wallet_revoke_confirm_kb
 from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk_capped
+from src.nadobro.handlers.wallet_view import note_key_message
 from src.nadobro.strategy.network_switch import switch_network
 from src.nadobro.users.user_service import get_user_readonly_client, get_user_wallet_info, get_user, remove_user_private_key
 from telegram.constants import ParseMode
@@ -38,7 +39,6 @@ async def _handle_wallet(query, data, telegram_id, context):
     action = parts[1] if len(parts) > 1 else "view"
 
     if action == "view":
-        show_connect = False
         # The verify_signer read hits the venue — offload + cap so a slow
         # gateway can't freeze the loop. On timeout show a refreshing
         # placeholder (the orphaned thread warms the cache for the retry).
@@ -60,22 +60,19 @@ async def _handle_wallet(query, data, telegram_id, context):
 
             pk_hex, _ = _ensure_pending_wallet_signer(context, telegram_id)
             msg, kb = fmt_wallet_connect_card(pk_hex), wallet_kb_not_linked()
-            show_connect = True
         else:
             msg, kb = fmt_wallet_info(info), (wallet_kb() if is_linked else wallet_kb_not_linked())
-        await _edit_loc(query,
+        sent = await _edit_loc(query,
             msg,
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=kb,
         )
-        # SECURITY: this message renders the 1CT signer private key. Remember its
-        # coordinates so we can delete it from chat history the moment the wallet
-        # is linked (the key is no longer needed once it's on Nado + encrypted).
-        if show_connect and context is not None and getattr(query, "message", None) is not None:
-            context.user_data["wallet_connect_msg"] = {
-                "chat_id": query.message.chat_id,
-                "message_id": query.message.message_id,
-            }
+        # _edit_loc sends a new message when the tapped one can't be edited.
+        shown = sent if hasattr(sent, "message_id") else getattr(query, "message", None)
+        await note_key_message(
+            context, telegram_id, msg,
+            getattr(shown, "chat_id", None), getattr(shown, "message_id", None),
+        )
     elif action == "balance":
         # Client construction + get_balance() both hit the venue — offload +
         # cap so a throttled gateway can't freeze the loop (the documented

@@ -117,6 +117,12 @@ def _desk_configs(telegram_id: int, network: str) -> Dict[str, Any]:
         return await run_blocking(desk_store.list_active_plans, uid, network)
 
     async def claim_trigger(plan_id: str) -> bool:
+        from src.nadobro.users.admin_service import is_trading_paused
+
+        # Admin pause: start no new entry. The plan keeps waiting and is tried
+        # again on the next tick. Plans already running keep their exits.
+        if await run_blocking(is_trading_paused):
+            return False
         return bool(await run_blocking(desk_store.claim_trigger_fire, plan_id, network))
 
     async def finish(plan_id: str, status: str, error: Optional[str]) -> None:
