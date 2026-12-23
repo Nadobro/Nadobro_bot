@@ -1414,6 +1414,9 @@ def start_user_bot(
             "mm_gate_since_ts": 0.0,
         }
     )
+    # The engine clamps its effective leverage to this every cycle, so a stored
+    # leverage chosen for another market can never exceed this pair's ceiling.
+    state["pair_max_leverage"] = float(max_leverage)
     if strategy == "mid" and mid_override_selected:
         # The engine resolves this field before session leverage. Persist the
         # capped value into this session state so an old cross-asset setting

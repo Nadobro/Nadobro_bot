@@ -39,12 +39,35 @@ def _extract_product(text: str, telegram_id: int) -> str:
 
 
 def _extract_leverage(text: str) -> float:
+    """The "Nx" the user typed, or 0.0 when they named none."""
     match = re.search(r"(\d+(?:\.\d+)?)\s*x\b", (text or "").lower())
     if not match:
-        return 3.0
+        return 0.0
     try:
         return float(match.group(1))
     except ValueError:
+        return 0.0
+
+
+def _start_leverage(telegram_id: int, strategy: str, product: str, network: str, typed: float) -> float:
+    """Leverage for a chat start: what the user typed, else the same default the
+    start card shows (their saved choice, or 5x capped by the pair) — the chat
+    path used to run every bot at 3x while the cards said 5x."""
+    if typed > 0:
+        return typed
+    if strategy not in ("grid", "rgrid", "dgrid", "mid"):
+        return 3.0
+    try:
+        from src.nadobro.config import get_product_max_leverage
+        from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
+        from src.nadobro.users.settings_service import get_strategy_settings
+
+        _net, conf = get_strategy_settings(telegram_id, strategy)
+        return float(resolve_mm_session_leverage(
+            conf, float(get_product_max_leverage(product, network=network) or 1.0)
+        ))
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(conservative 3x when settings are unreadable)
+        logger.warning("chat start: leverage default unresolved", exc_info=True)
         return 3.0
 
 
@@ -142,7 +165,12 @@ async def handle_managed_agent_turn(
             }
 
         product = "MULTI" if strategy == "bro" else _extract_product(prompt_text, telegram_id)
-        leverage = _extract_leverage(prompt_text)
+        _user = get_user(telegram_id)
+        leverage = _start_leverage(
+            telegram_id, strategy, product,
+            _user.network_mode.value if _user else "mainnet",
+            _extract_leverage(prompt_text),
+        )
         direction = _extract_direction(prompt_text)
 
         if strategy == "vol":

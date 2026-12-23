@@ -200,7 +200,6 @@ def stabilize_overrides(
         or prev.get("sl_pct") != overrides.get("sl_pct")
         or prev.get("tp_pct") != overrides.get("tp_pct")
         or has_bias_prev != has_bias_new
-        or abs(_n(prev.get("size_factor"), 1.0) - _n(overrides.get("size_factor"), 1.0)) >= 0.05
         or abs(_n(prev.get("spread_factor"), 1.0) - _n(overrides.get("spread_factor"), 1.0)) >= 0.10
         or (has_bias_new
             and abs(_n(prev.get("directional_bias")) - _n(overrides.get("directional_bias"))) >= 0.10)

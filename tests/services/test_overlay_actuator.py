@@ -286,9 +286,11 @@ def test_stabilize_overrides_deadbands_wobble():
 def test_stabilize_overrides_material_changes_pass_through():
     prev = {"size_factor": 1.10, "spread_factor": 1.20, "suppress_new_entries": False,
             "regime": "trend_up", "sl_pct": 0.65, "tp_pct": 1.6}
-    # A full step in size passes through untouched.
-    big = dict(prev, size_factor=1.16)
-    assert oa.stabilize_overrides(prev, big)["size_factor"] == 1.16
+    # size_factor is no longer applied to anything, so a move in it alone is
+    # NOT material — it must not let a sub-dead-band spread wobble through and
+    # re-center the ladder.
+    big = dict(prev, size_factor=1.16, spread_factor=1.23)
+    assert oa.stabilize_overrides(prev, big)["spread_factor"] == 1.20
     # A regime flip always passes through (it changes the barriers).
     flip = dict(prev, regime="chop", suppress_new_entries=True, size_factor=1.11)
     assert oa.stabilize_overrides(prev, flip)["size_factor"] == 1.11

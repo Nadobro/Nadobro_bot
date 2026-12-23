@@ -1691,3 +1691,38 @@ def test_the_close_fee_reserve_never_turns_a_stop_into_a_hair_trigger():
     assert tight == pytest.approx(1.0)
     calm = effective_sl_trigger(10.0, 49.0, 0.0, close_cost_pct=close_cost_pct(4900.0, 100.0))
     assert calm + close_cost_pct(4900.0, 100.0) == pytest.approx(10.0)
+
+
+def test_the_pair_leverage_cap_binds_on_the_engine():
+    """LEVERAGE-CAP-NOT-ON-ENGINE: a 50x choice made on BTC must not size the
+    engine at 50x on a pair that allows 20x."""
+    from src.nadobro.strategy.engine_runtime import _effective_leverage
+
+    state = {"mm_leverage_override": 50.0, "leverage": 20.0, "pair_max_leverage": 20.0}
+    assert _effective_leverage(state, 20.0) == 20.0
+    assert _effective_leverage({"mm_leverage_override": 10.0, "pair_max_leverage": 20.0}, 5.0) == 10.0
+    # No recorded ceiling (older session state) leaves the value alone.
+    assert _effective_leverage({"mm_leverage_override": 50.0}, 5.0) == 50.0
+
+
+def test_the_fee_floor_judges_one_order_not_one_side():
+    """A laddered side is split over its rungs: 10 rungs of $500 must not be
+    refused as if the first order were $5,000."""
+    from src.nadobro.strategy.start_guards import first_order_notional_usd
+
+    assert first_order_notional_usd({"order_amount_quote": 5000, "ladder_levels": 10}) == 500
+    assert first_order_notional_usd({"order_amount_quote": 250}) == 250
+    assert first_order_notional_usd({"total_amount_quote": 1000, "levels_count": 4}) == 250
+
+
+def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
+    """MID-FIXED-DOLLAR-LIMITS review: soft=auto resolved to the deployed size
+    and then lifted an explicit $100 hard limit to match it."""
+    from src.nadobro.strategy.strategy_registry import runtime_strategy_default
+
+    state = dict(runtime_strategy_default("mid"))
+    state.update({"notional_usd": 100.0, "leverage": 5,
+                  "inventory_soft_limit_usd": 0.0, "inventory_hard_limit_usd": 100.0})
+    cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=5)
+    assert cfg["max_base_quote"] == Decimal("100.0")
+    assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")

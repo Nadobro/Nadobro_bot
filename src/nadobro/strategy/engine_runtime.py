@@ -1254,6 +1254,13 @@ def _effective_leverage(settings: Dict[str, Any], fallback: float = 1.0) -> floa
         raw = _f(settings, "leverage", 0.0)
     if raw <= 0:
         raw = float(fallback or 1.0)
+    # LEVERAGE-CAP-NOT-ON-ENGINE: a leverage chosen while another market was
+    # selected (50x on BTC) used to size the engine on a 20x pair — the card and
+    # /status showed 20x while $75 deployed $3,750. The session records its
+    # pair's ceiling at start; it binds here, every cycle.
+    pair_max = _f(settings, "pair_max_leverage", 0.0)
+    if pair_max > 0:
+        raw = min(raw, pair_max)
     return max(1.0, raw)
 
 
@@ -1484,9 +1491,11 @@ def map_strategy_config(
         # the bid after every single fill). The registry default is unchanged —
         # the Turbo Volume preset writes 0 to opt in.
         _inv_cap = _f(settings, "inventory_soft_limit_usd", deployed)
+        _inv_hard = _f(settings, "inventory_hard_limit_usd", 0.0)
         if _inv_cap <= 0:
-            _inv_cap = deployed
-        _inv_hard = _f(settings, "inventory_hard_limit_usd", _inv_cap * 1.25)
+            # An explicit hard limit bounds the auto soft one: the user's number
+            # is never raised to fit ours.
+            _inv_cap = min(deployed, _inv_hard) if _inv_hard > 0 else deployed
         if _inv_hard <= 0:
             _inv_hard = _inv_cap * 1.25
         _inv_hard = max(_inv_hard, _inv_cap)

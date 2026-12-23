@@ -1,3 +1,4 @@
+import pytest
 import asyncio
 import math
 from decimal import Decimal
@@ -21,6 +22,17 @@ CFG = {"trading_pair": "P", "start_price": "98", "end_price": "102", "limit_pric
        # Phase-0 DEFAULT (delegate off, holds GRID) is pinned by
        # test_phase0_default_holds_grid_and_never_spawns_the_trend_follower below.
        "dgrid_trend_follow": 1}
+
+@pytest.fixture(autouse=True)
+def _tier_mechanics_run_fee_free(request, monkeypatch):
+    """Profit tiers are judged NET of the round-trip cost. The tier-mechanics
+    tests below pin exact crossing prices, so they run fee-free; the test that
+    is ABOUT fees keeps the real rate."""
+    if "round_trip_fees" in request.node.name:
+        return
+    from src.nadobro.engine.controllers import dynamic_grid as _dg
+    monkeypatch.setattr(_dg, "MIXED_ROUND_TRIP_RATE", Decimal(0))
+
 
 
 def _candles(closes):
@@ -617,10 +629,15 @@ def test_a_profit_tier_never_books_below_its_own_round_trip_fees():
         assert red.requests == []
         assert c._booked_tiers == set()
 
-        # +8bp -> +$1.00: clears the round trip (and tiers 0 and 1).
+        # +8bp -> +$1.00 gross, +$0.15 NET of the round trip: fees are cleared
+        # but no tier is earned yet. Booking here closed the position for pennies.
         await c._maybe_book_profit(Decimal("100.08"))
+        assert red.requests == []
+
+        # +10.2bp -> +$1.275 gross, ~$0.42 net = tier 0 only (0.4% of margin).
+        await c._maybe_book_profit(Decimal("100.102"))
         assert len(red.requests) == 1
-        assert 0 in c._booked_tiers
+        assert c._booked_tiers == {0}
 
     asyncio.run(body())
 

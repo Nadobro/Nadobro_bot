@@ -2720,9 +2720,9 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("TP 2.0%", callback_data="strategy:set:grid:tp_pct:2.0"),
                 ],
                 [
-                    InlineKeyboardButton("SL 0.25%", callback_data="strategy:set:grid:sl_pct:0.25"),
-                    InlineKeyboardButton("SL 0.5%", callback_data="strategy:set:grid:sl_pct:0.5"),
-                    InlineKeyboardButton("SL 1.0%", callback_data="strategy:set:grid:sl_pct:1.0"),
+                    InlineKeyboardButton("SL 2%", callback_data="strategy:set:grid:sl_pct:2.0"),
+                    InlineKeyboardButton("SL 5%", callback_data="strategy:set:grid:sl_pct:5.0"),
+                    InlineKeyboardButton("SL 10%", callback_data="strategy:set:grid:sl_pct:10.0"),
                 ],
                 [
                     InlineKeyboardButton("Cycle $50", callback_data="strategy:set:grid:cycle_notional_usd:50"),
@@ -2991,9 +2991,9 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("TP Off", callback_data="strategy:set:mid:tp_pct:0"),
                 ],
                 [
-                    InlineKeyboardButton("SL 0.25%", callback_data="strategy:set:mid:sl_pct:0.25"),
-                    InlineKeyboardButton("SL 0.5%", callback_data="strategy:set:mid:sl_pct:0.5"),
-                    InlineKeyboardButton("SL 1.0%", callback_data="strategy:set:mid:sl_pct:1.0"),
+                    InlineKeyboardButton("SL 2%", callback_data="strategy:set:mid:sl_pct:2.0"),
+                    InlineKeyboardButton("SL 5%", callback_data="strategy:set:mid:sl_pct:5.0"),
+                    InlineKeyboardButton("SL 10%", callback_data="strategy:set:mid:sl_pct:10.0"),
                 ],
                 [
                     InlineKeyboardButton("SL Off", callback_data="strategy:set:mid:sl_pct:0"),

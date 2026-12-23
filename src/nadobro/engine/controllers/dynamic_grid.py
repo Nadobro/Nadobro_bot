@@ -831,11 +831,19 @@ class DynamicGridController(Controller):
         # in a LOSS and called it profit. A slice's profit and its fees are the
         # same fraction of the position, so one test covers every slice: the
         # position's unrealized profit must clear its own round-trip cost.
-        clears_fees = upnl >= abs(net) * mid * MIXED_ROUND_TRIP_RATE
+        #
+        # Each tier is therefore judged on profit NET of that cost. Gating only
+        # on "clears fees" while comparing tiers against GROSS profit meant that
+        # at high leverage every tier was already passed the moment the gate
+        # opened, and the whole scale-out collapsed into one break-even close
+        # (50x: 99% of the position closed for +7bp gross).
+        net_pct = float(
+            (upnl - abs(net) * mid * MIXED_ROUND_TRIP_RATE) / margin * Decimal(100)
+        )
         # Newly crossed, not-yet-booked tiers.
         crossed = [
             i for i, t in enumerate(tiers)
-            if clears_fees and upnl_pct >= t and i not in self._booked_tiers
+            if net_pct >= t and i not in self._booked_tiers
         ]
         if self._book_slice is None and not crossed:
             return

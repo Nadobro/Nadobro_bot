@@ -25,7 +25,10 @@ def first_order_notional_usd(configs: dict) -> float:
 
     per_order = _num("order_amount_quote")
     if per_order > 0:
-        return per_order
+        # Mid and the fill-anchored grid carry the whole SIDE here and split it
+        # over ``ladder_levels`` rungs; a one-shot taker ladder has no such key.
+        rungs = _num("ladder_levels")
+        return per_order / rungs if rungs >= 1 else per_order
     total, levels = _num("total_amount_quote"), _num("levels_count")
     return total / levels if total > 0 and levels >= 1 else total
 
