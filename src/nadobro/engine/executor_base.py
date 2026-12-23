@@ -137,9 +137,14 @@ class Executor(abc.ABC):
         }
 
     # -- helpers ----------------------------------------------------------
-    async def _guard(self, op: Callable[[], Awaitable[T]], *, label: str = "") -> T:
+    async def _guard(
+        self, op: Callable[[], Awaitable[T]], *, label: str = "", fatal: bool = True,
+    ) -> T:
         """Run an async adapter op with retry + exponential backoff. On
-        exhaustion, terminate the executor FAILED and raise ExecutorFailed."""
+        exhaustion, terminate the executor FAILED and raise ExecutorFailed.
+
+        ``fatal=False`` raises without terminating, for an op the executor can
+        live without (one rung of a ladder)."""
         last_exc: Optional[Exception] = None
         for attempt in range(self.MAX_ATTEMPTS):
             try:
@@ -164,7 +169,8 @@ class Executor(abc.ABC):
                 self.retries += 1
                 if attempt < self.MAX_ATTEMPTS - 1:
                     await asyncio.sleep(self.BASE_BACKOFF * (2 ** attempt))
-        self._terminate(CloseType.FAILED)
+        if fatal:
+            self._terminate(CloseType.FAILED)
         raise ExecutorFailed(
             f"{label or 'adapter op'} failed after {self.MAX_ATTEMPTS} attempts: {last_exc}"
         )

@@ -24,8 +24,14 @@ from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
-from src.nadobro.engine.adapter.base import Fill, NadoAdapterBase, NadoOrder, OrderState
-from src.nadobro.engine.executor_base import Executor
+from src.nadobro.engine.adapter.base import (
+    AdapterThrottled,
+    Fill,
+    NadoAdapterBase,
+    NadoOrder,
+    OrderState,
+)
+from src.nadobro.engine.executor_base import Executor, ExecutorFailed
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.types import (
     CloseType,
@@ -47,6 +53,10 @@ from src.nadobro.engine.types import (
 # How far through the touch an exit prices. Wide enough to cross a normal book,
 # bounded so a thin or gapped book cannot fill it at an arbitrary price.
 _EXIT_CROSS_BP = Decimal("30")
+
+# Rungs one pass may have refused (each after its own retries) before it gives up
+# until the next tick: the rest would only drain the execute budget.
+_MAX_REJECTED_RUNGS = 2
 
 
 class GridLevelState(Enum):
@@ -225,7 +235,7 @@ class GridExecutor(Executor):
                 self.trading_pair, self.open_side, OrderType.LIMIT_MAKER,
                 level.amount_base, level.open_price, self.config.leverage, False,
             ),
-            label="grid_open",
+            label="grid_open", fatal=False,
         )
         level.open_order_id = order.id
         level.state = GridLevelState.OPEN_ORDER_PLACED
@@ -304,9 +314,10 @@ class GridExecutor(Executor):
             if time.time() - self._last_place_ts < self.config.order_frequency:
                 return
         mid = await self._guard(lambda: self.adapter.mid_price(self.trading_pair), label="mid")
-        placed = 0
+        placed = rejected = 0
+        last_rejection: Optional[ExecutorFailed] = None
         for level in self.levels:
-            if placed >= self.config.max_orders_per_batch:
+            if placed >= self.config.max_orders_per_batch or rejected >= _MAX_REJECTED_RUNGS:
                 break
             # Per-cycle opening budget (all strategies): once this cycle has issued
             # its allotted opening placements across every executor on this session,
@@ -320,10 +331,30 @@ class GridExecutor(Executor):
             if self.adapter.opening_budget_exhausted() or self.adapter.execute_budget_exhausted():
                 break
             if level.state is GridLevelState.NOT_ACTIVE and self._within_bounds(level.open_price, mid):
-                await self._place_open(level)
+                # gridengine-3: once a rung rests, a rung that fails is left
+                # NOT_ACTIVE for the next tick. Letting the failure end this
+                # executor would abandon the resting rungs, and the controller
+                # would lay a second full ladder on top of them.
+                try:
+                    await self._place_open(level)
+                except AdapterThrottled:
+                    if not self.orders_placed:
+                        raise                       # nothing rests: a clean defer
+                    break
+                except ExecutorFailed as exc:
+                    if self.is_terminated:
+                        raise
+                    rejected += 1
+                    last_rejection = exc
+                    logger.warning("grid %s: rung at %s not placed (retried next tick): %s",
+                                   self.id, level.open_price, exc)
+                    continue
                 placed += 1
         if placed:
             self._last_place_ts = time.time()
+        if last_rejection is not None and not self.orders_placed:
+            self._terminate(CloseType.FAILED)       # no rung could be placed at all
+            raise last_rejection
 
     async def recenter(self, start_price: object, end_price: object) -> None:
         """Re-quote the resting (unfilled) open ladder around a new ``[start,

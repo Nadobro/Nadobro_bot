@@ -1798,3 +1798,36 @@ def test_a_fill_the_archive_has_not_listed_never_escapes_the_stop():
         assert (await adapter.order_status(order.id)).filled_base == Decimal(1)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["throttled", "rejected"])
+def test_an_interrupted_ladder_leaves_no_rung_outside_the_stop(failure):
+    """gridengine-3: every resting rung must belong to a live executor. A ladder cut
+    short by a throttle or a rejection was dropped with its rungs still resting:
+    their fills were invisible to SL/TP and a second full ladder was laid on top."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError, AdapterThrottled
+    from src.nadobro.engine.executors.grid_executor import GridExecutor, GridExecutorConfig
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        async def place_order(self, *a, **k):
+            if len(self.placed) == 3:
+                raise (AdapterThrottled if failure == "throttled" else AdapterError)("no")
+            return await super().place_order(*a, **k)
+
+    async def run():
+        adapter, orch = Adapter(mid=MID, auto_fill_market=False), ExecutorOrchestrator()
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        assert await orch.spawn(ex)
+        assert orch.list("G", active_only=True) == [ex]
+        assert {lv.open_order_id for lv in ex.levels} - {None} == set(adapter._orders)
+
+    asyncio.run(run())
