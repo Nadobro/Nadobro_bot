@@ -30,7 +30,7 @@ from src.nadobro.handlers.keyboards import (
     persistent_menu_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
-from src.nadobro.handlers.wallet_view import build_wallet_view_payload
+from src.nadobro.handlers.wallet_view import build_wallet_view_payload, note_key_message
 from src.nadobro.users.settings_service import get_user_settings
 from src.nadobro.users.user_service import get_user, get_user_readonly_client, get_user_wallet_info
 from src.nadobro.users.points_service import get_points_dashboard
@@ -411,6 +411,8 @@ async def open_home_card_view_from_message(update, context: CallbackContext, tel
             default=_refreshing_placeholder("⏳ Refreshing wallet… tap again in a sec\\."),
         )
         await _edit_or_send_card(update, context, text, kb, prefer_reply_to_message=True)
+        card = context.user_data.get(HOME_CARD_KEY) or {}
+        await note_key_message(context, telegram_id, text, card.get("chat_id"), card.get("message_id"))
         return
     text, kb = await resolve_home_view(callback_data, telegram_id)
     parse_mode = ParseMode.HTML if callback_data == "portfolio:view" else ParseMode.MARKDOWN_V2

@@ -69,5 +69,33 @@ def load_wallet_pending_flow(telegram_user_id: int) -> dict | None:
     }
 
 
+def _shown_messages_row(telegram_user_id: int) -> str:
+    return f"wallet_key_messages:{int(telegram_user_id)}"
+
+
+# Chat messages that show the plaintext 1CT signer. Stored apart from the
+# pending flow, which is dropped on navigation while the messages stay visible.
+_MAX_SHOWN_MESSAGES = 20
+
+
+def load_key_messages(telegram_user_id: int) -> list[dict]:
+    row = get_bot_state(_shown_messages_row(telegram_user_id))
+    messages = row.get("messages") if isinstance(row, dict) else None
+    return [m for m in messages or [] if isinstance(m, dict)]
+
+
+def remember_key_message(telegram_user_id: int, chat_id: int, message_id: int) -> None:
+    shown = {"chat_id": int(chat_id), "message_id": int(message_id)}
+    messages = [m for m in load_key_messages(telegram_user_id) if m != shown]
+    set_bot_state(
+        _shown_messages_row(telegram_user_id),
+        {"messages": [*messages, shown][-_MAX_SHOWN_MESSAGES:]},
+    )
+
+
+def clear_key_messages(telegram_user_id: int) -> None:
+    execute("DELETE FROM bot_state WHERE key = %s", (_shown_messages_row(telegram_user_id),))
+
+
 def clear_wallet_pending_flow(telegram_user_id: int) -> None:
     execute("DELETE FROM bot_state WHERE key = %s", (_key(telegram_user_id),))
