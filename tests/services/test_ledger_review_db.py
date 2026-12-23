@@ -71,6 +71,12 @@ def _one(sql, *params):
     return query_one(sql, params)
 
 
+def _all(sql, *params):
+    from src.nadobro.db import query_all
+
+    return query_all(sql, params)
+
+
 def _exec(sql, *params):
     from src.nadobro.db import execute
 
@@ -250,3 +256,59 @@ def test_init_db_upgrades_an_old_fill_queue_in_place():
     init_db()
     init_db()
     assert [r["trade_id"] for r in dbm.claim_pending_fill_syncs(10)] == [9_904_000]
+
+
+# --- accounting-shared-submission-idx ----------------------------------------
+
+def _write(user, matches, **kw):
+    from src.nadobro.venue import nado_sync
+
+    with patch("src.nadobro.config.get_product_name", return_value="BTC-PERP"):
+        return nado_sync._write_matches(user, "testnet", matches, **kw)
+
+
+def test_both_sides_of_a_trade_between_two_bot_users_reach_the_ledger():
+    """One match_orders transaction settles both sides under one submission_idx."""
+    from src.nadobro.models import database as dbm
+
+    assert _write(U1, [_match(555, base="-1", digest="0xledgermaker")]) == 1
+    assert _write(U2, [_match(555, base="1", digest="0xledgertaker")]) == 1
+    # re-syncing either side is still idempotent
+    assert _write(U1, [_match(555, base="-1", digest="0xledgermaker")]) == 0
+    assert _write(U2, [_match(555, base="1", digest="0xledgertaker")]) == 0
+    assert [len(dbm.get_analytics_fills(u, "testnet")) for u in (U1, U2)] == [1, 1]
+
+
+def test_one_user_owning_both_sides_keeps_both_fills():
+    from src.nadobro.models import database as dbm
+
+    pair = [_match(556, base="-1", digest="0xledgera"), _match(556, base="1", digest="0xledgerb")]
+    assert _write(U1, pair) == 2 and _write(U1, pair) == 0
+    assert len(dbm.get_analytics_fills(U1, "testnet")) == 2
+
+
+def test_a_shared_wallets_second_user_does_not_take_the_first_users_recorder_row():
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+          "fill_price, status, order_digest, source) VALUES (%s,2,'BTC-PERP','match','long',1,1,100,100,'filled',"
+          "'0xledger557','strategy')", U1)
+    assert _write(U2, [_match(557)]) == 1
+    assert _one("SELECT submission_idx FROM trades_testnet WHERE user_id = %s", U1)["submission_idx"] is None
+    assert _write(U1, [_match(557)]) == 1
+    assert _one("SELECT count(*) AS n FROM trades_testnet WHERE user_id = %s", U1)["n"] == 1
+
+
+def test_init_db_replaces_the_global_submission_index_without_touching_rows():
+    from src.nadobro.db import init_db
+
+    _exec("DROP INDEX IF EXISTS trades_testnet_user_submission_idx")
+    _exec("CREATE UNIQUE INDEX IF NOT EXISTS trades_testnet_submission_idx ON trades_testnet (submission_idx) "
+          "WHERE submission_idx IS NOT NULL")
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, price, status, "
+          "submission_idx) VALUES (%s,2,'BTC-PERP','match','long',1,100,'filled',558)", U1)
+    init_db()
+    init_db()
+    names = {r["indexname"] for r in _all("SELECT indexname FROM pg_indexes WHERE tablename = 'trades_testnet'")}
+    assert "trades_testnet_submission_idx" not in names and "trades_testnet_user_submission_idx" in names
+    assert _one("SELECT count(*) AS n FROM trades_testnet WHERE submission_idx = 558")["n"] == 1
+    # an old row without a digest is the same fill, not a second one
+    assert _write(U1, [_match(558)]) == 0

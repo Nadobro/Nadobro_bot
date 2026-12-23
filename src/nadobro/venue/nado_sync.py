@@ -1203,9 +1203,22 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
             continue
         order = match.get("order") or {}
         product_id = match.get("product_id") or order.get("product_id") or 0
+        digest = str(
+            match.get("digest")
+            or match.get("order_digest")
+            or order.get("digest")
+            or order.get("order_digest")
+            or ""
+        ).strip()
+        # One match_orders transaction settles BOTH sides under one submission_idx,
+        # so it identifies a fill only together with the user and the order: when
+        # two bot users traded with each other, the second one synced used to find
+        # the first one's row and lose the fill. A row stored without a digest is
+        # the same fill.
         row = query_one(
-            f"SELECT id, product_id, builder_id FROM {table} WHERE submission_idx = %s LIMIT 1",
-            (submission_idx,),
+            f"SELECT id, product_id, builder_id FROM {table} WHERE submission_idx = %s "
+            f"AND user_id = %s AND (%s = '' OR order_digest IS NULL OR lower(order_digest) = %s) LIMIT 1",
+            (submission_idx, int(user_id), digest.lower(), digest.lower()),
         )
         if row:
             # Already in the ledger. Fill in what the SDK match model used to
@@ -1243,13 +1256,6 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         quote_h = abs(from_x18(quote_x18))
         fee_h = abs(from_x18(fee_x18))
         price_h = (quote_h / base_h) if base_h > 0 else Decimal(0)
-        digest = str(
-            match.get("digest")
-            or match.get("order_digest")
-            or order.get("digest")
-            or order.get("order_digest")
-            or ""
-        ).strip()
         # IndexerMatch carries no product_id/name; recover BOTH from open_orders by
         # digest BEFORE the window fallback so (a) the product-scoped window resolve
         # can match the session's product (product_id=0 never matched → orphaned),
@@ -1393,10 +1399,10 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         if digest:
             recorder_row = query_one(
                 f"SELECT id, fill_size FROM {table} "
-                f"WHERE order_digest = %s "
+                f"WHERE order_digest = %s AND user_id = %s "
                 f"AND submission_idx IS NULL AND COALESCE(order_type, '') NOT ILIKE '%%close%%' "
                 f"ORDER BY id ASC LIMIT 1",
-                (digest,),
+                (digest, int(user_id)),
             )
             if recorder_row:
                 # FILL-PRICE-CONSISTENCY: the venue quote is authoritative. If the

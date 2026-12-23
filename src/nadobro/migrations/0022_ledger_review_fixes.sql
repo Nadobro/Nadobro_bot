@@ -4,3 +4,15 @@
 -- fill_sync_queue: claim rotation key (never-tried rows first, then least
 -- recently tried), so resting limit orders cannot starve newer fills.
 ALTER TABLE fill_sync_queue ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
+
+-- Fill dedupe key: one match_orders transaction settles both sides under one
+-- submission_idx, so a globally unique submission_idx dropped the second side's
+-- fill. Every row the old index allowed satisfies the new one.
+CREATE UNIQUE INDEX IF NOT EXISTS trades_mainnet_user_submission_idx
+  ON trades_mainnet (user_id, submission_idx, COALESCE(order_digest, ''))
+  WHERE submission_idx IS NOT NULL;
+DROP INDEX IF EXISTS trades_mainnet_submission_idx;
+CREATE UNIQUE INDEX IF NOT EXISTS trades_testnet_user_submission_idx
+  ON trades_testnet (user_id, submission_idx, COALESCE(order_digest, ''))
+  WHERE submission_idx IS NOT NULL;
+DROP INDEX IF EXISTS trades_testnet_submission_idx;

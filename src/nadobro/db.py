@@ -853,14 +853,21 @@ def init_db():
                     except Exception:
                         conn.rollback()
                 # Unique index used by nado_sync._write_matches to dedupe fills.
+                # Per user AND order: both sides of one venue match carry the same
+                # submission_idx. Every row the old global index allowed satisfies
+                # this one, so the swap never touches data. Both statements share a
+                # transaction: the old guard goes only once the new one exists.
                 try:
                     cur.execute(
-                        f"CREATE UNIQUE INDEX IF NOT EXISTS trades_{net}_submission_idx "
-                        f"ON trades_{net} (submission_idx) WHERE submission_idx IS NOT NULL"
+                        f"CREATE UNIQUE INDEX IF NOT EXISTS trades_{net}_user_submission_idx "
+                        f"ON trades_{net} (user_id, submission_idx, COALESCE(order_digest, '')) "
+                        f"WHERE submission_idx IS NOT NULL"
                     )
+                    cur.execute(f"DROP INDEX IF EXISTS trades_{net}_submission_idx")
                     conn.commit()
                 except Exception:
                     conn.rollback()
+                    logger.warning("fill dedupe index swap failed on trades_%s", net, exc_info=True)
             # Also add to the legacy trades table for backwards compat
             for col, col_type in _NEW_TRADE_COLS:
                 try:

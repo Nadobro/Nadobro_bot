@@ -1744,7 +1744,7 @@ def get_account_realized_pnl_windows(user_id: int, network: str, now=None) -> di
     try:
         rows = query_all(
             f"""
-            SELECT DISTINCT ON (submission_idx)
+            SELECT DISTINCT ON (submission_idx, COALESCE(order_digest, ''))
                    product_id, side, fill_size, size, fill_price, price, isolated,
                    base_filled_x18, quote_filled_x18,
                    COALESCE(filled_at, created_at) AS filled_at
@@ -1753,7 +1753,7 @@ def get_account_realized_pnl_windows(user_id: int, network: str, now=None) -> di
               AND submission_idx IS NOT NULL
               AND COALESCE(product_id, 0) <> 0
               AND status IN ('filled', 'closed', 'partially_filled')
-            ORDER BY submission_idx, COALESCE(filled_at, created_at), id
+            ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at), id
             """,
             (int(user_id),),
         )
@@ -2072,7 +2072,8 @@ def get_analytics_fills(user_id: int, network: str) -> list[dict]:
     the two disagreed (Volume $0.00 next to Realized +$16.73) and "All" volume
     was capped at 200 fills. One source now feeds both.
 
-    Deduped per ``submission_idx`` (unique per match — verified on mainnet), so
+    Deduped per ``submission_idx`` + order (unique per match — verified on
+    mainnet; both sides of a self-match share the idx), so
     the bot's synthetic close rows and duplicate recorder rows never
     double-count. ``[]`` on any error so the deck never raises.
 
@@ -2085,7 +2086,7 @@ def get_analytics_fills(user_id: int, network: str) -> list[dict]:
     try:
         return query_all(
             f"""
-            SELECT DISTINCT ON (submission_idx)
+            SELECT DISTINCT ON (submission_idx, COALESCE(order_digest, ''))
                    product_id, product_name, side,
                    fill_size, size, fill_price, price,
                    base_filled_x18, quote_filled_x18, fee_x18,
@@ -2096,7 +2097,7 @@ def get_analytics_fills(user_id: int, network: str) -> list[dict]:
             WHERE user_id = %s
               AND submission_idx IS NOT NULL
               AND status IN ('filled', 'closed', 'partially_filled')
-            ORDER BY submission_idx, COALESCE(filled_at, created_at), id
+            ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at), id
             """,
             (int(user_id),),
         )
@@ -2166,13 +2167,13 @@ def get_paired_trades(
     try:
         rows = query_all(
             f"""
-            SELECT DISTINCT ON (submission_idx)
+            SELECT DISTINCT ON (submission_idx, COALESCE(order_digest, ''))
                    product_id, side, fill_size, size, fill_price, price,
                    base_filled_x18, quote_filled_x18, fee_x18, fill_fee, fees, builder_fee,
                    submission_idx, COALESCE(filled_at, created_at) AS filled_at
             FROM {table}
             WHERE {" AND ".join(where)}
-            ORDER BY submission_idx, COALESCE(filled_at, created_at)
+            ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at)
             """,
             tuple(params),
         )
