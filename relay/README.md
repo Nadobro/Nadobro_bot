@@ -86,19 +86,19 @@ client.disconnect()
 
 ## Deploy to Fly.io
 
+Run every `fly` command from the **repo root**: `relay/fly.toml` builds with the repo root as the Docker context. Keep the Telethon session file and token files out of the image. Both `.dockerignore` files exclude them, and the relay reads its session from the `/data` volume.
+
 ### One-time setup
 
 ```bash
-cd relay
-
 # Create the Fly app
 fly apps create nadobro-relay
 
 # Create a persistent volume for the Telethon session file
-fly volumes create relay_data --size 1 --region ams
+fly volumes create relay_data --size 1 --region ams --app nadobro-relay
 
 # Set secrets
-fly secrets set \
+fly secrets set --app nadobro-relay \
   TELEGRAM_API_ID="your_api_id" \
   TELEGRAM_API_HASH="your_api_hash" \
   DATABASE_URL="postgresql://user:pass@host:port/db" \
@@ -106,8 +106,8 @@ fly secrets set \
 
 # Upload your session file to the volume
 # Option A: Deploy first, then SSH in and copy the file
-fly deploy
-fly ssh console
+fly deploy . --config relay/fly.toml
+fly ssh console --app nadobro-relay
 # Inside the machine:
 # mkdir -p /data
 # then paste/upload your .session file to /data/relay.session
@@ -121,8 +121,18 @@ fly ssh console
 ### Deploy
 
 ```bash
-fly deploy
+fly deploy . --config relay/fly.toml
 ```
+
+### Check the image for leaked logins
+
+Images built before the root `.dockerignore` excluded these files may contain them:
+
+```bash
+fly ssh console --app nadobro-relay -C "ls -a /app/relay"
+```
+
+If a `.session` or `.relay_auth_token_generated` file is listed, end that Telegram session from the account's device list, log in again, and rotate `RELAY_AUTH_TOKEN`.
 
 ### Verify
 
