@@ -2428,3 +2428,121 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
     # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
     assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
     assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
+
+
+def test_the_copy_budget_caps_all_copied_positions_together():
+    """copydesk-08-copy-budget-not-a-cap: the stop is a percentage of the budget, so margin
+    beyond the budget made every loss larger than the percentage the user set.
+    Behaviour: tests/trading/test_copy_money_guards.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    # $500 budget, one $400 position open: $100 is left, whatever the trade size asks for.
+    held = [{"size": 8.0, "entry_price": 100.0, "leverage": 2.0}]
+    left = 500.0 - cs._committed_margin(990_001, held, 250.0)
+    assert left == pytest.approx(100.0)
+    assert cs._fit_to_budget(5.0, 100.0, 2.0, left, 100.0) * 100.0 / 2.0 == pytest.approx(100.0)
+    # A sub-minimum rest is not raised to the minimum past the budget: nothing is opened.
+    assert cs._fit_to_budget(5.0, 100.0, 1.0, 50.0, 100.0) == 0.0
+
+
+def test_a_copy_never_acts_on_a_wallet_it_was_not_started_on(monkeypatch):
+    """walletrelinkstalestate-copy-acts-on-new-wallet: the flatten (user stop, SL/TP rail)
+    sold positions of the wallet linked later. Behaviour: tests/trading/test_copy_money_guards.py."""
+    pytest.importorskip("psycopg2")
+    from types import SimpleNamespace
+
+    from src.nadobro.trading import copy_service as cs
+
+    sent = []
+    monkeypatch.setattr(cs, "get_user", lambda _u: SimpleNamespace(main_address="0xBBBB"))
+    monkeypatch.setattr(cs, "get_copy_mirror", lambda _m: {"id": 5, "follower_address": "0xaaaa"})
+    monkeypatch.setattr(cs, "get_open_copy_positions", lambda _m: [
+        {"id": 1, "product_id": 2, "product_name": "BTC-PERP", "side": "long", "size": 1.0}])
+    monkeypatch.setattr(cs, "execute_market_order", lambda **k: sent.append(k) or {"success": True})
+    closed, _pnl, _notional, errors = cs._flatten_mirror_positions(5, 42, "mainnet")
+    assert sent == [] and closed == 0 and errors
+
+
+def _row_order(monkeypatch, cs, replies, **over):
+    """cs._trade_row on one $100 position against scripted venue replies."""
+    sent = []
+    row = {"id": 990_007, "product_id": 2, "product_name": "BTC-PERP", "side": "long",
+           "size": 1.0, "entry_price": 100.0, "leverage": 1.0, "leader_size": 10.0}
+    monkeypatch.setattr(cs, "_orders_restored", True)
+    monkeypatch.setattr(cs, "set_bot_state", lambda *_a: None)
+    monkeypatch.setattr(cs, "_ROW_ORDERS", {})
+    monkeypatch.setattr(cs, "execute_market_order", lambda **k: sent.append(k) or replies.pop(0))
+    order = {**dict(user_id=42, network="mainnet", session_id=None, kind="close",
+                    reason="user_stop", size=1.0, held=1.0), **over}
+    return sent, row, lambda: cs._trade_row(5, row, **order)
+
+
+def test_an_unconfirmed_copy_add_is_not_repeated_past_the_budget(monkeypatch):
+    """unknownoutcomesiblings-09: a leader add whose reply was lost was sent again on every
+    poll, so the copy outgrew the budget the stop is a percentage of. Behaviour:
+    tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "size": 2.0, "error": "timeout"}
+    sent, row, add = _row_order(monkeypatch, cs, [lost], kind="add", size=2.0, price=100.0, target=3.0)
+    assert not add()["ok"] and not add()["ok"]
+    assert len(sent) == 1
+    assert cs._committed_margin(5, [row], 100.0) == pytest.approx(300.0), "it may have filled"
+
+
+def test_an_unconfirmed_copy_close_is_not_sent_twice(monkeypatch):
+    """unknownoutcomesiblings-10, -16: a trim or SL/TP close whose reply was lost was sent
+    again. Behaviour: tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "error": "timeout"}
+    sent, _row, close = _row_order(monkeypatch, cs, [lost])
+    assert not close()["ok"] and not close()["ok"]
+    assert len(sent) == 1 and sent[0]["reduce_only"] is True
+    # A refusal is an answer: the stop goes on at once.
+    sent, _row, close = _row_order(monkeypatch, cs, [{"success": False, "error": "rejected"}] * 2)
+    close(), close()
+    assert len(sent) == 2
+
+
+def test_an_unconfirmed_copy_add_does_not_block_the_exit(monkeypatch):
+    """unknownoutcomesiblings-09: the copy stop-loss, take-profit and leader close waited for
+    an add whose reply was lost, without limit while the account was unreadable. Behaviour:
+    tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    monkeypatch.setattr(cs, "_PENDING_MAKER_OPENS", {})
+    monkeypatch.setattr(cs, "update_mirror_accounting", lambda *_a, **_k: None)
+    monkeypatch.setattr(cs, "close_copy_position", lambda *_a, **_k: None)
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "size": 2.0, "error": "timeout"}
+    done = {"success": True, "digest": "0xioc", "price": 50.0, "fee": 0.01, "fill_size": 1.0}
+    sent, row, add = _row_order(monkeypatch, cs, [lost, done], kind="add", size=2.0, price=100.0, target=3.0)
+    assert not add()["ok"]
+    res = cs._trade_row(5, row, user_id=42, network="mainnet", session_id=None, kind="close",
+                        reason="auto_stop_loss", size=1.0, held=None)
+    assert res["ok"] and res["rest"] == 0
+    assert (sent[1]["size"], sent[1]["reduce_only"]) == (1.0, True)
+    assert cs._PENDING_MAKER_OPENS[(5, 2)]["digest"] == "0xlost", "it may still fill: followed until known"
+
+
+def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
+    """sameproductcontention-6: the account's net short of a strategy lent its profit to a copied
+    long, so the copy stop slept through a loss and fired on a gain."""
+    pytest.importorskip("psycopg2")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.trading import copy_service as cs
+
+    row = {"id": 1, "product_id": 2, "side": "long", "size": 10.0, "entry_price": 100.0}
+    client = SimpleNamespace(get_market_price=lambda _p: {"mid": 80.0})
+    for net in ({"side": "SHORT", "amount": 10.0, "unrealized_pnl": 200.0},
+                {"side": "LONG", "amount": 4.0, "unrealized_pnl": -20.0}):
+        primary, _ = asyncio.run(cs._compute_open_upnl({2: row}, {2: net}, client))
+        assert primary == pytest.approx(-200.0)
+    own = {"side": "LONG", "amount": 10.0, "unrealized_pnl": -201.0}
+    assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)

@@ -683,6 +683,21 @@ def pause_copy_mirror(mirror_id: int):
     )
 
 
+def pause_copy_mirrors(mirror_ids: list[int]) -> list[int]:
+    """Pause these mirrors in one statement and return the ones that are paused now. Safe
+    to repeat after a lost connection."""
+    def _pause(cur):
+        cur.execute(
+            """UPDATE copy_mirrors SET paused = true
+               WHERE id = ANY(%s) AND active = true AND NOT stop_requested
+               RETURNING id""",
+            ([int(i) for i in mirror_ids],),
+        )
+        return [int(r["id"]) for r in cur.fetchall()]
+
+    return run_transaction(_pause)
+
+
 def resume_copy_mirror(mirror_id: int):
     execute(
         "UPDATE copy_mirrors SET paused = false WHERE id = %s AND active = true",
@@ -788,7 +803,8 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
                           margin_per_trade: float = 50.0, max_leverage: float = 10.0,
                           cumulative_stop_loss_pct: float = 50.0,
                           cumulative_take_profit_pct: float = 100.0,
-                          total_allocated_usd: float = 500.0) -> Optional[int]:
+                          total_allocated_usd: float = 500.0,
+                          follower_address: Optional[str] = None) -> Optional[int]:
     # UNIQUE(user_id, trader_id, network) routes every restart through this
     # upsert, so the DO UPDATE must reset the WHOLE accounting spine — a
     # restart that kept the previous run's cumulative_fees_usd started the
@@ -811,10 +827,11 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
         # owns this mirror until it has flattened. A restart must never reset
         # accounting and resume new opens over a tracked copy position.
         cur.execute(
-            """SELECT id FROM copy_mirrors
+            """SELECT id, active, stop_requested FROM copy_mirrors
                WHERE user_id = %s AND trader_id = %s AND network = %s
                  AND (
-                   stop_requested = true
+                   active = true
+                   OR stop_requested = true
                    OR EXISTS (
                      SELECT 1 FROM copy_positions p
                      WHERE p.mirror_id = copy_mirrors.id AND p.status = 'open'
@@ -824,6 +841,10 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
             (int(user_id), int(trader_id), network),
         )
         pending = cur.fetchone()
+        if pending and pending.get("active") and not pending.get("stop_requested"):
+            # A healthy copy, running or paused. Stopping it is the user's decision, and
+            # the upsert below would reset its accounting under the open positions.
+            return None
         if pending:
             # Rehydrate a legacy inactive orphan into the same flatten-only
             # retry path as a current failed stop. This query is under the
@@ -839,14 +860,16 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
         cur.execute(
             """INSERT INTO copy_mirrors
                (user_id, trader_id, network, margin_per_trade, max_leverage,
-                cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd, active)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true)
+                cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd,
+                follower_address, active)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, true)
                ON CONFLICT (user_id, trader_id, network) DO UPDATE
                    SET margin_per_trade = EXCLUDED.margin_per_trade,
                        max_leverage = EXCLUDED.max_leverage,
                        cumulative_stop_loss_pct = EXCLUDED.cumulative_stop_loss_pct,
                        cumulative_take_profit_pct = EXCLUDED.cumulative_take_profit_pct,
                        total_allocated_usd = EXCLUDED.total_allocated_usd,
+                       follower_address = EXCLUDED.follower_address,
                        active = true,
                        paused = false,
                        auto_stopped_reason = NULL,
@@ -861,7 +884,8 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
                        stopped_at = NULL
                RETURNING id""",
             (user_id, trader_id, network, margin_per_trade, max_leverage,
-             cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd),
+             cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd,
+             follower_address),
         )
         row = cur.fetchone()
         return row["id"] if row else None
@@ -1147,6 +1171,34 @@ def set_mirror_session(mirror_id: int, session_id: int) -> None:
     )
 
 
+def set_mirror_follower(mirror_id: int, address: str) -> None:
+    """Record the wallet of a mirror that predates ``follower_address``."""
+    execute(
+        "UPDATE copy_mirrors SET follower_address = %s WHERE id = %s AND follower_address IS NULL",
+        (str(address).lower(), int(mirror_id)),
+    )
+
+
+def get_reentry_blocks(mirror_id: int) -> list:
+    """``{product_id, side}`` the user left on the venue during THIS run of the
+    mirror (starting a copy again resets ``created_at``, so it begins clean)."""
+    return query_all(
+        """SELECT DISTINCT p.product_id, p.side
+           FROM copy_positions p JOIN copy_mirrors m ON m.id = p.mirror_id
+           WHERE p.mirror_id = %s AND p.status = 'closed'
+             AND p.reentry_blocked AND p.closed_at >= m.created_at""",
+        (int(mirror_id),),
+    )
+
+
+def clear_reentry_block(mirror_id: int, product_id: int) -> None:
+    execute(
+        """UPDATE copy_positions SET reentry_blocked = false
+           WHERE mirror_id = %s AND product_id = %s AND reentry_blocked""",
+        (int(mirror_id), int(product_id)),
+    )
+
+
 def reduce_copy_position(
     position_id: int, new_size: float, new_leader_size: float, pnl_delta: float = 0.0
 ) -> None:
@@ -1193,7 +1245,9 @@ def grow_copy_position(
     )
 
 
-def close_copy_position(position_id: int, pnl: float = 0.0, reason: str = "leader_closed"):
+def close_copy_position(
+    position_id: int, pnl: float = 0.0, reason: str = "leader_closed", block_reentry: bool = False
+):
     """Close a copy position, folding the final slice into the whole-trade
     accumulators.
 
@@ -1205,6 +1259,8 @@ def close_copy_position(position_id: int, pnl: float = 0.0, reason: str = "leade
     racing sync paths) matches 0 rows instead of double-counting. The separate
     mirror ledger (``copy_mirrors.cumulative_pnl``) already booked this slice via
     ``_settle_copy_close`` and is untouched here.
+
+    ``block_reentry``: see :func:`get_reentry_blocks`.
     """
     execute(
         """UPDATE copy_positions
@@ -1212,9 +1268,10 @@ def close_copy_position(position_id: int, pnl: float = 0.0, reason: str = "leade
                pnl = COALESCE(pnl, 0) + %s,
                closed_size = COALESCE(closed_size, 0) + COALESCE(size, 0),
                closed_at = %s,
-               close_reason = %s
+               close_reason = %s,
+               reentry_blocked = %s
            WHERE id = %s AND status = 'open'""",
-        (pnl, datetime.now(timezone.utc).isoformat(), reason, position_id),
+        (pnl, datetime.now(timezone.utc).isoformat(), reason, bool(block_reentry), position_id),
     )
 
 

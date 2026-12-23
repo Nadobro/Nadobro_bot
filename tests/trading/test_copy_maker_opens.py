@@ -191,6 +191,7 @@ def test_pending_resolution_books_a_late_fill_exactly():
                           return_value={"0xmaker": _parsed(1.0, 1.0, price=99.5, fee=0.002)}), \
              patch.object(copy_service, "update_mirror_accounting") as accounting, \
              patch.object(copy_service, "insert_copy_position", side_effect=_capture_insert), \
+             patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "get_copy_mirror",
                           return_value={"id": 5, "active": True, "stop_requested": False}), \
              patch.object(copy_service, "request_copy_mirror_stop") as rearm, \
@@ -230,6 +231,7 @@ def test_late_fill_under_a_stopped_mirror_rearms_the_stop():
                           return_value={"0xmaker": _parsed(1.0, 1.0, price=99.5, fee=0.002)}), \
              patch.object(copy_service, "update_mirror_accounting"), \
              patch.object(copy_service, "insert_copy_position", return_value=321), \
+             patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "get_copy_mirror",
                           return_value={"id": 5, "active": False, "stop_requested": False}), \
              patch.object(copy_service, "request_copy_mirror_stop") as rearm, \

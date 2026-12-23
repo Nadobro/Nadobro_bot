@@ -1164,7 +1164,12 @@ def execute_market_order(
             "digest": result.get("digest"),
             "network": network,
             "trade_id": trade_id,
+            # "size" is what was asked for. The client may have sent more (it raises an
+            # order to the market minimum) and an IOC may have filled less.
+            "sent_size": result.get("size") or size,
         }
+        if float(update_data.get("fill_size") or 0.0) > 0:
+            payload["fill_size"] = float(update_data["fill_size"])
         if exec_fee is not None and float(exec_fee or 0) >= 0:
             payload["fee"] = float(exec_fee or 0)
         tp_result = _place_take_profit_order(
