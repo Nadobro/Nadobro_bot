@@ -270,16 +270,61 @@ def test_mid_stops_selling_a_position_the_user_closed_by_hand(engine):
     asyncio.run(go())
 
 
-def test_a_hidden_short_can_still_be_bought_back(engine):
+async def _trade_against(rig, state, own, real, cycles=10):
+    """The run holds ``own`` and the account ``real``: fill whatever Mid quotes once it
+    has noticed, and return the account position and the largest order it placed."""
+    await rig.cycle(state)
+    cid = rig.controller("mid").id
+    for side, base in ((TradeType.BUY, 2 + max(own, 0)), (TradeType.SELL, 2 + max(-own, 0))):
+        rig.hold.apply_fill(UID, PAIR, cid, side, Decimal(base), Decimal(base) * 100)
+    t, seen, largest, res = time.time() + 60, 0, Decimal(0), {}
+    for i in range(cycles):
+        _venue(rig, real, t + 60 * i)
+        res = await rig.cycle(state)
+        rig.controller("mid")._filled_at = 0.0             # each read is newer than the fills
+        if i == 0:
+            continue                                       # one read alone proves nothing
+        for side, sign in ((TradeType.BUY, 1), (TradeType.SELL, -1)):
+            for o in _resting(rig, side):
+                largest = max(largest, o.amount_base)
+                rig.adapter.fill_order(o.id)
+                real += sign * o.amount_base
+                seen += 1
+    assert res["engine_diag"]["gate_reason"] == "venue_position_changed"
+    return real, seen, largest
+
+
+@pytest.mark.parametrize("real", [3, -3])
+def test_mid_leaves_a_position_the_user_opened_during_the_run_alone(engine, real):
+    """The run is flat: the whole position is the user's, and closing it is not ours."""
     async def go():
-        state = _mid(notional_usd=200.0, cycle_notional_usd=200.0)
-        await engine.cycle(state)
-        _long(engine, Decimal("0.5"))
-        t = time.time() + 60
-        for i in range(2):
-            _venue(engine, -1, t + i)
-            await engine.cycle(state)
-        assert _resting(engine, TradeType.BUY) and not _resting(engine, TradeType.SELL)
+        left, orders, _ = await _trade_against(engine, _mid(), 0, Decimal(real))
+        assert (left, orders) == (real, 0)
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("own,real,left", [
+    ("0.5", "3.5", "3"),            # the user added: only the run's own part is sold
+    ("-0.5", "-3.5", "-3"),
+    ("1", "0.5", "0"),              # the user closed half: never past flat
+    ("0.5", "-1", "-1"),            # opposite signs: nothing reduces both
+])
+def test_mid_only_works_off_what_both_the_run_and_the_account_hold(engine, own, real, left):
+    async def go():
+        end, _, largest = await _trade_against(
+            engine, _mid(levels=3), Decimal(own), Decimal(real))
+        assert abs(end - Decimal(left)) < Decimal("0.01")
+        assert largest <= min(abs(Decimal(own)), abs(Decimal(real))) + Decimal("0.001")
+    asyncio.run(go())
+
+
+def test_mid_holds_a_rest_the_venue_would_only_take_enlarged(engine):
+    """The client grows an order under the venue minimum, which would sell more."""
+    engine.adapter._min_notional = Decimal(60)
+
+    async def go():
+        left, orders, _ = await _trade_against(engine, _mid(), Decimal("0.5"), Decimal("3.5"))
+        assert (left, orders) == (Decimal("3.5"), 0)
     asyncio.run(go())
 
 

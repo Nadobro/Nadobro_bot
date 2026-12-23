@@ -2566,6 +2566,13 @@ def test_mid_never_opens_against_a_position_the_user_already_closed():
             c.note_venue_base("0", time.time() + 60 + i)
             await orch.tick_controller(c.id)
         assert not asks()
+        # The run is flat and the user opened a long of their own: not ours to sell.
+        hold.apply_fill(1, "BTC-PERP", "m", TradeType.SELL, 1, 100)
+        await orch.tick_controller(c.id)
+        for i in range(3):
+            c.note_venue_base("3", time.time() + 120 + i)
+            await orch.tick_controller(c.id)
+        assert c._venue_offset == 3 and not asks()
     asyncio.run(go())
 
 
