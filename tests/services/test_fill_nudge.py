@@ -174,10 +174,10 @@ def _install_coalescing_fakes(monkeypatch, strategy):
     calls = []
     started = asyncio.Event()
     release = asyncio.Event()
-    state = {"running": True, "strategy": strategy}
+    state = {"running": True, "strategy": strategy, "boot_id": bot_runtime.BOOT_ID}
 
     monkeypatch.setattr(bot_runtime, "_load_state", lambda _uid, _net: dict(state))
-    monkeypatch.setattr(bot_runtime, "_save_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bot_runtime, "_save_state_if_live", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(runtime_supervisor, "is_multiprocess_enabled", lambda: False)
     monkeypatch.setattr(user_circuit, "is_open", lambda *_args: False)
     monkeypatch.setattr(user_circuit, "record_success", lambda *_args: None)

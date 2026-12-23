@@ -709,6 +709,10 @@ async def run_bot():
         stop_scheduler()
         if strategy_scheduler_enabled():
             await get_scheduler().stop()
+        # A stop-loss that already started must finish closing and tell the user
+        # before the workers are cancelled. Bounded: the platform kills at 60s.
+        from src.nadobro.strategy.bot_runtime import drain_session_stops
+        await drain_session_stops(timeout=40.0)
         await portfolio_ws.stop()
         try:
             from src.nadobro.market_data.hl_ws import hl_ws

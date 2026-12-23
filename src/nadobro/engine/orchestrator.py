@@ -199,6 +199,9 @@ class ExecutorOrchestrator:
         # controller id -> the task running its on_start / on_tick right now.
         self._busy: Dict[str, Optional["asyncio.Task[Any]"]] = {}
         # Executors whose on_stop is running right now (see stop).
+        self._stopping_executors: set[str] = set()
+        # Controllers a stop has begun for. Their code may still be running (a stop
+        # can land while on_start waits for the venue) and must not open anything more.
         self._stopping: set[str] = set()
 
     @property
@@ -264,6 +267,17 @@ class ExecutorOrchestrator:
                     executor_id=executor.id,
                     controller_id=executor.controller_id,
                     reason="kill_switch",
+                )
+            )
+            return False
+        if executor.controller_id in self._stopping:
+            self._last_spawn_reason[executor.controller_id] = "controller_stopped"
+            self._emit(
+                ExecutorEvent(
+                    kind="spawn_rejected",
+                    executor_id=executor.id,
+                    controller_id=executor.controller_id,
+                    reason="controller_stopped",
                 )
             )
             return False
@@ -385,13 +399,13 @@ class ExecutorOrchestrator:
         # it interrupted can overlap, and a second on_stop does not see the close
         # the first is still sending: it would send another at full size. Polls,
         # because the two may run on different event loops.
-        while executor_id in self._stopping:
+        while executor_id in self._stopping_executors:
             await asyncio.sleep(0.02)
-        self._stopping.add(executor_id)
+        self._stopping_executors.add(executor_id)
         try:
             await ex.on_stop(close_type)
         finally:
-            self._stopping.discard(executor_id)
+            self._stopping_executors.discard(executor_id)
         self._emit(
             ExecutorEvent(
                 kind="stopped",
@@ -468,6 +482,7 @@ class ExecutorOrchestrator:
         # the controller managed to spawn before bailing — otherwise the
         # failed controller leaves live orders on the venue with no owner.
         self._controllers[controller.id] = controller
+        self._stopping.discard(controller.id)
         reopen = getattr(getattr(controller, "adapter", None), "open_openings", None)
         if callable(reopen):
             reopen()
@@ -475,6 +490,10 @@ class ExecutorOrchestrator:
         try:
             await controller.on_start()
         except Exception as exc:  # noqa: BLE001
+            if controller.id in self._stopping:
+                logger.info("controller %s stopped while starting: %s", controller.id, exc)
+                await self._stop_executors(controller.id, CloseType.EARLY_STOP)
+                return False
             controller._set_failed()
             # Record why so callers (EngineRuntime.start → run_engine_cycle) can
             # surface a clear reason instead of a silent "LIVE but 0 orders".
@@ -498,8 +517,9 @@ class ExecutorOrchestrator:
             return False
         finally:
             self._busy.pop(controller.id, None)
-        if _is_stopped(controller):
-            # Stop gave up waiting for this start. Never revive the controller.
+        if controller.id in self._stopping or _is_stopped(controller):
+            # Stopped while starting: it must never tick. The stop may have given up
+            # waiting for this start, so sweep whatever it left behind.
             await self._stop_executors(controller.id, CloseType.EARLY_STOP)
             return False
         controller._set_active()
@@ -670,6 +690,7 @@ class ExecutorOrchestrator:
         controller = self._controllers.get(controller_id)
         adapter = getattr(controller, "adapter", None)
         if controller is not None:
+            self._stopping.add(controller_id)
             close = getattr(adapter, "close_openings", None)
             if callable(close):
                 close()

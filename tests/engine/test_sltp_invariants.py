@@ -464,11 +464,14 @@ def test_venue_stop_is_gated_off_and_wired_as_a_reduce_only_backstop():
     #    lands where the rail also stands down (VENUE-STOP-REENTRY);
     #  - reconciles orphaned reduce-only stops by product (VENUE-STOP-ORPHAN);
     #  - min-reprice interval bounds churn (VENUE-STOP-CHURN);
-    #  - cancelled on the fired + duration-cap + stale-session exits (>=3 sites).
+    #  - cancelled on the fired + duration-cap + stale-session exits, which all
+    #    end through _stop_session_steps -> _clear_stopped_run_triggers.
     assert "_effective_leverage(" in vs
     assert "reconcile_venue_stops(" in vs
     assert "NADO_VENUE_STOP_MIN_REPRICE_SECONDS" in vs
-    assert br.count("cancel_session_venue_stop(") >= 3
+    steps = br[br.index("async def _stop_session_steps("):]
+    assert "_clear_stopped_run_triggers(" in steps[:steps.index("\nasync def ", 1)]
+    assert br.count("await _stop_session(") >= 3
 
 
 # Note on DN-RAIL (Critical) and SLTP-GROSS / GRID-TP-DEAD:
@@ -518,19 +521,54 @@ def test_isolated_position_upnl_is_derived_not_dropped():
     assert abs(float(upnl) - (-3.0)) < 0.01
 
 
-def test_isolated_upnl_reaches_the_session_rail():
-    """The rail reads live_session._aggregate_position_rows; an isolated row
-    must contribute its loss so SL can fire."""
-    from src.nadobro.trading.live_session import _aggregate_position_rows
+# What get_open_position_rows_for_product returns for an isolated row: the venue's
+# IsolatedPositionMetrics has no entry, liquidation price or PnL, so they are NULL.
+def _isolated_db_row() -> dict:
+    import time
 
-    rows = [{
-        "product_id": 2, "side": "short", "size": "1", "signed_amount": "-1",
-        "entry_price": "100", "mark_price": "110",   # short at 100, now 110
-        "est_pnl": None, "isolated": True, "synced_ts": 0,
-    }]
-    view = _aggregate_position_rows(rows)
-    assert view["upnl"] < 0, "isolated loss must reach the rail (was 0.0)"
-    assert abs(view["upnl"] - (-10.0)) < 1e-6
+    return {"side": "long", "size": 1.0, "avg_entry_price": None, "est_liq_price": None, "est_pnl": None,
+            "margin_used": 100.0, "leverage": 30.0, "isolated": True, "synced_ts": time.time()}
+
+
+class _IsolatedVenue:
+    """Long 1 opened at 3000, now 2700, as NadoClient reports an isolated child."""
+
+    denied = False
+
+    def get_market_price(self, _pid):
+        return {"mid": 2700.0}
+
+    def get_all_positions(self):
+        if self.denied:
+            raise RuntimeError("rate limited")
+        return [{"product_id": 4, "amount": 1.0, "signed_amount": 1.0, "side": "LONG", "price": 0.0,
+                 "v_quote_balance": -3000.0}]
+
+
+def _isolated_position(venue) -> dict:
+    from unittest import mock
+
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import live_session
+
+    with mock.patch("src.nadobro.models.database.get_open_position_rows_for_product",
+                    lambda *_a, **_k: [_isolated_db_row()]):
+        return live_session._venue_position(1, "mainnet", 4, venue)
+
+
+def test_isolated_upnl_reaches_the_session_rail():
+    """unknownoutcomesiblings-03: a FRESH stored isolated row cannot be priced, and
+    adding it as $0 blinded the stop to the whole loss. The venue read prices it."""
+    view = _isolated_position(_IsolatedVenue())
+    assert abs(view["upnl"] - (-300.0)) < 1e-6
+    assert not view.get("unknown")
+
+
+def test_an_isolated_position_nobody_can_price_is_unknown_not_flat_pnl():
+    venue = _IsolatedVenue()
+    venue.denied = True
+    view = _isolated_position(venue)
+    assert view["unknown"] is True and view["size_signed"] == 1.0
 
 
 def test_cross_position_with_explicit_est_pnl_is_unchanged():
@@ -1629,6 +1667,7 @@ def _run_rail_once(snap, *, sl, tp):
          patch.object(engine_runtime.RUNTIME, "stop", new=AsyncMock()), \
          patch.object(bot_runtime, "_finalize_session") as fin, \
          patch.object(bot_runtime, "_save_state"), \
+         patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
          patch.object(bot_runtime, "_notify", new=AsyncMock()), \
          patch.object(bot_runtime, "_strategy_display_name", return_value="RGRID"):
         res = asyncio.run(bot_runtime._evaluate_session_pnl_rail(
@@ -2058,3 +2097,325 @@ def test_a_position_closed_since_the_last_read_loses_its_money_once(monkeypatch)
     # The engine noticed the opening fill only after the sync that already showed it.
     late = [fill("long", 60000, 1100)]
     assert snapshot(late, mark=59400.0, realized=0.0)["session_pnl_net"] == pytest.approx(-6.0)
+
+
+def _bot_runtime_tree():
+    import ast
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    return ast.parse((repo / "src" / "nadobro" / "strategy" / "bot_runtime.py").read_text())
+
+
+def test_session_rails_never_close_the_whole_account():
+    """lifecycle-rail-flattens-whole-account / orders-rail-closes-whole-account:
+    every close_all_positions the runtime makes for a strategy names the run's own
+    product. An unscoped call market-closes every position on the account.
+    Behaviour is proven in tests/strategy/test_rail_product_scope.py; this reads
+    the source so it runs in the pytest-only CI job."""
+    import ast
+
+    calls = [
+        node for node in ast.walk(_bot_runtime_tree()) if isinstance(node, ast.Call)
+        and any(
+            isinstance(ref, ast.Name) and ref.id == "close_all_positions"
+            for ref in (node.func, *node.args)
+        )
+    ]
+    assert calls, "the rails' close call moved - point this guardrail at it"
+    for call in calls:
+        assert "only_product" in {kw.arg for kw in call.keywords}, (
+            f"bot_runtime.py:{call.lineno} closes the whole account"
+        )
+
+
+def test_a_position_closed_before_start_is_never_the_runs_pnl(monkeypatch):
+    """accounting-stale-baseline-phantom-pnl: the positions table still shows a
+    position the user closed just before Start. It is neither a baseline nor this
+    run's PnL, and when the venue cannot be read the position is unknown - not
+    the old row, not flat."""
+    pytest.importorskip("psycopg2")
+    import time
+
+    from src.nadobro.models import database as dbm
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.trading import live_session
+
+    stale = {"side": "long", "size": 0.01, "avg_entry_price": 70000.0, "est_pnl": -100.0,
+             "synced_ts": time.time() - 40}
+    monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a: [dict(stale)])
+    created = []
+    monkeypatch.setattr(bot_runtime, "insert_strategy_session", lambda d: created.append(d) or 1)
+    for strategy in ("grid", "rgrid", "dgrid", "mid"):
+        bot_runtime._create_session(1, strategy, "BTC", "mainnet", {})
+        assert "baseline_size" not in created[-1]["config_snapshot"], strategy
+
+    class _Venue:
+        denied = False
+
+        def get_all_positions(self):
+            if self.denied:
+                raise RuntimeError("denied")
+            return []
+
+        def get_market_price(self, _pid):
+            return {"mid": 60000.0}
+
+    venue = _Venue()
+    now = time.time()
+    flat = live_session._venue_position(1, "mainnet", 2, venue, started_ts=now)
+    assert flat["size_signed"] == 0.0 and not flat.get("unknown")
+    venue.denied = True
+    unread = live_session._venue_position(1, "mainnet", 2, venue, started_ts=now)
+    assert unread["upnl"] == 0.0 and unread["unknown"] is True
+
+
+def test_the_volume_rail_is_measured_against_the_users_margin(monkeypatch):
+    """config-vol-rail-margin-100: the per-cycle settings merge puts the $100
+    defaults back into the keys the rail reads first; a $500 run must still be
+    judged against $500."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.trading.live_session import _resolve_margin
+    from src.nadobro.users import settings_service
+
+    cfg = dict(bot_runtime._strategy_defaults("vol"), session_margin_usd=500.0)
+    assert cfg["notional_usd"] == cfg["fixed_margin_usd"] == 100.0  # why this can go wrong
+    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", cfg))
+    state = {"strategy": "vol", "session_margin_usd": 500.0, "fixed_margin_usd": 500.0,
+             "notional_usd": 500.0}
+    bot_runtime._merge_saved_settings(1, state)
+    assert _resolve_margin(state, None) == 500.0
+
+
+def test_a_cycle_can_never_bring_a_stopped_run_back():
+    """lifecycle-stop-undone-by-inflight-cycle: Stop does not wait for a cycle
+    that is working, so nothing inside a cycle may save its copy of the run
+    unconditionally - it would write running=True over the Stop. Behaviour:
+    tests/strategy/test_stop_during_cycle.py."""
+    import ast
+
+    cycle = {
+        "_run_cycle", "_run_sltp_safety_rails", "_evaluate_session_pnl_rail",
+        "_evaluate_mm_duration_rail", "_mark_cycle_error", "handle_strategy_job",
+    }
+    seen = set()
+    for fn in ast.walk(_bot_runtime_tree()):
+        if isinstance(fn, ast.AsyncFunctionDef) and fn.name in cycle:
+            seen.add(fn.name)
+            names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+            assert not names & {"_save_state", "_save_state_async"}, f"{fn.name} saves unconditionally"
+    assert seen == cycle
+
+
+def test_every_automatic_stop_runs_as_the_protected_sequence():
+    """lifecycle-cycle-timeout-aborts-stoploss / bootshutdownwindow-01: a stop that
+    clears ``running`` and then closes inside the cycle is cut in half by the
+    cycle timeout or a shutdown. Behaviour: tests/strategy/test_protected_stop.py."""
+    import ast
+
+    for fn in ast.walk(_bot_runtime_tree()):
+        if isinstance(fn, ast.AsyncFunctionDef) and fn.name in {
+            "_evaluate_session_pnl_rail", "_evaluate_mm_duration_rail",
+        }:
+            called = {n.func.id for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            assert "_stop_session" in called, fn.name
+            assert "close_coro" not in called, f"{fn.name} closes inside the cycle"
+
+
+def test_a_run_from_an_older_process_is_refused_before_any_rail_or_trade():
+    """bootshutdownwindow-02: a redeploy never trades or flattens a leftover run,
+    even when the boot stand-down could not reach its row. Behaviour:
+    tests/strategy/test_boot_database_error.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    job = text[text.index("async def handle_strategy_job("):]
+    assert job.index("_is_from_older_process(") < job.index("_run_cycle(")
+    assert '"boot_id": BOOT_ID' in text[text.index("def start_user_bot("):]
+
+
+def test_a_run_never_acts_on_a_wallet_linked_after_it_started():
+    """walletrelinkstalestate-rail-flattens-new-wallet: the venue client is resolved
+    by user, so a cycle must compare the run's wallet with the linked one before
+    any rail reads a position or closes one. Behaviour:
+    tests/strategy/test_wallet_change.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    cycle = text[text.index("async def _run_cycle("):]
+    guard = cycle.index("_is_other_wallet")
+    for later in ("close_delta_neutral_legs", "get_user_nado_client", "_run_sltp_safety_rails("):
+        assert guard < cycle.index(later), later
+
+
+def test_no_strategy_cleanup_cancels_orders_on_other_markets():
+    """bootshutdownwindow-06: every cancel sweep the runtime makes names a product;
+    unscoped it also takes the user's take-profits on every other market.
+    Behaviour: tests/strategy/test_boot_cancel_scope.py."""
+    import ast
+
+    calls = [
+        n for n in ast.walk(_bot_runtime_tree()) if isinstance(n, ast.Call)
+        and any(isinstance(r, ast.Name) and r.id == "cancel_resting_orders_for_user" for r in (n.func, *n.args))
+    ]
+    assert calls
+    for call in calls:
+        assert "only_pid" in {kw.arg for kw in call.keywords}, call.lineno
+
+
+def test_a_trading_pause_never_skips_the_stop_loss():
+    """lifecycle-pause-disables-stoploss: the admin pause used to return from the
+    cycle before any SL/TP rail. Every pause exit after the Delta Neutral auto-close
+    goes through the rails. Behaviour: tests/strategy/test_pause_keeps_stops.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    cycle = text[text.index("async def _run_cycle("):]
+    pause = cycle[cycle.index("is_trading_paused"):cycle.index("run_engine_cycle(")]
+    before_rails = pause[:pause.index("_run_sltp_safety_rails(")]
+    assert before_rails.count('return True, "maintenance_pause"') == 1
+    assert '"maintenance_pause"' in pause[pause.rindex("_run_sltp_safety_rails("):]
+
+
+def test_the_start_guard_never_reads_a_denied_book_as_empty():
+    """sameproductcontention-9: get_open_orders returns None when the read was
+    denied; only a refresh read says so. Behaviour: tests/strategy/test_start_guard_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+
+    class _Denied:
+        def get_open_orders(self, _pid, refresh=False, sender=None):
+            return None if refresh else []
+
+    with pytest.raises(RuntimeError):
+        bot_runtime._open_orders_before_start(_Denied(), "mainnet", 2)
+
+
+def test_the_venue_stop_survives_an_unread_position_and_a_denied_cancel():
+    """unknownoutcomesiblings-13 / -14: the exchange-side stop is dropped only when
+    the position is KNOWN flat and the venue CONFIRMED the cancel."""
+    import asyncio
+    import os
+    from unittest import mock
+
+    from src.nadobro.strategy.venue_stop import sync_session_venue_stop
+
+    class _Denied:
+        async def cancel_trigger_orders(self, **_k):
+            return {"success": False, "rate_limited": True}
+
+        async def get_trigger_orders(self, **_k):
+            return None
+
+    flat = {"product_id": 2, "has_position": False, "position_size": 0.0}
+    with mock.patch.dict(os.environ, {"NADO_VENUE_STOP_ENABLED": "1"}):
+        for snap in (dict(flat, position_unknown=True), dict(flat, position_known=False), flat):
+            state = {"_venue_stop": {"product_id": 2, "digests": ["0x1"]}}
+            assert asyncio.run(sync_session_venue_stop(_Denied(), snap, 10.0, state)) is False
+            assert state["_venue_stop"]["digests"] == ["0x1"], snap
+
+
+def test_a_foreign_position_is_neither_judged_nor_closed_by_the_rail():
+    """sameproductcontention-1: the user's own trade on the run's product tripped the
+    run's stop and was market-closed with it. Behaviour, including the closes:
+    tests/strategy/test_foreign_position.py."""
+    import inspect
+    from pathlib import Path
+
+    from src.nadobro.trading import live_session as ls
+
+    foreign, entry, _taken = ls._replay_foreign_fills(
+        [{"order_digest": "0x1", "side": "long", "base": 0.1, "price": 60000.0}])
+    assert abs(ls.foreign_part(0.105, (foreign, entry, 0.005)) - 0.1) < 1e-12
+    # The run's own exposure always stays the rail's, also when the user's position was
+    # closed by an order the bot has no tag for and only the run's size is left. That
+    # held for every size but one: a run as large as the user's position.
+    assert ls.foreign_part(0.005, (foreign, entry, 0.005)) == 0.0
+    assert ls.foreign_part(0.1, (foreign, entry, 0.1)) == 0.0
+    assert ls.foreign_part(0.105, (0.0, 0.0, 0.0)) == 0.0
+    assert "foreign_part(" in inspect.getsource(ls.get_live_session_snapshot)
+    # What the run holds comes from its order tags, never from the session's rows:
+    # an untagged fill lands there by time window.
+    assert "order_intents" in inspect.getsource(ls._load_own_base)
+    assert "net_base" not in inspect.getsource(ls.foreign_ledger)
+
+    root = Path("src/nadobro/strategy")
+    for name, func, whole in (
+        ("bot_runtime.py", "async def _close_session_product(", "close_all_positions, telegram_id"),
+        ("strategy_lifecycle.py", "def cleanup_strategy_positions(", "return close_all_positions("),
+    ):
+        body = (root / name).read_text()
+        body = body[body.index(func):]
+        assert body.index("close_own_part_only") < body.index(whole), name
+
+
+def test_a_stopped_controller_cannot_open_another_leg():
+    """lifecycle-stop-undone-by-inflight-cycle: Stop landed while Delta Neutral waited
+    for its long leg, and the controller then opened the short on top of a confirmed
+    Stop. Behaviour: tests/strategy/test_stop_during_open.py."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+
+    async def body():
+        orch, states = ExecutorOrchestrator(), []
+
+        async def _stops_midway():
+            await orch.stop_controller("dn:1:mainnet")
+
+        async def _on_stop(_reason):
+            return None
+
+        controller = SimpleNamespace(
+            id="dn:1:mainnet", on_start=_stops_midway, on_stop=_on_stop,
+            _set_active=lambda: states.append("ACTIVE"), _set_stopped=lambda: states.append("STOPPED"),
+            _set_failed=lambda: states.append("FAILED"))
+        assert await orch.spawn_controller(controller) is False
+        assert states == ["STOPPED"]
+        leg = SimpleNamespace(id="leg", controller_id="dn:1:mainnet", is_terminated=False)
+        assert await orch.spawn(leg) is False and orch.list() == []
+
+    asyncio.run(body())
+
+
+def test_an_unread_position_after_a_stopped_cycle_is_not_flat():
+    """lifecycle-stop-undone-by-inflight-cycle: a failed read left no record and no
+    warning. Behaviour: tests/strategy/test_stop_during_cycle.py."""
+    import inspect
+
+    import pytest
+
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime as br
+
+    src = inspect.getsource(br._settle_stopped_cycle)
+    read = src.index("_active_position_size_for_product")
+    assert "if position is None:" in src[read:] and "errors.append" in src[src.index("if position is None:"):]
+
+
+def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
+    """unknownoutcomesiblings-02 x sameproductcontention-1: the run holds two 0.01 lots
+    and the user is short 0.01 beside it, so the stored row nets to 0.01. That is not a
+    row that misses the run's newest lot: counting the lot again put its loss in twice."""
+    pytest.importorskip("psycopg2")
+    from datetime import datetime, timezone
+
+    from src.nadobro.models import database as dbm
+    from src.nadobro.trading import live_session
+
+    def fill(ts):
+        return {"product_id": 2, "side": "long", "fill_size": 0.01, "fill_price": 60000, "isolated": False,
+                "filled_at": datetime.fromtimestamp(ts, timezone.utc)}
+
+    monkeypatch.setattr(dbm, "_session_fill_rows", lambda *_a, **_k: [fill(500), fill(900)])
+    monkeypatch.setattr(live_session, "foreign_ledger", lambda *_a, **_k: (-0.01, 59800.0, 0.02))
+    snap = _snapshot_with_denied_positions(
+        monkeypatch, mark=59700.0,
+        # 0.02 bought @60000 less 0.01 sold @59800 = 0.01 at a cost of 602.
+        rows=[_stale_row(size="0.01", avg_entry_price="60200", synced_ts=1000.0)],
+        metrics={"realized_pnl": 0.0, "last_fill_ts": 900.0})
+    # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
+    assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
+    assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)

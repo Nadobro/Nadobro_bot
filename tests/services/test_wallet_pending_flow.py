@@ -85,7 +85,9 @@ class WalletPendingFlowTests(unittest.TestCase):
                 messages, "read_signer_registration", return_value=True
             ), patch.object(
                 messages, "detach_previous_accounts", return_value=[]
-            ), patch.object(messages, "run_blocking", side_effect=lambda fn, *a, **k: fn(*a, **k)), patch.object(
+            ), patch.object(messages, "wallet_change_refusal", return_value=None), patch.object(
+                messages, "run_blocking", side_effect=lambda fn, *a, **k: fn(*a, **k)
+            ), patch.object(
                 messages, "clear_wallet_pending_flow"
             ), patch.object(messages, "_delete_user_message", AsyncMock()), patch.object(
                 messages, "_reply_loc", AsyncMock()

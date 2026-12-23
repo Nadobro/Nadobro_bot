@@ -179,20 +179,27 @@ def build_controller(
 # --------------------------------------------------------------------------
 def _cancel_resting_for_stop(user_id: int, network: str, strategy: str) -> dict:
     """Blocking: cancel the strategy's resting venue orders when the engine stop
-    has no local controller. Scoped to the running session's product when it can
-    be resolved, else to every product the user has open rows/positions on."""
-    only_pid = None
-    try:
-        from src.nadobro.models.database import get_strategy_session_by_id
-        from src.nadobro.trading.engine_persistence import resolve_running_session_id
-        sid = resolve_running_session_id(strategy, user_id, network)
-        row = get_strategy_session_by_id(int(sid)) if sid else None
-        if row and row.get("product_id") is not None:
-            only_pid = int(row["product_id"])
-    except Exception:  # policy: degrade-ok(scope only; falls back to every known product)
-        only_pid = None
-    from src.nadobro.trading.trade_service import cancel_resting_orders_for_user
-    return cancel_resting_orders_for_user(int(user_id), network, only_pid=only_pid)
+    has no local controller. Scoped to the products of the session being stopped
+    (every stop path finalizes it BEFORE the engine stop, so it is usually no
+    longer 'running'); unresolvable means not cancelled, never account-wide - that
+    also took the user's own orders on other markets (bootshutdownwindow-06)."""
+    from src.nadobro.models.database import get_strategy_session_by_id
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.strategy.pending_cleanup import product_ids_for
+    from src.nadobro.trading.engine_persistence import (
+        resolve_running_session_id, resolve_stopping_session_id,
+    )
+
+    wallet = bot_runtime._load_state(int(user_id), network).get("wallet_address")
+    if bot_runtime._is_other_wallet(int(user_id), wallet):
+        return {"success": False, "error": "the run belongs to a wallet that is no longer linked"}
+    sid = (resolve_running_session_id(strategy, user_id, network)
+           or resolve_stopping_session_id(strategy, user_id, network))
+    row = (get_strategy_session_by_id(int(sid)) if sid else None) or {}
+    pids = product_ids_for(strategy, str(row.get("product_name") or ""), network)
+    if not pids and row.get("product_id") is not None:
+        pids = [int(row["product_id"])]
+    return bot_runtime.cancel_orders_on_products(int(user_id), network, pids)
 
 
 async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) -> dict:
@@ -3317,6 +3324,14 @@ async def _run_engine_cycle_locked(
                     else RUNTIME.is_running(telegram_id, network, strategy)),
     )
     if _should_build:
+        # Building opens exposure (Delta Neutral hedges at once), so the run must
+        # still be the live one: a Stop can land while this cycle is working.
+        from src.nadobro.core.async_utils import run_blocking_db as _run_db_live
+        from src.nadobro.strategy.bot_runtime import is_run_live
+        _not_live = {"success": True, "action": "run_no_longer_live", "strategy": strategy}
+        if not await _run_db_live(is_run_live, telegram_id, network, state):
+            logger.info("engine build skipped: run no longer live user=%s strategy=%s", telegram_id, strategy)
+            return _not_live
         meta = build_product_meta_from_catalog(client)
         # ensure the traded pair has metadata (fallback to a permissive default)
         if product not in meta:
@@ -3562,6 +3577,10 @@ async def _run_engine_cycle_locked(
                 _placement_recorder.link_placement(_placement_cid, digest)
 
         adapter = build_adapter(client, meta, on_place=_link_placed_digest)
+        # Again, now that the reads above are done: from here to the controller being
+        # registered nothing waits, and a registered controller is one Stop can stop.
+        if not await _run_db_live(is_run_live, telegram_id, network, state):
+            return _not_live
         started_controller = await RUNTIME.start(
             telegram_id, network, strategy, configs, adapter, DbInventoryRepository(),
             limits=limits,
@@ -3577,6 +3596,8 @@ async def _run_engine_cycle_locked(
             started_controller is not None
             and started_controller.state is ControllerState.FAILED
         )
+        if start_failed and not await _run_db_live(is_run_live, telegram_id, network, state):
+            return _not_live            # stopped while it was starting, not a failure
         if start_failed:
             reason = (
                 getattr(started_controller, "_start_error", None)

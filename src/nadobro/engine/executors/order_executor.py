@@ -208,6 +208,11 @@ class OrderExecutor(Executor):
             await self._place(OrderType.LIMIT_MAKER, price)
         else:
             await self._place(_STRATEGY_TO_ORDER_TYPE[strat], self.config.price)
+        if self.is_terminated:
+            # Stopped while the placement was on the wire: that stop had no order to
+            # cancel yet. Cancel it now and record what it filled.
+            await self.on_stop(self.close_type or CloseType.EARLY_STOP)
+            return
         await self._check_complete()
 
     async def on_tick(self) -> None:

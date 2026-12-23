@@ -110,6 +110,7 @@ LOST = {
     "502-html": _response(502, "<html>Bad gateway</html>", "text/html"),
     "504-empty": _response(504, ""),
     "408": _response(408, "timeout", "text/plain"),
+    "524-json": _response(524, '{"title":"Origin timeout","status":524,"error_code":524}'),
     "200-truncated": _response(200, '{"status":"succ'),
     "200-no-digest": _response(200, '{"status":"success","data":null}'),
 }

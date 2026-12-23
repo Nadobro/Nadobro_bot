@@ -228,6 +228,15 @@ def _json_or_none(text: str):
         return None
 
 
+def _is_venue_error_code(code) -> bool:
+    """Nado's codes start at 1000. A gateway's own JSON error repeats the HTTP status
+    (``"error_code": 524`` is an origin TIMEOUT), which says nothing about the order."""
+    try:
+        return int(code) >= 1000
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_unknown_outcome(exc: BaseException) -> bool:
     """Could the venue have APPLIED the write that raised ``exc``?
 
@@ -244,10 +253,9 @@ def _is_unknown_outcome(exc: BaseException) -> bool:
         body = _json_or_none(text)
         if isinstance(body, dict) and (
             str(body.get("status") or "").lower() == "failure"
-            or body.get("error_code") is not None
-            or body.get("reason") or body.get("blocked")
+            or _is_venue_error_code(body.get("error_code")) or body.get("blocked")
         ):
-            return False                 # the venue answered: refused
+            return False                 # the venue (or its edge) answered: refused
         compact = lower.replace("_", "").replace("-", "")
         if "just a moment" in lower or "too many requests" in lower or "ipqueryonly" in compact:
             return False                 # stopped at the edge, never reached the engine
@@ -648,30 +656,6 @@ def get_nado_client_cache_stats() -> dict:
             "size": len(_NADO_CLIENT_CACHE),
             "users_tracked": len(_NADO_CLIENT_CACHE_USER_INDEX),
         }
-
-
-def _nlp_outcome_unknown(exc: Exception) -> bool:
-    """True when a mint/burn may have reached the venue but no verdict came back.
-
-    Only the venue's own ``"status": "failure"`` or a block at the edge is a
-    definite rejection. Any other reply is not, JSON included: a gateway timeout
-    can be JSON, and the SDK also raises on a "success" body it cannot parse.
-    """
-    if isinstance(exc, requests.exceptions.ConnectTimeout):
-        return False  # never connected, so nothing was sent
-    if isinstance(exc, requests.RequestException):
-        return True
-    if type(exc).__name__ not in ("ExecuteFailedException", "BadStatusCodeException"):
-        return False
-    text = str(exc)
-    try:
-        body = json.loads(text)
-    except (TypeError, ValueError):
-        body = None
-    if isinstance(body, dict) and str(body.get("status")).lower() == "failure":
-        return False
-    lowered = text.lower()
-    return not any(m in lowered for m in ("too many requests", "rate limit", "ip_query_only"))
 
 
 class NadoClient:
@@ -5024,10 +5008,7 @@ class NadoClient:
             return _unknown_outcome_result("vault deposit", digest=None)
         except Exception as e:
             logger.error("mint_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
-            result = {"success": False, "error": self._friendly_error(str(e))}
-            if _nlp_outcome_unknown(e):
-                result["outcome_unknown"] = True
-            return result
+            return {"success": False, "error": self._friendly_error(str(e))}
 
     def burn_nlp(self, nlp_amount: float, *, amount_x18: int | None = None) -> dict:
         """Burn NLP tokens to withdraw USDT0 from the vault.
@@ -5071,10 +5052,7 @@ class NadoClient:
             return _unknown_outcome_result("vault withdrawal", digest=None)
         except Exception as e:
             logger.error("burn_nlp failed user=%s err=%s", _mask_address(self.address or ""), e)
-            result = {"success": False, "error": self._friendly_error(str(e))}
-            if _nlp_outcome_unknown(e):
-                result["outcome_unknown"] = True
-            return result
+            return {"success": False, "error": self._friendly_error(str(e))}
 
     @staticmethod
     def _x18_to_float(value) -> float:

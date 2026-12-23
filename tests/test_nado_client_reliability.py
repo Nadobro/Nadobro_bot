@@ -984,7 +984,7 @@ def test_vault_action_reports_a_lost_reply_as_unknown():
     """unknownoutcomesiblings-06."""
     import requests
 
-    from src.nadobro.venue.nado_client import _nlp_outcome_unknown
+    from src.nadobro.venue.nado_client import _is_unknown_outcome
 
     class ExecuteFailedException(Exception):
         pass
@@ -1003,7 +1003,7 @@ def test_vault_action_reports_a_lost_reply_as_unknown():
         BadStatusCodeException('{"title": "Origin timeout", "status": 524, "error_code": 524}'),
         ExecuteFailedException('{"status":"success","data":"0xdigest"}'),
     ):
-        assert _nlp_outcome_unknown(lost) is True, lost
+        assert _is_unknown_outcome(lost) is True, lost
     for definite in (
         requests.exceptions.ConnectTimeout("connect timed out"),
         ExecuteFailedException('{"status":"failure","error_code":2096,"error":"no"}'),
@@ -1011,7 +1011,7 @@ def test_vault_action_reports_a_lost_reply_as_unknown():
         BadStatusCodeException('{"reason":"ip_query_only","blocked":true}'),
         ValueError("bad params"),
     ):
-        assert _nlp_outcome_unknown(definite) is False, definite
+        assert _is_unknown_outcome(definite) is False, definite
 
 
 def test_mint_and_burn_flag_a_read_timeout_as_outcome_unknown():

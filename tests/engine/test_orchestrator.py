@@ -6,9 +6,17 @@ import asyncio
 from decimal import Decimal
 
 from src.nadobro.engine.executor_base import Executor, ExecutorFailed
+from src.nadobro.engine.executors.order_executor import OrderExecutor, OrderExecutorConfig
 from src.nadobro.engine.orchestrator import ExecutorOrchestrator
 from src.nadobro.engine.risk import ExecutorRequest, RiskEngine
-from src.nadobro.engine.types import CloseType, RiskLimits, RiskState
+from src.nadobro.engine.types import (
+    CloseType,
+    ExecutionStrategy,
+    RiskLimits,
+    RiskState,
+    TradeType,
+)
+from tests.engine._mock_nado import MockNadoAdapter
 
 
 class _Dummy(Executor):
@@ -180,5 +188,68 @@ def test_events_async_generator_yields():
         gen = orch.events()
         ev = await asyncio.wait_for(gen.__anext__(), timeout=1.0)
         assert ev.kind == "spawned"
+
+    asyncio.run(body())
+
+
+def _late_stop_controller(on_start):
+    """A controller whose stop lands inside its own on_start."""
+    from src.nadobro.engine.controllers.controller_base import Controller
+
+    class _C(Controller):
+        async def on_start(self):
+            await on_start(self)
+
+        async def on_tick(self):
+            raise AssertionError("a stopped controller must never tick")
+
+    return _C
+
+
+def test_a_controller_stopped_while_starting_opens_nothing_more():
+    """lifecycle-stop-undone-by-inflight-cycle: Stop returned, then on_start went on to
+    open the next leg and the controller was marked active again."""
+    from src.nadobro.engine.inventory import InventoryRepository
+
+    async def body(raises):
+        adapter, spawned = MockNadoAdapter(), []
+
+        async def on_start(c):
+            await c.orchestrator.stop_controller(c.id)
+            ex = OrderExecutor(
+                OrderExecutorConfig("BTC-USDC", TradeType.BUY, Decimal("1"), ExecutionStrategy.MARKET),
+                user_id=1, controller_id=c.id, adapter=adapter, inventory=c.inventory)
+            spawned.append(await c.spawn_executor(ex))
+            if raises:
+                raise RuntimeError("leg failed to spawn")
+
+        orch = ExecutorOrchestrator()
+        c = _late_stop_controller(on_start)(
+            user_id=1, name="late", orchestrator=orch, adapter=adapter, inventory=InventoryRepository(), controller_id="late1")
+        assert await orch.spawn_controller(c) is False
+        assert spawned == [False] and adapter.placed == []
+        assert orch.last_spawn_reason("late1") == "controller_stopped"
+        assert not c.is_active and c.state.value == "STOPPED"
+        await orch.tick_controller("late1")
+
+    for raises in (False, True):
+        asyncio.run(body(raises))
+
+
+def test_an_order_placed_across_a_stop_is_cancelled_and_its_fill_recorded():
+    from src.nadobro.engine.inventory import InventoryRepository
+
+    async def body():
+        class _Slow(MockNadoAdapter):
+            async def place_order(self, *a, **k):
+                await ex.on_stop()                    # Stop, while the order is on the wire
+                return await super().place_order(*a, **k)
+
+        adapter = _Slow()
+        ex = OrderExecutor(
+            OrderExecutorConfig("BTC-USDC", TradeType.BUY, Decimal("1"), ExecutionStrategy.LIMIT, price=Decimal("90")),
+            user_id=1, controller_id="late2", adapter=adapter, inventory=InventoryRepository())
+        await ex.on_create()
+        assert ex.is_terminated and adapter.cancelled == [adapter.placed[0].id]
 
     asyncio.run(body())

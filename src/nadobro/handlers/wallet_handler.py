@@ -105,19 +105,27 @@ async def _handle_wallet(query, data, telegram_id, context):
     elif action == "revoke_steps":
         await _edit_loc(query, fmt_wallet_revoke_steps_card(), parse_mode=ParseMode.MARKDOWN_V2, reply_markup=wallet_revoke_confirm_kb())
     elif action == "revoke_confirm":
-        user = get_user(telegram_id)
+        user = await run_blocking(get_user, telegram_id)
         network = user.network_mode.value if user else "testnet"
-        ok, msg = remove_user_private_key(telegram_id, network)
+        ok, msg = await run_blocking(remove_user_private_key, telegram_id, network)
         success_msg = "✅ Key reset! Your stored signer has been cleared. Tap 👛 Wallet to link a new 1CT key."
         fail_msg = "❌ {msg}"
         if ok:
-            await _edit_loc(query, success_msg, parse_mode=ParseMode.MARKDOWN, reply_markup=wallet_kb_not_linked())
+            leftovers = msg.partition("\n")[2]
+            if leftovers:
+                await _edit_loc(
+                    query, "✅ {msg}\n\n⚠️ {leftovers}", parse_mode=ParseMode.MARKDOWN_V2,
+                    reply_markup=wallet_kb_not_linked(),
+                    msg=escape_md(msg.partition("\n")[0]), leftovers=escape_md(leftovers),
+                )
+            else:
+                await _edit_loc(query, success_msg, parse_mode=ParseMode.MARKDOWN, reply_markup=wallet_kb_not_linked())
         else:
-            await _edit_loc(query, fail_msg, parse_mode=ParseMode.MARKDOWN, reply_markup=wallet_kb(), msg=escape_md(msg))
+            await _edit_loc(query, fail_msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=wallet_kb(), msg=escape_md(msg))
     elif action == "remove_active":
-        user = get_user(telegram_id)
+        user = await run_blocking(get_user, telegram_id)
         network = user.network_mode.value if user else "testnet"
-        ok, msg = remove_user_private_key(telegram_id, network)
+        ok, msg = await run_blocking(remove_user_private_key, telegram_id, network)
         prefix = "✅" if ok else "❌"
         await _edit_loc(query, 
             "{prefix} {msg}",

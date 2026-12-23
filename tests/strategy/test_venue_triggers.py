@@ -171,6 +171,7 @@ def test_boot_stand_down_sweeps_the_sessions_venue_triggers(monkeypatch):
         p(mock.patch("src.nadobro.trading.engine_persistence.clear_controller_progress", lambda cid: None))
         p(mock.patch.object(br, "_finalize_session", lambda state, reason="stopped": None))
         p(mock.patch.object(br, "_save_state_async", _noop))
+        p(mock.patch.object(br, "_save_state_if_live", lambda *a, **k: True))
         notices = []
 
         async def _notify(uid, text, **fmt):

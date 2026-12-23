@@ -1173,6 +1173,9 @@ def execute_market_order(
             size=size,
             is_long=is_long,
             tp_price=tp_price,
+            network=network,
+            source=source,
+            strategy_session_id=strategy_session_id,
         )
         if tp_result:
             payload.update(tp_result)
@@ -1890,7 +1893,27 @@ def execute_limit_order(
     return result
 
 
-def _place_take_profit_order(client, product_id: int, size: float, is_long: bool, tp_price: float | None) -> dict:
+def _tag_resting_close(
+    result: dict, network: str, product_id: int, *, source: str = "manual", strategy_session_id: int | None = None,
+) -> None:
+    """Tag a resting reduce-only order with its owner. Untagged, its fill lands on
+    whatever strategy runs on the product (sameproductcontention-1). A lost reply is
+    tagged too: that order may be resting."""
+    digest = (result or {}).get("digest")
+    if not digest:
+        return
+    from src.nadobro.trading.order_intents import link_digest_intent
+
+    link_digest_intent(
+        str(digest), network, source=source, strategy_session_id=strategy_session_id, product_id=product_id,
+        product_name=get_product_name(product_id, network=network), reduce_only=True,
+    )
+
+
+def _place_take_profit_order(
+    client, product_id: int, size: float, is_long: bool, tp_price: float | None,
+    network: str = "mainnet", source: str = "manual", strategy_session_id: int | None = None,
+) -> dict:
     if tp_price is None:
         return {}
     try:
@@ -1912,6 +1935,7 @@ def _place_take_profit_order(client, product_id: int, size: float, is_long: bool
     except TypeError:
         # Backward compatibility for mocked/legacy clients without reduce_only.
         tp_result = client.place_limit_order(product_id, float(size), tp, is_buy=(not is_long))
+    _tag_resting_close(tp_result, network, product_id, source=source, strategy_session_id=strategy_session_id)
     if tp_result.get("success"):
         return {
             "tp_requested": True,
@@ -2043,6 +2067,7 @@ def apply_tp_sl_to_open_position(
             reduce_only=True,
             sender=sender_leg,
         )
+        _tag_resting_close(tp_res, network, product_id)
         if tp_res.get("success"):
             any_ok = True
             out["tp_set"] = True
@@ -2162,6 +2187,7 @@ def limit_close_position(
         reduce_only=True,
         sender=sender_leg,
     )
+    _tag_resting_close(r, network, product_id)
     if not r.get("success"):
         return {"success": False, "error": r.get("error", "Limit close failed.")}
 
