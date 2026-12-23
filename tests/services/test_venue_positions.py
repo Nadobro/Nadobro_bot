@@ -157,7 +157,7 @@ def test_upsert_venue_positions_writes_one_conflict_free_row_per_window():
     ]
     with mock.patch.object(db, "execute", side_effect=lambda sql, params: calls.append((sql, params))):
         assert db.upsert_venue_positions(7, "mainnet", rows) == 1
-    sql, params = calls[0]
+    sql, params = calls[-1]
     assert "ON CONFLICT (user_id, network, product_id, isolated, open_id) DO UPDATE" in sql
     assert params[0] == 7 and params[3] == 2 and params[7] == 5
     assert params[22] == datetime.fromtimestamp(1789566024, tz=timezone.utc)   # open_ts as a datetime
@@ -188,7 +188,7 @@ def test_attribute_venue_positions_runs_digest_window_default_and_session_rollup
     assert "attributed_by = 'open_digest'" in calls[0] and "trades_mainnet" in calls[0]
     assert "attributed_by = 'session_window'" in calls[2] and "m.n = 1" in calls[2]
     assert "source = 'manual'" in calls[3] and "interval '10 minutes'" in calls[3]
-    assert "venue_realized_pnl = agg.pnl" in calls[4]
+    assert "SET venue_realized_pnl = CASE" in calls[4] and "ELSE agg.pnl" in calls[4]
 
 
 def test_stamp_fill_venue_fields_only_fills_missing_values():

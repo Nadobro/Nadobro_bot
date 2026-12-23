@@ -21,6 +21,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS trades_testnet_user_submission_idx
   WHERE submission_idx IS NOT NULL;
 DROP INDEX IF EXISTS trades_testnet_submission_idx;
 
+-- When a venue position window's realized PnL happened, so a change to a
+-- long-held position no longer moves all its past profit into "24h".
+CREATE TABLE IF NOT EXISTS venue_pnl_bookings (
+    venue_position_id BIGINT NOT NULL REFERENCES venue_positions(id) ON DELETE CASCADE,
+    hour TIMESTAMPTZ NOT NULL,
+    booked_at TIMESTAMPTZ NOT NULL,
+    pnl NUMERIC(38,18) NOT NULL,
+    PRIMARY KEY (venue_position_id, hour)
+);
+
 -- Wallet of each row (a user can link another wallet later). NULL = written
 -- before the column existed; such rows stay visible.
 ALTER TABLE trades_mainnet ADD COLUMN IF NOT EXISTS subaccount TEXT;

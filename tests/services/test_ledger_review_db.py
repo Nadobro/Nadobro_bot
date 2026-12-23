@@ -782,3 +782,78 @@ def test_each_part_of_a_desk_order_is_credited_when_the_sync_runs_in_between(ref
     _write(U1, [_match(9203, base=0.05, price=50000, digest="0xledgerdesk2")])
     assert referred()[0] == (5000.0, 0.0, 5000.0)
     assert _desk_rows("0xledgerdesk2") == [(0.05, True), (0.05, True)]
+
+
+# --- accounting-dn-perp-only-pnl ---------------------------------------------
+
+def _run_with_legs(strategy, products):
+    """A finished run that filled one order per product, first leg on product 2."""
+    sid = _one("INSERT INTO strategy_sessions (user_id, strategy, product_id, product_name, network, started_at, "
+               "status, realized_pnl) VALUES (%s,%s,2,'BTC-PERP','testnet', now() - interval '1 hour','stopped', 0.4) "
+               "RETURNING id", U1, strategy)["id"]
+    for pid in products:
+        _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+              "fill_price, status, order_digest, source, strategy_session_id, filled_at) VALUES "
+              "(%s,%s,'P','match','long',1,1,100,100,'filled',%s,'strategy',%s, now())",
+              U1, pid, f"0xledgerleg{pid}", sid)
+    return sid
+
+
+def _leg_window(open_id, product_id, realized):
+    return {**_window(open_id, product_id=product_id, realized=realized), "open_digest": f"0xledgerleg{product_id}"}
+
+
+def _attributed_pnl(sid, windows):
+    from src.nadobro.models import database as dbm
+
+    dbm.upsert_venue_positions(U1, "testnet", windows)
+    dbm.attribute_venue_positions(U1, "testnet")
+    return _one("SELECT * FROM strategy_sessions WHERE id = %s", sid)["venue_realized_pnl"]
+
+
+def test_a_dn_runs_venue_pnl_needs_a_window_for_both_legs():
+    """One leg alone is a directional number the hedge has already cancelled."""
+    sid = _run_with_legs("dn", (2, 1))
+    _exec("UPDATE strategy_sessions SET venue_realized_pnl = -50 WHERE id = %s", sid)     # what the old code stored
+    assert _attributed_pnl(sid, [_leg_window(1, 2, -50.0)]) is None
+    assert _attributed_pnl(sid, [_leg_window(2, 1, 50.5)]) == pytest.approx(0.5)
+
+
+def test_other_strategies_keep_the_venue_figure_without_that_check():
+    sid = _run_with_legs("grid", (2, 1))
+    assert _attributed_pnl(sid, [_leg_window(1, 2, -50.0)]) == pytest.approx(-50.0)
+
+
+# --- accounting-open-window-pnl-24h ------------------------------------------
+
+DAY = 86_400
+
+
+def _pnl_windows():
+    from src.nadobro.models.database import get_venue_pnl_windows
+
+    return {k: float(v) for k, v in get_venue_pnl_windows(U1, "testnet")["pnl_windows"].items()}
+
+
+def _see(realized, days_ago, *, is_open=True):
+    from src.nadobro.models.database import upsert_venue_positions
+
+    row = {**_window(1, is_open=is_open), "realized_pnl": realized, "update_ts": int(time.time() - days_ago * DAY)}
+    assert upsert_venue_positions(U1, "testnet", [row]) == 1
+
+
+def test_adding_to_a_position_does_not_move_its_old_profit_into_today():
+    _see(300.0, 8)              # stored by the old code too: no booking exists for it
+    assert _pnl_windows() == {"24h": 0.0, "7d": 0.0, "30d": 300.0, "all": 300.0}
+    _see(300.0, 0)              # today's add: nothing realized
+    assert _pnl_windows() == {"24h": 0.0, "7d": 0.0, "30d": 300.0, "all": 300.0}
+
+
+def test_each_partial_close_counts_in_the_period_it_happened():
+    _see(300.0, 8)
+    _see(250.0, 3)              # -50 three days ago
+    _see(260.0, 0.1)            # +10 today
+    _see(260.0, 0.1)            # re-read, unchanged
+    assert _pnl_windows() == {"24h": 10.0, "7d": -40.0, "30d": 260.0, "all": 260.0}
+    _see(265.0, 0.0, is_open=False)
+    assert _pnl_windows() == {"24h": 15.0, "7d": -35.0, "30d": 265.0, "all": 265.0}

@@ -1370,6 +1370,19 @@ def init_db():
                 CREATE INDEX IF NOT EXISTS idx_venue_positions_session
                     ON venue_positions (strategy_session_id);
 
+                -- When a window's realized PnL happened (one row per window and
+                -- hour): what it had realized by its previous change, booked as
+                -- the window changes again. The rest (realized_pnl minus these)
+                -- belongs to its last change, so rows without bookings read as
+                -- before and nothing is backfilled.
+                CREATE TABLE IF NOT EXISTS venue_pnl_bookings (
+                    venue_position_id BIGINT NOT NULL REFERENCES venue_positions(id) ON DELETE CASCADE,
+                    hour TIMESTAMPTZ NOT NULL,
+                    booked_at TIMESTAMPTZ NOT NULL,
+                    pnl NUMERIC(38,18) NOT NULL,
+                    PRIMARY KEY (venue_position_id, hour)
+                );
+
                 CREATE TABLE IF NOT EXISTS open_orders (
                     id BIGSERIAL PRIMARY KEY,
                     user_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,

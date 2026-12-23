@@ -1837,10 +1837,49 @@ def get_account_realized_pnl_windows(user_id: int, network: str, now=None) -> di
 # per-session results straight from the venue's own ledger (2026-09-16).
 # ---------------------------------------------------------------------------
 
+def _book_venue_pnl(user_id: int, network: str, rows: list[dict]) -> None:
+    """Pin what each stored window has realized so far to its last change, before
+    ``rows`` move that change forward. Safe on its own: it only splits a stored
+    figure by time, the window's total stays ``venue_positions.realized_pnl``."""
+    newest: dict[tuple[int, bool, int], int] = {}
+    for r in rows or []:
+        try:
+            key = (int(r.get("product_id") or 0), bool(r.get("isolated")), int(r.get("open_id") or 0))
+            newest[key] = max(newest.get(key, 0), int(r.get("update_ts") or 0))
+        except (TypeError, ValueError):
+            continue
+    if not newest:
+        return
+    keys = list(newest)
+    execute(
+        """
+        INSERT INTO venue_pnl_bookings (venue_position_id, hour, booked_at, pnl)
+        SELECT v.id, date_trunc('hour', v.update_ts), v.update_ts, v.realized_pnl - b.total
+          FROM unnest(%s::int[], %s::boolean[], %s::numeric[], %s::bigint[])
+               AS n (product_id, isolated, open_id, update_ts)
+          JOIN venue_positions v
+            ON v.user_id = %s AND v.network = %s AND v.product_id = n.product_id
+           AND v.isolated = n.isolated AND v.open_id = n.open_id
+         CROSS JOIN LATERAL (SELECT COALESCE(SUM(pnl), 0) AS total FROM venue_pnl_bookings
+                              WHERE venue_position_id = v.id) b
+         WHERE v.update_ts < to_timestamp(n.update_ts) AND v.realized_pnl <> b.total
+        ON CONFLICT (venue_position_id, hour) DO UPDATE
+           SET pnl = venue_pnl_bookings.pnl + EXCLUDED.pnl,
+               booked_at = GREATEST(venue_pnl_bookings.booked_at, EXCLUDED.booked_at)
+        """,
+        ([k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys], [newest[k] for k in keys],
+         int(user_id), network),
+    )
+
+
 def upsert_venue_positions(user_id: int, network: str, rows: list[dict]) -> int:
     """Insert or refresh venue position windows (keyed by product/isolated/open_id).
     Windows are venue facts: an existing row is updated in place (an OPEN window
     keeps changing until it closes), attribution columns are preserved."""
+    try:
+        _book_venue_pnl(user_id, network, rows)
+    except Exception:  # policy: degrade-ok(only the 24h/7d/30d split loses precision; the ledger write must go on)
+        logger.warning("venue pnl booking failed user=%s network=%s", user_id, network, exc_info=True)
     n = 0
     for r in rows or []:
         try:
@@ -1916,7 +1955,11 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
     (only once the window is closed and old enough for late fills to have
     synced). The time match needs the session to have run on the window's own
     wallet; a session whose wallet is unknown only takes windows of the last day
-    (otherwise a newly linked wallet's history lands on past runs). Then refresh each touched session's venue totals."""
+    (otherwise a newly linked wallet's history lands on past runs). Then refresh each touched session's venue totals.
+
+    A Delta Neutral run gets a venue PnL only when every product it traded has a
+    window of the run: one leg alone is a directional result its hedge cancelled.
+    Without it the cards use the fill-derived PnL, which covers both legs."""
     table = _trades_table(network)
     execute(
         f"""
@@ -1991,9 +2034,17 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
         (int(user_id), network),
     )
     execute(
-        """
+        f"""
         UPDATE strategy_sessions s
-           SET venue_realized_pnl = agg.pnl, venue_trade_count = agg.n
+           SET venue_realized_pnl = CASE WHEN s.strategy = 'dn' AND EXISTS (
+                 SELECT 1 FROM {table} t
+                  WHERE t.strategy_session_id = s.id AND t.user_id = s.user_id
+                    AND COALESCE(t.product_id, 0) <> 0
+                    AND t.status IN ('filled', 'closed', 'partially_filled')
+                    AND NOT EXISTS (SELECT 1 FROM venue_positions w
+                                     WHERE w.strategy_session_id = s.id AND w.product_id = t.product_id)
+               ) THEN NULL ELSE agg.pnl END,
+               venue_trade_count = agg.n
           FROM (
             SELECT strategy_session_id AS sid, SUM(realized_pnl) AS pnl, COUNT(*) AS n
               FROM venue_positions
@@ -2092,17 +2143,22 @@ def touch_venue_window(row_id: int) -> None:
 
 
 def get_venue_pnl_windows(user_id: int, network: str) -> dict:
-    """Realized PnL per window from the venue position ledger, bucketed by the
-    window's last change (its close for a closed window). Wins/losses count
+    """Realized PnL per period from the venue position ledger. What a window
+    realized before its last change counts when it happened
+    (``venue_pnl_bookings``), the rest at the last change (its close for a
+    closed window). Wins/losses count
     CLOSED windows. ``{}`` when the user has no windows yet (so the caller can
     show 'syncing' instead of a fabricated number) or on error."""
     try:
         row = query_one(
             f"""
             SELECT COUNT(*) AS n,
-                   COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '24 hours'), 0) AS p24,
-                   COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '7 days'), 0) AS p7,
-                   COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '30 days'), 0) AS p30,
+                   COALESCE(SUM(realized_pnl - b.total) FILTER (WHERE update_ts > now() - interval '24 hours'), 0)
+                     + COALESCE(SUM(b.p24), 0) AS p24,
+                   COALESCE(SUM(realized_pnl - b.total) FILTER (WHERE update_ts > now() - interval '7 days'), 0)
+                     + COALESCE(SUM(b.p7), 0) AS p7,
+                   COALESCE(SUM(realized_pnl - b.total) FILTER (WHERE update_ts > now() - interval '30 days'), 0)
+                     + COALESCE(SUM(b.p30), 0) AS p30,
                    COALESCE(SUM(realized_pnl), 0) AS pall,
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl > 0) AS wins,
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl < 0) AS losses,
@@ -2113,6 +2169,13 @@ def get_venue_pnl_windows(user_id: int, network: str) -> dict:
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl > 0 AND update_ts > now() - interval '30 days') AS wins_30d,
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl < 0 AND update_ts > now() - interval '30 days') AS losses_30d
               FROM venue_positions
+             CROSS JOIN LATERAL (
+               SELECT COALESCE(SUM(pnl), 0) AS total,
+                      SUM(pnl) FILTER (WHERE booked_at > now() - interval '24 hours') AS p24,
+                      SUM(pnl) FILTER (WHERE booked_at > now() - interval '7 days') AS p7,
+                      SUM(pnl) FILTER (WHERE booked_at > now() - interval '30 days') AS p30
+                 FROM venue_pnl_bookings WHERE venue_position_id = venue_positions.id
+             ) b
              WHERE user_id = %s AND network = %s
                AND {_linked_wallet_only('subaccount', user_id)}
             """,
