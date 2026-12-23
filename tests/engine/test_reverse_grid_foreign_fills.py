@@ -7,6 +7,7 @@ from decimal import Decimal
 
 import pytest
 
+from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown
 from src.nadobro.engine.types import TradeType
 from tests.engine.test_reverse_grid_controller import PAIR, _adapter, _controller
 
@@ -168,4 +169,112 @@ def test_a_rebuild_keeps_the_foreign_part_out():
         await c.on_start()
         await _ticks(c)
         assert b.placed == [] and c._baseline_net == 0 and len(_entries(b)) == 4
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("flat_ticks", [0, 3])
+def test_a_rebuild_while_flat_does_not_adopt_what_is_opened_later(flat_ticks):
+    """Only the FIRST read of a rebuild takes the position as the run's own, and a flat
+    one is a first read too."""
+    async def body():
+        a = _adapter()
+        c = _controller(a, venue_baseline=D(0))
+        await c.on_start()
+        await _ticks(c, 1 + flat_ticks)
+        a.venue_held[PAIR] = D(50)
+        await _ticks(c, 3)
+        assert c._pos_base == 0 and _reduce(a) == [] and _entries(a) == []
+        assert (c.gate_verdict, c.gate_reason) == ("PAUSE", "venue_foreign_position")
+        assert await c.flatten_now(D(100)) is True and a.venue_held[PAIR] == D(50)
+    asyncio.run(body())
+
+
+async def _own_and_foreign():
+    a = _adapter()
+    c = _controller(a)
+    await c.on_tick()
+    a.set_mid(D("101.5"))
+    a.cross_triggers(D("101.5"))
+    own = a.venue_held[PAIR]
+    await c.on_tick()
+    a.venue_held[PAIR] = own + D(50)
+    await _ticks(c)
+    assert c._pos_base == own and c._baseline_net == 50
+    return a, c, own
+
+
+def _lose_replies(a, *, executed, digest):
+    real, sent = a.place_order, []
+
+    async def lost(*args, **kw):
+        order = await real(*args, **kw) if executed else None
+        sent.append(args[3])
+        raise AdapterOutcomeUnknown("timeout", order=order if digest else None)
+    a.place_order = lost
+    return sent, lambda: setattr(a, "place_order", real)
+
+
+@pytest.mark.parametrize("digest", [True, False])
+def test_a_close_whose_reply_was_lost_is_not_sent_again(digest):
+    """It filled. The second close would come out of the user's position."""
+    async def body():
+        a, c, _own = await _own_and_foreign()
+        sent, restore = _lose_replies(a, executed=True, digest=digest)
+        assert await c.flatten_now(D("101.5")) is False
+        restore()
+        for _ in range(4):
+            if await c.flatten_now(D("101.5")):
+                break
+        assert a.venue_held[PAIR] == D(50) and len(sent) == 1
+        assert c._pos_base == 0 and _reduce(a) == []
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("reply", ["lost", "ok"])
+def test_a_close_is_not_repeated_while_the_position_read_trails_it(reply):
+    async def body():
+        a, c, _own = await _own_and_foreign()
+        real_held, stale = a.held_base, a.venue_held[PAIR]
+
+        async def trailing(_pair):
+            return stale
+        a.held_base = trailing
+        closes = len(a.placed)
+        if reply == "lost":
+            _sent, restore = _lose_replies(a, executed=True, digest=True)
+            await c.flatten_now(D("101.5"))
+            restore()
+        for _ in range(3):
+            await c.flatten_now(D("101.5"))
+        assert len(a.placed) == closes + 1, "sold the same base again"
+        a.held_base = real_held
+        for _ in range(3):
+            if await c.flatten_now(D("101.5")):
+                break
+        assert a.venue_held[PAIR] == D(50) and c._pos_base == 0 and _reduce(a) == []
+        assert len(a.placed) == closes + 1
+    asyncio.run(body())
+
+
+def test_a_lost_close_that_never_executed_is_sent_again_once_that_is_known():
+    async def body():
+        a, c, own = await _own_and_foreign()
+        real = a.place_order
+
+        async def lost(*args, **kw):
+            a.auto_fill_market = False
+            order = await real(*args, **kw)
+            a.auto_fill_market = True
+            raise AdapterOutcomeUnknown("timeout", order=order)
+        a.place_order = lost
+        assert await c.flatten_now(D("101.5")) is False
+        a.place_order = real
+        for _ in range(2):                                  # it may still execute
+            assert await c.flatten_now(D("101.5")) is False
+        assert a.venue_held[PAIR] == own + 50 and len(_reduce(a)) == 1, "its stop stays armed"
+        await a.cancel_order(a.placed[-1].id)               # the venue: it never will
+        for _ in range(3):
+            if await c.flatten_now(D("101.5")):
+                break
+        assert a.venue_held[PAIR] == D(50) and c._pos_base == 0
     asyncio.run(body())

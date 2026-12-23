@@ -45,6 +45,8 @@ def test_refused_closes_stop_and_the_book_follows_the_venue(clock):  # noqa: F81
         await rig.tick(20)
         assert rig.net == 0 and _executor(rig).held_base == 0
         assert 0 < _refused_closes(rig) <= 12, "the refused closes never stop"
+        entries = len(rig.v.refused) - _refused_closes(rig)
+        assert entries <= 6, "the same entry is sent through the market every tick"
         assert rig.inv.get(1, "BTC-PERP", rig.c.id).realized_pnl == pnl, "a write-off is not a trade"
     asyncio.run(body())
 

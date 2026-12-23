@@ -2699,3 +2699,40 @@ def test_a_grid_stop_out_ends_when_its_position_is_already_gone():
         assert adapter.closes == sent
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["opened_after_a_flat_rebuild", "close_reply_lost"])
+def test_the_reverse_grid_never_closes_the_users_part(when):
+    """sameproductcontention-2 (review): a controller rebuilt while flat adopted the next
+    position the user opened, and a close whose reply was lost was sent a second time,
+    out of the user's position. Behaviour: tests/engine/test_reverse_grid_foreign_fills.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown
+    from tests.engine.test_reverse_grid_controller import PAIR, _adapter, _controller
+
+    async def run():
+        a = _adapter()
+        if when == "opened_after_a_flat_rebuild":
+            c = _controller(a, venue_baseline=Decimal(0))
+            await c.on_tick()
+        else:
+            c = _controller(a)
+            await c.on_tick()
+            a.set_mid(Decimal("101.5"))
+            a.cross_triggers(Decimal("101.5"))
+            await c.on_tick()
+        a.venue_held[PAIR] += Decimal(50)
+        for _ in range(2):
+            await c.on_tick()
+        real = a.place_order
+
+        async def lost(*args, **kw):
+            raise AdapterOutcomeUnknown("timeout", order=await real(*args, **kw))
+        a.place_order = lost
+        for _ in range(4):
+            if await c.flatten_now(Decimal("101.5")):
+                break
+        assert a.venue_held[PAIR] == 50 and c._pos_base == 0
+
+    asyncio.run(run())

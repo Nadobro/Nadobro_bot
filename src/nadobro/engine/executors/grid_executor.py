@@ -111,6 +111,8 @@ class GridLevel:
     # Refusals in a row of this level's close, and when it may be sent again.
     _close_refusals: int = 0
     _close_retry_at: float = 0.0
+    # Its entry was refused: not sent again while the market is through its price.
+    _open_refused: bool = False
 
 
 @dataclass
@@ -477,6 +479,9 @@ class GridExecutor(Executor):
             # would 429 anyway. Remaining rungs are placed next tick once it refills.
             if self.adapter.opening_budget_exhausted() or self.adapter.execute_budget_exhausted():
                 break
+            if level._open_refused and (level.open_price >= mid if self.open_side is TradeType.BUY
+                                        else level.open_price <= mid):
+                continue    # post-only and the market is still through it: refused again
             if level.state is GridLevelState.NOT_ACTIVE and self._within_bounds(level.open_price, mid):
                 # gridengine-3: once a rung rests, a rung that fails is left
                 # NOT_ACTIVE for the next tick. Letting the failure end this
@@ -496,6 +501,7 @@ class GridExecutor(Executor):
                     if self.lost_order:
                         break
                     rejected += 1
+                    level._open_refused = True
                     last_rejection = exc
                     logger.warning("grid %s: rung at %s not placed (retried next tick): %s",
                                    self.id, level.open_price, exc)

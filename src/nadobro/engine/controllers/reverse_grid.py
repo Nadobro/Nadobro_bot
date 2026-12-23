@@ -190,8 +190,10 @@ class ReverseGridController(Controller):
         # last read left something undecided.
         self._unexplained = Decimal(0)
         self._unclear = False
-        # flatten_now sent its close: the next drop of the position is the run's exit.
-        self._exit_sent = False
+        # The close flatten_now sent, until its fill is settled: (digest, the run's net
+        # when it was sent). While set, a drop of the position is the run's exit. The
+        # digest is None when the reply was lost and the order cannot be looked up.
+        self._exit: Optional[Tuple[Optional[str], Decimal]] = None
         self._avg_entry: Optional[Decimal] = None
         self._peak: Optional[Decimal] = None      # favourable extreme mid since open
         # PRESENCE-FIRST: the ladder's FIRST arming (this run) is never gated — the
@@ -394,7 +396,7 @@ class ReverseGridController(Controller):
             await self._reconcile(pending, mid, net)
 
         if net == 0:
-            if self._pos_base != 0:
+            if self._pos_base != 0 or self._stop_digest is not None:
                 await self._reset_after_close()
             self._pos_base = Decimal(0)
             if self._baseline_net:
@@ -469,15 +471,23 @@ class ReverseGridController(Controller):
         # protective stop is deliberately LEFT until the book is confirmed flat, so
         # the position is never naked while the close is in flight.
         await self._cancel_all_rungs()
+        if net != 0 and not await self._settle_exit(net):
+            return False              # the last close may still fill: never a second one
         if net != 0:
             close_side = TradeType.SELL if net > 0 else TradeType.BUY
             try:
-                await self.adapter.place_order(
+                order = await self.adapter.place_order(
                     self.trading_pair, close_side, OrderType.MARKET, abs(net),
                     reduce_only=True,
                 )
                 self._n_filled += 1
-                self._exit_sent = True
+                self._exit = (order.id, net)
+            except AdapterOutcomeUnknown as exc:
+                self._exit = (exc.order.id if exc.order is not None else None, net)
+                logger.warning("revgrid flatten close UNCONFIRMED (%s) net=%s — settled before "
+                               "another is sent (user=%s pair=%s)",
+                               reason, net, self.user_id, self.trading_pair)
+                return False
             except AdapterError:
                 logger.warning(
                     "revgrid flatten close FAILED (%s) net=%s (user=%s pair=%s)",
@@ -496,6 +506,37 @@ class ReverseGridController(Controller):
         await self._retry_stale_stops()
         # gridengine-7: a trigger whose cancel failed would fire into the next phase.
         return await self._settle_stale_rungs() and not self._stale_stops
+
+    async def _settle_exit(self, net: Decimal) -> bool:
+        """True when another close for ``net`` may be sent.
+
+        The position read can trail a close that filled, and a lost reply may be a
+        live order. With somebody else's position on the product a second close would
+        come out of theirs, so the first is looked up and booked before anything
+        follows it."""
+        if self._exit is None:
+            return True
+        oid, before = self._exit
+        if oid is None:
+            # Nothing to look up. Safe to send again only where a reduce-only close
+            # can reach nothing but the run's own position; else its stop stays.
+            if net == before and self._baseline_net:
+                return False
+            left = net
+        else:
+            try:
+                order = await self.adapter.order_status(oid)
+            except AdapterError:
+                logger.debug("revgrid close %s not readable yet", oid, exc_info=True)
+                return False
+            if not order.state.is_terminal:
+                return False
+            left = before - order.filled_base * _sign(before)
+            if abs(left) <= self._lot() / 2 or _sign(left) != _sign(before):
+                left = Decimal(0)
+        self._exit = None
+        self._pos_base = left         # what the close left is what the run holds
+        return abs(left - net) <= self._lot() / 2
 
     # -- venue reads ---------------------------------------------------------
     async def _mid(self) -> Optional[Decimal]:
@@ -547,11 +588,11 @@ class ReverseGridController(Controller):
         A drop is the run's exit when its stop fired or it is the only holder.
         """
         self._unclear = False
+        adopt, self._adopt_first_read = self._adopt_first_read, False
         if held == 0:
             self._baseline_net, self._unexplained = Decimal(0), Decimal(0)
             return held
-        if self._adopt_first_read:
-            self._adopt_first_read = False
+        if adopt:
             if _sign(foreign) != _sign(held):
                 foreign = Decimal(0)
             elif abs(foreign) > abs(held):
@@ -568,7 +609,7 @@ class ReverseGridController(Controller):
         left = abs(delta)
         pending: Optional[Set[str]] = None
         if _sign(own) == -sign:
-            exited = foreign == 0 or self._exit_sent
+            exited = foreign == 0 or self._exit is not None
             if not exited and self._stop_digest is not None:
                 pending = await self._list_pending()
                 if pending is not None:
@@ -1311,7 +1352,7 @@ class ReverseGridController(Controller):
         self._stop_digest = None
         self._stop_level = None
         self._stop_size = None
-        self._exit_sent = False
+        self._exit = None
 
     # -- introspection (for /status and tests) -------------------------------
     def order_counts(self) -> dict:
