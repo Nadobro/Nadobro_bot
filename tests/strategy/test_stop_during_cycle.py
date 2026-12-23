@@ -163,3 +163,25 @@ def test_the_conditional_save_against_postgres():
         assert br._save_state_if_live(uid, NET, {"running": True, "runs": 3}) is True
     finally:
         execute("DELETE FROM bot_state WHERE key = %s", (br._state_key(uid, NET),))
+
+
+def test_the_first_cycle_of_a_start_finds_its_run_live(rig):  # noqa: F811
+    """The build check reads the stored row, so Start must have saved it (with its
+    session id) before the kickoff - or a start would silently place nothing."""
+    live = []
+
+    async def _engine(uid, net, state, *_a, **_k):
+        live.append(rig.br.is_run_live(uid, net, state))
+        return {"success": True, "action": "engine_ticked"}
+
+    rig.mp.setattr(rig.er, "run_engine_cycle", _engine)
+    rig.mp.setattr(rig.er, "engine_v2_enabled", lambda: True)
+    rig.mp.setattr(rig.br, "_ensure_task", lambda *_a: None)
+
+    async def _go():
+        rig.mp.setattr(rig.br, "_runtime_loop", asyncio.get_running_loop())
+        return await asyncio.to_thread(
+            rig.br.start_user_bot, UID, strategy="mid", product="BTC", leverage=3, slippage_pct=1.0)
+    ok, msg = asyncio.run(_go())
+    assert ok, msg
+    assert live and all(live)
