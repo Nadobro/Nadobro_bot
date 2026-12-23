@@ -2516,3 +2516,62 @@ def test_a_desk_stop_does_not_close_a_position_it_does_not_own():
     closed it, or is short by now."""
     assert _desk_stop(held=Decimal(0)) == ([], ["cancelled"])
     assert _desk_stop(held=Decimal("0.4"))[0] == [(Decimal("0.4"), True)]
+
+
+# --------------------------------------------------------------------------- #
+# PositionExecutor exits. In full: tests/engine/executors/test_position_executor_exits.py
+# --------------------------------------------------------------------------- #
+
+def _held_long(venue, **barriers):
+    from src.nadobro.engine.executors.order_executor import OrderExecutorConfig
+    from src.nadobro.engine.executors.position_executor import PositionExecutor, PositionExecutorConfig
+    from src.nadobro.engine.types import ExecutionStrategy, TradeType, TripleBarrierConfig
+
+    return PositionExecutor(
+        PositionExecutorConfig(OrderExecutorConfig("L", TradeType.BUY, Decimal(1), ExecutionStrategy.MARKET),
+                               TripleBarrierConfig(**barriers)),
+        user_id=1, controller_id="c", adapter=venue)
+
+
+def test_exits_in_several_orders_never_sell_more_than_was_bought():
+    """mmengine-position-exit-double-count: the counters of one exit order were used
+    for the next, so the last order was too large. A spot sell is not reduce-only."""
+    import asyncio
+
+    from tests.engine._late_venue import LateVenue
+
+    async def body():
+        v = LateVenue(mid=100)
+        ex = _held_long(v)
+        await ex.on_create()
+        await ex.reduce_position(Decimal("0.1"))
+        v.fills = [Decimal("0.5"), Decimal("0.5")]
+        await ex.on_stop()
+        for _ in range(5):
+            await ex.on_tick()
+        assert v.sold() == Decimal(1) and ex.exit_base == Decimal(1)
+
+    asyncio.run(body())
+
+
+def test_a_price_outage_does_not_end_a_leg_and_its_stop_still_fires():
+    """unknownoutcomesiblings-12: three failed price reads ended the leg as FAILED."""
+    import asyncio
+
+    from src.nadobro.engine.types import CloseType
+    from tests.engine._late_venue import LateVenue
+
+    async def body():
+        v = LateVenue(mid=100)
+        ex = _held_long(v, stop_loss=Decimal("0.05"))
+        await ex.on_create()
+        v.price_down = True
+        for _ in range(3):
+            await ex.on_tick()
+        assert not ex.is_terminated
+        v.price_down = False
+        v.set_mid(94)
+        await ex.on_tick()
+        assert ex.close_type is CloseType.STOP_LOSS
+
+    asyncio.run(body())
