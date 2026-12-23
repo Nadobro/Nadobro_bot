@@ -24,7 +24,7 @@ from src.nadobro.core.crypto import encrypt_with_server_key
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
 from src.nadobro.handlers.formatters import (
-    escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
+    alert_target_text, escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
     fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
     fmt_alert_menu_intro, fmt_close_all_confirm, fmt_mode_view, fmt_strategy_hub_intro,
     fmt_bro_answer_card, fmt_referral_dashboard,
@@ -1763,12 +1763,7 @@ async def _handle_pending_alert(update, context, telegram_id, text):
         return True
     if result["success"]:
         context.user_data.pop("pending_alert", None)
-        if condition.startswith("funding"):
-            target_str = f"{target:,.4f}%"
-        elif condition.startswith("pnl"):
-            target_str = f"${target:,.2f}"
-        else:
-            target_str = f"${target:,.2f}"
+        target_str = alert_target_text(condition, target)
         await _reply_loc(update.message, 
             f"✅ Alert set\\!\n"
             f"{escape_md(result['product'])} {escape_md(condition)} "

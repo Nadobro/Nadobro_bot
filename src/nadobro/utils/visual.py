@@ -108,6 +108,22 @@ def money(value: Decimal, ccy: str = "USDT", decimals: int = 2) -> str:
     return f"{prefix}{amount:,.{max(0, int(decimals))}f}{suffix}"
 
 
+def price_text(value, *, exact: bool = False) -> str:
+    """A market price without its ``$``: cents from $1 up, about four significant
+    digits below it. ``money`` printed KPEPE at 0.003712 as $0.00.
+
+    ``exact``: a level someone typed (an alert), shown to eight digits at any size."""
+    amount = _d(value)
+    if not amount.is_finite():
+        return str(amount)
+    decimals = 2
+    if amount and (exact or abs(amount) < 1):
+        decimals = max(2, (7 if exact else 3) - amount.adjusted())
+    text = f"{_quantize(amount, decimals):,.{decimals}f}"
+    whole, _, fraction = text.partition(".")
+    return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}"
+
+
 def time_ago(ts: datetime) -> str:
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)

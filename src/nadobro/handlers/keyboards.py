@@ -707,6 +707,8 @@ def alert_condition_kb(product):
 
 
 def alert_delete_kb(alerts):
+    from src.nadobro.handlers.formatters import alert_target_text
+
     rows = []
     for a in alerts:
         if a.get("kind") == "vault_deposit":
@@ -718,7 +720,7 @@ def alert_delete_kb(alerts):
             )])
             continue
         rows.append([InlineKeyboardButton(
-            f"🗑 #{a['id']} {a['product']} {a['condition']} ${a['target']:,.2f}",
+            f"🗑 #{a['id']} {a['product']} {a['condition']} {alert_target_text(str(a['condition']), float(a['target'] or 0))}",
             callback_data=f"alert:del:{a['id']}",
         )])
     rows.append([

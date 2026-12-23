@@ -6,6 +6,7 @@ from typing import Optional
 from src.nadobro.config import get_product_name, PRODUCTS
 from src.nadobro.i18n import get_active_language, localize_text
 from src.nadobro.handlers import ui as _ui
+from src.nadobro.utils.visual import price_text
 
 logger = logging.getLogger(__name__)
 
@@ -255,13 +256,16 @@ def _has_exchange_unrealized_pnl(position: dict) -> bool:
 def fmt_price(price, product="BTC"):
     if price is None or price == 0:
         return "N/A"
-    product_upper = str(product).upper().replace("-PERP", "")
-    if product_upper in ("BTC", "ETH", "BNB"):
-        return f"{price:,.2f}"
-    if price >= 1:
-        return f"{price:,.2f}"
-    return f"{price:,.4f}"
+    return price_text(price)
 
+
+def alert_target_text(condition: str, target: float) -> str:
+    """The level an alert fires at, the same on every screen that names it."""
+    if condition.startswith("funding"):
+        return f"{target:,.4f}%"
+    if condition.startswith("pnl"):
+        return f"${target:,.2f}"
+    return f"${price_text(target, exact=True)}"
 
 
 def fmt_positions(positions, prices=None, mode_label: str | None = None):
@@ -337,7 +341,7 @@ def fmt_positions(positions, prices=None, mode_label: str | None = None):
             f"{_loc('uPnL')}: {pnl_emoji} *{escape_md(pnl_str)}*"
         )
         lines.append(
-            f"{_loc('Entry')}: {escape_md(f'${entry:,.2f}')} \\| "
+            f"{_loc('Entry')}: {escape_md(f'${price_text(entry)}')} \\| "
             f"{_loc('Mark')}: {escape_md(mark_str)} \\| "
             f"{_loc('Liq')}: {escape_md(liq_str)}"
         )
@@ -714,10 +718,7 @@ def fmt_alerts(alerts):
             )
         else:
             target = float(a.get("target") or 0)
-            if condition.startswith("funding"):
-                target_str = f"{target:,.4f}%"
-            else:
-                target_str = f"${target:,.2f}"
+            target_str = alert_target_text(condition, target)
             lines.append(f"🔔 *{escape_md(a['product'])}* \\| {escape_md(condition.replace('_', ' ').title())}")
             lines.append(
                 f"{_loc('Target')}: *{escape_md(target_str)}* \\| "
@@ -2130,8 +2131,8 @@ def fmt_status_overview(status: dict, onboarding: dict):
             watch = " ◀ short" if net_base < 0 else (" ◀ long" if net_base > 0 else "")
             engaged = " \\(engaged\\)" if status.get("grid_soft_reset_engaged") else ""
             lines.append(
-                f"{_loc('Reset levels')}: 🟢 *{escape_md(f'{up_price:,.2f}')}* / "
-                f"🔴 *{escape_md(f'{down_price:,.2f}')}*{escape_md(watch)}{engaged}"
+                f"{_loc('Reset levels')}: 🟢 *{escape_md(price_text(up_price))}* / "
+                f"🔴 *{escape_md(price_text(down_price))}*{escape_md(watch)}{engaged}"
             )
         maker_fill_ratio = status.get("maker_fill_ratio")
         cancellation_ratio = status.get("cancellation_ratio")
