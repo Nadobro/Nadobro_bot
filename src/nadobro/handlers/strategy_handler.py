@@ -1159,7 +1159,7 @@ async def _handle_strategy(query, data, context, telegram_id):
         allowed_inputs = (
             "notional_usd", "spread_bp", "interval_seconds", "tp_pct", "sl_pct",
             "levels", "min_range_pct", "max_range_pct", "threshold_bp", "close_offset_bp",
-            "cycle_notional_usd", "session_notional_cap_usd", "inventory_soft_limit_usd",
+            "cycle_notional_usd", "inventory_soft_limit_usd",
             "inventory_hard_limit_usd", "expected_budget_usd",
             "quote_ttl_seconds", "min_spread_bp", "max_spread_bp", "vol_sensitivity",
             "rgrid_spread_bp", "rgrid_stop_loss_pct", "rgrid_take_profit_pct",
@@ -1178,6 +1178,12 @@ async def _handle_strategy(query, data, context, telegram_id):
             "fixed_margin_usd", "dn_hold_seconds", "dn_cycles",
         )
         if strategy_id == "vol" and field not in {"tp_pct", "sl_pct", "session_margin_usd", "target_volume_usd"}:
+            return
+        if field == "session_notional_cap_usd":
+            # config-grid-session-cap-inert: a card sent before the button went away.
+            # Nothing enforced the number, so redraw the card without the button.
+            await _handle_strategy(
+                query, f"strategy:config_section:{strategy_id}:risk", context, telegram_id)
             return
         if field not in allowed_inputs:
             return
@@ -1205,7 +1211,6 @@ async def _handle_strategy(query, data, context, telegram_id):
             "threshold_bp": "Enter threshold in bps \\(example: `0` to disable, or `12`\\)",
             "close_offset_bp": "Enter close offset in bps \\(example: `25`\\)",
             "cycle_notional_usd": "Enter per\\-cycle budget in USD \\(usually same as margin\\)",
-            "session_notional_cap_usd": "Enter optional session cap in USD \\(example: `5000`, or `0` to disable\\)",
             "inventory_soft_limit_usd": "Enter inventory soft limit in USD \\(example: `45`\\)",
             "inventory_hard_limit_usd": "Enter inventory hard limit in USD \\(example: `60`\\)",
             "expected_budget_usd": "Enter expected loss-and-cost budget in USD \\(example: `10`, or `0` to disable\\)",
@@ -1636,18 +1641,16 @@ def _fmt_strategy_config_text(strategy: str, conf: dict, network: str) -> str:
         ref_mode = str(conf.get("reference_mode", "ema_fast")).upper()
         bias = str(conf.get("directional_bias", "neutral")).upper()
         cycle_notional = float(conf.get("cycle_notional_usd", notional))
-        session_cap = float(conf.get("session_notional_cap_usd", 0) or 0)
         inv_soft = float(conf.get("inventory_soft_limit_usd", notional * 0.6))
         quote_ttl = int(conf.get("quote_ttl_seconds", 90))
         min_spread = float(conf.get("min_spread_bp", 2.0))
         max_spread = float(conf.get("max_spread_bp", 20.0))
         vol_sensitivity = float(conf.get("vol_sensitivity", 0.02))
-        cap_str = f"${session_cap:,.0f}" if session_cap > 0 else "OFF"
         spread_band = f"{min_spread:.1f} - {max_spread:.1f} bp"
         extra = (
             f"Move to quote: *{escape_md(threshold)}* · Close offset: *{escape_md(close_offset)}*\n"
             f"Ref: *{escape_md(ref_mode)}* · Bias: *{escape_md(bias)}*\n"
-            f"Per\\-cycle budget: *{escape_md(f'${cycle_notional:,.0f}')}* · Cap: *{escape_md(cap_str)}*\n"
+            f"Per\\-cycle budget: *{escape_md(f'${cycle_notional:,.0f}')}*\n"
             f"Inventory limit: *{escape_md(f'${inv_soft:,.0f}')}* · Quote TTL: *{escape_md(f'{quote_ttl}s')}*\n"
             f"Spread band: *{escape_md(spread_band)}* · Vol: *{escape_md(f'{vol_sensitivity:.3f}')}*\n\n"
         )
@@ -2095,6 +2098,30 @@ def _run_duration_line(conf: dict, strategy: str) -> str:
     return f"Run: *{escape_md(_fmt_run_duration(mins))}* \\({escape_md(kind)}\\)"
 
 
+def _level_cap_note(fits: int, wanted: int, min_notional: float) -> str:
+    """The card line for a ladder that has fewer rungs than the user asked for."""
+    if fits >= wanted:
+        return ""
+    return (
+        f"\n⚠️ Capped at *{escape_md(str(fits))}* of {escape_md(str(wanted))} levels "
+        f"by the {escape_md(f'${min_notional:,.0f}')} venue minimum\\."
+    )
+
+
+def _band_cap_note(conf: dict, network: str, levels: int) -> str:
+    """The same count ``engine_runtime._cap_grid_levels`` gives the classic ladder."""
+    from src.nadobro.quant.ladder import max_levels
+
+    try:
+        from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd
+
+        floor = float(get_product_min_quote_notional_usd(str(conf.get("product") or ""), network=network) or 0.0)
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(no catalog -> no cap preview)
+        return ""
+    fits = max_levels(_effective_margin_usd(conf) * _mm_effective_leverage(conf), floor)
+    return _level_cap_note(max(1, fits), levels, floor)
+
+
 def _ladder_line(conf: dict) -> str:
     """'Levels: N x $S each | Curve: FLAT' for the laddered quoters.
 
@@ -2135,11 +2162,7 @@ def _ladder_line(conf: dict) -> str:
         size_str = f"*{escape_md(f'${sizes[0]:,.0f}')}* each"
     else:
         size_str = f"*{escape_md(f'${sizes[0]:,.0f}')}*→*{escape_md(f'${sizes[-1]:,.0f}')}* \\(near→deep\\)"
-    clamped = (
-        f"\n⚠️ Capped at *{escape_md(str(len(plan)))}* of {escape_md(str(levels))} levels "
-        f"by the {escape_md(f'${min_notional:,.0f}')} venue minimum\\."
-        if len(plan) < levels else ""
-    )
+    clamped = _level_cap_note(len(plan), levels, min_notional)
     return (
         f"Levels: *{escape_md(str(len(plan)))}* × {size_str} "
         f"\\| Curve: *{escape_md(curve.upper())}*{clamped}"
@@ -2278,9 +2301,13 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         # wrong one. fill_anchored=0 (the default) is the classic static band;
         # =1 is the fill-anchored ladder the Levels/Curve controls drive.
         _fa = bool(float(conf.get("fill_anchored", 0) or 0))
+        _band_levels = int(conf.get("levels", 2) or 2)
         _mode_line = (
             f"Mode: *Fill\\-anchored ladder*\n{_ladder_line(conf)}\n" if _fa
-            else f"Mode: *Classic band* \\({escape_md(str(int(conf.get('levels', 2) or 2)))} levels\\)\n"
+            else (
+                f"Mode: *Classic band* \\({escape_md(str(_band_levels))} levels\\)"
+                f"{_band_cap_note(conf, network, _band_levels)}\n"
+            )
         )
         _mode_help = (
             "Quotes step away from the LAST FILL, never buying above the last sell "
@@ -2448,7 +2475,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         return (
             "⚡ *Dynamic GRID · Core*\n\n"
             f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
-            f"Levels: *{escape_md(levels)}* \\| Starting spread: *{escape_md(f'{spread_bp:.1f} bp')}*\n"
+            f"Levels: *{escape_md(levels)}* \\| Starting spread: *{escape_md(f'{spread_bp:.1f} bp')}*"
+            f"{_band_cap_note(conf, network, int(levels))}\n"
             f"Mode: *{escape_md(_mode)}* \\| POV: *{escape_md(pov_label)}*\n"
             f"{_mm_sizing_line(conf)}\n"
             f"{_run_duration_line(conf, 'dgrid')}\n\n"
@@ -2775,7 +2803,6 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                 [
                     InlineKeyboardButton("Custom TP", callback_data="strategy:input:grid:tp_pct"),
                     InlineKeyboardButton("Custom SL", callback_data="strategy:input:grid:sl_pct"),
-                    InlineKeyboardButton("Session Cap", callback_data="strategy:input:grid:session_notional_cap_usd"),
                 ],
             ]
     elif strategy == "dgrid":

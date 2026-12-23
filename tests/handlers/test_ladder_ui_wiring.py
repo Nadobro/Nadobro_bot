@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
+import pytest
+
 from src.nadobro.handlers import strategy_handler as sh
 from src.nadobro.strategy import engine_runtime as er
 
@@ -343,3 +345,49 @@ def test_pov_line_admits_when_the_preset_is_inoperative():
     honest = _annotate_pov({**meta, "multiplier": 0.01, "cycle_notional_usd": raw},
                            10_000_000.0, 1.0, vol)
     assert honest["pacing_note"] == "", honest["pacing_note"]
+
+
+@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
+def test_core_card_says_how_many_levels_the_size_can_fund(monkeypatch, strategy):
+    """gridengine-6: the engine rests only the rungs the size can fund at the venue
+    minimum. The card named the requested count, so a capped ladder looked like a bug."""
+    from src.nadobro.venue import product_catalog
+
+    monkeypatch.setattr(product_catalog, "get_product_min_quote_notional_usd", lambda *_a, **_k: 100.0)
+    conf = {"notional_usd": 100.0, "cycle_notional_usd": 100.0, "levels": 10,
+            "mm_leverage_override": 5, "product": "BTC"}
+    text = sh._strategy_config_section_text(strategy, conf, "mainnet", "setup")
+    assert "Capped at *5* of 10 levels" in text, text
+    fits = sh._strategy_config_section_text(strategy, {**conf, "levels": 4}, "mainnet", "setup")
+    assert "Capped" not in fits, fits
+
+
+def test_grid_offers_no_session_cap():
+    """config-grid-session-cap-inert: the button accepted a limit nothing enforced."""
+    kb = sh._strategy_config_section_kb("grid", "risk")
+    data = [b.callback_data for row in kb.inline_keyboard for b in row]
+    assert data and not [d for d in data if "session_notional_cap" in str(d)]
+
+
+def test_an_old_session_cap_button_redraws_the_card_and_takes_no_input(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    drawn = []
+
+    async def edit(_query, text, **kw):
+        drawn.append((text, kw["reply_markup"]))
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+    monkeypatch.setattr(sh, "_edit_loc", edit)
+    monkeypatch.setattr(sh, "run_blocking", inline)
+    monkeypatch.setattr(sh, "persist_strategy_pending_input", lambda *_a: None)
+    monkeypatch.setattr(sh, "get_user", lambda *_a, **_k: None)
+    monkeypatch.setattr(sh, "_get_user_settings", lambda *_a, **_k: ("mainnet", {"strategies": {}}))
+    monkeypatch.setattr(sh, "get_user_settings", lambda *_a, **_k: ("mainnet", {"strategies": {}}), raising=False)
+    ctx = SimpleNamespace(user_data={})
+    asyncio.run(sh._handle_strategy(
+        SimpleNamespace(), "strategy:input:grid:session_notional_cap_usd", ctx, 1))
+    assert "pending_strategy_input" not in ctx.user_data
+    assert len(drawn) == 1 and "Risk" in drawn[0][0]
