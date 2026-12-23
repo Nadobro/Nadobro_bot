@@ -166,10 +166,7 @@ def test_a_stop_without_a_local_controller_keeps_the_protective_stop(monkeypatch
     pytest.importorskip("psycopg2")
     from src.nadobro.strategy import bot_runtime, engine_runtime as er
     c = _Client([_row("0xrung"), _row("0xstop")])
-
-    async def _pass(fn, *a, **k):
-        return fn(*a, **k)
-    monkeypatch.setattr("src.nadobro.core.async_utils.run_blocking_sdk", _pass)
+    monkeypatch.setattr("src.nadobro.core.async_utils.run_blocking_sdk", _linked()[0])
     monkeypatch.setattr("src.nadobro.trading.trade_service.get_user_nado_client", lambda *_a, **_k: c)
     monkeypatch.setattr("src.nadobro.trading.engine_persistence.resolve_running_session_id", lambda *_a: None)
     monkeypatch.setattr("src.nadobro.config.get_product_id", lambda *_a, **_k: 2)
