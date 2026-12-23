@@ -172,6 +172,7 @@ _job_stats: dict[str, int] = {
     "vol_overlap_skips": 0,
 }
 _process_worker_mode = False
+_SAFETY_NOOP = "safety_noop"
 _CYCLE_SKIP_MARKERS = frozenset({"maintenance_pause", "skipped_interval"})
 
 
@@ -348,6 +349,11 @@ def _cycle_result_label(ok: bool, error_msg: str | None) -> str:
     if marker in _CYCLE_SKIP_MARKERS:
         return "skipped"
     return "ok"
+
+
+def _is_quiet_safety_pass(ok: bool, error_msg: str | None) -> bool:
+    """A rails-only pass (the 15s SL/TP poll) in which no rail fired."""
+    return bool(ok) and error_msg == _SAFETY_NOOP
 
 
 def set_bot_app(app):
@@ -2910,14 +2916,16 @@ async def handle_strategy_job(payload: dict):
     try:
         from src.nadobro.core.user_circuit import is_open, last_error
 
-        if is_open(telegram_id, network):
+        if not payload.get("safety_only") and is_open(telegram_id, network):
+            # The circuit pauses TRADING. The stop-loss rails still run: this tick
+            # becomes a rails-only pass instead of being dropped.
             logger.info(
-                "Strategy cycle skipped — user circuit open user=%s network=%s err=%s",
+                "Strategy cycle reduced to its safety rails — user circuit open user=%s network=%s err=%s",
                 telegram_id,
                 network,
                 last_error(telegram_id, network),
             )
-            return
+            payload = {**payload, "safety_only": True, "nudge": False}
     except Exception:  # policy: degrade-ok(circuit probe is best-effort; cycle proceeds)
         pass
     key = _task_key(telegram_id, network)
@@ -2964,6 +2972,9 @@ async def handle_strategy_job(payload: dict):
 
     async with lock:
         while True:
+            # Per iteration: a trading tick deferred behind a safety pass is not
+            # itself a safety pass.
+            _safety = bool(payload.get("safety_only"))
             cycle_started = time.perf_counter()
             _job_stats["cycles_started"] += 1
             state = await _load_state_async(telegram_id, network)
@@ -3049,8 +3060,9 @@ async def handle_strategy_job(payload: dict):
                         refreshed = await _load_state_async(telegram_id, network)
                         refreshed["worker_group"] = worker_group
                         refreshed["worker_last_heartbeat"] = float(delegated.get("completed_at") or time.time())
-                        refreshed["last_cycle_ms"] = float(delegated.get("elapsed_ms") or 0.0)
-                        refreshed["last_cycle_result"] = _cycle_result_label(ok, error_msg)
+                        if not _is_quiet_safety_pass(ok, error_msg):
+                            refreshed["last_cycle_ms"] = float(delegated.get("elapsed_ms") or 0.0)
+                            refreshed["last_cycle_result"] = _cycle_result_label(ok, error_msg)
                         refreshed["worker_pid"] = delegated.get("worker_pid")
                         await _save_state_async(telegram_id, network, refreshed)
                 else:
@@ -3083,10 +3095,16 @@ async def handle_strategy_job(payload: dict):
                         )
                     hb_state = await _load_state_async(telegram_id, network)
                     hb_state["worker_last_heartbeat"] = time.time()
-                    hb_state["last_cycle_ms"] = (time.perf_counter() - cycle_started) * 1000.0
-                    hb_state["last_cycle_result"] = _cycle_result_label(ok, error_msg)
+                    if not _is_quiet_safety_pass(ok, error_msg):
+                        hb_state["last_cycle_ms"] = (time.perf_counter() - cycle_started) * 1000.0
+                        hb_state["last_cycle_result"] = _cycle_result_label(ok, error_msg)
                     await _save_state_async(telegram_id, network, hb_state)
-                if ok:
+                if _is_quiet_safety_pass(ok, error_msg):
+                    # The rails had nothing to do. That says nothing about the
+                    # TRADING cycles, so it must not clear their error streak or
+                    # close their circuit (lifecycle-safety-poll-hides-failures).
+                    _job_stats["cycles_ok"] += 1
+                elif ok:
                     _job_stats["cycles_ok"] += 1
                     try:
                         from src.nadobro.core.user_circuit import record_success
@@ -3106,7 +3124,8 @@ async def handle_strategy_job(payload: dict):
                     try:
                         from src.nadobro.core.user_circuit import record_failure
 
-                        record_failure(telegram_id, network, error_msg or "unknown cycle error")
+                        if not _safety:  # the 15s poll must not open the trading circuit
+                            record_failure(telegram_id, network, error_msg or "unknown cycle error")
                     except Exception as e:
                         logger.warning(
                             "user-circuit record_failure failed for user %s — "
@@ -3121,7 +3140,8 @@ async def handle_strategy_job(payload: dict):
                 try:
                     from src.nadobro.core.user_circuit import record_failure
 
-                    record_failure(telegram_id, network, str(e))
+                    if not _safety:
+                        record_failure(telegram_id, network, str(e))
                 except Exception as circuit_err:
                     logger.warning(
                         "user-circuit record_failure failed for user %s — "
@@ -3853,11 +3873,11 @@ async def _run_sltp_safety_rails(
     (grid/rgrid/dgrid/mid + legacy → ``close_all_positions``; vol →
     ``cleanup_strategy_positions``; DN has no single-product price-move rail).
     Returns the rail's ``(True, ...)`` when a stop fired, else
-    ``(True, "safety_noop")`` — a clean, no-op safety pass."""
+    ``(True, _SAFETY_NOOP)`` — a clean, no-op safety pass."""
     if strategy == "dn":
         # DN is a two-leg hedge on two products; the single-product rail would
         # misread it (see the DN note in _run_cycle). Nothing to enforce here.
-        return True, "safety_noop"
+        return True, _SAFETY_NOOP
     if strategy == "vol":
         rail = await _evaluate_session_pnl_rail(
             telegram_id, network, state, strategy, product,
@@ -3865,7 +3885,7 @@ async def _run_sltp_safety_rails(
             close_coro=lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state),
             market_label=_market_label_for_strategy(strategy, product, state),
         )
-        return rail if rail is not None else (True, "safety_noop")
+        return rail if rail is not None else (True, _SAFETY_NOOP)
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
         dur_rail = await _evaluate_mm_duration_rail(
             telegram_id, network, state, strategy, product, client=client,
@@ -3877,7 +3897,7 @@ async def _run_sltp_safety_rails(
         client=client,
         close_coro=lambda: _close_session_product(telegram_id, network, state),
     )
-    return rail if rail is not None else (True, "safety_noop")
+    return rail if rail is not None else (True, _SAFETY_NOOP)
 
 
 async def _run_cycle(
