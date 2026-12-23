@@ -28,7 +28,7 @@ import pytest
 
 from src.nadobro.strategy.engine_runtime import (
     ENGINE_MAPPED_STRATEGIES,
-    map_strategy_config,
+    map_risk_limits, map_strategy_config,
 )
 from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
 
@@ -2195,6 +2195,84 @@ def test_the_volume_rail_is_measured_against_the_users_margin(monkeypatch):
              "notional_usd": 500.0}
     bot_runtime._merge_saved_settings(1, state)
     assert _resolve_margin(state, None) == 500.0
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, monkeypatch):
+    """config-standard-preset-keeps-turbo-leverage: the merge only assigned keys that
+    were present, so Standard during a 50x Turbo run showed 5x and kept 50x live."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.strategy.engine_runtime import _effective_leverage
+    from src.nadobro.strategy.strategy_registry import DEFAULT_MM_LEVERAGE, SETTINGS_STRATEGY_DEFAULTS
+    from src.nadobro.users import settings_service
+
+    saved = dict(SETTINGS_STRATEGY_DEFAULTS[strategy], mm_preset="standard")
+    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", saved))
+    state = {**saved, "strategy": strategy, "leverage": 50.0, "pair_max_leverage": 50.0,
+             "mm_leverage_override": 50, "mm_quote_mode": "touch", "max_net_exposure_pct": 100.0}
+    bot_runtime._merge_saved_settings(1, state)
+    assert _effective_leverage(state) == DEFAULT_MM_LEVERAGE
+    assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_paced_run_never_orders_more_than_its_current_deployed_size(strategy):
+    """config-standard-preset-keeps-turbo-leverage: POV pacing freezes the cycle size
+    at start. When the leverage falls during the run, the per-order risk cap follows
+    it at once; the frozen size did not, so every new order was refused."""
+    settings = {"notional_usd": 100.0, "leverage": 5.0, "levels": 1, "mm_cycle_notional_usd": 5000.0}
+    cfg = map_strategy_config(strategy, settings, Decimal(100), product="BTC-PERP", leverage=5)
+    cap = map_risk_limits(settings, strategy, leverage=5).max_single_order_quote
+    assert cap == Decimal(500)
+    assert Decimal(str(cfg.get("total_amount_quote") or cfg["order_amount_quote"])) <= cap
+
+
+def _needs_the_handlers():
+    """Skip in the pytest-only CI job. psycopg2 alone does not tell: an earlier test in
+    this file may have put a stub of it in sys.modules. cryptography is never stubbed."""
+    pytest.importorskip("psycopg2")
+    pytest.importorskip("cryptography")
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
+    """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
+    a $3.75 stop while the card said 5% of $250."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
+    from src.nadobro.trading.live_session import _resolve_margin
+
+    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
+    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
+    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
+
+
+def test_a_ladder_card_names_the_spread_key_its_engine_reads():
+    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
+    the engine quoted ``dgrid_spread_bp``."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
+    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
+
+    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
+    for strategy, key in keys.items():
+        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
+        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
+
+
+def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
+    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
+    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
+
+    for field in ("sl_pct", "tp_pct"):
+        assert _zero_turns_it_off("mid", field, 0.0)
+        assert not _zero_turns_it_off("mid", field, 0.01)
+        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
+    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
+    assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
 
 def test_a_cycle_can_never_bring_a_stopped_run_back():

@@ -11,7 +11,7 @@ from src.nadobro.handlers.network_guard import bind_cb, normalize_network
 from src.nadobro.core.feature_flags import portfolio_sync_enabled, portfolio_sync_interval_seconds
 from src.nadobro.venue.nado_sync import sync_user
 from src.nadobro.users.user_service import get_user
-from src.nadobro.utils.visual import b, divider, esc, freshness_line, money, pct, pnl_dot, signed_money, time_ago
+from src.nadobro.utils.visual import b, divider, esc, freshness_line, money, pct, pnl_dot, price_text, signed_money, time_ago
 
 
 _VALID_WINDOWS = ("24h", "7d", "30d", "all")
@@ -219,7 +219,7 @@ def render_portfolio_deck(
         side = "buy" if str(order.get("side") or "").upper() in {"LONG", "BUY"} else "sell"
         lines.append(
             f"• {b(_order_symbol(order))} · {side} · {esc(order_kind_label(order))}  "
-            f"{money(_dec(order.get('price') or order.get('limit_price')))}"
+            f"${price_text(_dec(order.get('price') or order.get('limit_price')))}"
         )
     if len(orders) > 3:
         lines.append(f"… and {len(orders) - 3} more")

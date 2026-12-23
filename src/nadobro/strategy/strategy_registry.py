@@ -210,6 +210,43 @@ def resolve_mm_session_leverage(conf: Mapping | None, pair_max: float | None) ->
         cap = selected
     return max(1.0, min(selected, cap) if cap > 0 else selected)
 
+
+# Maker-family settings that have NO default below: a preset writes them and
+# another preset (or the user) removes them again. Absent means "not set".
+CLEARABLE_MM_SETTINGS: tuple[str, ...] = (
+    "mm_leverage_override", "mm_quote_mode", "max_net_exposure_pct",
+    "min_order_notional_usd", "mm_collateral_safety_factor",
+    "mm_preset", "mm_preset_undo",
+)
+
+
+def drop_cleared_mm_settings(strategy: str, state: dict, saved: Mapping) -> None:
+    """Remove from a live run's ``state`` the settings the user has since cleared.
+
+    The per-cycle merge only assigns keys that are present, so tapping Standard
+    during a Turbo run left 50x live behind a card that said 5x
+    (config-standard-preset-keeps-turbo-leverage). The start path also copied the
+    override into ``state["leverage"]``, so that is resolved again, but only when
+    the user changed or cleared the override: a run started at its own leverage is
+    never resized here. Call it BEFORE the merge, and only with settings that were read.
+    """
+    if normalize_strategy_id(strategy) not in MARKET_MAKING_STRATEGIES:
+        return
+
+    def _override(conf: Mapping) -> float:
+        try:
+            return float(conf.get("mm_leverage_override") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    changed = _override(state) != _override(saved)
+    for key in CLEARABLE_MM_SETTINGS:
+        if key not in saved:
+            state.pop(key, None)
+    if changed:
+        state["leverage"] = resolve_mm_session_leverage(saved, state.get("pair_max_leverage"))
+
+
 SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
     "grid": {
         "notional_usd": 75.0, "spread_bp": 4.0, "interval_seconds": 45, "tp_pct": 0.6,

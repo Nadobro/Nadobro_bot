@@ -143,7 +143,11 @@ def _format_alert_metric_value(condition: str, value: float) -> str:
     condition = str(condition or "")
     if condition.startswith("funding_"):
         return f"{float(value):,.4f}%"
-    return f"${float(value):,.2f}"
+    if condition.startswith("pnl_"):
+        return f"${float(value):,.2f}"
+    from src.nadobro.utils.visual import price_text
+
+    return f"${price_text(value, exact=True)}"
 
 
 def _alert_condition_label(condition: str) -> str:

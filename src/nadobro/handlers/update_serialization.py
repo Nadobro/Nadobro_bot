@@ -141,6 +141,13 @@ def with_user_serialized(
             await _notify_busy(update, telegram_id)
             return None
         try:
+            message = getattr(update, "message", None)
+            if (getattr(message, "text", None) or "").startswith("/"):
+                # A slash command goes somewhere else, like a button does.
+                from src.nadobro.handlers.state_reset import leave_strategy_prompt, leave_typed_prompts
+
+                leave_typed_prompts(context)
+                await leave_strategy_prompt(context, telegram_id)
             return await handler(update, context)
         finally:
             ul.release()

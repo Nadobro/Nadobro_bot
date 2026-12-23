@@ -4789,6 +4789,9 @@ def _merge_saved_settings(telegram_id: int, state: dict) -> None:
 
             _, cfg = get_strategy_settings(telegram_id, strategy_key)
             if isinstance(cfg, dict):
+                from src.nadobro.strategy.strategy_registry import drop_cleared_mm_settings
+
+                drop_cleared_mm_settings(strategy_key, state, cfg)
                 for k, v in cfg.items():
                     if k in _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST:
                         continue

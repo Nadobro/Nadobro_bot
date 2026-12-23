@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 import time
 import asyncio
@@ -23,7 +24,7 @@ from src.nadobro.core.crypto import encrypt_with_server_key
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
 from src.nadobro.handlers.formatters import (
-    escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
+    alert_target_text, escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
     fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
     fmt_alert_menu_intro, fmt_close_all_confirm, fmt_mode_view, fmt_strategy_hub_intro,
     fmt_bro_answer_card, fmt_referral_dashboard,
@@ -39,6 +40,7 @@ from src.nadobro.handlers.keyboards import (
 )
 from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.trade_card import (
+    _get_trade_card_session,
     open_trade_card_from_message,
     handle_trade_card_text_input,
     is_trade_card_mode_enabled,
@@ -48,7 +50,10 @@ from src.nadobro.handlers.home_card import (
     open_home_card_view_from_message,
 )
 from src.nadobro.handlers.render_utils import plain_text_fallback
-from src.nadobro.handlers.state_reset import clear_pending_user_state
+from src.nadobro.handlers.state_reset import (
+    TRADE_CARD_TEXT_STATES, clear_pending_user_state, leave_strategy_prompt, leave_typed_prompts,
+    pause_trade_card_input,
+)
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
 from src.nadobro.handlers.wallet_view import (
     build_wallet_view_payload,
@@ -117,7 +122,7 @@ from src.nadobro.handlers.intent_handlers import (
     pending_expired,
 )
 from src.nadobro.trading.text_trade_pending import TEXT_CLOSE_ALL_PENDING_TTL_SECONDS
-from src.nadobro.handlers.intent_parser import parse_interaction_intent
+from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
 from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk, run_blocking_sdk_capped
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
@@ -524,7 +529,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_pending_question(update, context, telegram_id, text):
         return
 
-    if await handle_trade_card_text_input(update, context, telegram_id, text):
+    if await _handle_trade_card_text(update, context, telegram_id, text):
         return
 
     if await handle_pending_text_trade_confirmation(update, context, telegram_id, text):
@@ -634,6 +639,8 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
 
 async def _dispatch_reply_button(update, context, telegram_id, callback_data, text):
     lang = get_active_language()
+    leave_typed_prompts(context)
+    await leave_strategy_prompt(context, telegram_id)
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
 
@@ -1652,6 +1659,55 @@ def _should_update_streaming_draft(text: str, last_len: int, last_ts: float, now
     return text[-1].isspace() or text[-1] in ".,;:!?)]}\n"
 
 
+# Digits with an optional decimal point and exponent; commas only as exact thousands
+# groups, so a decimal comma ("0,0215") is asked for again and never misread.
+_TYPED_AMOUNT = re.compile(r"(?:\d+|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?(?:e[+-]?\d{1,2})?|\.\d+", re.IGNORECASE)
+
+
+def _alert_target(text: str, condition: str) -> float | None:
+    """The alert level in ``text``, or None when it is not clearly one number.
+
+    A price or PnL may carry ``$``, a funding rate ``%``. A price must be above 0."""
+    raw = "".join(text.split()) if re.fullmatch(r"\s*[-+$\s]*\S+\s*%?\s*", text) else ""
+    funding = condition.startswith("funding")
+    sign, body = re.fullmatch(r"([-+]?\$?[-+]?)(.*)", raw).groups()
+    if funding:
+        body = body.removesuffix("%")
+    if (funding and "$" in sign) or len(sign.replace("$", "")) > 1 or not _TYPED_AMOUNT.fullmatch(body):
+        return None
+    value = float(body.replace(",", "")) * (-1.0 if "-" in sign else 1.0)
+    if not math.isfinite(value) or (value <= 0 and condition in ("above", "below")):
+        return None
+    return value
+
+
+CARD_WAITS_FOR_A_NUMBER = (
+    "⌨️ Your trade card is waiting for a number, like `0\\.05`\\. "
+    "Type it, or tap *🏠 Home* to do something else\\."
+)
+
+
+async def _handle_trade_card_text(update, context, telegram_id, text) -> bool:
+    """Typed text for the guided card: only while the user is on it, only a number.
+
+    A command is obeyed instead ("close all" used to vanish), and anything else gets
+    a visible answer. Neither renews the card's 15 minutes; a valid number does."""
+    session = _get_trade_card_session(context)
+    if not session or session.get("text_input_paused") or session.get("state") not in TRADE_CARD_TEXT_STATES:
+        return False
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if math.isfinite(value) and value > 0:
+        return await handle_trade_card_text_input(update, context, telegram_id, text)
+    if await run_blocking(_is_chat_command, text, session.get("network") or "mainnet"):
+        pause_trade_card_input(context)
+        return False
+    await _reply_loc(update.message, CARD_WAITS_FOR_A_NUMBER, parse_mode=ParseMode.MARKDOWN_V2)
+    return True
+
+
 async def _handle_pending_alert(update, context, telegram_id, text):
     pending = context.user_data.get("pending_alert")
     if not pending:
@@ -1659,16 +1715,20 @@ async def _handle_pending_alert(update, context, telegram_id, text):
 
     product = pending["product"]
     pre_selected_condition = pending.get("condition")
-    context.user_data.pop("pending_alert", None)
-
     valid_conditions = ("above", "below", "funding_above", "funding_below", "pnl_above", "pnl_below")
+    words = text.lower().split(maxsplit=1) or [""]
 
+    if words[0] not in valid_conditions and await run_blocking(_is_chat_command, text, "mainnet"):
+        context.user_data.pop("pending_alert", None)
+        return False
+
+    # The prompt stays armed until an alert exists: one typo used to end it, and the
+    # corrected price then created nothing (ui-alert-typo-drops-pending).
     if pre_selected_condition:
         # Condition was picked via button — user only enters target value
         condition = pre_selected_condition
-        try:
-            target = float(text.strip())
-        except ValueError:
+        target = _alert_target(text, condition)
+        if target is None:
             await _reply_loc(update.message,
                 "⚠️ Invalid value\\. Please enter a number\\.",
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -1676,23 +1736,14 @@ async def _handle_pending_alert(update, context, telegram_id, text):
             return True
     else:
         # Legacy flow: user types "above 100000"
-        try:
-            parts = text.lower().split()
-            condition = parts[0]
-            target = float(parts[1])
-        except (ValueError, IndexError):
+        condition = words[0]
+        target = _alert_target(words[1], condition) if len(words) == 2 else None
+        if condition not in valid_conditions or target is None:
             await _reply_loc(update.message,
                 "⚠️ Invalid format\\. Use: `above 100000` or `below 90000`",
                 parse_mode=ParseMode.MARKDOWN_V2,
             )
             return True
-
-    if condition not in valid_conditions:
-        await _reply_loc(update.message,
-            "⚠️ Invalid condition\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-        return True
 
     # Defensive wrap: an unhandled exception here was the root cause of the
     # "I can't create alerts" bug — any DB failure crashed the handler with
@@ -1711,12 +1762,8 @@ async def _handle_pending_alert(update, context, telegram_id, text):
         )
         return True
     if result["success"]:
-        if condition.startswith("funding"):
-            target_str = f"{target:,.4f}%"
-        elif condition.startswith("pnl"):
-            target_str = f"${target:,.2f}"
-        else:
-            target_str = f"${target:,.2f}"
+        context.user_data.pop("pending_alert", None)
+        target_str = alert_target_text(condition, target)
         await _reply_loc(update.message, 
             f"✅ Alert set\\!\n"
             f"{escape_md(result['product'])} {escape_md(condition)} "
@@ -1731,6 +1778,33 @@ async def _handle_pending_alert(update, context, telegram_id, text):
             reply_markup=persistent_menu_kb(),
         )
     return True
+
+
+def _is_chat_command(text: str, network: str) -> bool:
+    """Is this a request to the bot, not a failed attempt at the number asked for?
+
+    Deliberately narrow: whatever is not recognised is asked for again. Nothing
+    that starts like a number passes, and neither does "sl 1.5", which the chat
+    would apply to a live position without a confirmation. A desk order counts when
+    it names a product and a size; the desk shows its own confirm card. Sync, and it
+    may load the product catalog: call it via run_blocking."""
+    words = text.split()
+    if not words or not words[0][0].isalpha():
+        return False
+    if not any(ch.isdigit() for ch in text):
+        return len(words) >= 2 or text.lower() == "stop"
+    managed = parse_position_management_intent(text, network=network)
+    if managed:
+        return managed.get("action") in ("close_all", "limit_close", "close_market")
+    if parse_interaction_intent(text, network=network):
+        return True
+    from src.nadobro.trading import desk_parser, desk_plans
+
+    if not desk_parser.looks_like_desk_text(text):
+        return False
+    perps, spots = desk_plans.resolve_catalogs(network)
+    order = desk_parser.parse_desk_intent(text, perp_symbols=perps, spot_symbols=spots, allow_llm=False)
+    return order.plan is not None and not order.clarify
 
 
 async def _handle_pending_strategy_input(update, context, telegram_id, text):
@@ -1788,12 +1862,19 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     # directional_bias is only a numeric field for Mid Mode; other strategies
     # use the discrete neutral/long/short string set via set_text.
     if field == "directional_bias" and strategy != "mid":
-        context.user_data.pop("pending_strategy_input", None)
+        await leave_strategy_prompt(context, telegram_id)
         return False
 
     try:
         value = float(text.strip())
+        if not math.isfinite(value):     # "nan" passes every range check below
+            raise ValueError(text)
     except (TypeError, ValueError):
+        _cmd_user = await run_blocking(get_user, telegram_id)
+        _cmd_net = _cmd_user.network_mode.value if _cmd_user else "mainnet"
+        if await run_blocking(_is_chat_command, str(text or "").strip(), _cmd_net):
+            await leave_strategy_prompt(context, telegram_id)
+            return False
         await _reply_loc(update.message,
             "⚠️ Invalid value\\. Please enter a number\\. Example: `1\\.2`",
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -1869,7 +1950,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         "dn_hold_seconds": (60, 86400),
         "dn_cycles": (1, 100),
         "mm_leverage_override": (1, 50),
-        "mm_duration_minutes": (1, 14400),
+        "mm_duration_minutes": (0, 14400),   # 0 = until stopped
         "twap_pause_move_bp": (0, 5000),
     }
     # The trigger Reverse Grid arms ``levels`` rungs on EACH side and Nado holds at
@@ -1902,12 +1983,21 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         except Exception:  # noqa: BLE001 - degrade to the global cap
             hi = 50
         lo = 1
-    if value < lo or value > hi:
+    from src.nadobro.handlers.strategy_handler import (
+        _align_session_size, _conf_for_card, _next_start_note, _zero_turns_it_off,
+    )
+
+    # A typed 0.5 is neither "until stopped" (0) nor a whole minute: it used to be
+    # possible to store a 30-second cap.
+    _part_minute = field == "mm_duration_minutes" and 0 < value < 1
+    if (value < lo or value > hi or _part_minute) and not _zero_turns_it_off(strategy, field, value):
         if field == "mm_leverage_override" and _lev_product:
             msg = (
                 f"⚠️ Max leverage for {escape_md(_lev_product)} is {hi}x\\. "
                 f"Enter 1–{hi}\\."
             )
+        elif _part_minute:
+            msg = "⚠️ Enter 1 minute or more, or `0` to run until you stop it\\."
         else:
             msg = f"⚠️ Value out of range\\. Allowed: {escape_md(str(lo))} to {escape_md(str(hi))}"
         await _reply_loc(update.message,
@@ -1928,20 +2018,17 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
             cfg[field] = int(value)
         else:
             cfg[field] = value
-        if field == "notional_usd":
-            from src.nadobro.users.settings_service import sync_cycle_notional_with_margin
-
-            sync_cycle_notional_with_margin(strategies, strategy)
+        _align_session_size(strategies, strategy, field)
 
     network, settings = update_user_settings(telegram_id, _mutate)
-    conf = settings.get("strategies", {}).get(strategy, {})
+    conf = _conf_for_card(settings, strategy, context, network)
     context.user_data.pop("pending_strategy_input", None)
     await run_blocking(clear_strategy_pending_input, int(telegram_id))
     continue_callback = f"strategy:config:{strategy}"
     if section:
         continue_callback = f"strategy:config_section:{strategy}:{section}"
     await _reply_loc(update.message, 
-        fmt_strategy_update(strategy, network, conf),
+        fmt_strategy_update(strategy, network, conf, field) + _next_start_note(field),
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⚙️ Continue Editing", callback_data=continue_callback)],

@@ -6,6 +6,7 @@ from typing import Optional
 from src.nadobro.config import get_product_name, PRODUCTS
 from src.nadobro.i18n import get_active_language, localize_text
 from src.nadobro.handlers import ui as _ui
+from src.nadobro.utils.visual import price_text
 
 logger = logging.getLogger(__name__)
 
@@ -255,13 +256,16 @@ def _has_exchange_unrealized_pnl(position: dict) -> bool:
 def fmt_price(price, product="BTC"):
     if price is None or price == 0:
         return "N/A"
-    product_upper = str(product).upper().replace("-PERP", "")
-    if product_upper in ("BTC", "ETH", "BNB"):
-        return f"{price:,.2f}"
-    if price >= 1:
-        return f"{price:,.2f}"
-    return f"{price:,.4f}"
+    return price_text(price)
 
+
+def alert_target_text(condition: str, target: float) -> str:
+    """The level an alert fires at, the same on every screen that names it."""
+    if condition.startswith("funding"):
+        return f"{target:,.4f}%"
+    if condition.startswith("pnl"):
+        return f"${target:,.2f}"
+    return f"${price_text(target, exact=True)}"
 
 
 def fmt_positions(positions, prices=None, mode_label: str | None = None):
@@ -334,10 +338,10 @@ def fmt_positions(positions, prices=None, mode_label: str | None = None):
 
         lines.append(
             f"{_loc('Size')}: *{escape_md(f'{amount:.4f}')} {escape_md(base)}* \\| "
-            f"{_loc('uPnL')}: {pnl_emoji} *{escape_md(pnl_str)}*"
+            f"{_loc_md('uPnL')}: {pnl_emoji} *{escape_md(pnl_str)}*"
         )
         lines.append(
-            f"{_loc('Entry')}: {escape_md(f'${entry:,.2f}')} \\| "
+            f"{_loc('Entry')}: {escape_md(f'${price_text(entry)}')} \\| "
             f"{_loc('Mark')}: {escape_md(mark_str)} \\| "
             f"{_loc('Liq')}: {escape_md(liq_str)}"
         )
@@ -714,10 +718,7 @@ def fmt_alerts(alerts):
             )
         else:
             target = float(a.get("target") or 0)
-            if condition.startswith("funding"):
-                target_str = f"{target:,.4f}%"
-            else:
-                target_str = f"${target:,.2f}"
+            target_str = alert_target_text(condition, target)
             lines.append(f"🔔 *{escape_md(a['product'])}* \\| {escape_md(condition.replace('_', ' ').title())}")
             lines.append(
                 f"{_loc('Target')}: *{escape_md(target_str)}* \\| "
@@ -1392,15 +1393,32 @@ def fmt_stop_all_result(ok: bool, backend_msg: str, hint: str) -> str:
     )
 
 
+def _revoke_steps() -> list[str]:
+    """Turning 1CT off, in the order that is safe: the bot signs its cancels and
+    closes with that key, so whatever still runs afterwards is out of its reach."""
+    steps = (
+        "Stop everything here first: send /stop\\_all, then cancel open orders and close positions in 📁 Portfolio",
+        "Open Nado → Settings",
+        "1\\-Click Trading → Advanced 1CT",
+        "Disable the toggle and save",
+    )
+    return [f"{n}\\. {_loc(step)}" for n, step in enumerate(steps, start=1)]
+
+
+def _revoke_warning() -> str:
+    return _loc(
+        "⚠️ Once 1\\-Click Trading is off, Nadobro can no longer cancel orders or close positions for you\\."
+    )
+
+
 def fmt_revoke_card() -> str:
     """1CT revoke steps (MarkdownV2)."""
     return (
-        "🔄 *Revoke 1CT Key \\(Nado\\)*\n"
+        f"🔄 *{_loc('Revoke 1CT Key')} \\(Nado\\)*\n"
         f"{md2_rule()}\n\n"
-        "1\\. Open Nado → Settings\n"
-        "2\\. 1\\-Click Trading → Advanced 1CT\n"
-        "3\\. Disable the toggle and save\n\n"
-        "_Your main wallet never moves\\. Re\\-link anytime from Wallet Vault\\._"
+        + "\n".join(_revoke_steps())
+        + f"\n\n{_revoke_warning()}\n\n"
+        + _ui_footer_hint("Your main wallet never moves\\. Re\\-link anytime from Wallet Vault\\.")
     )
 
 
@@ -1522,12 +1540,9 @@ def fmt_wallet_revoke_steps_card() -> str:
             md2_rule(),
             _ui_section(
                 "Steps",
-                [
-                    "├ 1\\. Open Nado → Settings",
-                    "├ 2\\. 1\\-Click Trading → Advanced 1CT",
-                    "└ 3\\. Disable the toggle and save",
-                ],
+                [f"{'└' if step.startswith('4') else '├'} {step}" for step in _revoke_steps()],
             ),
+            _revoke_warning(),
             _ui_footer_hint("You can also reset Nadobro's stored signer below if you want to link a new key\\."),
         ]
     )
@@ -2104,16 +2119,16 @@ def fmt_status_overview(status: dict, onboarding: dict):
             lines.append(
                 f"{_loc('Rungs armed')}: *{escape_md(f'{_rungs}')}* "
                 f"\\({escape_md(f'{_per_side}/side x {_step_bp:.0f}bp')}\\) \\| "
-                f"{_loc('Stop')}: *{escape_md(f'{_stop:,.2f}') if _stop > 0 else 'n/a'}* "
+                f"{_loc('Stop')}: *{escape_md(price_text(_stop)) if _stop > 0 else 'n/a'}* "
                 f"\\| {_loc('Trail')}: *{_loc_md('armed') if _trail else _loc_md('not yet')}*"
             )
         lines.append(
-            f"{_loc('Anchor')}: *{escape_md(f'{anchor:,.2f}') if anchor > 0 else 'n/a'}* \\| "
+            f"{_loc('Anchor')}: *{escape_md(price_text(anchor)) if anchor > 0 else 'n/a'}* \\| "
             f"{_loc('Drift')}: *{escape_md(f'{drift_pct:.3f}%')}*"
         )
         lines.append(
-            f"{_loc('Buy VWAP')}: *{escape_md(f'{buy_exp:,.2f}') if buy_exp > 0 else 'n/a'}* \\| "
-            f"{_loc('Sell VWAP')}: *{escape_md(f'{sell_exp:,.2f}') if sell_exp > 0 else 'n/a'}*"
+            f"{_loc('Buy VWAP')}: *{escape_md(price_text(buy_exp)) if buy_exp > 0 else 'n/a'}* \\| "
+            f"{_loc('Sell VWAP')}: *{escape_md(price_text(sell_exp)) if sell_exp > 0 else 'n/a'}*"
         )
         lines.append(
             f"{_loc('Soft Reset')}: *{escape_md('ON' if reset_active else 'OFF')}* \\| "
@@ -2130,8 +2145,8 @@ def fmt_status_overview(status: dict, onboarding: dict):
             watch = " ◀ short" if net_base < 0 else (" ◀ long" if net_base > 0 else "")
             engaged = " \\(engaged\\)" if status.get("grid_soft_reset_engaged") else ""
             lines.append(
-                f"{_loc('Reset levels')}: 🟢 *{escape_md(f'{up_price:,.2f}')}* / "
-                f"🔴 *{escape_md(f'{down_price:,.2f}')}*{escape_md(watch)}{engaged}"
+                f"{_loc('Reset levels')}: 🟢 *{escape_md(price_text(up_price))}* / "
+                f"🔴 *{escape_md(price_text(down_price))}*{escape_md(watch)}{engaged}"
             )
         maker_fill_ratio = status.get("maker_fill_ratio")
         cancellation_ratio = status.get("cancellation_ratio")
@@ -2294,33 +2309,105 @@ def fmt_ops_overview(status: dict, ops: dict) -> str:
     return "\n".join(lines)
 
 
-def fmt_strategy_update(strategy: str, network: str, conf: dict) -> str:
-    notional = float(conf.get("notional_usd", 100.0))
-    # Reverse / Dynamic Grid keep their spread and PnL SL/TP under their OWN keys
-    # (rgrid_spread_bp / dgrid_spread_bp, rgrid_stop_loss_pct / rgrid_take_profit_pct
-    # — the ones the engine reads). This confirmation used to echo the generic
-    # spread_bp / sl_pct / tp_pct instead, so tapping "PnL SL 0.5%" on R-Grid
-    # confirmed the OLD default 0.8% — a card that contradicted the button.
-    sid = str(strategy or "").lower()
-    spread_key = {"rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}.get(sid, "spread_bp")
-    spread_bp = float(conf.get(spread_key, conf.get("spread_bp", 5.0)) or 0.0)
-    interval_seconds = int(conf.get("interval_seconds", 60))
-    # Fallback = the strategy's own registry default (grid family 5%, Mid 0.5%),
-    # so the confirmation never echoes a default the engine does not use.
-    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
+# The settings a user can type, as (name shown, kind of value). ``*_off`` and
+# ``*_auto`` say what a stored 0 means to the engine.
+_STRATEGY_SETTINGS = {
+    "notional_usd": ("Margin", "usd"),
+    "cycle_notional_usd": ("Margin", "usd"),
+    "session_margin_usd": ("Session margin", "usd"),
+    "fixed_margin_usd": ("Size (per leg)", "usd"),
+    "target_volume_usd": ("Target volume", "usd"),
+    "session_notional_cap_usd": ("Session cap", "usd_off"),
+    "inventory_soft_limit_usd": ("Inventory soft limit", "usd_auto"),
+    "inventory_hard_limit_usd": ("Inventory hard limit", "usd_auto"),
+    "expected_budget_usd": ("Expected budget", "usd_off"),
+    "spread_bp": ("Spread", "spread"),
+    "rgrid_spread_bp": ("Spread", "spread"),
+    "dgrid_spread_bp": ("Spread", "spread"),
+    "min_spread_bp": ("Minimum spread", "bp"),
+    "max_spread_bp": ("Maximum spread", "bp"),
+    "dgrid_min_spread_bp": ("Minimum spread", "bp"),
+    "dgrid_max_spread_bp": ("Maximum spread", "bp"),
+    "tp_pct": ("TP", "pct_off"),
+    "sl_pct": ("SL", "pct_off"),
+    "rgrid_take_profit_pct": ("TP", "pct_off"),
+    "rgrid_stop_loss_pct": ("SL", "pct_off"),
+    "rgrid_stop_pct": ("Stop distance", "pct_auto"),
+    "rgrid_trail_pct": ("Trail distance", "pct_auto"),
+    "grid_reset_threshold_pct": ("Soft reset", "pct"),
+    "dgrid_trend_drift_pct": ("Trend drift", "pct_off"),
+    "dgrid_trend_on_variance_ratio": ("Switch to RGRID", "ratio"),
+    "dgrid_range_on_variance_ratio": ("Switch to GRID", "ratio"),
+    "dgrid_flip_confirm_ticks": ("Confirm ticks", "count"),
+    "interval_seconds": ("Interval", "interval"),
+    "levels": ("Levels", "count"),
+    "mm_leverage_override": ("Leverage", "x"),
+    "mm_duration_minutes": ("Run duration", "minutes"),
+    "twap_pause_move_bp": ("Fast-move pause", "move_off"),
+    "dn_hold_seconds": ("Minimum hold", "hold"),
+    "dn_cycles": ("Cycles", "count"),
+}
 
-    _default_sl = float(SETTINGS_STRATEGY_DEFAULTS.get(sid, {}).get("sl_pct", 0.5) or 0.5)
-    if sid in ("rgrid", "dgrid"):
-        tp_pct = float(conf.get("rgrid_take_profit_pct", conf.get("tp_pct", 1.0)) or 0.0)
-        sl_pct = float(conf.get("rgrid_stop_loss_pct", conf.get("sl_pct", _default_sl)) or 0.0)
+
+def _strategy_setting_line(sid: str, conf: dict, field: str) -> str:
+    """``Leverage: 20x`` for one stored setting, escaped, in the user's language."""
+    # Lazy: strategy_handler imports this module. The cards own these two texts.
+    from src.nadobro.handlers.strategy_handler import (
+        _fmt_hold_duration, _fmt_run_duration, _interval_text, _ladder_spread_text,
+    )
+
+    label, kind = _STRATEGY_SETTINGS.get(field, (field.replace("_", " "), "number"))
+    value = float(conf.get(field) or 0.0)
+    kind, _, zero = kind.partition("_")
+    if zero and value == 0:
+        shown = _loc(zero)
+    elif kind == "minutes" and value <= 0:
+        shown = _loc("until stopped")
+    elif kind == "spread":
+        shown = _ladder_spread_text(sid, conf)
+    elif kind == "interval":
+        shown = _interval_text(sid, int(value))
     else:
-        tp_pct = float(conf.get("tp_pct", 1.0))
-        sl_pct = float(conf.get("sl_pct", _default_sl))
+        shown = {
+            "usd": f"${value:,.2f}", "bp": f"{value:.1f} bp", "pct": f"{value:.2f}%",
+            "move": f"{value / 100.0:.2f}%", "x": f"{value:g}x", "ratio": f"{value:.2f}",
+            "count": f"{value:.0f}", "minutes": _fmt_run_duration(value),
+            "hold": _fmt_hold_duration(int(value)),
+        }.get(kind, f"{value:g}")
+    return f"{_loc_md(label)}: {escape_md(shown)}"
+
+
+def fmt_strategy_update(strategy: str, network: str, conf: dict, field: str | None = None) -> str:
+    """Reply to a typed setting: the setting that changed, then the others that matter.
+
+    ``field`` is the key the user just set. Each strategy lists the keys ITS engine
+    reads: the Volume bot sizes from session_margin_usd and Delta Neutral from
+    fixed_margin_usd, so printing notional_usd as their margin named a size that is
+    never traded (ui-update-confirmation-wrong-field). R-Grid and D-Grid likewise
+    keep their own spread and SL/TP keys.
+    """
+    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS, effective_sl_tp_pct
+
+    sid = str(strategy or "").lower()
+    sl_pct, tp_pct = effective_sl_tp_pct(sid, {**SETTINGS_STRATEGY_DEFAULTS.get(sid, {}), **conf})
+    values = {
+        "notional_usd": 100.0, "session_margin_usd": 100.0, "interval_seconds": 60,
+        "dn_hold_seconds": 3600, "dn_cycles": 1,
+        **SETTINGS_STRATEGY_DEFAULTS.get(sid, {}), **conf,
+        "tp_pct": tp_pct, "sl_pct": sl_pct,
+    }
+    if sid == "dn" and not values.get("fixed_margin_usd"):
+        values["fixed_margin_usd"] = values["notional_usd"]
+    spread_key = {"rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}.get(sid, "spread_bp")
+    shown = {
+        "vol": ["session_margin_usd", "target_volume_usd", "tp_pct", "sl_pct"],
+        "dn": ["fixed_margin_usd", "dn_hold_seconds", "dn_cycles"],
+    }.get(sid, ["notional_usd", spread_key, "interval_seconds", "tp_pct", "sl_pct"])
+    lines = [_strategy_setting_line(sid, values, key) for key in shown]
+    if field:
+        changed = _strategy_setting_line(sid, values, field)
+        lines = [f"*{changed}*"] + [line for line in lines if line != changed]
     return (
-        f"✅ *{escape_md(strategy.upper())} {_loc('updated')}* \\({escape_md(network.upper())}\\)\n\n"
-        f"{_loc('Margin')}: {escape_md(f'${notional:,.2f}')}\n"
-        f"{_loc('Spread')}: {escape_md(f'{spread_bp:.1f} bp')}\n"
-        f"{_loc('Interval')}: {escape_md(f'{interval_seconds}s')}\n"
-        f"{_loc('TP')}: {escape_md(f'{tp_pct:.2f}%')}\n"
-        f"{_loc('SL')}: {escape_md(f'{sl_pct:.2f}%')}"
+        f"✅ *{escape_md(strategy.upper())} {_loc_md('updated')}* \\({escape_md(network.upper())}\\)\n\n"
+        + "\n".join(lines)
     )
