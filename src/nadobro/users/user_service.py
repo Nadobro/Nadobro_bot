@@ -491,7 +491,11 @@ def remove_user_private_key(telegram_id: int, network: str = "testnet") -> tuple
         return False, refusal
     from src.nadobro.strategy.bot_runtime import prepare_wallet_removal
 
-    leftovers = prepare_wallet_removal(telegram_id)
+    try:
+        leftovers = prepare_wallet_removal(telegram_id)
+    except Exception:  # noqa: BLE001 - removing now would leave automation behind for the next wallet
+        logger.warning("wallet removal preparation failed user=%s", telegram_id, exc_info=True)
+        return False, _loc("Could not check what is running on this wallet. Try again in a moment.")
     # Resolve the address BEFORE wiping the row so we can target this user's
     # entries in the global caches instead of nuking every other user's.
     prior_user = get_user(telegram_id)

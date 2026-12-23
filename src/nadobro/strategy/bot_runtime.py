@@ -508,6 +508,47 @@ def _other_wallet_error(state: dict) -> str:
     )
 
 
+def _copy_still_closing(telegram_id: int, mirror: dict) -> bool:
+    """Whether a stopped copy mirror still has a position it can close with the key
+    that is linked now. Not when that key was disabled on Nado, or the position was
+    closed by hand: its retries can then never succeed. Unreadable counts as yes."""
+    from src.nadobro.trading import copy_service
+
+    if not mirror.get("open_positions"):
+        return False
+    try:
+        client = get_user_readonly_client(telegram_id, network=str(mirror.get("network") or "mainnet"))
+        key = client.verify_linked_signer(get_user(telegram_id).linked_signer_address, use_cache=False)
+        if not key.get("error") and not key.get("verified"):
+            return False
+        held = {int(p.get("product_id") or 0) for p in client.get_all_positions() or []}
+        return any(int(cp["product_id"]) in held for cp in copy_service.get_open_copy_positions(mirror["mirror_id"]))
+    except Exception:  # noqa: BLE001 - could not tell, so not provably finished
+        logger.warning("copy mirror close state unreadable user=%s", telegram_id, exc_info=True)
+        return True
+
+
+def _end_stopped_copies(telegram_id: int) -> list[str]:
+    """The key is going away, so end the mirrors that were stopped but not closed.
+    Left active they would go on closing, on whatever wallet is linked next. Returns
+    the names of those with a position on record."""
+    from src.nadobro.trading import copy_service
+
+    names: list[str] = []
+    for mirror in copy_service.get_user_copies(telegram_id) or []:
+        if not mirror.get("stop_requested") or not mirror.get("mirror_id"):
+            continue
+        # A mirror with an open row is re-armed and closed when its trader is removed.
+        for row in copy_service.get_open_copy_positions(mirror["mirror_id"]):
+            copy_service.close_copy_position(row["id"], pnl=0.0, reason="wallet_removed")
+        copy_service.stop_copy_mirror(mirror["mirror_id"])
+        copy_service._clear_mirror_runtime_state(mirror["mirror_id"])
+        copy_service._finalize_mirror_session(mirror, "wallet_removed")
+        if mirror.get("open_positions"):
+            names.append(f"{mirror.get('trader_label')} ({mirror.get('network')})")
+    return names
+
+
 def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> str | None:
     """Why the linked wallet cannot be removed (or replaced by ``new_address``) right
     now, or None. Same principle as the network switch: stop, then change. Linking
@@ -536,9 +577,20 @@ def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> s
             plans = desk_store.list_active_plans(telegram_id, network) or []
             if plans:
                 running.append(_user_text("{n} desk plan(s) ({network})", n=len(plans), network=network))
-        copies = [m for m in copy_service.get_user_copies(telegram_id) or [] if not m.get("stop_requested")]
-        if copies:
-            running.append(_user_text("{n} copied trader(s)", n=len(copies)))
+        copies = copy_service.get_user_copies(telegram_id) or []
+        copying = [m for m in copies if not m.get("stop_requested")]
+        if copying:
+            running.append(_user_text("{n} copied trader(s)", n=len(copying)))
+        # Replacing the wallet outright ends no mirror (removing it does), so there
+        # every position on record counts.
+        closing = [
+            m for m in copies if m.get("stop_requested") and _linked_wallet(telegram_id)
+            and (m.get("open_positions") if new else _copy_still_closing(telegram_id, m))
+        ]
+        if closing:
+            running.append(_user_text(
+                "{n} stopped copy trade(s) whose positions are still being closed (wait, or close them on Nado)",
+                n=len(closing)))
     except Exception:  # noqa: BLE001 - "could not read" is never "nothing running"
         logger.warning("wallet change check failed user=%s", telegram_id, exc_info=True)
         return _user_text("Could not check what is running on this wallet. Try again in a moment.")
@@ -553,7 +605,9 @@ def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> s
 
 def prepare_wallet_removal(telegram_id: int) -> str:
     """Last chance to clean up while the key still works: retry the unconfirmed
-    stops (cancel-only). Returns a warning naming what may still be live, or ''."""
+    stops (cancel-only) and end the copy mirrors that cannot finish closing. Returns a
+    warning naming what may still be live, or ''. RAISES when a mirror cannot be ended:
+    it would act on the next wallet."""
     from src.nadobro.trading import stop_loss_service
 
     labels: list[str] = []
@@ -575,6 +629,7 @@ def prepare_wallet_removal(telegram_id: int) -> str:
             f"{_strategy_display_name(r['strategy'])} {r['product']} ({network})"
             for r in results if not r["ok"] or r["flatten_unconfirmed"]
         )
+    labels.extend(_end_stopped_copies(telegram_id))
     notes: list[str] = []
     wallet = _short_wallet(_linked_wallet(telegram_id))
     if labels:

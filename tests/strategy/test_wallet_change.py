@@ -35,6 +35,14 @@ def w(rig):  # noqa: F811
     p("src.nadobro.users.audit_log.record_audit_event", lambda *_a, **_k: None)
     p(desk_store, "list_active_plans", lambda _u, net: list(rig.plans) if net == NET else [])
     p(copy_service, "get_user_copies", lambda _u, net=None: list(rig.copies))
+    p(copy_service, "get_open_copy_positions", lambda _m: [{"id": 70, "product_id": 4}])
+    p(copy_service, "close_copy_position", lambda pid, **_k: rig.ended.append(pid))
+    p(copy_service, "stop_copy_mirror", lambda mid: rig.ended.append(mid))
+    p(copy_service, "_finalize_mirror_session", lambda *_a: None)
+    rig.ended = []
+    rig.user.linked_signer_address = "0x" + "11" * 20
+    rig.signer = {"verified": True, "error": None}
+    p(FakeVenue, "verify_linked_signer", lambda _self, _s, **_k: dict(rig.signer), raising=False)
     p(rig.br, "_session_fee_truth_summary", lambda _s: "")
     p("src.nadobro.trading.engine_persistence.terminate_engine_executors", lambda _c: None)
     p("src.nadobro.trading.engine_persistence.clear_controller_progress", lambda _c: None)
@@ -195,17 +203,52 @@ def test_unlinking_is_refused_when_the_state_cannot_be_read(w):
     assert w.us.remove_user_private_key(UID, NET)[0] is False and w.writes == []
 
 
+CLOSING = {"mirror_id": 7, "trader_label": "whale", "stop_requested": True, "open_positions": 1, "network": NET}
+
+
 def test_a_dead_signer_never_traps_the_user(w, pending_cleanup_store):
     """The revoke card says to disable 1CT on Nado first; then nothing can confirm."""
     w.run_state("grid", wallet_address=WALLET)
     w.venue.orders = [{"product_id": 2, "digest": "0xgrid_A"}]
     w.venue.cancel_order = lambda *_a, **_k: {"success": False, "error": "signer not authorized"}
-    w.copies = [{"trader_label": "whale", "stop_requested": True}]
+    w.copies, w.signer = [dict(CLOSING)], {"verified": False, "error": None}
     w.br.stop_user_bot(UID)
     ok, msg = w.us.remove_user_private_key(UID, NET)
     assert ok is True and w.user.main_address is None
     assert WALLET[-4:] in msg and "BTC" in msg, "say what may still be live, and where"
     assert len(_entries(pending_cleanup_store)) == 1
+
+
+@pytest.mark.parametrize("signer", [
+    {"verified": True, "error": None},
+    {"verified": False, "error": "rate limited"},          # unknown is not "disabled"
+])
+def test_unlinking_waits_for_a_copy_that_is_still_closing(w, signer):
+    """authz-wallet-reset-while-running: its retries close by USER, so after a re-link
+    they would sell the new wallet's position."""
+    w.copies, w.signer = [dict(CLOSING)], signer
+    w.venue.pos = {4: 3.0}
+    ok, msg = w.us.remove_user_private_key(UID, NET)
+    assert ok is False and "still being closed" in msg and w.writes == [] and w.ended == []
+    assert "still being closed" in w.br.wallet_change_refusal(UID, OTHER_WALLET)
+    assert w.br.wallet_change_refusal(UID, WALLET) is None
+
+
+def test_an_unreadable_position_is_a_copy_still_closing(w):
+    w.copies = [dict(CLOSING)]
+    w.venue.positions_error = RuntimeError("denied")
+    assert w.us.remove_user_private_key(UID, NET)[0] is False and w.writes == []
+
+
+@pytest.mark.parametrize("why", ["key_disabled", "closed_by_hand"])
+def test_a_copy_that_can_never_finish_is_ended_with_the_wallet(w, why):
+    """Both would retry for ever, and then on whatever wallet is linked next."""
+    w.copies = [dict(CLOSING)]
+    if why == "key_disabled":
+        w.signer, w.venue.pos = {"verified": False, "error": None}, {4: 3.0}
+    ok, msg = w.us.remove_user_private_key(UID, NET)
+    assert ok is True and w.ended == [70, 7] and w.venue.closes == []
+    assert "whale" in msg and WALLET[-4:] in msg
 
 
 def test_unlinking_retries_a_leftover_cleanup_while_the_key_still_works(w, pending_cleanup_store):
@@ -275,3 +318,12 @@ def test_removing_the_wallet_says_which_stop_losses_stop_working(w):
                  lambda _u, net: [{"product": "ETH"}] if net == NET else [])
     ok, msg = w.us.remove_user_private_key(UID, NET)
     assert ok and "stop-loss on ETH (mainnet) no longer protects" in msg and WALLET[-4:] in msg
+
+
+def test_a_mirror_that_cannot_be_ended_keeps_the_wallet(w):
+    w.copies = [dict(CLOSING, open_positions=0)]
+
+    def _boom(_m):
+        raise RuntimeError("db down")
+    w.mp.setattr("src.nadobro.trading.copy_service.stop_copy_mirror", _boom)
+    assert w.us.remove_user_private_key(UID, NET)[0] is False and w.writes == []
