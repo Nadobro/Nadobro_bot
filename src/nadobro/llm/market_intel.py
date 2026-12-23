@@ -35,14 +35,15 @@ def parse_horizon(text: str, *, default: str = "4h") -> str:
 
 def parse_axes(text: str) -> tuple[bool, bool]:
     """(asks_event, asks_direction)."""
-    q = (text or "").lower()
-    asks_event = any(
-        s in q
-        for s in ("earnings", "beat", "miss", "eps", "guidance", "after hours", "after-hours", "after close")
+    from src.nadobro.llm.conversation_intent import mentions_any
+
+    asks_event = mentions_any(
+        text,
+        ("earnings", "beat", "miss", "eps", "guidance", "after hours", "after-hours", "after close"),
     )
-    asks_direction = any(
-        s in q
-        for s in ("up or down", "direction", "predict", "forecast", "going up", "going down", "rally", "selloff", "sell-off")
+    asks_direction = mentions_any(
+        text,
+        ("up or down", "direction", "predict", "forecast", "going up", "going down", "rally", "selloff", "sell-off"),
     )
     if not asks_event and not asks_direction:
         asks_direction = True

@@ -1139,18 +1139,6 @@ def _format_usd_compact(value: float | None) -> str:
     return f"${n:,.2f}"
 
 
-def _extract_market_product(question: str, network: str = "mainnet") -> str | None:
-    from src.nadobro.config import get_perp_products
-
-    q = _normalize_question(question)
-    products = sorted(get_perp_products(network=network), key=len, reverse=True)
-    for symbol in products:
-        s = symbol.lower()
-        if re.search(rf"\b{re.escape(s)}\b", q) or re.search(rf"\b{re.escape(s)}-perp\b", q):
-            return symbol.upper()
-    return None
-
-
 def _should_direct_price_brief(question: str) -> bool:
     """Quote-only lookup on the RAW user text — never the Trading Bro frame.
 
@@ -1163,14 +1151,11 @@ def _should_direct_price_brief(question: str) -> bool:
 
 
 def _resolve_quote_symbol(question: str, network: str) -> str | None:
-    routed = _question_for_routing(question)
-    product = _extract_market_product(routed, network=network)
-    if product:
-        return product
+    """The asset the user named; None sends the question to the normal answer path."""
     try:
         from src.nadobro.market_data.asset_resolver import resolve_asset
 
-        asset = resolve_asset(routed, network=network)
+        asset = resolve_asset(_question_for_routing(question), network=network)
         return asset.symbol or None
     except Exception:
         return None
@@ -1945,7 +1930,7 @@ def _should_skip_router(question: str) -> bool:
         return True
     from src.nadobro.llm.conversation_intent import wants_market_call
 
-    if wants_market_call(q) or _should_direct_price_brief(question):
+    if wants_market_call(_question_for_routing(question)) or _should_direct_price_brief(question):
         return False
     if _is_price_question(q) or _is_sentiment_question(q) or _is_x_twitter_question(q):
         return False

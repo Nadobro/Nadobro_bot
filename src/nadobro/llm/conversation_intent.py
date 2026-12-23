@@ -6,6 +6,7 @@ run before any LLM calls.
 """
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass
 from typing import Literal
@@ -131,11 +132,10 @@ _CHART_TA_TERMS = (
     "up or down",
     "upside or downside",
     "4hrly",
-    "4h ",
-    " 4h",
+    "4h",
     "15m",
-    "1h ",
-    " 1h",
+    "15min",
+    "1h",
     "timeframe",
     "rsi",
     "macd",
@@ -225,6 +225,27 @@ def _has_any(q: str, terms: tuple[str, ...]) -> bool:
     return any(term in q for term in terms)
 
 
+@functools.lru_cache(maxsize=None)
+def _words_re(terms: tuple[str, ...]) -> re.Pattern[str]:
+    alternatives = "|".join(re.escape(term) for term in terms)
+    return re.compile(rf"(?<!\w)(?:{alternatives})(?:s|es|r|rs|ed|ing|ions?)?(?!\w)", re.IGNORECASE)
+
+
+def mentions_any(text: str, terms: tuple[str, ...]) -> bool:
+    """Whole-word match, plurals and simple verb endings allowed.
+
+    Plain substrings read "steps" and "keeps" as EPS and "version" as RSI.
+    """
+    return bool(_words_re(terms).search(text or ""))
+
+
+def _names_asset(text: str) -> bool:
+    """Memory only: these classifiers run on the event loop."""
+    from src.nadobro.market_data.asset_resolver import named_symbols
+
+    return bool(named_symbols(text))
+
+
 def _starts_with_any(q: str, terms: tuple[str, ...]) -> bool:
     return any(q.startswith(term) for term in terms)
 
@@ -246,31 +267,41 @@ def _is_howto(q: str) -> bool:
 
 
 def is_event_predict_request(text: str) -> bool:
+    """An earnings/event call on a named asset. Pass the user's own letter case."""
     q = _norm(text)
     if not q or _is_howto(q):
         return False
-    if _has_any(q, _EVENT_PREDICT_TERMS):
-        return True
-    return _has_any(q, _PREDICT_TERMS) and _has_any(q, ("beat", "miss", "earnings", "print"))
+    asks = mentions_any(q, _EVENT_PREDICT_TERMS) or (
+        mentions_any(q, _PREDICT_TERMS) and mentions_any(q, ("beat", "miss", "earnings", "print"))
+    )
+    return asks and _names_asset(text)
 
 
 def is_chart_ta_request(text: str) -> bool:
+    """A chart/direction call on a named asset. Pass the user's own letter case."""
     q = _norm(text)
     if not q or _is_howto(q):
         return False
-    if is_event_predict_request(q):
+    if is_event_predict_request(text):
         return False
-    if _has_any(q, _CHART_TA_TERMS):
-        return True
-    if _has_any(q, _PREDICT_TERMS) and _has_any(q, ("up", "down", "direction", "chart", "move")):
-        return True
-    return bool(re.search(r"\b(15m|1h|4h|1d|4hr|4hrs)\b", q) and _has_any(q, ("up", "down", "predict", "direction", "trend")))
+    asks = (
+        mentions_any(q, _CHART_TA_TERMS)
+        or (
+            mentions_any(q, _PREDICT_TERMS)
+            and mentions_any(q, ("up", "down", "direction", "chart", "move"))
+        )
+        or (
+            re.search(r"\b(15m|1h|4h|1d|4hr|4hrs)\b", q)
+            and mentions_any(q, ("up", "down", "predict", "direction", "trend"))
+        )
+    )
+    return bool(asks) and _names_asset(text)
 
 
 def is_quote_lookup(text: str) -> bool:
     """True for a live quote/stats ask that is NOT a chart or event call."""
     q = _norm(text)
-    if not q or is_chart_ta_request(q) or is_event_predict_request(q):
+    if not q or is_chart_ta_request(text) or is_event_predict_request(text):
         return False
     if _has_any(q, _QUOTE_TERMS):
         return True
@@ -297,10 +328,10 @@ def classify_conversation_intent(text: str) -> ConversationIntent:
     if _has_any(q, _DEBUG_TERMS):
         return ConversationIntent("debug", 0.82, "debugging/error language")
 
-    if is_event_predict_request(q):
+    if is_event_predict_request(text):
         return ConversationIntent("event_predict", 0.9, "earnings/event prediction")
 
-    if is_chart_ta_request(q):
+    if is_chart_ta_request(text):
         return ConversationIntent("chart_ta", 0.9, "chart/TA/direction call")
 
     if is_educational_request(q):
@@ -308,7 +339,7 @@ def classify_conversation_intent(text: str) -> ConversationIntent:
             return ConversationIntent("learn", 0.92, "educational strategy wording")
         return ConversationIntent("learn", 0.82, "educational wording")
 
-    if is_quote_lookup(q):
+    if is_quote_lookup(text):
         return ConversationIntent("quote", 0.86, "live quote/stats lookup")
 
     if _has_any(q, _MARKET_TERMS):
