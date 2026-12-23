@@ -91,14 +91,16 @@ CONTROLLER_REGISTRY: Dict[str, type] = {
 # construction
 # --------------------------------------------------------------------------
 def build_adapter(
-    client: object, products: Dict[str, object], on_place: Optional[Any] = None
+    client: object, products: Dict[str, object], on_place: Optional[Any] = None,
+    registry: Optional[Any] = None,
 ) -> NadoAdapterBase:
     """Construct the live Nado adapter from a NadoClient + product-metadata map.
     ``products`` maps trading_pair -> ProductMeta (see adapter/nado.py).
-    ``on_place`` (optional) is called with each placed digest for session linking."""
+    ``on_place`` (optional) is called with each placed digest for session linking.
+    ``registry`` (optional) knows orders placed by an earlier adapter."""
     from src.nadobro.engine.adapter.nado import NadoAdapter
 
-    return NadoAdapter(client, products, on_place=on_place)  # type: ignore[arg-type]
+    return NadoAdapter(client, products, registry=registry, on_place=on_place)  # type: ignore[arg-type]
 
 
 def build_risk_engine(limits: Optional[RiskLimits] = None) -> RiskEngine:

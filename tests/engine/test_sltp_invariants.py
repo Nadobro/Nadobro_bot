@@ -2419,3 +2419,100 @@ def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
     # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
     assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
     assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
+
+
+# --------------------------------------------------------------------------- #
+# Desk plan exits. Behaviour in full: tests/engine/controllers/test_desk_exit_safety.py
+# --------------------------------------------------------------------------- #
+
+def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
+    """Fill a 1 ETH Desk buy at 100 with a 5% stop, then trade at 94 for one tick
+    and at 99 after it. Returns (sells as (size, reduce_only), statuses written)."""
+    import asyncio
+
+    from src.nadobro.engine.controllers.desk import DeskController
+    from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    sells, finished = [], []
+    refuse, left = list(refuse), {"n": finish_fails}
+
+    class Venue(MockNadoAdapter):
+        async def place_order(self, pair, side, order_type, amount, price=None, leverage=1, reduce_only=False):
+            if side is TradeType.SELL:
+                if refuse:
+                    raise refuse.pop(0)
+                sells.append((amount, reduce_only))
+            return await super().place_order(pair, side, order_type, amount, price, leverage, reduce_only)
+
+    async def body():
+        plan = ExecutionPlan(algo="market", market=market, product="ETH", side="buy", size_base=1.0,
+                             leverage=2 if market == "perp" else None, exits=ExitPlan(sl_pct=5.0))
+        rows = [{"plan": plan, "plan_id": plan.plan_id, "status": "awaiting_trigger", "state": {}}]
+
+        async def provider():
+            return list(rows)
+
+        async def claim(_pid):
+            rows[0]["status"] = "running"
+            return True
+
+        async def finish(_pid, status, _error):
+            if left["n"]:
+                left["n"] -= 1
+                raise RuntimeError("db down")
+            finished.append(status)
+            rows.clear()
+
+        async def checkpoint(_pid, state):
+            for row in rows:
+                row["state"] = dict(state)
+
+        venue = Venue(mid=MID, venue_held={plan.venue_pair(): 0} if held is not None else None)
+        orch = ExecutorOrchestrator()
+        desk = DeskController(
+            user_id=1, orchestrator=orch, adapter=venue, inventory=InventoryRepository(), controller_id="DESK",
+            configs={"trading_pair": "DESK", "plans_provider": provider, "claim_trigger": claim,
+                     "finish": finish, "checkpoint": checkpoint})
+        await orch.spawn_controller(desk)
+        for _ in range(3):
+            await orch.tick_controller(desk.id)
+        if held is not None:
+            venue.venue_held[plan.venue_pair()] = held
+        venue.set_mid(94)
+        await orch.tick_controller(desk.id)
+        venue.set_mid(99)
+        for _ in range(4):
+            await orch.tick_controller(desk.id)
+
+    asyncio.run(body())
+    return sells, finished
+
+
+def test_a_desk_stop_that_was_throttled_still_fires():
+    """copydesk-09-desk-exit-abandoned-on-throttle: one throttled close ended the plan
+    as failed, and the position stayed open with no stop."""
+    from src.nadobro.engine.adapter.base import AdapterThrottled
+
+    assert _desk_stop(refuse=[AdapterThrottled("budget")]) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_spot_exit_reduces():
+    """copydesk-10-desk-spot-exit-grown: sent as an opening order, the venue minimum
+    could grow the sell into the user's own tokens."""
+    assert _desk_stop("spot") == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_exit_is_not_repeated_when_its_result_could_not_be_written():
+    """copydesk-20-desk-double-exit-on-finish-error: the plan was re-armed and sold again."""
+    assert _desk_stop("spot", finish_fails=2) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_stop_does_not_close_a_position_it_does_not_own():
+    """sameproductcontention-7-desk-exit-sells-someone-elses-position: the user had
+    closed it, or is short by now."""
+    assert _desk_stop(held=Decimal(0)) == ([], ["cancelled"])
+    assert _desk_stop(held=Decimal("0.4"))[0] == [(Decimal("0.4"), True)]

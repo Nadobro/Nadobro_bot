@@ -216,10 +216,14 @@ def render_desk_view(active: list[dict], recent: list[dict]) -> str:
         badge = _STATUS_BADGE.get(str(rec.get("status")), str(rec.get("status")))
         lines.append(f"{b(esc(plan.describe()))}")
         state = rec.get("state") or {}
-        filled_q = float(state.get("filled_quote") or 0)
-        target_q = float(state.get("target_quote") or 0)
-        if target_q > 0:
-            badge += f" · {min(100, int(filled_q / target_q * 100))}% filled"
+        # A size given in coins is worked in coins, so measure it in coins.
+        if plan.size_base:
+            filled, target = float(state.get("filled_base") or 0), float(plan.size_base)
+        else:
+            filled = float(state.get("filled_quote") or 0)
+            target = float(state.get("target_quote") or 0)
+        if state and target > 0:
+            badge += f" · {min(100, int(filled / target * 100))}% filled"
         lines.append(esc(badge))
         lines.append("")
     done = [r for r in recent if str(r.get("status")) not in (ST_AWAITING_TRIGGER, ST_RUNNING)]

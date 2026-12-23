@@ -45,9 +45,14 @@ class TWAPExecutorConfig:
     # ABOVE it (buy low / sell high), re-anchored to the live mid every slice
     # so the quotes follow price. 0 = legacy at-mid pricing.
     maker_offset_bp: float = 0.0
+    # Set when the size was given in coins: every slice is then an equal share of
+    # it, and the price decides only what the slice costs.
+    total_amount_base: Optional[Decimal] = None
 
     def __post_init__(self) -> None:
         self.total_amount_quote = _dec(self.total_amount_quote)
+        if self.total_amount_base is not None:
+            self.total_amount_base = _dec(self.total_amount_base)
         if self.order_interval <= 0:
             raise ValueError("order_interval must be > 0")
         if self.total_duration < self.order_interval:
@@ -60,6 +65,11 @@ class TWAPExecutorConfig:
     @property
     def amount_per_order_quote(self) -> Decimal:
         return self.total_amount_quote / Decimal(self.n_orders)
+
+    def slice_base(self, price: Decimal) -> Decimal:
+        if self.total_amount_base is not None:
+            return self.total_amount_base / Decimal(self.n_orders)
+        return self.amount_per_order_quote / price
 
 
 class TWAPExecutor(Executor):
@@ -128,7 +138,7 @@ class TWAPExecutor(Executor):
                     px = mid * (Decimal(1) - offset)
                 else:
                     px = mid * (Decimal(1) + offset)
-            amount_base = self.config.amount_per_order_quote / px
+            amount_base = self.config.slice_base(px)
             order = await self._guard(
                 lambda: self.adapter.place_order(
                     self.trading_pair, self.config.side, OrderType.LIMIT_MAKER,
@@ -140,7 +150,7 @@ class TWAPExecutor(Executor):
             self._reset_current_counters()
             self._ingest_current(order)
         else:
-            amount_base = self.config.amount_per_order_quote / mid
+            amount_base = self.config.slice_base(mid)
             order = await self._guard(
                 lambda: self.adapter.place_order(
                     self.trading_pair, self.config.side, OrderType.MARKET,
@@ -170,6 +180,9 @@ class TWAPExecutor(Executor):
         self._current_recorded_fee = order.fee_quote
         self.filled_base += delta_base
         self.filled_quote += delta_quote
+
+    def _slice_open(self) -> bool:
+        return self.current_order is not None and not self.current_order.state.is_terminal
 
     def _current_filled(self) -> bool:
         return self.current_order is not None and self.current_order.state is OrderState.FILLED
@@ -270,10 +283,11 @@ class TWAPExecutor(Executor):
         return base
 
     async def on_stop(self, close_type: CloseType = CloseType.EARLY_STOP) -> None:
-        if self.is_terminated:
-            return
-        # BUG-TWAP-1 fix on stop: don't leave a resting maker slice live on
-        # the venue after termination. Cancel and absorb partials first.
-        if self.is_maker and self.current_order is not None and not self._current_filled():
+        """Also called again on an ended executor whose last slice is not settled:
+        its cancel, or the read of its fills, may not have been confirmed."""
+        if self._slice_open():
+            # BUG-TWAP-1 fix on stop: don't leave a resting maker slice live on
+            # the venue after termination. Cancel and absorb partials first. (A
+            # taker slice rests nothing; the call only collects its fills.)
             await self._cancel_and_ingest_current()
         self._terminate(close_type)
