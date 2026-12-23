@@ -70,7 +70,7 @@ _strategy_worker_target: int = 1
 _alert_worker_target: int = 1
 _dedupe_seen: dict[str, float] = {}
 _DEDUP_TTL_SECONDS = 20.0
-# Longest wait at shutdown for orders already sent; Fly kills the VM after 60s.
+# Longest wait of stop_workers when the caller gives no budget of its own.
 _PLACEMENT_DRAIN_S = 20.0
 _stats: dict[str, int] = {
     "strategy_enqueued": 0,
@@ -251,21 +251,31 @@ def start_workers(strategy_workers: int | None = None, alert_workers: int = 1):
     )
 
 
-async def stop_workers():
-    if not _workers:
-        return
+async def stop_workers(timeout: float = _PLACEMENT_DRAIN_S):
+    """Cancel the workers and wait, ``timeout`` seconds at most, for them and for the
+    orders they already sent. The two waits run side by side: a cancelled worker can
+    hang on a last sweep of a venue that does not answer."""
+    from src.nadobro.engine.adapter.nado import drain_placements
+
+    deadline = time.monotonic() + timeout
     tasks = list(_workers)
     _workers.clear()
     for task in tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
     # A cancelled worker does not recall an order already on its way: let it land
     # and be linked to its session, or nothing can ever cancel it.
-    from src.nadobro.engine.adapter.nado import drain_placements
-
-    left = await drain_placements(_PLACEMENT_DRAIN_S)
+    placements = asyncio.ensure_future(drain_placements(timeout))
+    if tasks:
+        done, hung = await asyncio.wait(tasks, timeout=timeout)
+        for task in done:
+            if not task.cancelled():
+                task.exception()             # read, or asyncio logs it as never retrieved
+        if hung:
+            logger.error("Shutdown: %d worker(s) did not end in %.0fs", len(hung), timeout)
+    await placements
+    left = await drain_placements(max(0.0, deadline - time.monotonic()))
     if left:
-        logger.error("Shutdown: %d placement step(s) still unfinished after %.0fs", left, _PLACEMENT_DRAIN_S)
+        logger.error("Shutdown: %d placement step(s) still unfinished after %.0fs", left, timeout)
     logger.info("Execution queues stopped")
 
 

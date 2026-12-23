@@ -553,9 +553,15 @@ def _end_stopped_copies(telegram_id: int) -> list[str]:
     the names of those with a position on record."""
     from src.nadobro.trading import copy_service
 
+    return _end_copies([m for m in copy_service.get_user_copies(telegram_id) or [] if m.get("stop_requested")])
+
+
+def _end_copies(mirrors: list[dict]) -> list[str]:
+    from src.nadobro.trading import copy_service
+
     names: list[str] = []
-    for mirror in copy_service.get_user_copies(telegram_id) or []:
-        if not mirror.get("stop_requested") or not mirror.get("mirror_id"):
+    for mirror in mirrors:
+        if not mirror.get("mirror_id"):
             continue
         # A mirror with an open row is re-armed and closed when its trader is removed.
         for row in copy_service.get_open_copy_positions(mirror["mirror_id"]):
@@ -566,6 +572,24 @@ def _end_stopped_copies(telegram_id: int) -> list[str]:
         if mirror.get("open_positions"):
             names.append(f"{mirror.get('trader_label')} ({mirror.get('network')})")
     return names
+
+
+def end_automation_of_dead_key(telegram_id: int, networks) -> bool:
+    """End every copy mirror and Desk plan on ``networks`` without a venue call: Nado
+    rejects whatever this account's key signs there now. Returns whether there was
+    any. RAISES when one cannot be ended: it would act on the next wallet. The
+    strategy itself is stopped by the caller. Blocking (DB)."""
+    from src.nadobro.trading import copy_service, desk_store
+
+    ended = False
+    for network in networks:
+        mirrors = copy_service.get_user_copies(telegram_id, network=network) or []
+        _end_copies(mirrors)
+        plans = desk_store.list_active_plans(telegram_id, network) or []
+        for plan in plans:
+            desk_store.finish_plan(plan["plan_id"], network, "cancelled", error="the wallet's trading key was replaced")
+        ended = ended or bool(mirrors or plans)
+    return ended
 
 
 def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> str | None:
