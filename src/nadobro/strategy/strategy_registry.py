@@ -226,9 +226,9 @@ def drop_cleared_mm_settings(strategy: str, state: dict, saved: Mapping) -> None
     The per-cycle merge only assigns keys that are present, so tapping Standard
     during a Turbo run left 50x live behind a card that said 5x
     (config-standard-preset-keeps-turbo-leverage). The start path also copied the
-    override into ``state["leverage"]``, so that is resolved again, but only on
-    the set -> cleared transition: a run started at its own leverage is never
-    resized here. Call it BEFORE the merge, and only with settings that were read.
+    override into ``state["leverage"]``, so that is resolved again, but only when
+    the user changed or cleared the override: a run started at its own leverage is
+    never resized here. Call it BEFORE the merge, and only with settings that were read.
     """
     if normalize_strategy_id(strategy) not in MARKET_MAKING_STRATEGIES:
         return
@@ -239,11 +239,11 @@ def drop_cleared_mm_settings(strategy: str, state: dict, saved: Mapping) -> None
         except (TypeError, ValueError):
             return 0.0
 
-    cleared = _override(state) > 0 and _override(saved) <= 0
+    changed = _override(state) != _override(saved)
     for key in CLEARABLE_MM_SETTINGS:
         if key not in saved:
             state.pop(key, None)
-    if cleared:
+    if changed:
         state["leverage"] = resolve_mm_session_leverage(saved, state.get("pair_max_leverage"))
 
 

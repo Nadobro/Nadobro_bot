@@ -3781,12 +3781,12 @@ _TEXTS = {
         "ko": "✅ 키가 초기화되었습니다! 저장된 서명자가 삭제되었습니다. 👛 월렛을 눌러 새 1CT 키를 연결하세요.",
     },
     # -- strategy cards: sizes, limits and presets as they will run --
-    "*Standard preset applied*\n✅ Preset overrides cleared, back to default leverage \\({lev}\\)\\. Position \\= *{position}* \\(margin × leverage\\)\\. Pick a Lev button to override\\.": {
-        "zh": "*已应用标准预设*\n✅ 预设覆盖已清除，恢复默认杠杆 \\({lev}\\)。仓位 \\= *{position}* \\(保证金 × 杠杆\\)。点击 Lev 按钮可更改。",
-        "fr": "*Préréglage Standard appliqué*\n✅ Réglages du préréglage effacés, retour au levier par défaut \\({lev}\\)\\. Position \\= *{position}* \\(marge × levier\\)\\. Choisissez un bouton Lev pour le changer\\.",
-        "ar": "*تم تطبيق الإعداد القياسي*\n✅ أُزيلت قيم الإعداد السابق وعادت الرافعة إلى الافتراضي \\({lev}\\)\\. حجم المركز \\= *{position}* \\(الهامش × الرافعة\\)\\. اختر زر Lev للتغيير\\.",
-        "ru": "*Применён пресет Standard*\n✅ Значения пресета сброшены, плечо снова по умолчанию \\({lev}\\)\\. Позиция \\= *{position}* \\(маржа × плечо\\)\\. Нажмите кнопку Lev, чтобы изменить\\.",
-        "ko": "*Standard 프리셋 적용됨*\n✅ 프리셋 값이 해제되어 기본 레버리지 \\({lev}\\)로 돌아갔습니다\\. 포지션 \\= *{position}* \\(마진 × 레버리지\\)\\. 변경하려면 Lev 버튼을 누르세요\\.",
+    "*Standard preset applied*\n✅ Preset overrides cleared, leverage is now *{lev}*\\. Position \\= *{position}* \\(margin × leverage\\)\\. Pick a Lev button to change it\\.": {
+        "zh": "*已应用标准预设*\n✅ 预设覆盖已清除，当前杠杆为 *{lev}*。仓位 \\= *{position}* \\(保证金 × 杠杆\\)。点击 Lev 按钮可更改。",
+        "fr": "*Préréglage Standard appliqué*\n✅ Réglages du préréglage effacés, le levier est maintenant de *{lev}*\\. Position \\= *{position}* \\(marge × levier\\)\\. Choisissez un bouton Lev pour le changer\\.",
+        "ar": "*تم تطبيق الإعداد القياسي*\n✅ أُزيلت قيم الإعداد السابق، والرافعة الآن *{lev}*\\. حجم المركز \\= *{position}* \\(الهامش × الرافعة\\)\\. اختر زر Lev للتغيير\\.",
+        "ru": "*Применён пресет Standard*\n✅ Значения пресета сброшены, плечо теперь *{lev}*\\. Позиция \\= *{position}* \\(маржа × плечо\\)\\. Нажмите кнопку Lev, чтобы изменить\\.",
+        "ko": "*Standard 프리셋 적용됨*\n✅ 프리셋 값이 해제되었고 현재 레버리지는 *{lev}*입니다\\. 포지션 \\= *{position}* \\(마진 × 레버리지\\)\\. 변경하려면 Lev 버튼을 누르세요\\.",
     },
     "Now in force: stop *{sl}* and take profit *{tp}* of margin, levels *{levels}*, spread *{spread}*\\.": {
         "zh": "当前生效：止损为保证金的 *{sl}*，止盈为保证金的 *{tp}*，层数 *{levels}*，价差 *{spread}*。",

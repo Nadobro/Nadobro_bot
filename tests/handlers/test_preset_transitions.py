@@ -11,38 +11,106 @@ from decimal import Decimal
 
 import pytest
 
-from tests.handlers.strategy_card_rig import MM, cards, plain  # noqa: F401
+from tests.handlers.strategy_card_rig import MM, UID, cards, plain  # noqa: F401
 
 SL_KEY = {"grid": "sl_pct", "mid": "sl_pct", "rgrid": "rgrid_stop_loss_pct", "dgrid": "rgrid_stop_loss_pct"}
 
 
+def _start(cards, strategy):
+    """The state the start path stores for the saved settings: they, the resolved
+    leverage, and the per-cycle size POV pacing freezes once."""
+    from src.nadobro.strategy import bot_runtime, engine_runtime as er
+
+    saved = cards.conf(strategy)
+    state = {**saved, "strategy": strategy, "leverage": float(saved["mm_leverage_override"]), "pair_max_leverage": 50.0}
+    deployed = float(state["notional_usd"]) * er._effective_leverage(state)
+    chunk = bot_runtime._resolve_mm_cycle_notional_usd(state, deployed, 2e9, 100.0)
+    if chunk > 0:
+        state["mm_cycle_notional_usd"] = chunk
+    return state
+
+
+def _sizes(strategy, state):
+    """(total the engine places, whether the risk engine takes its orders)."""
+    from src.nadobro.engine.risk import ExecutorRequest, RiskEngine, RiskState
+    from src.nadobro.strategy import engine_runtime as er
+
+    cfg = er.map_strategy_config(strategy, state, Decimal(100), product="BTC-PERP", leverage=5)
+    total = Decimal(str(cfg.get("total_amount_quote") or cfg["order_amount_quote"]))
+    order = total / int(cfg.get("ladder_levels") or 1) if strategy == "mid" else total
+    verdict = RiskEngine(er.map_risk_limits(state, strategy, leverage=5)).pre_executor_check(
+        "c", ExecutorRequest(order_amount_quote=order, position_size_quote=order), RiskState())
+    return float(total), verdict
+
+
 @pytest.mark.parametrize("strategy", MM)
 @pytest.mark.parametrize("preset", ["turbo", "tiny"])
-def test_standard_during_a_run_brings_the_engine_to_the_leverage_on_the_card(cards, monkeypatch, strategy, preset):
+@pytest.mark.parametrize("pov", [None, "aggressive", "passive"])
+def test_standard_during_a_run_brings_the_engine_to_the_leverage_on_the_card(cards, monkeypatch, strategy, preset, pov):
     from src.nadobro.strategy import bot_runtime, engine_runtime as er
 
     monkeypatch.setattr(
         "src.nadobro.venue.product_catalog.get_product_min_quote_notional_usd", lambda *a, **k: 2000.0)
+    cards.save(strategy, notional_usd=100.0, cycle_notional_usd=100.0)     # not the default margin
     cards.tap(f"strategy:pair:{strategy}:BTC")
+    if pov:
+        cards.tap(f"strategy:set_text:{strategy}:participation_preset:{pov}")
     cards.tap(f"strategy:preset:{strategy}:{preset}")
-    saved = cards.conf(strategy)
-    started_at = float(saved["mm_leverage_override"])
-    assert started_at > 5
-    # What the start path stores: the saved settings plus the resolved leverage.
-    state = {**saved, "strategy": strategy, "leverage": started_at, "pair_max_leverage": 50.0}
+    state = _start(cards, strategy)
+    assert state["leverage"] > 5 and bool(pov) == ("mm_cycle_notional_usd" in state)
+    assert _sizes(strategy, state)[1][0]
 
     card = plain(cards.tap(f"strategy:preset:{strategy}:standard"))
-    assert "default leverage (5x)" in card
-    bot_runtime._merge_saved_settings(1, state)
+    assert "leverage is now 5x" in card and "Position = $500" in card
+    bot_runtime._merge_saved_settings(UID, state)
 
-    assert er._effective_leverage(state) == 5.0
-    margin = float(state["notional_usd"])
+    assert state["notional_usd"] == 100.0 and state["leverage"] == er._effective_leverage(state) == 5.0
+    total, verdict = _sizes(strategy, state)
+    assert verdict[0], verdict
     if strategy != "rgrid":     # R-Grid sizes its rungs against the stop budget
-        cfg = er.map_strategy_config(strategy, state, Decimal(100), product="BTC-PERP", leverage=5)
-        assert float(cfg.get("total_amount_quote") or cfg["order_amount_quote"]) == margin * 5
+        assert total == 500.0
     for key in ("mm_leverage_override", "mm_quote_mode", "max_net_exposure_pct",
                 "min_order_notional_usd", "mm_collateral_safety_factor"):
         assert key not in state, key
+
+
+@pytest.mark.parametrize("strategy", MM)
+def test_a_lower_lev_button_during_a_paced_run_is_followed_too(cards, strategy):
+    from src.nadobro.strategy import bot_runtime
+
+    cards.save(strategy, notional_usd=100.0, cycle_notional_usd=100.0)
+    cards.tap(f"strategy:set_text:{strategy}:participation_preset:aggressive")
+    cards.tap(f"strategy:preset:{strategy}:turbo")
+    state = _start(cards, strategy)
+    cards.tap(f"strategy:set:{strategy}:mm_leverage_override:4")
+    bot_runtime._merge_saved_settings(UID, state)
+    total, verdict = _sizes(strategy, state)
+    assert total <= 400.0 and verdict[0] and state["leverage"] == 4.0
+
+
+@pytest.mark.parametrize("strategy", MM)
+@pytest.mark.parametrize("preset", ["turbo", "tiny"])
+def test_the_users_own_leverage_comes_back_and_a_second_tap_keeps_it(cards, monkeypatch, strategy, preset):
+    from src.nadobro.strategy import bot_runtime, engine_runtime as er
+
+    monkeypatch.setattr(
+        "src.nadobro.venue.product_catalog.get_product_min_quote_notional_usd", lambda *a, **k: 2000.0)
+    cards.save(strategy, notional_usd=100.0, cycle_notional_usd=100.0, mm_leverage_override=3)
+    cards.tap(f"strategy:preset:{strategy}:{preset}")
+    state = _start(cards, strategy)
+    assert state["leverage"] > 5
+    for _ in range(2):
+        card = plain(cards.tap(f"strategy:preset:{strategy}:standard"))
+        assert cards.conf(strategy)["mm_leverage_override"] == 3
+        assert "leverage is now 3x" in card and "Position = $300" in card
+    bot_runtime._merge_saved_settings(UID, state)
+    assert state["leverage"] == er._effective_leverage(state) == 3.0
+
+
+def test_a_tiny_row_older_than_the_preset_marker_is_still_cleared(cards):
+    cards.save("grid", mm_leverage_override=22, min_order_notional_usd=2000.0, mm_collateral_safety_factor=1.1)
+    cards.tap("strategy:preset:grid:standard")
+    assert not {"mm_leverage_override", "min_order_notional_usd", "mm_collateral_safety_factor"} & set(cards.conf("grid"))
 
 
 def test_a_run_started_at_its_own_leverage_is_not_resized_by_the_merge(cards):
@@ -50,7 +118,7 @@ def test_a_run_started_at_its_own_leverage_is_not_resized_by_the_merge(cards):
     from src.nadobro.strategy import bot_runtime
 
     state = {"strategy": "grid", "leverage": 12.0, "pair_max_leverage": 50.0, "notional_usd": 75.0}
-    bot_runtime._merge_saved_settings(1, state)
+    bot_runtime._merge_saved_settings(UID, state)
     assert state["leverage"] == 12.0
 
 
@@ -62,7 +130,7 @@ def test_a_failed_settings_read_leaves_the_running_size_alone(cards, monkeypatch
 
     monkeypatch.setattr(cards.ss, "get_strategy_settings", _down)
     state = {"strategy": "mid", "leverage": 50.0, "mm_leverage_override": 50.0, "mm_quote_mode": "touch"}
-    bot_runtime._merge_saved_settings(1, state)
+    bot_runtime._merge_saved_settings(UID, state)
     assert state["mm_leverage_override"] == 50.0 and state["mm_quote_mode"] == "touch"
 
 

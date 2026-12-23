@@ -163,40 +163,35 @@ def _replace_mm_preset(
     with Turbo touch quotes and TP disabled), so transitions must be explicit.
     Unrelated/manual settings remain untouched.
 
-    Turbo also overwrites values the user owns (stop, spread, levels, cadence).
-    ``mm_preset_undo`` remembers what it wrote and what was there before, so
-    leaving Turbo keeps a value the user changed since and puts the rest back
-    (ui-turbo-exit-resets-user-sl). A Turbo saved before that record existed
-    falls back to the defaults, as it always did.
+    Presets also overwrite values the user owns (leverage, stop, spread, levels,
+    cadence). ``mm_preset_undo`` remembers what was written and what was there
+    before, so leaving a preset keeps a value the user changed since and puts the
+    rest back (ui-turbo-exit-resets-user-sl). A preset saved before that record
+    existed falls back to the defaults, as it always did. "standard" is only that:
+    no preset. It never removes a leverage the user chose.
     """
     current = str(cfg.get("mm_preset") or "").lower()
     undo = cfg.pop("mm_preset_undo", None)
+    undo = undo if isinstance(undo, dict) else {}
+    wrote, before = undo.get("wrote") or {}, undo.get("before") or {}
+    # A Tiny saved before the ``mm_preset`` marker is known by the keys only it writes.
     if current == "turbo":
-        undo = undo if isinstance(undo, dict) else {}
-        wrote, before = undo.get("wrote") or {}, undo.get("before") or {}
-        for key in _turbo_preset_settings(strategy_id, 1.0):
-            if key == "mm_preset" or (key in wrote and cfg.get(key) != wrote[key]):
-                continue
-            cfg.pop(key, None)
-            if key in before:
-                cfg[key] = before[key]
-    elif current == "tiny":
-        for key in _TINY_PRESET_KEYS:
-            cfg.pop(key, None)
-    cfg.pop("mm_preset", None)
-
-    if preset_name == "standard":
-        # Preserve Standard's historical behavior: it clears Tiny overrides
-        # even for old rows that predate the mm_preset marker.
-        for key in _TINY_PRESET_KEYS:
-            cfg.pop(key, None)
+        owned = set(_turbo_preset_settings(strategy_id, 1.0)) - {"mm_preset"}
+    elif current == "tiny" or (not current and cfg.keys() & (_TINY_PRESET_KEYS - {"mm_leverage_override"})):
+        owned = set(_TINY_PRESET_KEYS)
     else:
-        owned = {k: v for k, v in (values or {}).items() if k != "mm_preset"}
-        if preset_name == "turbo":
-            cfg["mm_preset_undo"] = {
-                "wrote": owned, "before": {k: cfg[k] for k in owned if k in cfg},
-            }
-        cfg.update(owned)
+        owned = set()
+    for key in owned:
+        if key in wrote and cfg.get(key) != wrote[key]:
+            continue
+        cfg.pop(key, None)
+        if key in before:
+            cfg[key] = before[key]
+
+    if preset_name != "standard":
+        new = {k: v for k, v in (values or {}).items() if k != "mm_preset"}
+        cfg["mm_preset_undo"] = {"wrote": new, "before": {k: cfg[k] for k in new if k in cfg}}
+        cfg.update(new)
     cfg["mm_preset"] = preset_name
 
 
@@ -870,8 +865,8 @@ async def _handle_strategy(query, data, context, telegram_id):
         # Tiny Budget Preset auto-derives the leverage required to clear the venue
         # min_size floor for the selected pair and pins a tight safety factor so a
         # small wallet (e.g. $50) can quote on pairs that would otherwise reject.
-        # Standard Preset clears those overrides and returns to per-asset MAX leverage
-        # with the legacy safety cushion.
+        # Standard Preset removes what the active preset wrote and puts back the
+        # user's own values (default leverage when they never chose one).
         strategy_id = parts[2]
         preset_name = parts[3]
         if strategy_id not in {"grid", "rgrid", "dgrid", "mid"} or preset_name not in {"tiny", "standard", "turbo"}:
@@ -951,15 +946,14 @@ async def _handle_strategy(query, data, context, telegram_id):
             conf = _conf_for_card(settings, strategy_id, context, network)
             section = "setup"
             context.user_data[f"strategy_config_section:{strategy_id}"] = section
-            # Confirmation note so Standard is no longer a silent no-op: it clears
-            # the leverage override and returns to the leverage the run will
-            # resolve — read through _mm_effective_leverage so the number shown is
-            # the engine's, for a run that is live now as well as for the next one.
+            # Confirmation note so Standard is no longer a silent no-op. The leverage
+            # is read through _mm_effective_leverage so the number shown is the
+            # engine's, for a run that is live now as well as for the next one.
             deployed_std = _effective_margin_usd(conf) * _mm_effective_leverage(conf)
             std_note = _loc_fmt(
                 "*Standard preset applied*\n"
-                "✅ Preset overrides cleared, back to default leverage \\({lev}\\)\\. "
-                "Position \\= *{position}* \\(margin × leverage\\)\\. Pick a Lev button to override\\.",
+                "✅ Preset overrides cleared, leverage is now *{lev}*\\. "
+                "Position \\= *{position}* \\(margin × leverage\\)\\. Pick a Lev button to change it\\.",
                 lev=f"{_mm_effective_leverage(conf):.0f}x", position=f"${deployed_std:,.0f}",
             ) + "\n" + _preset_values_line(strategy_id, conf)
             body_std = _strategy_config_section_text(strategy_id, conf, network, section)

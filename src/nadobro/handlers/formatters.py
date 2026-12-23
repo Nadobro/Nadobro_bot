@@ -2119,16 +2119,16 @@ def fmt_status_overview(status: dict, onboarding: dict):
             lines.append(
                 f"{_loc('Rungs armed')}: *{escape_md(f'{_rungs}')}* "
                 f"\\({escape_md(f'{_per_side}/side x {_step_bp:.0f}bp')}\\) \\| "
-                f"{_loc('Stop')}: *{escape_md(f'{_stop:,.2f}') if _stop > 0 else 'n/a'}* "
+                f"{_loc('Stop')}: *{escape_md(price_text(_stop)) if _stop > 0 else 'n/a'}* "
                 f"\\| {_loc('Trail')}: *{_loc_md('armed') if _trail else _loc_md('not yet')}*"
             )
         lines.append(
-            f"{_loc('Anchor')}: *{escape_md(f'{anchor:,.2f}') if anchor > 0 else 'n/a'}* \\| "
+            f"{_loc('Anchor')}: *{escape_md(price_text(anchor)) if anchor > 0 else 'n/a'}* \\| "
             f"{_loc('Drift')}: *{escape_md(f'{drift_pct:.3f}%')}*"
         )
         lines.append(
-            f"{_loc('Buy VWAP')}: *{escape_md(f'{buy_exp:,.2f}') if buy_exp > 0 else 'n/a'}* \\| "
-            f"{_loc('Sell VWAP')}: *{escape_md(f'{sell_exp:,.2f}') if sell_exp > 0 else 'n/a'}*"
+            f"{_loc('Buy VWAP')}: *{escape_md(price_text(buy_exp)) if buy_exp > 0 else 'n/a'}* \\| "
+            f"{_loc('Sell VWAP')}: *{escape_md(price_text(sell_exp)) if sell_exp > 0 else 'n/a'}*"
         )
         lines.append(
             f"{_loc('Soft Reset')}: *{escape_md('ON' if reset_active else 'OFF')}* \\| "

@@ -1412,7 +1412,10 @@ def map_strategy_config(
     # preset multiplier × 24h volume, floored at min-notional, capped at
     # deployed). Use it as the per-order size in place of the deployed-budget
     # sizing. 0/unset → keep the deployed-based size (opt-out, unchanged).
-    _mm_chunk = _f(settings, "mm_cycle_notional_usd", 0.0)
+    # The chunk is frozen at start, so it is capped again at TODAY's deployed size:
+    # leverage lowered mid-run also lowers the per-order risk cap, and a larger
+    # chunk had every order refused (config-standard-preset-keeps-turbo-leverage).
+    _mm_chunk = min(_f(settings, "mm_cycle_notional_usd", 0.0), deployed)
     _chunk_dec = Decimal(str(_mm_chunk)) if _mm_chunk > 0 else None
     # The quoting spread is USER-SET, not one hardcoded value for everyone. Read
     # the strategy's own spread field (the frontend writes rgrid_spread_bp /

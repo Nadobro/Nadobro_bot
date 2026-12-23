@@ -28,7 +28,7 @@ import pytest
 
 from src.nadobro.strategy.engine_runtime import (
     ENGINE_MAPPED_STRATEGIES,
-    map_strategy_config,
+    map_risk_limits, map_strategy_config,
 )
 from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
 
@@ -2205,6 +2205,18 @@ def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, mon
     bot_runtime._merge_saved_settings(1, state)
     assert _effective_leverage(state) == DEFAULT_MM_LEVERAGE
     assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_paced_run_never_orders_more_than_its_current_deployed_size(strategy):
+    """config-standard-preset-keeps-turbo-leverage: POV pacing freezes the cycle size
+    at start. When the leverage falls during the run, the per-order risk cap follows
+    it at once; the frozen size did not, so every new order was refused."""
+    settings = {"notional_usd": 100.0, "leverage": 5.0, "levels": 1, "mm_cycle_notional_usd": 5000.0}
+    cfg = map_strategy_config(strategy, settings, Decimal(100), product="BTC-PERP", leverage=5)
+    cap = map_risk_limits(settings, strategy, leverage=5).max_single_order_quote
+    assert cap == Decimal(500)
+    assert Decimal(str(cfg.get("total_amount_quote") or cfg["order_amount_quote"])) <= cap
 
 
 def _needs_the_handlers():
