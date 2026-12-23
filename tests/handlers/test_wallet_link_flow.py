@@ -98,6 +98,7 @@ class Flow:
             monkeypatch.setattr(module, "get_user_wallet_info", lambda *_a, **_k: {"is_linked": False})
         monkeypatch.setattr(messages, "encrypt_with_server_key", lambda raw: raw)
         monkeypatch.setattr(messages, "save_linked_signer", lambda *a: self.saved.append(a))
+        monkeypatch.setattr(messages, "detach_previous_accounts", lambda *_a: [])
         # The reply-button path that does not go through the home card.
         monkeypatch.setattr(messages, "is_trade_card_mode_enabled", lambda: False)
         monkeypatch.setattr(messages, "active_network", self._active_network)
