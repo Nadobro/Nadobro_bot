@@ -135,3 +135,93 @@ def test_a_live_edit_keeps_the_fee_floor_of_the_spread_profile(engine):
         assert c.spread_floor_half_pct == floor
         assert min(c.spread_bid_pct, c.spread_ask_pct) >= floor
     asyncio.run(go())
+
+
+# -- config-vol-dn-midrun-edits-ignored ------------------------------------------
+
+def _vol(**over):
+    return {"strategy": "vol", "runs": 0, "leverage": 1, "session_margin_usd": 100.0,
+            "target_volume_usd": 10_000.0, "sl_pct": 5.0, **over}
+
+
+def test_a_volume_run_takes_a_tighter_target_and_stop_at_once(engine):
+    async def go():
+        state = _vol()
+        await engine.cycle(state)
+        c = engine.controller("vol")
+        assert (c.target_volume_usd, c.session_loss_limit_usd) == (10_000, 5)
+        state.update(target_volume_usd=2_000.0, sl_pct=2.0)      # the user's edit, merged
+        await engine.cycle(state)
+        assert engine.controller("vol") is c
+        assert (c.target_volume_usd, c.session_loss_limit_usd) == (2_000, 2)
+        # Back up again, but never past what the run was started with.
+        state.update(target_volume_usd=10_000.0, sl_pct=5.0)
+        await engine.cycle(state)
+        assert (c.target_volume_usd, c.session_loss_limit_usd) == (10_000, 5)
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_a_volume_run_never_exceeds_the_terms_the_user_agreed_to(engine, rebuild):
+    """The start card quotes fees for a margin, a target and a stop. A looser edit
+    waits for the next run, a rebuild included, and /status shows what runs."""
+    async def go():
+        state = _vol()
+        await engine.cycle(state)
+        state.update(target_volume_usd=100_000.0, sl_pct=10.0)
+        if rebuild:
+            await engine.er.RUNTIME.stop(UID, NET, "vol")
+        await engine.cycle(state)
+        c = engine.controller("vol")
+        assert (c.target_volume_usd, c.session_loss_limit_usd) == (10_000, 5)
+        assert (state["target_volume_usd"], state["sl_pct"]) == (10_000, 5)
+        state["sl_pct"] = 0.0                                    # "off" is looser still
+        await engine.cycle(state)
+        assert c.session_loss_limit_usd == 5
+    asyncio.run(go())
+
+
+def _dn(**over):
+    return {"strategy": "dn", "runs": 0, "leverage": 1, "fixed_margin_usd": 100.0,
+            "dn_hold_seconds": 21_600, "dn_cycles": 3, **over}
+
+
+def test_a_delta_neutral_edit_reaches_the_running_hedge_but_never_its_size(engine):
+    engine.adapter.auto_fill_market = True
+
+    async def go():
+        state = _dn()
+        await engine.cycle(state)
+        c = engine.controller("dn")
+        assert c.phase.value == "HOLDING" and c.hold_seconds == 21_600
+        placed = len(engine.adapter.placed)
+        state.update(dn_hold_seconds=3_600, dn_cycles=2, dn_cycle_gap_seconds=90,
+                     dn_max_drift_pct=2.0, fixed_margin_usd=500.0)
+        await engine.cycle(state)
+        assert engine.controller("dn") is c
+        assert (c.hold_seconds, c.total_cycles, c.cycle_gap_seconds) == (3_600, 2, 90)
+        assert c.max_drift_pct == Decimal("0.02") and c.min_hold_seconds == 3_600
+        assert c.leg_amount_quote == 100 and len(engine.adapter.placed) == placed
+        c.opened_at -= 3_601                                     # the NEW hold has passed
+        await engine.cycle(state)
+        assert c.phase.value != "HOLDING"
+    asyncio.run(go())
+
+
+def test_fewer_delta_neutral_cycles_end_the_run_instead_of_opening_another(engine):
+    engine.adapter.auto_fill_market = True
+
+    async def go():
+        state = _dn()
+        await engine.cycle(state)
+        c = engine.controller("dn")
+        c.opened_at -= 21_601
+        for _ in range(3):
+            await engine.cycle(state)
+        assert c.phase.value == "WAITING" and c.cycles_completed == 1
+        placed = len(engine.adapter.placed)
+        state["dn_cycles"] = 1
+        c.wait_until = 0.0
+        res = await engine.cycle(state)
+        assert res.get("done") is True and len(engine.adapter.placed) == placed
+    asyncio.run(go())

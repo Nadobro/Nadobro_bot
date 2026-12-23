@@ -761,6 +761,36 @@ def _apply_mid_controller_config(controller: Controller, configs: Dict[str, obje
     controller.apply_profile_floor()  # type: ignore[attr-defined]
 
 
+def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
+    """Keep a Volume run inside the target and stop it was started with.
+
+    config-vol-dn-midrun-edits-ignored: an edit during the run was shown but never
+    reached the controller. The start card is a consent (fees quoted for a margin, a
+    target and a stop), so an edit may tighten the run at once; a looser one waits for
+    the next run, across a rebuild too. ``state`` is re-merged from the saved settings
+    every cycle, so writing the running values back only makes /status truthful."""
+    if state.get("vol_run_target_usd") is None:
+        state["vol_run_target_usd"] = _f(state, "target_volume_usd", 0.0)
+    if state.get("vol_run_sl_pct") is None:
+        state["vol_run_sl_pct"] = _f(state, "sl_pct", 5.0)
+    target = _f(state, "vol_run_target_usd", 0.0)
+    state["target_volume_usd"] = min(target, _f(state, "target_volume_usd", target))
+    # 0 = no stop at all, the loosest value there is.
+    agreed_sl = _f(state, "vol_run_sl_pct", 5.0)
+    stops = [s for s in (agreed_sl, _f(state, "sl_pct", agreed_sl)) if s > 0]
+    state["sl_pct"] = min(stops) if stops else 0.0
+
+
+def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:
+    """Hand a running Volume / Delta Neutral controller the terms that may change
+    during a run. Never the size: what is open was sized at the start."""
+    if strategy == "vol" and isinstance(controller, VolumeBotController):
+        controller.target_volume_usd = _dec(configs["target_volume_usd"])
+        controller.session_loss_limit_usd = _dec(configs["vol_session_loss_limit_usd"])
+    elif strategy == "dn" and isinstance(controller, DeltaNeutralController):
+        controller.update_run_terms(configs)
+
+
 def _cap_mid_order_to_deployment(configs: Dict[str, object], limits: RiskLimits) -> None:
     """Never quote more per side than the size the user deployed.
 
@@ -3198,6 +3228,8 @@ async def _run_engine_cycle_locked(
     if strategy not in ENGINE_MAPPED_STRATEGIES:
         return {"success": False, "error": f"strategy '{strategy}' not engine-mapped"}
 
+    if strategy == "vol":
+        _hold_vol_run_terms(state)
     settings = {k: v for k, v in state.items() if not isinstance(v, (dict, list))}
     _start_lev = _f(settings, "leverage", 1)
     configs = map_strategy_config(strategy, settings, _dec(mid), product=product,
@@ -3683,6 +3715,10 @@ async def _run_engine_cycle_locked(
                     "engine live config updated user=%s network=%s strategy=%s",
                     telegram_id, network, strategy,
                 )
+
+    if strategy in ("vol", "dn"):
+        _push_run_terms(
+            strategy, RUNTIME._controllers.get((telegram_id, network, strategy)), configs)  # noqa: SLF001
 
     # Overlay read -> controller, every cycle and OUTSIDE the live-config path.
     # D-Grid weighs it when deciding a flip and R-Grid surfaces it on /status, but

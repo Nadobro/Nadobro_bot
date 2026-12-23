@@ -37,7 +37,7 @@ import time
 from decimal import Decimal
 from enum import Enum
 import inspect
-from typing import Optional
+from typing import Dict, Optional
 
 from src.nadobro.engine.controllers.controller_base import Controller
 from src.nadobro.engine.executor_base import Executor
@@ -89,15 +89,7 @@ class DeltaNeutralController(Controller):
         self.short_pair = str(self.cfg("trading_pair_short"))
         self.hedge_ratio = _dec(self.cfg("hedge_ratio", "1"))
         self.leg_amount_quote = _dec(self.cfg("leg_amount_quote", "50"))
-        self.max_drift_pct = _dec(self.cfg("max_drift_pct", "0.05"))
-        # Hold the hedged pair this long before closing both legs. Default 1h;
-        # the engine_runtime mapping clamps the user setting to [60s, 24h]. Note
-        # we only default on None — hold_seconds=0 is a valid "close immediately"
-        # value (used in tests), so a falsy-zero `or` fallback would be wrong.
-        self.hold_seconds = max(0, _int_cfg(self.cfg("hold_seconds"), 3600))
-        # Volume farming: repeat open→hold→close this many times.
-        self.total_cycles = max(1, _int_cfg(self.cfg("cycles"), 1))
-        self.cycle_gap_seconds = max(0, _int_cfg(self.cfg("cycle_gap_seconds"), 30))
+        self._read_run_terms()
         # Strictly 1x short by design; surfaced so the perp leg's executor and
         # the adapter size isolated margin = full notional.
         self.leverage = max(1, _int_cfg(self.cfg("leverage"), 1))
@@ -128,24 +120,6 @@ class DeltaNeutralController(Controller):
         self.cumulative_funding: Decimal = _dec(self.cfg("restore_funding_usd", "0") or "0")
         self._funding_reported: Decimal = self.cumulative_funding
 
-        # Hold + funding-flip exit (engine-v2): ``hold_seconds`` is the PLANNED
-        # CLOSE time (the user's "Hold"). The hedge closes when it elapses and is
-        # NEVER held past it. A confirmed funding flip closes BOTH legs EARLY
-        # (debounced) so the short stops paying funding; the user can also close
-        # manually any time, and the drift / dead-leg gates fire earlier still.
-        #   - funding_exit_enabled=False simply disables the early funding exit;
-        #     the hedge still closes at hold_seconds.
-        #   - the short earns funding while rate > flip_threshold; "flip" =
-        #     rate <= flip_threshold for funding_flip_confirmations polls in a row.
-        # ``min_hold_seconds`` is retained only as the max_hold floor (so a
-        # configured max cap can never be shorter than the hold itself).
-        self.min_hold_seconds = self.hold_seconds
-        _max_hold = max(0, _int_cfg(self.cfg("max_hold_seconds"), 86400))
-        self.max_hold_seconds = max(_max_hold, self.min_hold_seconds) if _max_hold > 0 else 0
-        self.funding_exit_enabled = bool(self.cfg("funding_exit_enabled", True))
-        self.funding_flip_threshold = _dec(self.cfg("funding_flip_threshold", "0"))
-        self.funding_flip_confirmations = max(1, _int_cfg(self.cfg("funding_flip_confirmations"), 2))
-        self.funding_poll_seconds = max(0, _int_cfg(self.cfg("funding_poll_seconds"), 60))
         # Last observed perp funding rate + consecutive-unfavorable debounce,
         # surfaced for status/telemetry (dn_last_funding_rate / dn_unfavorable_count).
         self.last_funding_rate: Optional[Decimal] = None
@@ -171,6 +145,50 @@ class DeltaNeutralController(Controller):
         # User-facing execution events, drained by engine_runtime each tick
         # (same transport as the regime gate's pause/resume notifications).
         self._dn_events: list[dict] = []
+
+    # -- run terms ---------------------------------------------------------
+    # How long, how often and when to get out. Never the leg size or hedge ratio.
+    _RUN_TERM_KEYS = (
+        "max_drift_pct", "hold_seconds", "max_hold_seconds", "cycles", "cycle_gap_seconds",
+        "funding_exit_enabled", "funding_flip_threshold", "funding_flip_confirmations",
+        "funding_poll_seconds",
+    )
+
+    def _read_run_terms(self) -> None:
+        self.max_drift_pct = _dec(self.cfg("max_drift_pct", "0.05"))
+        # Hold the hedged pair this long before closing both legs. Default 1h;
+        # the engine_runtime mapping clamps the user setting to [60s, 24h]. Note
+        # we only default on None — hold_seconds=0 is a valid "close immediately"
+        # value (used in tests), so a falsy-zero `or` fallback would be wrong.
+        self.hold_seconds = max(0, _int_cfg(self.cfg("hold_seconds"), 3600))
+        # Volume farming: repeat open→hold→close this many times.
+        self.total_cycles = max(1, _int_cfg(self.cfg("cycles"), 1))
+        self.cycle_gap_seconds = max(0, _int_cfg(self.cfg("cycle_gap_seconds"), 30))
+        # Hold + funding-flip exit (engine-v2): ``hold_seconds`` is the PLANNED
+        # CLOSE time (the user's "Hold"). The hedge closes when it elapses and is
+        # NEVER held past it. A confirmed funding flip closes BOTH legs EARLY
+        # (debounced) so the short stops paying funding; the user can also close
+        # manually any time, and the drift / dead-leg gates fire earlier still.
+        #   - funding_exit_enabled=False simply disables the early funding exit;
+        #     the hedge still closes at hold_seconds.
+        #   - the short earns funding while rate > flip_threshold; "flip" =
+        #     rate <= flip_threshold for funding_flip_confirmations polls in a row.
+        # ``min_hold_seconds`` is retained only as the max_hold floor (so a
+        # configured max cap can never be shorter than the hold itself).
+        self.min_hold_seconds = self.hold_seconds
+        _max_hold = max(0, _int_cfg(self.cfg("max_hold_seconds"), 86400))
+        self.max_hold_seconds = max(_max_hold, self.min_hold_seconds) if _max_hold > 0 else 0
+        self.funding_exit_enabled = bool(self.cfg("funding_exit_enabled", True))
+        self.funding_flip_threshold = _dec(self.cfg("funding_flip_threshold", "0"))
+        self.funding_flip_confirmations = max(1, _int_cfg(self.cfg("funding_flip_confirmations"), 2))
+        self.funding_poll_seconds = max(0, _int_cfg(self.cfg("funding_poll_seconds"), 60))
+
+    def update_run_terms(self, configs: Dict[str, object]) -> None:
+        """Take the user's edits during a run (config-vol-dn-midrun-edits-ignored)."""
+        fresh = {k: configs[k] for k in self._RUN_TERM_KEYS if k in configs}
+        if any(self.configs.get(k) != v for k, v in fresh.items()):
+            self.configs.update(fresh)
+            self._read_run_terms()
 
     # -- helpers ----------------------------------------------------------
     def _emit_dn(self, kind: str, detail: str = "") -> None:
@@ -907,6 +925,10 @@ class DeltaNeutralController(Controller):
             self.phase = DNPhase.WAITING
 
     async def _tick_waiting(self) -> None:
+        if self.cycles_completed >= self.total_cycles:
+            # The user lowered the cycle count to what has already been done.
+            self.phase = DNPhase.DONE
+            return
         if self.wait_until is not None and time.time() >= self.wait_until:
             self.wait_until = None
             self.phase = DNPhase.OPENING
