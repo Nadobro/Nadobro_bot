@@ -7,6 +7,7 @@ with user-defined parameters (margin, leverage, TP/SL, cumulative limits).
 import asyncio
 import json
 import logging
+import threading
 import time
 from datetime import datetime
 from typing import Optional
@@ -24,6 +25,7 @@ from src.nadobro.models.database import (
     stop_copy_mirror,
     request_copy_mirror_stop,
     pause_copy_mirror,
+    pause_copy_mirrors,
     resume_copy_mirror,
     count_user_active_mirrors,
     get_mirrors_for_trader,
@@ -55,7 +57,7 @@ from src.nadobro.models.database import (
 )
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.users.user_service import get_user, get_user_nado_client
-from src.nadobro.trading.trade_service import execute_market_order, execute_limit_order
+from src.nadobro.trading.trade_service import _SUBMIT_UNKNOWN_PREFIX, execute_limit_order, execute_market_order
 from src.nadobro.venue.nado_client import NadoClient
 from src.nadobro.venue.nado_archive import query_order_by_digest, query_orders_by_digests
 from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd
@@ -109,6 +111,8 @@ LOST_ORDER_WINDOW_SECONDS = 120.0
 # How long a maker order with unknown fate (cancel failed / archive silent)
 # may stay pending before a confirmed-cancel is declared unfilled anyway.
 MAKER_PENDING_GIVE_UP_SECONDS = max(60.0, env_float("NADO_COPY_MAKER_PENDING_GIVE_UP_SECONDS", 600.0))
+# How often boot tries to pause the mirrors before it leaves that to the poller.
+BOOT_PAUSE_ATTEMPTS = 3
 # COPY-SWEEP-CONFIRM: an external close with no bracket-fill evidence must be
 # observed on two polls at least this far apart before it books. A transient
 # venue/archive read flap (isolated-subaccount discovery returns [] whenever
@@ -142,8 +146,18 @@ _TP_BREACH_FIRST_SEEN: dict[int, float] = {}
 # product has an entry here the open loop must never place another order on
 # it (a live resting order + a fresh order = double exposure).
 _PENDING_MAKER_OPENS: dict[tuple[int, int], dict] = {}
-# (mirror_id, product_id) the user was told about: no budget left to copy it.
-_BUDGET_NOTICES: set[tuple[int, int]] = set()
+# (mirror_id, product_id, reason) the user was told about: why it is not copied.
+_NOTICES: set[tuple[int, int, str]] = set()
+# copy_positions.id -> the order now changing that row (see _trade_row).
+_ROW_ORDERS: dict[int, dict] = {}
+# Rows whose order is being sent or booked by some thread right now.
+_ROW_ORDERS_IN_HAND: set[int] = set()
+# Guards the two order records above: the poller and a Stop tap run on different threads.
+_ORDERS_LOCK = threading.RLock()
+_orders_restored = False
+# Boot could not pause the mirrors yet: until it has, nothing is copied.
+_stand_down_pending = False
+_stand_down_mirrors: Optional[list] = None
 _bot_app = None
 _poll_task: Optional[asyncio.Task] = None
 
@@ -152,49 +166,87 @@ _poll_task: Optional[asyncio.Task] = None
 # TP marker they must survive a redeploy — a forgotten pending means a resting
 # order that can fill behind a stopped/paused mirror with nobody watching.
 _PENDING_STATE_KEY = "copy_pending_maker_opens"
+# The same for the orders on tracked rows.
+_ROW_ORDER_STATE_KEY = "copy_row_orders"
+
+
+def _persist_orders(key: str, snapshot) -> None:
+    # Never over records of the previous process that were not read yet.
+    if not _restore_saved_orders():
+        return
+    try:
+        with _ORDERS_LOCK:
+            set_bot_state(key, snapshot())
+    except Exception:  # noqa: BLE001 - persistence is best-effort; memory stays authoritative
+        logger.warning("copy order records not persisted (%s)", key, exc_info=True)
 
 
 def _persist_pending_maker_opens() -> None:
-    try:
-        set_bot_state(
-            _PENDING_STATE_KEY,
-            {f"{k[0]}:{k[1]}": v for k, v in _PENDING_MAKER_OPENS.items()},
-        )
-    except Exception:  # noqa: BLE001 - persistence is best-effort; memory stays authoritative
-        logger.warning("copy pending-maker persist failed", exc_info=True)
+    _persist_orders(_PENDING_STATE_KEY, lambda: {f"{k[0]}:{k[1]}": v for k, v in _PENDING_MAKER_OPENS.items()})
+
+
+def _persist_row_orders() -> None:
+    _persist_orders(_ROW_ORDER_STATE_KEY, lambda: {str(k): v for k, v in _ROW_ORDERS.items()})
 
 
 def _register_pending_maker_open(mirror_id: int, pid: int, pending: dict) -> None:
-    _PENDING_MAKER_OPENS[(int(mirror_id), int(pid))] = pending
+    with _ORDERS_LOCK:
+        _PENDING_MAKER_OPENS[(int(mirror_id), int(pid))] = pending
     _persist_pending_maker_opens()
 
 
 def _pop_pending_maker_open(mirror_id: int, pid: int) -> None:
-    if _PENDING_MAKER_OPENS.pop((int(mirror_id), int(pid)), None) is not None:
+    with _ORDERS_LOCK:
+        popped = _PENDING_MAKER_OPENS.pop((int(mirror_id), int(pid)), None)
+    if popped is not None:
         _persist_pending_maker_opens()
 
 
-def _load_pending_maker_opens() -> None:
-    """Restore unresolved maker opens across a restart. This is stand-down
-    hygiene (reconcile/cancel orders whose fate was unknown), NOT a strategy
-    resume — booking a fill that already happened is accounting, not trading."""
+def _restore_saved_orders() -> bool:
+    """Read back, once per process, the orders whose fate was open at the last shutdown.
+    This is stand-down hygiene (reconcile/cancel), NOT a strategy resume - booking a fill
+    that already happened is accounting, not trading. False when they cannot be read."""
+    global _orders_restored
+    with _ORDERS_LOCK:
+        if _orders_restored:
+            return True
+        try:
+            _load_pending_maker_opens()
+            for key, value in _saved_orders(_ROW_ORDER_STATE_KEY).items():
+                if str(key).isdigit() and isinstance(value, dict):
+                    _ROW_ORDERS.setdefault(int(key), value)
+        except Exception:  # noqa: BLE001 - unknown is not "none"; asked again
+            logger.warning("copy order records of the last run could not be read", exc_info=True)
+            return False
+        _orders_restored = True
+        return True
+
+
+def _saved_orders(key: str) -> dict:
+    data = get_bot_state(key) or {}
     try:
-        data = get_bot_state(_PENDING_STATE_KEY) or {}
-        if isinstance(data, str):
-            data = json.loads(data)
-        for key, value in (data or {}).items():
-            try:
-                m, p = str(key).split(":", 1)
-                _PENDING_MAKER_OPENS.setdefault((int(m), int(p)), dict(value))
-            except (TypeError, ValueError):
-                continue
-        if _PENDING_MAKER_OPENS:
-            logger.warning(
-                "copy pending-maker opens restored after restart: %s",
-                sorted(_PENDING_MAKER_OPENS),
-            )
-    except Exception:  # noqa: BLE001 - a failed restore must not block polling
-        logger.warning("copy pending-maker restore failed", exc_info=True)
+        data = json.loads(data) if isinstance(data, str) else data
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        logger.error("saved copy orders %s are unusable and were ignored", key)
+        return {}
+    return data
+
+
+def _load_pending_maker_opens() -> None:
+    """Restore unresolved maker opens across a restart."""
+    for key, value in _saved_orders(_PENDING_STATE_KEY).items():
+        try:
+            m, p = str(key).split(":", 1)
+            _PENDING_MAKER_OPENS.setdefault((int(m), int(p)), dict(value))
+        except (TypeError, ValueError):
+            continue
+    if _PENDING_MAKER_OPENS:
+        logger.warning(
+            "copy pending-maker opens restored after restart: %s",
+            sorted(_PENDING_MAKER_OPENS),
+        )
 
 
 def _close_result_ok(result: Optional[dict]) -> tuple[bool, str]:
@@ -219,14 +271,19 @@ def _clear_mirror_runtime_state(mirror_id: int) -> None:
     _TP_BREACH_FIRST_SEEN.pop(int(mirror_id), None)
     for key in [k for k in _EXTERNAL_CLOSE_SUSPECTS if k[0] == int(mirror_id)]:
         _EXTERNAL_CLOSE_SUSPECTS.pop(key, None)
-    for notice in [k for k in _BUDGET_NOTICES if k[0] == int(mirror_id)]:
-        _BUDGET_NOTICES.discard(notice)
-    popped = False
-    for key in [k for k in _PENDING_MAKER_OPENS if k[0] == int(mirror_id)]:
-        _PENDING_MAKER_OPENS.pop(key, None)
-        popped = True
-    if popped:
+    for notice in [k for k in _NOTICES if k[0] == int(mirror_id)]:
+        _NOTICES.discard(notice)
+    with _ORDERS_LOCK:
+        opens = [k for k in _PENDING_MAKER_OPENS if k[0] == int(mirror_id)]
+        for key in opens:
+            _PENDING_MAKER_OPENS.pop(key, None)
+        row_orders = [k for k, o in _ROW_ORDERS.items() if o.get("mirror_id") == int(mirror_id)]
+        for row_id in row_orders:
+            _ROW_ORDERS.pop(row_id, None)
+    if opens:
         _persist_pending_maker_opens()
+    if row_orders:
+        _persist_row_orders()
 
 
 def set_copy_bot_app(app):
@@ -290,7 +347,7 @@ def _end_if_wallet_changed(mirror: dict) -> Optional[str]:
         close_copy_position(row["id"], pnl=0.0, reason="wallet_changed")
     left += [
         str(p.get("product_name") or key[1])
-        for key, p in _PENDING_MAKER_OPENS.items() if key[0] == mirror_id
+        for key, p in list(_PENDING_MAKER_OPENS.items()) if key[0] == mirror_id
     ]
     stop_copy_mirror(mirror_id)
     _clear_mirror_runtime_state(mirror_id)
@@ -774,7 +831,10 @@ def get_user_mirrors(telegram_id: int) -> list[dict]:
     return get_user_copies(telegram_id)
 
 
-def _flatten_mirror_positions(mirror_id: int, user_id: int, network: str, reason: str = "user_stop") -> tuple[int, float, float, list[str]]:
+def _flatten_mirror_positions(
+    mirror_id: int, user_id: int, network: str, reason: str = "user_stop", venue: Optional[dict] = None,
+) -> tuple[int, float, float, list[str]]:
+    """Close every tracked copy. ``venue``: the positions read of this poll, if there is one."""
     mirror = get_copy_mirror(mirror_id) or {}
     if _on_other_wallet(user_id, mirror.get("follower_address")):
         # Re-linked since the caller looked; the next poll ends the mirror.
@@ -795,35 +855,25 @@ def _flatten_mirror_positions(mirror_id: int, user_id: int, network: str, reason
                 f"product {key[1]}: a maker open is still unresolved "
                 "(order fate unknown) — stop will retry"
             )
+    if venue is None and open_positions:
+        _client, venue = _read_follower(user_id, network)
     for cp in open_positions:
         product_name = cp.get("product_name", "")
-        product_key = product_name.replace("-PERP", "")
         size = float(cp.get("size", 0) or 0.0)
         if size <= 0:
             continue
         try:
-            result = execute_market_order(
-                telegram_id=user_id,
-                product=product_key,
-                size=size,
-                is_long=cp["side"].upper() != "LONG",
-                leverage=float(cp.get("leverage", 1.0) or 1.0),
-                slippage_pct=1.5,
-                enforce_rate_limit=False,
-                reduce_only=True,
-                source="copy",
-                network=network,
-                strategy_session_id=session_id,
+            res = _trade_row(
+                mirror_id, cp, user_id=user_id, network=network, session_id=session_id,
+                kind="close", reason=reason, size=size, held=_held_like(cp, venue, network),
             )
-            ok, close_err = _close_result_ok(result)
-            if not ok:
-                errors.append(f"{product_name}: {close_err}")
+            if not res["ok"]:
+                errors.append(f"{product_name}: {res['error']}")
                 continue
-            pnl, _fee, close_price, rest = _book_copy_close(mirror_id, cp, result, network, reason)
-            total_pnl += pnl
-            total_notional += (size - rest) * float(close_price or cp.get("entry_price") or 0.0)
-            if rest:
-                errors.append(f"{product_name}: closed partly, {rest:g} still open")
+            total_pnl += res["pnl"]
+            total_notional += res["done"] * float(res["price"] or cp.get("entry_price") or 0.0)
+            if res["rest"]:
+                errors.append(f"{product_name}: closed partly, {res['rest']:g} still open")
                 continue
             closed += 1
         except Exception as e:
@@ -1004,43 +1054,56 @@ async def boot_stand_down_mirrors() -> int:
     no rail) until resumed — the notification says so explicitly and carries
     the same Resume/Stop controls as the copy dashboard. Returns the number
     of mirrors paused.
+
+    When the pause cannot be confirmed the poller goes on trying
+    (:func:`_poll_all_mirrors`) and copies nothing until it is.
     """
-    # F-3: restore maker opens whose fate was unknown at the last shutdown into
-    # the in-memory set. A restored pending is a possibly-resting live order;
-    # the poll loop's pending-resolution pass (_poll_all_mirrors) cancels it or
-    # books its fill regardless of whether the mirror ends up paused here — so
-    # pausing below is safe and does NOT strand the order (the earlier boot
-    # re-arm only covered mirrors the active-query returned, missing paused
-    # ones — audit F3-1).
-    await run_blocking(_load_pending_maker_opens)
-    if _PENDING_MAKER_OPENS:
-        logger.warning(
-            "boot: %d mirror(s) carry restored pending maker opens — the poller "
-            "will resolve them: %s",
-            len({k[0] for k in _PENDING_MAKER_OPENS}), sorted(_PENDING_MAKER_OPENS),
-        )
+    global _stand_down_pending
+    _stand_down_pending = True
+    for attempt in range(BOOT_PAUSE_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(attempt)
+        paused = await _finish_boot_stand_down()
+        if paused is not None:
+            return paused
+    logger.error("boot stand-down: copy mirrors could not be paused; nothing is copied until they are")
+    return 0
 
-    mirrors = await run_blocking(get_all_active_mirrors_v2)
-    # A failed user stop is intentionally included in the poller even if it
-    # used to be paused. It must never be paused again on redeploy: its
-    # flatten-only retry path is the remaining safety mechanism.
-    mirrors = [m for m in (mirrors or []) if not m.get("stop_requested")]
 
-    if not mirrors:
-        return 0
+async def _finish_boot_stand_down() -> Optional[int]:
+    """Pause what was copying when the bot stopped and tell the owners; None when that
+    could not be confirmed. Safe to repeat."""
+    global _stand_down_pending, _stand_down_mirrors
+    try:
+        # F-3: maker opens whose fate was unknown at the last shutdown may be resting
+        # live orders. The poller cancels them or books their fill even for a paused
+        # mirror, so pausing strands none (audit F3-1).
+        if not await run_blocking(_restore_saved_orders):
+            return None
+        # A failed user stop is intentionally included in the poller even if it
+        # used to be paused. It must never be paused again on redeploy: its
+        # flatten-only retry path is the remaining safety mechanism.
+        if _stand_down_mirrors is None:
+            _stand_down_mirrors = [
+                m for m in await run_blocking(get_all_active_mirrors_v2) or [] if not m.get("stop_requested")
+            ]
+        # Kept while the pause is unconfirmed: one that landed without its reply no longer
+        # shows up as active, and its owner must be told.
+        mirrors = _stand_down_mirrors
+        if mirrors:
+            paused = set(await run_blocking(pause_copy_mirrors, [int(m["id"]) for m in mirrors]))
+            mirrors = [m for m in mirrors if int(m["id"]) in paused]
+    except Exception:  # noqa: BLE001 - not confirmed; asked again
+        logger.warning("boot stand-down: pausing the copy mirrors failed", exc_info=True)
+        return None
+    _stand_down_pending = False
+    _stand_down_mirrors = None
 
     by_user: dict[int, list[dict]] = {}
     for m in mirrors:
         by_user.setdefault(int(m["user_id"]), []).append(m)
 
-    paused = 0
     for user_id, user_mirrors in by_user.items():
-        for m in user_mirrors:
-            try:
-                await run_blocking(pause_copy_mirror, int(m["id"]))
-                paused += 1
-            except Exception:  # noqa: BLE001 - one bad row must not block the boot
-                logger.warning("boot stand-down: pause failed for mirror %s", m.get("id"), exc_info=True)
         try:
             from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -1065,14 +1128,15 @@ async def boot_stand_down_mirrors() -> int:
             await _notify_user(user_id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
         except Exception:  # noqa: BLE001 - notify is best-effort; the stand-down already happened
             logger.warning("boot stand-down: notify failed for user %s", user_id, exc_info=True)
-    return paused
+    return len(mirrors)
 
 
 async def _poll_loop():
     """Main polling loop: check all active mirrors and sync positions."""
     while True:
         try:
-            await _poll_all_mirrors()
+            if await run_blocking(_restore_saved_orders):
+                await _poll_all_mirrors()
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -1102,7 +1166,11 @@ async def _global_pause_blocks_opens() -> bool:
 async def _poll_all_mirrors():
     """Poll all active mirrors and process position changes."""
     synced_ids: set[int] = set()
+    standing_down = _stand_down_pending and await _finish_boot_stand_down() is None
     mirrors = await run_blocking(get_all_active_mirrors_v2)
+    if standing_down:
+        # Redeploys never resume trading. A stop the user asked for goes on.
+        mirrors = [m for m in mirrors or [] if m.get("stop_requested")]
     # One read per cycle, applied to every mirror below. Blocks opens/scale-ups
     # only; the stop-retry pass above and leader-close mirroring stay alive.
     opens_blocked = await _global_pause_blocks_opens()
@@ -1168,7 +1236,11 @@ async def _poll_all_mirrors():
     # the mirror is paused is the exact naked-fill risk the persistence exists
     # to prevent. Resolution cancels the order or books its fill; it never
     # mirrors new leader opens, so it respects pause semantics.
-    orphan_pending_ids = {k[0] for k in _PENDING_MAKER_OPENS} - synced_ids
+    # The same goes for an unconfirmed order on a tracked row: find out while it can
+    # still be told apart from what the user does on a paused copy.
+    orphan_pending_ids = {k[0] for k in list(_PENDING_MAKER_OPENS)}
+    orphan_pending_ids |= {o["mirror_id"] for o in list(_ROW_ORDERS.values())}
+    orphan_pending_ids -= synced_ids
     for mirror_id in orphan_pending_ids:
         try:
             mirror = await run_blocking(get_copy_mirror, mirror_id)
@@ -1178,6 +1250,14 @@ async def _poll_all_mirrors():
                 await run_blocking(_clear_mirror_runtime_state, mirror_id)
                 continue
             await _resolve_pending_maker_opens_for_mirror(mirror)
+            if any(o["mirror_id"] == mirror_id for o in list(_ROW_ORDERS.values())) and not await run_blocking(
+                _on_other_wallet, mirror["user_id"], mirror.get("follower_address")
+            ):
+                rows = {cp["product_id"]: cp for cp in await run_blocking(get_open_copy_positions, mirror_id) or []}
+                client, venue = await run_blocking(
+                    _read_follower, mirror["user_id"], str(mirror.get("network", "mainnet"))
+                )
+                await _settle_row_orders(mirror, rows, venue, client)
         except Exception as e:
             logger.error(
                 "Copy pending-only resolution failed for mirror %s: %s",
@@ -1360,7 +1440,10 @@ def _committed_margin(mirror_id: int, rows, margin_per_trade: float) -> float:
     for cp in rows:
         lev = max(1.0, float(cp.get("leverage") or 1.0))
         total += float(cp.get("size") or 0.0) * float(cp.get("entry_price") or 0.0) / lev
-    for key, p in _PENDING_MAKER_OPENS.items():
+    for order in list(_ROW_ORDERS.values()):
+        if order["mirror_id"] == int(mirror_id) and order["kind"] == "add":
+            total += order["size"] * order["price"] / max(1.0, float(order.get("leverage") or 1.0))
+    for key, p in list(_PENDING_MAKER_OPENS.items()):
         if key[0] != int(mirror_id):
             continue
         value = float(p.get("size") or 0.0) * float(p.get("price") or 0.0)
@@ -1426,18 +1509,56 @@ async def _mid_price(client, pid: int) -> float:
         return 0.0
 
 
-async def _tell_budget_used(mirror_id: int, user_id: int, pid: int, product: str, budget: float) -> None:
-    """Say once per product that the budget, not a fault, is why it is not copied."""
-    if (int(mirror_id), int(pid)) in _BUDGET_NOTICES:
+async def _tell_once(mirror_id: int, user_id: int, pid: int, reason: str, template: str, **fmt) -> None:
+    """Say why a product is not copied once, not every poll."""
+    notice = (int(mirror_id), int(pid), reason)
+    if notice in _NOTICES:
         return
-    _BUDGET_NOTICES.add((int(mirror_id), int(pid)))
-    logger.info("copy: no budget left for product %s (mirror %s)", pid, mirror_id)
-    await _notify_user(user_id, await run_blocking(
-        _user_text, user_id,
+    _NOTICES.add(notice)
+    logger.info("copy: product %s is held back (%s, mirror %s)", pid, reason, mirror_id)
+    await _notify_user(user_id, await run_blocking(_user_text, user_id, template, **fmt))
+
+
+async def _tell_budget_used(mirror_id: int, user_id: int, pid: int, product: str, budget: float) -> None:
+    await _tell_once(
+        mirror_id, user_id, pid, "budget",
         "📋 {product} was not opened or increased: your open copied positions already use your "
         "${budget} budget for this trader.",
         product=product, budget=f"{budget:,.0f}",
-    ))
+    )
+
+
+def _strategy_runs_on(user_id: int, network: str, product: str) -> Optional[bool]:
+    """Whether one of the user's strategies trades this market now. It shares the one net
+    position the account has there with a copy. None when it cannot be read."""
+    from src.nadobro.strategy.bot_runtime import _load_state
+
+    try:
+        state = _load_state(int(user_id), str(network))
+    except Exception:  # noqa: BLE001 - unknown is not "none"
+        logger.warning("copy: strategy state of user %s unreadable", user_id, exc_info=True)
+        return None
+    return bool(state.get("running")) and _market(state.get("product")) == _market(product)
+
+
+def _market(product) -> str:
+    return str(product or "").upper().removesuffix("-PERP")
+
+
+async def _strategy_blocks(mirror_id: int, user_id: int, network: str, pid: int, product: str) -> bool:
+    """True when a copy may not open or grow on this market because a strategy trades it
+    (the user is told once) or because that cannot be told."""
+    running = await run_blocking(_strategy_runs_on, user_id, network, product)
+    if running:
+        await _tell_once(
+            mirror_id, user_id, pid, "strategy",
+            "📋 {product} is not copied while your strategy runs on it: both would trade the same "
+            "position. Copying it goes on when the strategy stops.",
+            product=product,
+        )
+    elif running is False:
+        _NOTICES.discard((int(mirror_id), int(pid), "strategy"))
+    return running is not False
 
 
 async def _sync_mirror_positions(
@@ -1477,12 +1598,22 @@ async def _sync_mirror_positions(
         # a tracked row) BEFORE the flatten reads open positions — otherwise
         # the stop completes while an order/fill is still out there.
         await _resolve_pending_maker_opens_for_mirror(mirror)
+        # An earlier close may have gone through, or the user closed it: book that
+        # instead of sending the close again. An unreadable account proves nothing.
+        rows = {cp["product_id"]: cp for cp in await run_blocking(get_open_copy_positions, mirror_id) or []}
+        venue = None
+        if rows:
+            client, venue = await run_blocking(_read_follower, user_id, network)
+            await _settle_row_orders(mirror, rows, venue, client)
+            if venue is not None:
+                await _sweep_external_closes(mirror, rows, venue, client)
         closed_count, total_pnl, _, errors = await run_blocking(
             _flatten_mirror_positions,
             mirror_id,
             user_id,
             str(network),
             "user_stop",
+            venue=venue,
         )
         if errors:
             logger.error(
@@ -1520,27 +1651,9 @@ async def _sync_mirror_positions(
     # degrade to DB-only behavior (no sweep, realized-only rail) rather than
     # block copying.
     max_entry_deviation_pct = float(mirror.get("max_entry_deviation_pct", 1.5) or 1.5)
-    venue_pos_by_product: dict = {}
-    venue_read_ok = False
-    try:
-        # A mirror is explicitly network-scoped. A user changing the app's
-        # current network must not disable another mirror; use the mirror's
-        # persisted network for its read/reconcile client as well as orders.
-        follower_client = await run_blocking(get_user_nado_client, user_id, network=network)
-    except Exception as e:  # noqa: BLE001 - reconcile is best-effort; degrade to DB-only
-        logger.debug("copy follower client unavailable for reconcile: %s", e)
-        follower_client = None
-    if follower_client is not None:
-        try:
-            for vp in (await run_blocking(follower_client.get_all_positions) or []):
-                try:
-                    if abs(float(vp.get("amount", 0) or 0)) > 0:
-                        venue_pos_by_product[int(vp.get("product_id", -1))] = vp
-                except (TypeError, ValueError):
-                    continue
-            venue_read_ok = True
-        except Exception as e:  # noqa: BLE001 - reconcile is best-effort
-            logger.debug("copy venue-position reconcile read failed: %s", e)
+    follower_client, venue = await run_blocking(_read_follower, user_id, network)
+    venue_read_ok = venue is not None
+    venue_pos_by_product: dict = venue or {}
 
     # F-4: is this venue read trustworthy enough to OPEN against? The
     # duplicate-open guard below keys off ``venue_pos_by_product``; a silent
@@ -1564,12 +1677,16 @@ async def _sync_mirror_positions(
     # bracket that FILLED on the venue, a manual close, or a liquidation.
     # Without this, a filled stop-loss left a phantom open row, zero booked
     # PnL, and a rail that never saw the loss.
-    swept_fees = 0.0
+    # Orders of an earlier poll whose reply was lost come first: the sweep would take
+    # what they did for something the user did.
+    swept_pnl, swept_fees = await _settle_row_orders(mirror, copy_pos_by_product, venue, follower_client)
+    cumulative_pnl += swept_pnl
     if venue_read_ok:
-        swept_pnl, swept_fees = await _sweep_external_closes(
+        swept_pnl, fees = await _sweep_external_closes(
             mirror, copy_pos_by_product, venue_pos_by_product, follower_client
         )
         cumulative_pnl += swept_pnl
+        swept_fees += fees
 
     # Unrealized PnL of the surviving open copy rows — venue uPnL scaled to
     # the copy's share of the venue position, mid-price fallback. The
@@ -1629,7 +1746,7 @@ async def _sync_mirror_positions(
                 title = "🎯 Copy Trading Auto-Stopped — Target Hit!"
                 detail = f"Cumulative profit hit {pnl_pct:.1f}% (target: {cumulative_take_profit_pct}%)"
             closed_count, total_pnl, _, errors = await run_blocking(
-                _flatten_mirror_positions, mirror_id, user_id, str(network), reason,
+                _flatten_mirror_positions, mirror_id, user_id, str(network), reason, venue=venue,
             )
             if errors:
                 # A rail fired but the flatten is incomplete: keep the mirror
@@ -1677,40 +1794,25 @@ async def _sync_mirror_positions(
         if pid not in leader_pos_map:
             # Leader closed this position — close ours too
             product_name = cp.get("product_name") or get_product_name(pid, network=network)
-            product_key = product_name.replace("-PERP", "")
+            if cp["id"] in _ROW_ORDERS:
+                continue                 # its close may already have gone through
             try:
-                # Close by opening opposite side
-                is_close_long = cp["side"].upper() != "LONG"
-                result = await run_blocking(
-                    execute_market_order,
-                    telegram_id=user_id,
-                    product=product_key,
-                    size=float(cp.get("size", 0)),
-                    is_long=is_close_long,
-                    leverage=float(cp.get("leverage", 1.0)),
-                    slippage_pct=1.5,
-                    enforce_rate_limit=False,
-                    reduce_only=True,
-                    source="copy",
-                    network=network,
-                    strategy_session_id=session_id,
+                res = await run_blocking(
+                    _trade_row, mirror_id, cp, user_id=user_id, network=network, session_id=session_id,
+                    kind="close", reason="leader_closed", size=float(cp.get("size", 0)),
+                    held=_held_like(cp, venue, network),
                 )
-                ok, close_err = _close_result_ok(result)
-                if not ok:
-                    # A duplicate-suppressed result must NOT be settled (it
-                    # closed nothing / carries another submit's fill). Leave
-                    # the row open; next poll retries once the intent frees.
-                    logger.warning("Failed to close copy position %s: %s", cp["id"], close_err)
+                if not res["ok"]:
+                    # Nothing was booked: the row stays open and the next poll goes on.
+                    logger.warning("Failed to close copy position %s: %s", cp["id"], res["error"])
                     continue
-                pnl, fee, _price, rest = await run_blocking(
-                    _book_copy_close, mirror_id, cp, result, network, "leader_closed"
-                )
-                if rest:
+                if res["rest"]:
                     logger.warning(
                         "copy close of position %s filled partly, %g left — next poll closes the rest",
-                        cp["id"], rest,
+                        cp["id"], res["rest"],
                     )
                     continue
+                pnl, fee = res["pnl"], res["fee"]
                 # Auto-post the Type A PnL card (+ Share button); fall back to
                 # the plain text notification if the card can't render.
                 _caption = (
@@ -1733,35 +1835,22 @@ async def _sync_mirror_positions(
         if pid in copy_pos_by_product:
             # Already tracking this position — update TP/SL if changed
             existing = copy_pos_by_product[pid]
+            if existing.get("id") in _ROW_ORDERS:
+                continue                 # an order on it is still unconfirmed
             if existing["side"].upper() != leader_pos["side"].upper():
-                product_name = existing.get("product_name") or get_product_name(pid, network=network)
-                product_key = product_name.replace("-PERP", "")
                 try:
-                    close_res = await run_blocking(
-                        execute_market_order,
-                        telegram_id=user_id,
-                        product=product_key,
-                        size=float(existing.get("size", 0)),
-                        is_long=existing["side"].upper() != "LONG",
-                        leverage=float(existing.get("leverage", 1.0)),
-                        slippage_pct=1.5,
-                        enforce_rate_limit=False,
-                        reduce_only=True,
-                        source="copy",
-                        network=network,
-                        strategy_session_id=session_id,
+                    res = await run_blocking(
+                        _trade_row, mirror_id, existing, user_id=user_id, network=network, session_id=session_id,
+                        kind="close", reason="leader_flipped_side", size=float(existing.get("size", 0)),
+                        held=_held_like(existing, venue, network),
                     )
-                    ok, close_err = _close_result_ok(close_res)
-                    if not ok:
-                        logger.error("Failed to flip copy position %s: %s", existing["id"], close_err)
+                    if not res["ok"]:
+                        logger.error("Failed to flip copy position %s: %s", existing["id"], res["error"])
                         continue
-                    _pnl, _fee, _price, rest = await run_blocking(
-                        _book_copy_close, mirror_id, existing, close_res, network, "leader_flipped_side"
-                    )
-                    if rest:
+                    if res["rest"]:
                         logger.warning(
                             "copy flip of position %s filled partly, %g left — next poll closes the rest",
-                            existing["id"], rest,
+                            existing["id"], res["rest"],
                         )
                         continue
                 except Exception as e:
@@ -1772,6 +1861,7 @@ async def _sync_mirror_positions(
                 resized = await _mirror_partial_close_if_needed(
                     existing, leader_pos, user_id, mirror_id, network,
                     session_id=session_id, follower_client=follower_client,
+                    held=_held_like(existing, venue, network),
                 )
                 if resized == "closed":
                     copy_pos_by_product.pop(pid, None)
@@ -1790,10 +1880,12 @@ async def _sync_mirror_positions(
                         follower_client=follower_client,
                         budget=total_allocated,
                         budget_left=_budget_left(copy_pos_by_product),
+                        held=_held_like(existing, venue, network),
+                        venue_ok=not venue_read_suspect,
                     )
                 await run_blocking(
                     _update_tp_sl_if_changed, existing, leader_pos, user_id, network,
-                    force=(resized in ("reduced", "added")), session_id=session_id,
+                    force=resized in ("reduced", "added") or bool(existing.get("resized")), session_id=session_id,
                 )
                 continue
 
@@ -1831,6 +1923,10 @@ async def _sync_mirror_positions(
                 "tracked copy row (mirror %s) — reconcile before copying",
                 pid, mirror_id,
             )
+            continue
+
+        # Resting quotes of a strategy leave the account flat until they fill.
+        if await _strategy_blocks(mirror_id, user_id, str(network), pid, product_name):
             continue
 
         # COPY-NO-SLIPPAGE: skip a late entry that's drifted too far from the
@@ -1903,6 +1999,26 @@ async def _sync_mirror_positions(
                 await _tell_budget_used(mirror_id, user_id, pid, product_name, total_allocated)
                 continue
 
+            # On record from before it is sent until its row exists: a restart in between
+            # (the maker wait alone takes 20s) must not leave an order nobody knows of.
+            pending = {
+                "digest": "",
+                "user_id": user_id,
+                "product_key": product_key,
+                "product_name": product_name,
+                "is_long": is_long,
+                "leverage": leverage,
+                "leader_entry": float(leader_entry or 0.0),
+                "leader_size": float(leader_pos.get("size") or 0.0),
+                "size": copy_size,
+                "price": max(_mid, float(leader_entry)),
+                "accepts_until": time.time() + LOST_ORDER_WINDOW_SECONDS,
+                "follower_address": mirror.get("follower_address"),
+                "created_ts": time.time(),
+                "cancel_confirmed": False,
+            }
+            await run_blocking(_register_pending_maker_open, mirror_id, pid, pending)
+
             if MAKER_OPENS_ENABLED:
                 result = await run_blocking(
                     _execute_maker_open,
@@ -1914,6 +2030,7 @@ async def _sync_mirror_positions(
                     leverage=leverage,
                     network=str(network),
                     session_id=session_id,
+                    record=pending,
                 )
             else:
                 result = await run_blocking(
@@ -1931,22 +2048,14 @@ async def _sync_mirror_positions(
                 )
 
             if result.get("pending") or result.get("outcome_unknown"):
-                await run_blocking(_register_pending_maker_open, mirror_id, pid, {
-                    "digest": str(result.get("digest") or ""),
-                    "user_id": user_id,
-                    "product_key": product_key,
-                    "product_name": product_name,
-                    "is_long": is_long,
-                    "leverage": leverage,
-                    "leader_entry": float(leader_entry or 0.0),
-                    "leader_size": float(leader_pos.get("size") or 0.0),
-                    "size": float(result.get("size") or copy_size),
-                    "price": float(result.get("price") or max(_mid, float(leader_entry))),
-                    "accepts_until": _accepts_until(result),
-                    "follower_address": mirror.get("follower_address"),
-                    "created_ts": time.time(),
-                    "cancel_confirmed": bool(result.get("cancel_confirmed")),
-                })
+                pending.update(
+                    digest=str(result.get("digest") or ""),
+                    size=float(result.get("size") or copy_size),
+                    price=float(result.get("price") or pending["price"]),
+                    accepts_until=_accepts_until(result),
+                    cancel_confirmed=bool(result.get("cancel_confirmed")),
+                )
+                await run_blocking(_persist_pending_maker_opens)
                 logger.warning(
                     "copy open PENDING for mirror %s product %s digest %s — "
                     "fate unresolved (%s); no new orders on this product until resolved",
@@ -1969,7 +2078,7 @@ async def _sync_mirror_positions(
                     )
                 continue
 
-            if result.get("success"):
+            if result.get("success") and not result.get("duplicate"):
                 # Maker fills report the exact filled base (partials keep what
                 # filled); the market path what the order filled or was sent for.
                 open_size = float(result.get("filled_size") or 0.0) or _executed_size(result, copy_size)
@@ -1983,13 +2092,6 @@ async def _sync_mirror_positions(
                         mirror_id, pid, float(leader_entry),
                     )
                     fill_price = float(leader_entry)
-                # Open-side accounting: fee (exact from the archive on the
-                # maker path) and entry notional as volume.
-                await run_blocking(
-                    update_mirror_accounting, mirror_id,
-                    fees_delta=float(result.get("fee") or 0.0),
-                    volume_delta=fill_price * open_size,
-                )
                 # Record the copy position
                 copy_position_id = await run_blocking(
                     insert_copy_position,
@@ -2008,12 +2110,20 @@ async def _sync_mirror_positions(
                         "leader_size": leader_pos["size"],
                     },
                 )
+                await run_blocking(_pop_pending_maker_open, mirror_id, pid)
+                # Open-side accounting: fee (exact from the archive on the
+                # maker path) and entry notional as volume.
+                await run_blocking(
+                    update_mirror_accounting, mirror_id,
+                    fees_delta=float(result.get("fee") or 0.0),
+                    volume_delta=fill_price * open_size,
+                )
 
                 # Counts against the budget for the rest of this poll.
                 copy_pos_by_product[pid] = {
                     "size": open_size, "entry_price": fill_price, "leverage": leverage,
                 }
-                _BUDGET_NOTICES.discard((int(mirror_id), int(pid)))
+                _NOTICES.discard((int(mirror_id), int(pid), "budget"))
 
                 # COPY-STOP-RACE (post-open): a stop that landed while the
                 # order was in flight ran its flatten before this row existed.
@@ -2028,8 +2138,7 @@ async def _sync_mirror_positions(
                             "side": "long" if is_long else "short",
                             "product_name": product_name,
                         },
-                        product_key, open_size, is_long, leverage,
-                        str(network), session_id,
+                        product_key, open_size, leverage, str(network), session_id,
                     )
                     continue
 
@@ -2084,7 +2193,11 @@ async def _sync_mirror_positions(
                     + (f"\nTP: ${leader_pos['tp_price']:,.2f}" if leader_pos.get("tp_price") else "")
                     + (f"\nSL: ${leader_pos['sl_price']:,.2f}" if leader_pos.get("sl_price") else "")
                 )
-            elif result.get("error") == "maker_unfilled":
+                continue
+
+            # Nothing was opened.
+            await run_blocking(_pop_pending_maker_open, mirror_id, pid)
+            if result.get("error") == "maker_unfilled":
                 logger.info(
                     "copy maker open unfilled for %s (mirror %s) — retrying next poll",
                     product_key, mirror_id,
@@ -2112,8 +2225,8 @@ async def _positions_left_by_user(
                 await run_blocking(clear_reentry_block, mirror_id, pid)
                 del exits[pid]
         if leader_trusted:
-            for notice in [k for k in _BUDGET_NOTICES if k[0] == int(mirror_id) and k[1] not in leader_pos_map]:
-                _BUDGET_NOTICES.discard(notice)
+            for notice in [k for k in _NOTICES if k[0] == int(mirror_id) and k[1] not in leader_pos_map]:
+                _NOTICES.discard(notice)
         return exits
     except Exception:  # noqa: BLE001 - unknown is not "none"
         logger.warning("copy opens skipped: exits of mirror %s unreadable", mirror_id, exc_info=True)
@@ -2142,7 +2255,7 @@ def _place_tp_sl_orders(user_id: int, product_key: str, product_id: int,
                 network=network,
                 strategy_session_id=session_id,
             )
-            if result.get("success") and result.get("digest"):
+            if (result.get("success") or result.get("outcome_unknown")) and result.get("digest"):
                 digests["tp_order_digest"] = result.get("digest")
         except Exception as e:
             logger.warning("Failed to place TP for copy user %s: %s", user_id, e)
@@ -2163,7 +2276,7 @@ def _place_tp_sl_orders(user_id: int, product_key: str, product_id: int,
                 network=network,
                 strategy_session_id=session_id,
             )
-            if result.get("success") and result.get("digest"):
+            if (result.get("success") or result.get("outcome_unknown")) and result.get("digest"):
                 digests["sl_order_digest"] = result.get("digest")
         except Exception as e:
             logger.warning("Failed to place SL for copy user %s: %s", user_id, e)
@@ -2245,6 +2358,7 @@ def _execute_maker_open(
     leverage: float,
     network: str,
     session_id=None,
+    record: Optional[dict] = None,
 ) -> dict:
     """Maker-first copy open: post-only limit joined at the touch, short fill
     wait, cancel the remainder. Never pays taker fees or crosses the spread —
@@ -2264,6 +2378,8 @@ def _execute_maker_open(
                          not place another order on this product until it
                          resolves.
       cancel_confirmed — whether the venue acknowledged the cancel.
+    ``record`` is the caller's entry in _PENDING_MAKER_OPENS, completed and saved as
+    soon as the order's digest is known, before the wait.
     error == "maker_unfilled" means confirmed zero fill: retry next poll (the
     entry-deviation gate decides whether the entry is still worth taking).
     """
@@ -2309,6 +2425,9 @@ def _execute_maker_open(
         "accepts_until": _accepts_until(res, sent_at),
         "error": "maker order fate unknown (cancel/archive/positions unavailable)",
     }
+    if record is not None:
+        record.update({k: pending[k] for k in ("digest", "size", "price", "accepts_until")})
+        _persist_pending_maker_opens()
     if not digest:
         logger.error("copy maker open for user %s product %s has no digest", user_id, pid)
         return {**pending, "error": "order digest missing"}
@@ -2526,7 +2645,7 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
     network = str(mirror.get("network", "mainnet"))
     session_id = mirror.get("strategy_session_id")
     all_resolved = True
-    for key in [k for k in _PENDING_MAKER_OPENS if k[0] == mirror_id]:
+    for key in [k for k in list(_PENDING_MAKER_OPENS) if k[0] == mirror_id]:
         pending = _PENDING_MAKER_OPENS.get(key)
         if pending is None:
             continue
@@ -2546,10 +2665,10 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
         if state == "unknown":
             all_resolved = False
             continue
-        await run_blocking(_pop_pending_maker_open, mirror_id, pid)
         if pending.get("gave_up"):
             await _tell_open_unresolved(user_id, pending, pid, wallet)
         if state != "filled" or not result:
+            await run_blocking(_pop_pending_maker_open, mirror_id, pid)
             continue
         fill_price = float(result.get("price") or 0.0)
         open_size = float(result.get("filled_size") or 0.0)
@@ -2557,7 +2676,6 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
             # A fill with an unparsable price would silently vanish here. Keep
             # it pending so the venue-reconcile guard / next resolution retries
             # rather than dropping a real position.
-            await run_blocking(_register_pending_maker_open, mirror_id, pid, pending)
             all_resolved = False
             logger.error(
                 "copy pending maker fill for mirror %s product %s has no usable "
@@ -2565,11 +2683,10 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
                 mirror_id, pid, open_size, fill_price,
             )
             continue
-        await run_blocking(
-            update_mirror_accounting, mirror_id,
-            fees_delta=float(result.get("fee") or 0.0),
-            volume_delta=fill_price * open_size,
-        )
+        if any(int(r["product_id"]) == pid for r in await run_blocking(get_open_copy_positions, mirror_id) or []):
+            # Booked already, just before the bot stopped.
+            await run_blocking(_pop_pending_maker_open, mirror_id, pid)
+            continue
         await run_blocking(
             insert_copy_position,
             {
@@ -2585,6 +2702,12 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
                 "leader_entry_price": float(pending.get("leader_entry") or 0.0) or None,
                 "leader_size": float(pending.get("leader_size") or 0.0) or None,
             },
+        )
+        await run_blocking(_pop_pending_maker_open, mirror_id, pid)
+        await run_blocking(
+            update_mirror_accounting, mirror_id,
+            fees_delta=float(result.get("fee") or 0.0),
+            volume_delta=fill_price * open_size,
         )
         logger.info(
             "copy pending maker open RESOLVED as filled for mirror %s product %s: "
@@ -2613,7 +2736,7 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
 
 
 async def _unwind_stop_raced_open(
-    mirror: dict, cp: dict, product_key: str, open_size: float, is_long: bool,
+    mirror: dict, cp: dict, product_key: str, open_size: float,
     leverage: float, network: str, session_id,
 ) -> None:
     """A stop landed while an open was in flight, so the stop's flatten ran
@@ -2629,28 +2752,17 @@ async def _unwind_stop_raced_open(
         await _notify_user(user_id, ended)
         return
     try:
-        result = await run_blocking(
-            execute_market_order,
-            telegram_id=user_id,
-            product=product_key,
-            size=open_size,
-            is_long=not is_long,
-            leverage=leverage,
-            slippage_pct=1.5,
-            enforce_rate_limit=False,
-            reduce_only=True,
-            source="copy",
-            network=network,
-            strategy_session_id=session_id,
+        res = await run_blocking(
+            _trade_row, mirror_id, {**cp, "size": open_size, "leverage": leverage},
+            user_id=user_id, network=network, session_id=session_id,
+            kind="close", reason="stop_race_unwind", size=open_size,
         )
     except Exception as e:  # noqa: BLE001 - handled as a failed close below
-        result = {"success": False, "error": str(e)}
-    ok, close_err = _close_result_ok(result)
+        res = {"ok": False, "error": str(e)}
+    ok, close_err = res["ok"], res.get("error")
     if ok:
-        pnl, _fee, _price, rest = await run_blocking(
-            _book_copy_close, mirror_id, {**cp, "size": open_size}, result, network, "stop_race_unwind"
-        )
-        ok, close_err = not rest, f"closed partly, {rest:g} still open"
+        pnl = res["pnl"]
+        ok, close_err = not res["rest"], f"closed partly, {res['rest']:g} still open"
     if ok:
         await _notify_user(
             user_id,
@@ -2789,7 +2901,10 @@ async def _sweep_external_closes(
     # longer confirmation window — a read outage that doesn't trip the archive
     # flag (engine cross-margin read fail, host starvation) looks exactly like
     # this and would otherwise fabricate closes on every position at once.
-    tracked = [cp for cp in copy_pos_by_product.values() if float(cp.get("size") or 0.0) > 0]
+    tracked = [
+        cp for cp in copy_pos_by_product.values()
+        if float(cp.get("size") or 0.0) > 0 and cp["id"] not in _ROW_ORDERS
+    ]
     vanished = [
         cp for cp in tracked
         if _classify_external_change(cp, venue_pos_by_product.get(cp["product_id"]))[0] == "closed"
@@ -2803,6 +2918,8 @@ async def _sweep_external_closes(
             mirror_id, len(tracked), MASS_VANISH_CONFIRM_SECONDS,
         )
     for pid, cp in list(copy_pos_by_product.items()):
+        if cp["id"] in _ROW_ORDERS:
+            continue                     # our own unconfirmed order explains the difference
         kind, venue_size = _classify_external_change(cp, venue_pos_by_product.get(pid))
         suspect_key = (int(mirror_id), int(pid))
         if kind == "ok":
@@ -2813,6 +2930,15 @@ async def _sweep_external_closes(
         if closed_qty <= 0:
             continue
         close_price, fee, reason = await run_blocking(_resolve_bracket_fill, cp, network)
+        if reason == "external_close" and await run_blocking(
+            _strategy_runs_on, user_id, network, cp.get("product_name") or get_product_name(pid, network=network)
+        ) is not False:
+            # A strategy's fills net against the copy in the one position the account has:
+            # a smaller one is no evidence that the copy was closed. Looked at again when
+            # the strategy has stopped.
+            _EXTERNAL_CLOSE_SUSPECTS.pop(suspect_key, None)
+            logger.info("copy sweep of product %s waits for the strategy on it (mirror %s)", pid, mirror_id)
+            continue
         if kind == "closed" and reason == "external_close":
             # COPY-SWEEP-CONFIRM: no bracket fill proves this close happened.
             # "Position missing from the venue read" is also what a transient
@@ -2872,9 +2998,10 @@ async def _sweep_external_closes(
                 "bracket_take_profit": "Take-profit filled on venue",
                 "bracket_stop_loss": "Stop-loss filled on venue",
             }.get(reason, "Position closed on venue")
-            label += "\n" + await run_blocking(
-                _user_text, user_id, "It will not be copied again until the trader has closed theirs."
-            )
+            if not mirror.get("stop_requested"):
+                label += "\n" + await run_blocking(
+                    _user_text, user_id, "It will not be copied again until the trader has closed theirs."
+                )
             _caption = f"📋 Copy trade closed — {product_name}\n{label}\nP&L: ${pnl:+,.2f}"
             if not await _post_copy_close_card(user_id, network, cp["id"], _caption):
                 await _notify_user(
@@ -3047,6 +3174,219 @@ def _book_copy_close(
     return pnl, fee, price, 0.0
 
 
+# ─── Orders on a tracked copy ──────────────────────────────────
+
+def _read_follower(user_id: int, network: str) -> tuple:
+    """(client, {product_id: position}) of the user's account on the mirror's own network,
+    whatever network the app shows; the positions are None when they cannot be read."""
+    client = None
+    try:
+        client = get_user_nado_client(user_id, network=network)
+        if client is None:
+            return None, None
+        held: dict = {}
+        for vp in client.get_all_positions() or []:
+            try:
+                if abs(float(vp.get("amount", 0) or 0)) > 0:
+                    held[int(vp.get("product_id", -1))] = vp
+            except (TypeError, ValueError):
+                continue
+        return client, held
+    except Exception as e:  # noqa: BLE001 - None is "unknown", never "flat"
+        logger.debug("copy follower positions unavailable: %s", e)
+        return client, None
+
+
+def _held_like(cp: dict, venue: Optional[dict], network: str) -> Optional[float]:
+    """What the account holds of this copy's product on the copy's side; None when unknown."""
+    if venue is None or _archive_reads_unreliable(str(network)):
+        return None
+    vp = venue.get(cp.get("product_id")) or {}
+    side = str(vp.get("side") or "").upper()
+    if side and side != str(cp.get("side", "")).upper():
+        return 0.0
+    return abs(float(vp.get("signed_amount") or vp.get("amount") or 0.0))
+
+
+def _trade_row(
+    mirror_id: int, cp: dict, *, user_id: int, network: str, session_id, kind: str, reason: str, size: float,
+    held: Optional[float] = None, leverage: Optional[float] = None, leader_size: float = 0.0,
+    target: float = 0.0, price: float = 0.0,
+) -> dict:
+    """Send the order that closes, trims or adds to a tracked copy, and book it.
+
+    The order is on record from before it is sent until its row is booked. When its reply
+    is lost, or the bot stops in between, :func:`_settle_row_orders` finds out what became
+    of it, and until then no other order is sent for this row.
+
+    ``held``: what the account held on the copy's side just before. Returns ``ok`` with
+    what was booked (:func:`_book_row_order`), or ``error``.
+    """
+    row_id = cp.get("id")
+    leverage = float(leverage or cp.get("leverage") or 1.0)
+    order = {
+        "mirror_id": int(mirror_id), "kind": kind, "reason": reason, "size": float(size),
+        "row_size": float(cp.get("size") or 0.0), "held": held, "leader_size": float(leader_size),
+        "target": float(target), "price": float(price), "leverage": leverage,
+        "digest": "", "accepts_until": time.time() + LOST_ORDER_WINDOW_SECONDS,
+    }
+    if row_id is not None:
+        with _ORDERS_LOCK:
+            if row_id in _ROW_ORDERS:
+                return {"ok": False, "error": "an earlier order on this position is not confirmed yet"}
+            _ROW_ORDERS[row_id] = order
+            _ROW_ORDERS_IN_HAND.add(row_id)
+        _persist_row_orders()
+    try:
+        product_name = cp.get("product_name") or get_product_name(cp["product_id"], network=network)
+        is_long = str(cp["side"]).upper() == "LONG"
+        result = execute_market_order(
+            telegram_id=user_id,
+            product=product_name.replace("-PERP", ""),
+            size=size,
+            is_long=is_long if kind == "add" else not is_long,
+            leverage=leverage,
+            slippage_pct=1.5,
+            enforce_rate_limit=False,
+            reduce_only=kind != "add",
+            source="copy",
+            network=network,
+            strategy_session_id=session_id,
+        ) or {}
+        error = str(result.get("error") or "")
+        # A plain "pending" says that an EARLIER identical order is unconfirmed: nothing
+        # was sent this time.
+        if result.get("outcome_unknown") or (result.get("pending") and error.startswith(_SUBMIT_UNKNOWN_PREFIX)):
+            order.update(
+                digest=str(result.get("digest") or ""), size=float(result.get("size") or size),
+                accepts_until=_accepts_until(result),
+            )
+            _persist_row_orders()
+            logger.warning("copy %s of position %s UNCONFIRMED (digest %s): %s",
+                           kind, row_id, order["digest"][:16], error)
+            return {"ok": False, "error": "the exchange has not confirmed this order yet"}
+        ok, error = _close_result_ok(result)
+        if not ok:
+            _forget_row_order(row_id)
+            return {"ok": False, "error": error}
+        # Should the booking fail, the next poll books it from here.
+        order["digest"] = str(result.get("digest") or "")
+        booked = _book_row_order(mirror_id, cp, order, result, network)
+        _forget_row_order(row_id)
+        return booked
+    finally:
+        _ROW_ORDERS_IN_HAND.discard(row_id)
+
+
+def _forget_row_order(row_id) -> None:
+    with _ORDERS_LOCK:
+        known = _ROW_ORDERS.pop(row_id, None)
+    if known is not None:
+        _persist_row_orders()
+
+
+def _book_row_order(mirror_id: int, cp: dict, order: dict, result: dict, network: str) -> dict:
+    """Book an order of :func:`_trade_row` at the size it really filled, on the row and on
+    ``cp``. ``done`` is that size, ``rest`` what a close or trim left open."""
+    before = float(cp.get("size") or 0.0)
+    leader_size = float(order["leader_size"])
+    if order["kind"] == "add":
+        done = _executed_size(result, order["size"])
+        price = float(result.get("fill_price") or result.get("price") or order["price"])
+        size = before + done
+        # What did not fill stays owed: the baseline only moves as far as the copy did.
+        leader_size = min(leader_size, leader_size * size / order["target"])
+        # Size-weighted average entry so the position's PnL stays correct.
+        entry = (float(cp.get("entry_price") or price) * before + price * done) / size
+        grow_copy_position(cp["id"], size, entry, leader_size)
+        cp.update(size=size, entry_price=entry, leader_size=leader_size)
+        return {"ok": True, "pnl": 0.0, "fee": 0.0, "price": price, "done": done, "rest": size}
+    if order["kind"] == "trim":
+        done = min(before, _executed_size(result, order["size"]))
+        rest = before - done
+        if rest > before * CLOSE_REST_FRACTION:
+            pnl, fee, price = _settle_copy_close(mirror_id, cp, result, network, done)
+            leader_size = max(leader_size, float(cp.get("leader_size") or 0.0) * rest / before)
+            reduce_copy_position(cp["id"], rest, leader_size, pnl)
+            # Keep the in-memory row consistent for the TP/SL resize that follows.
+            cp.update(size=rest, leader_size=leader_size)
+            return {"ok": True, "pnl": pnl, "fee": fee, "price": price, "done": done, "rest": rest}
+    pnl, fee, price, rest = _book_copy_close(mirror_id, cp, result, network, order["reason"])
+    return {"ok": True, "pnl": pnl, "fee": fee, "price": price, "done": before - rest, "rest": rest}
+
+
+def _trace_row_order(network: str, order: dict, held: Optional[float]) -> tuple[str, Optional[dict]]:
+    """What became of an unconfirmed order: ("filled", result), ("nothing", None),
+    ("unknown", None) or, after too long, ("gave_up", None).
+
+    The archive knows it by its digest, but lists no order that filled nothing; there the
+    change of the position decides, once the venue can no longer accept the order."""
+    digest = str(order.get("digest") or "")
+    if digest:
+        row = query_orders_by_digests(network, [digest]).get(digest) or {}
+        if float(row.get("fill_size") or 0.0) > 0:
+            return "filled", {"digest": digest, "price": float(row.get("fill_price") or 0.0),
+                              "fee": _maker_fee_from_parsed(row), "fill_size": float(row["fill_size"])}
+    if held is None:
+        if time.time() > float(order["accepts_until"]) + MAKER_PENDING_GIVE_UP_SECONDS:
+            return "gave_up", None       # a stop must not wait for this forever
+        return "unknown", None
+    was = float(order["row_size"] if order.get("held") is None else order["held"])
+    size = float(order["size"])
+    moved = min(size, held - was if order["kind"] == "add" else was - held)
+    if moved < size * (1 - CLOSE_REST_FRACTION) and time.time() <= float(order["accepts_until"]):
+        return "unknown", None
+    if moved <= size * CLOSE_REST_FRACTION:
+        return "nothing", None
+    return "filled", {"digest": digest, "price": 0.0, "fee": 0.0, "fill_size": moved}
+
+
+async def _settle_row_orders(mirror: dict, rows: dict, venue: Optional[dict], client) -> tuple[float, float]:
+    """Find out what became of this mirror's unconfirmed orders and book them.
+    ``rows`` (product_id -> open row) is updated. Returns (pnl, fees) booked."""
+    mirror_id, user_id = int(mirror["id"]), mirror["user_id"]
+    network = str(mirror.get("network", "mainnet"))
+    by_id = {cp.get("id"): (pid, cp) for pid, cp in rows.items()}
+    pnl = fees = 0.0
+    for row_id, order in list(_ROW_ORDERS.items()):
+        if order["mirror_id"] != mirror_id or row_id in _ROW_ORDERS_IN_HAND:
+            continue
+        pid, cp = by_id.get(row_id, (None, None))
+        if cp is None or abs(float(cp.get("size") or 0.0) - order["row_size"]) > 1e-9:
+            # Booked already, just before the bot stopped.
+            await run_blocking(_forget_row_order, row_id)
+            continue
+        try:
+            state, result = await run_blocking(_trace_row_order, network, order, _held_like(cp, venue, network))
+            if state == "gave_up" and order["kind"] == "add" and not mirror.get("stop_requested"):
+                state = "unknown"        # nothing waits for it, and an add must never be repeated blindly
+            if state == "unknown":
+                logger.warning("copy %s of position %s is still unconfirmed", order["kind"], row_id)
+                continue
+            if state == "gave_up":
+                logger.error("copy %s of position %s GIVEN UP: the account stayed unreadable", order["kind"], row_id)
+                await _tell_open_unresolved(user_id, cp, pid, mirror.get("follower_address"))
+            if state == "filled" and result:
+                if result["price"] <= 0:
+                    result["price"] = await _mid_price(client, pid)
+                booked = await run_blocking(_book_row_order, mirror_id, cp, order, result, network)
+                pnl += booked["pnl"]
+                fees += booked["fee"]
+                cp["resized"] = True     # its TP/SL still has the old size
+                if not booked["rest"]:
+                    rows.pop(pid, None)
+                await _notify_user(user_id, await run_blocking(
+                    _user_text, user_id,
+                    "📋 {product}: an order the exchange had not confirmed did go through. "
+                    "Your copied position is now {size}. P&L: {pnl}",
+                    product=cp.get("product_name") or pid, size=f"{booked['rest']:g}", pnl=f"${booked['pnl']:+,.2f}",
+                ))
+            await run_blocking(_forget_row_order, row_id)
+        except Exception as e:  # noqa: BLE001 - stays on record, asked again next poll
+            logger.error("copy order on position %s could not be settled: %s", row_id, e)
+    return pnl, fees
+
+
 def _partial_close_fraction(baseline_leader_size: float, new_leader_size: float) -> float:
     """Fraction of the copy to close when the leader trims below our baseline.
 
@@ -3072,7 +3412,7 @@ async def _mirror_leader_add_if_needed(
     existing_cp: dict, leader_pos: dict, user_id: int, mirror_id: int, network: str,
     *, margin_per_trade: float, max_leverage: float, leader_max_notional: float,
     session_id=None, opens_blocked: bool = False, follower_client=None,
-    budget: float = 0.0, budget_left: float = float("inf"),
+    budget: float = 0.0, budget_left: float = float("inf"), held: Optional[float] = None, venue_ok: bool = True,
 ) -> str:
     """Mirror a leader ADDING to a position we already copy.
 
@@ -3106,7 +3446,6 @@ async def _mirror_leader_add_if_needed(
     pid = int(existing_cp["product_id"])
     product_name = existing_cp.get("product_name") or get_product_name(pid, network=network)
     product_key = product_name.replace("-PERP", "")
-    is_long = str(existing_cp["side"]).upper() == "LONG"
 
     # Leader's CURRENT average entry after the add (their notional moved).
     leader_entry = float(leader_pos.get("entry_price") or 0.0)
@@ -3170,6 +3509,13 @@ async def _mirror_leader_add_if_needed(
     if (int(mirror_id), pid) in _PENDING_MAKER_OPENS:
         return ""
 
+    # If its reply is lost, what the account held before is needed to tell what it did.
+    if not venue_ok:
+        logger.warning("copy add on position %s waits: the account's positions are unreadable", existing_cp["id"])
+        return ""
+    if await _strategy_blocks(mirror_id, user_id, str(network), pid, product_name):
+        return ""
+
     # A scale-up INCREASES exposure, so the global pause blocks it exactly like a
     # fresh open (see the open path in _sync_mirror_positions).
     if opens_blocked:
@@ -3184,50 +3530,19 @@ async def _mirror_leader_add_if_needed(
         if not live.get("active") or live.get("stop_requested") or live.get("paused"):
             return ""
 
-        result = await run_blocking(
-            execute_market_order,
-            telegram_id=user_id,
-            product=product_key,
-            size=add_size,
-            is_long=is_long,
-            leverage=leverage,
-            slippage_pct=1.5,
-            enforce_rate_limit=False,
-            source="copy",
-            network=network,
-            strategy_session_id=session_id,
+        res = await run_blocking(
+            _trade_row, mirror_id, existing_cp, user_id=user_id, network=network, session_id=session_id,
+            kind="add", reason="leader_added", size=add_size, held=held, leverage=leverage,
+            leader_size=new_leader, target=target_size, price=leader_entry,
         )
-        if not (result or {}).get("success"):
-            logger.warning(
-                "copy scale-up failed for position %s: %s",
-                existing_cp["id"], (result or {}).get("error"),
-            )
+        if not res["ok"]:
+            logger.warning("copy scale-up failed for position %s: %s", existing_cp["id"], res["error"])
             return ""
-
-        fill_price = float(
-            (result or {}).get("fill_price")
-            or (result or {}).get("price")
-            or leader_entry
-        )
-        filled = _executed_size(result, add_size)
-        new_size = current_size + filled
-        # What did not fill stays owed: the baseline only moves as far as the copy did.
-        new_leader = min(new_leader, new_leader * new_size / target_size)
-        prev_entry = float(existing_cp.get("entry_price") or fill_price)
-        # Size-weighted average entry so the position's PnL stays correct.
-        new_entry = ((prev_entry * current_size) + (fill_price * filled)) / new_size
-
-        await run_blocking(
-            grow_copy_position, existing_cp["id"], new_size, new_entry, new_leader
-        )
-        existing_cp["size"] = new_size
-        existing_cp["entry_price"] = new_entry
-        existing_cp["leader_size"] = new_leader
         await _notify_user(
             user_id,
             f"📋 Copy Position Increased\n"
             f"{product_name}: Leader added {growth_pct:.0f}% → "
-            f"Your position grew to {new_size:g} @ {new_entry:,.4f}",
+            f"Your position grew to {existing_cp['size']:g} @ {existing_cp['entry_price']:,.4f}",
         )
         return "added"
     except Exception as e:  # noqa: BLE001 - one mirror's failure must not stall the poll
@@ -3237,7 +3552,7 @@ async def _mirror_leader_add_if_needed(
 
 async def _mirror_partial_close_if_needed(
     existing_cp: dict, leader_pos: dict, user_id: int, mirror_id: int, network: str,
-    session_id=None, follower_client=None,
+    session_id=None, follower_client=None, held: Optional[float] = None,
 ) -> str:
     """Mirror a leader's partial close onto the copy position.
 
@@ -3259,7 +3574,6 @@ async def _mirror_partial_close_if_needed(
         existing_cp["product_id"], network=network
     )
     product_key = product_name.replace("-PERP", "")
-    is_close_long = existing_cp["side"].upper() != "LONG"
     close_size = copy_size if fraction >= 1.0 else copy_size * fraction
     if fraction < 1.0:
         price = (
@@ -3274,59 +3588,26 @@ async def _mirror_partial_close_if_needed(
             return ""
 
     try:
-        result = await run_blocking(
-            execute_market_order,
-            telegram_id=user_id,
-            product=product_key,
-            size=close_size,
-            is_long=is_close_long,
-            leverage=float(existing_cp.get("leverage", 1.0)),
-            slippage_pct=1.5,
-            enforce_rate_limit=False,
-            reduce_only=True,
-            source="copy",
-            network=network,
-            strategy_session_id=session_id,
+        res = await run_blocking(
+            _trade_row, mirror_id, existing_cp, user_id=user_id, network=network, session_id=session_id,
+            kind="close" if fraction >= 1.0 else "trim", reason="leader_partial_dust",
+            size=close_size, held=held, leader_size=new_leader,
         )
-        ok, close_err = _close_result_ok(result)
-        if not ok:
-            logger.warning(
-                "copy partial close failed for position %s: %s",
-                existing_cp["id"], close_err,
-            )
+        if not res["ok"]:
+            logger.warning("copy partial close failed for position %s: %s", existing_cp["id"], res["error"])
             return ""
-        if fraction >= 1.0:
-            pnl, _fee, _price, rest = await run_blocking(
-                _book_copy_close, mirror_id, existing_cp, result, network, "leader_partial_dust"
-            )
-            if rest:
-                return "reduced"
+        pnl, remaining = res["pnl"], res["rest"]
+        if fraction >= 1.0 and not remaining:
             await _notify_user(
                 user_id,
                 f"📋 Copy Position Closed\n"
                 f"{product_name}: Leader trimmed to dust → Your position closed\n"
                 f"P&L: ${pnl:+,.2f}",
             )
+        if not remaining:
             return "closed"
-
-        closed_size = min(copy_size, _executed_size(result, close_size))
-        remaining = copy_size - closed_size
-        if remaining <= copy_size * CLOSE_REST_FRACTION:
-            await run_blocking(
-                _book_copy_close, mirror_id, existing_cp, result, network, "leader_partial_dust"
-            )
-            return "closed"
-        pnl, _fee, _price = await run_blocking(
-            _settle_copy_close, mirror_id, existing_cp, result, network, closed_size
-        )
-        # What did not fill stays owed: the baseline only moves as far as the copy did.
-        new_leader = max(new_leader, baseline * remaining / copy_size)
-        await run_blocking(
-            reduce_copy_position, existing_cp["id"], remaining, new_leader, pnl
-        )
-        # Keep the in-memory row consistent for the TP/SL resize that follows.
-        existing_cp["size"] = remaining
-        existing_cp["leader_size"] = new_leader
+        if fraction >= 1.0:
+            return "reduced"
         await _notify_user(
             user_id,
             f"📋 Copy Position Reduced\n"

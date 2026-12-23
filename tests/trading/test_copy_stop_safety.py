@@ -237,6 +237,7 @@ def test_stop_requested_mirror_retries_flatten_without_mirroring_new_opens():
             return fn(*args, **kwargs)
 
         with patch.object(copy_service, "run_blocking", side_effect=_inline), \
+             patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "_flatten_mirror_positions", return_value=(1, 4.0, 100.0, [])), \
              patch.object(copy_service, "stop_copy_mirror") as stop, \
              patch.object(copy_service, "_finalize_mirror_session") as finalize, \
@@ -383,7 +384,7 @@ def test_failed_unwind_rearms_the_stop_retry_poller():
              patch.object(copy_service, "request_copy_mirror_stop") as rearm, \
              patch.object(copy_service, "_notify_user", new_callable=AsyncMock):
             await copy_service._unwind_stop_raced_open(
-                mirror, cp, "BTC", 1.0, True, 3.0, "mainnet", None,
+                mirror, cp, "BTC", 1.0, 3.0, "mainnet", None,
             )
 
         rearm.assert_called_once_with(7)

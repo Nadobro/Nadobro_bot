@@ -2453,3 +2453,47 @@ def test_a_copy_never_acts_on_a_wallet_it_was_not_started_on(monkeypatch):
     monkeypatch.setattr(cs, "execute_market_order", lambda **k: sent.append(k) or {"success": True})
     closed, _pnl, _notional, errors = cs._flatten_mirror_positions(5, 42, "mainnet")
     assert sent == [] and closed == 0 and errors
+
+
+def _row_order(monkeypatch, cs, replies, **over):
+    """cs._trade_row on one $100 position against scripted venue replies."""
+    sent = []
+    row = {"id": 990_007, "product_id": 2, "product_name": "BTC-PERP", "side": "long",
+           "size": 1.0, "entry_price": 100.0, "leverage": 1.0, "leader_size": 10.0}
+    monkeypatch.setattr(cs, "_orders_restored", True)
+    monkeypatch.setattr(cs, "set_bot_state", lambda *_a: None)
+    monkeypatch.setattr(cs, "_ROW_ORDERS", {})
+    monkeypatch.setattr(cs, "execute_market_order", lambda **k: sent.append(k) or replies.pop(0))
+    order = {**dict(user_id=42, network="mainnet", session_id=None, kind="close",
+                    reason="user_stop", size=1.0, held=1.0), **over}
+    return sent, row, lambda: cs._trade_row(5, row, **order)
+
+
+def test_an_unconfirmed_copy_add_is_not_repeated_past_the_budget(monkeypatch):
+    """unknownoutcomesiblings-09: a leader add whose reply was lost was sent again on every
+    poll, so the copy outgrew the budget the stop is a percentage of. Behaviour:
+    tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "size": 2.0, "error": "timeout"}
+    sent, row, add = _row_order(monkeypatch, cs, [lost], kind="add", size=2.0, price=100.0, target=3.0)
+    assert not add()["ok"] and not add()["ok"]
+    assert len(sent) == 1
+    assert cs._committed_margin(5, [row], 100.0) == pytest.approx(300.0), "it may have filled"
+
+
+def test_an_unconfirmed_copy_close_is_not_sent_twice(monkeypatch):
+    """unknownoutcomesiblings-10, -16: a trim or SL/TP close whose reply was lost was sent
+    again. Behaviour: tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "error": "timeout"}
+    sent, _row, close = _row_order(monkeypatch, cs, [lost])
+    assert not close()["ok"] and not close()["ok"]
+    assert len(sent) == 1 and sent[0]["reduce_only"] is True
+    # A refusal is an answer: the stop goes on at once.
+    sent, _row, close = _row_order(monkeypatch, cs, [{"success": False, "error": "rejected"}] * 2)
+    close(), close()
+    assert len(sent) == 2
