@@ -26,7 +26,11 @@ from src.nadobro.config import (
 from src.nadobro.trading.order_intents import TAKE_PROFIT_KIND, session_linked_digests, take_profit_digests
 from src.nadobro.users.user_service import get_user, get_user_nado_client, get_user_readonly_client, update_trade_stats, ensure_active_wallet_ready
 from src.nadobro.venue.nado_archive import query_order_by_digest
-from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd, is_product_id_isolated_only
+from src.nadobro.venue.product_catalog import (
+    get_product_min_quote_notional_usd,
+    get_product_size_increment,
+    is_product_id_isolated_only,
+)
 from src.nadobro.venue.nado_tooling_service import get_account_snapshot
 
 logger = logging.getLogger(__name__)
@@ -116,8 +120,10 @@ def _recent_unknown_submit(
     order_type: str = OrderTypeEnum.MARKET.value,
     price: float | None = None,
     window_s: float | None = None,
+    size_step=None,
 ) -> dict | None:
-    """Find a recent matching submit whose venue result is still ambiguous."""
+    """Find a recent matching submit whose venue result is still ambiguous. ``size_step()``:
+    the market's size step, for rows that hold the size as sent (rounded down to it)."""
     try:
         trades = get_trades_by_user(telegram_id, limit=25, network=network) or []
     except Exception:
@@ -136,9 +142,10 @@ def _recent_unknown_submit(
                 continue
             if price is not None and abs(float(trade.get("price") or 0) - float(price)) > 1e-10:
                 continue
-            if abs(float(trade.get("size") or 0) - float(size)) > 1e-10:
-                continue
             if not str(trade.get("error_message") or "").startswith(_SUBMIT_UNKNOWN_PREFIX):
+                continue
+            rounded_off = float(size) - float(trade.get("size") or 0)
+            if abs(rounded_off) > 1e-10 and not (size_step and 0 < rounded_off < float(size_step() or 0)):
                 continue
             created_ts = _parse_trade_timestamp(trade.get("created_at"))
             if created_ts is None or now_ts - created_ts > window_s:
@@ -2279,7 +2286,7 @@ def _place_take_profit_order(
     try:
         tp_result = _place_reducing(
             client.place_limit_order, product_id, float(size), tp, is_buy=(not is_long), **placement,
-            covers_whole_leg=lambda: _covers_position(client, product_id, size, 1 if is_long else -1, sender),
+            may_grow=lambda: _covers_position(client, product_id, size, 1 if is_long else -1, sender),
         )
     except TypeError:
         # Backward compatibility for mocked/legacy clients without reduce_only.
@@ -2492,7 +2499,7 @@ def apply_tp_sl_to_open_position(
             isolated_only=isolated_only,
             isolated_margin=isolated_margin,
             sender=sender_leg,
-            covers_whole_leg=lambda: True,
+            may_grow=lambda: True,
         )
         _tag_resting_close(tp_res, network, product_id, kind=TAKE_PROFIT_KIND)
         if tp_res.get("success"):
@@ -2638,7 +2645,7 @@ def limit_close_position(
         isolated_only=isolated_only,
         isolated_margin=isolated_margin,
         sender=sender_leg,
-        covers_whole_leg=lambda: close_sz >= pos_size - 1e-9,
+        may_grow=lambda: close_sz >= pos_size - 1e-9,
     )
     _tag_resting_close(r, network, product_id)
     lost = _may_be_live(r)
@@ -3132,23 +3139,28 @@ def _leg_still_open(client, product_id: int, sender: str | None, direction: int)
     return size if sign == direction else 0.0
 
 
-def _place_reducing(place, *args, covers_whole_leg, **kwargs) -> dict:
+def _place_reducing(place, *args, may_grow, **kwargs) -> dict:
     """Send a reduce-only order at exactly the size asked for.
 
     The client grows an order to the venue minimum unless told not to, which closed more
-    than the user asked (orders-close-grown-to-min). Only when the order already covers
-    the whole leg may it be grown: reduce-only then stops it at the position."""
+    than the user asked (orders-close-grown-to-min). It may be grown only when it already
+    covers the whole leg, or for a triggered stop, which must close something: reduce-only
+    stops it at the position."""
     result = place(*args, reduce_only=True, never_grow=True, **kwargs)
-    if result.get("min_notional_block") and covers_whole_leg():
+    if result.get("min_notional_block") and may_grow():
         result = place(*args, reduce_only=True, **kwargs)
     return result
 
 
 def _close_leg(
     client, *, telegram_id: int, network: str, product_id: int, leg: dict, target: float, product_open: float,
-    leverage: float, slippage_pct: float, source: str, strategy_session_id: int | None,
+    leverage: float, slippage_pct: float, source: str, strategy_session_id: int | None, protective: bool = False,
 ) -> dict:
     """Market-close ``target`` of one leg and establish what really closed.
+
+    ``protective``: a triggered stop. It is grown to the venue minimum rather than refused
+    (``filled`` may then exceed ``target``), and an unconfirmed close by hand does not hold
+    it back: it keeps its own record of a lost close.
 
     Returns ``filled`` plus, when it is less than ``target``, ``error``; ``pending`` holds
     the lost or unconfirmed submit. The rest is sent again only once a shortfall is
@@ -3159,9 +3171,10 @@ def _close_leg(
     close_side = OrderSide.SHORT.value if signed > 0 else OrderSide.LONG.value
     name = get_product_name(product_id, network=network)
     out: dict = {"filled": 0.0}
-    if target < open_now - 1e-12 and _recent_unknown_submit(
+    if not protective and target < open_now - 1e-12 and _recent_unknown_submit(
         telegram_id, network=network, product_id=product_id, side=close_side, size=target,
         order_type="MARKET_CLOSE", window_s=_LOST_CLOSE_WINDOW_SECONDS,
+        size_step=lambda: get_product_size_increment(name, network=network, client=client),
     ):
         return {**out, "pending": {}, "error": (
             f"A close of {_fmt_base(target)} {name} was just sent and is not confirmed yet. "
@@ -3181,7 +3194,7 @@ def _close_leg(
         r = _place_reducing(
             client.place_market_order, product_id, size, is_buy=direction < 0, slippage_pct=slippage_pct,
             isolated_only=iso_only, isolated_margin=iso_margin, sender=sender,
-            covers_whole_leg=lambda whole=whole: whole,
+            may_grow=lambda whole=whole: whole or protective,
         )
         lost = _may_be_live(r)
         if not r.get("success") and not lost:
@@ -3205,20 +3218,21 @@ def _close_leg(
             except Exception:  # noqa: BLE001 - link is best-effort
                 pass
         fill_data = _resolve_fill_data(client, digest, network) if digest else None
-        # Aligned down to the size step; a grown order still closes only what was asked.
-        sent = min(size, float(r.get("size") or size))
+        # Aligned down to the size step, or grown; reduce-only stops it at the position.
+        sent = min(open_now, float(r.get("size") or size))
         archived = min(sent, abs(float((fill_data or {}).get("fill_size") or 0)))
-        filled, left = archived, max(0.0, open_now - archived)
+        filled, left, unread = archived, max(0.0, open_now - archived), False
         if archived < sent - 1e-9:
             # Silent or short archive: the position itself says how much closed.
             read = _leg_still_open(client, product_id, sender, direction)
             if read is not None and read >= open_now - 1e-9:
                 time.sleep(_POSITION_SETTLE_SECONDS)
                 read = _leg_still_open(client, product_id, sender, direction)
+            unread = read is None
             if read is not None:
                 filled, left = min(sent, max(archived, open_now - read)), read
         short = sent - filled > 1e-9
-        if short and (lost or (filled <= 1e-9 and not whole)):
+        if short and (lost or unread or (filled <= 1e-9 and not whole)):
             # Nobody can say whether it filled: keep it on record, send nothing more.
             unknown = r if lost else {**r, "error": (
                 f"The exchange took the close of {_fmt_base(sent)} {name} but it could not be confirmed. "
@@ -3356,6 +3370,7 @@ def close_position(
             client, telegram_id=telegram_id, network=selected_network, product_id=product_id, leg=leg,
             target=target, product_open=pos_size - total_filled, leverage=leverage,
             slippage_pct=close_slippage_pct, source=source, strategy_session_id=strategy_session_id,
+            protective=bool(kwargs.get("protective")),
         )
         total_filled += res["filled"]
         if res.get("error"):

@@ -53,6 +53,7 @@ from src.nadobro.trading.text_trade_pending import (
 )
 
 PENDING_TEXT_TRADE_KEY = "pending_text_trade"
+_TEXT_TRADE_CONFIRMING_KEY = "text_trade_confirming"
 logger = logging.getLogger(__name__)
 
 
@@ -190,6 +191,20 @@ def pending_expired(pending: dict, ttl_seconds: float) -> bool:
 
 
 async def handle_pending_text_trade_confirmation(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
+    if text.strip().lower() not in _CONFIRM_WORDS:
+        return await _answer_pending_text_trade(update, context, telegram_id, text)
+    # Updates run side by side, and the pending trade is also kept in the database: a
+    # second "confirm" sent while the first one is at work must not place it again.
+    if context.user_data.get(_TEXT_TRADE_CONFIRMING_KEY):
+        return True
+    context.user_data[_TEXT_TRADE_CONFIRMING_KEY] = True
+    try:
+        return await _answer_pending_text_trade(update, context, telegram_id, text)
+    finally:
+        context.user_data.pop(_TEXT_TRADE_CONFIRMING_KEY, None)
+
+
+async def _answer_pending_text_trade(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
     pending = context.user_data.get(PENDING_TEXT_TRADE_KEY)
     lang = get_active_language()
     normalized = text.strip().lower()
@@ -249,7 +264,6 @@ async def handle_pending_text_trade_confirmation(update, context: CallbackContex
     if is_trading_paused():
         await _reply_md_safe(update.message, localize_text("⏸ Trading is temporarily paused by admin\\.", lang))
         return True
-    # Taken before the first wait: a second "confirm" must find nothing to place.
     context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
     await run_blocking(clear_text_trade_pending, int(telegram_id))
     wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)

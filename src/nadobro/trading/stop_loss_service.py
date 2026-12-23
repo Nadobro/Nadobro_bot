@@ -158,12 +158,16 @@ def clear_stop_loss_rules(
 def _position_closed_since(rule: dict, product_id: int) -> bool:
     """Whether the position the rule was set for is known to have been closed since, so
     that what is open now is a newer one. The portfolio sync keeps when each position was
-    last seen; nothing else notices a take profit, a liquidation or a close on Nado."""
+    last seen; nothing else notices a take profit, a liquidation or a close on Nado.
+    Only a row of the rule's own wallet proves it, and not one that ended because another
+    wallet was linked: that position stayed open. In doubt the stop stays."""
     try:
         row = query_one(
             """
             SELECT 1 FROM positions c
              WHERE c.user_id = %(u)s AND c.network = %(n)s AND c.product_id = %(p)s
+               AND left(lower(c.subaccount), 42) = %(w)s
+               AND c.metadata ->> 'closed_by' IS DISTINCT FROM 'wallet_switch'
                AND c.closed_at > %(t)s::timestamptz + interval '60 seconds'
                AND c.closed_at < now() - make_interval(secs => %(gone)s)
                AND NOT EXISTS (
@@ -174,7 +178,7 @@ def _position_closed_since(rule: dict, product_id: int) -> bool:
              LIMIT 1
             """,
             {"u": int(rule["user_id"]), "n": rule["network"], "p": int(product_id),
-             "t": rule.get("created_at"), "gone": _POSITION_GONE_SECONDS},
+             "w": str(rule.get("wallet_address") or "").lower(), "t": rule.get("created_at"), "gone": _POSITION_GONE_SECONDS},
         )
     except Exception:  # noqa: BLE001 - unknown: the side and size checks still hold, so the stop goes on
         logger.warning("stop-loss: position history unreadable user=%s", rule.get("user_id"), exc_info=True)
@@ -194,9 +198,42 @@ STOP_REMOVED_WALLET = (
     "ℹ️ Your stop-loss on {product} at ${price} ({network}) was removed: it was set for a wallet that is "
     "no longer linked. Nothing was traded. Check that wallet's position on Nado."
 )
+STOP_GREW = (
+    "The exchange's minimum order size is larger than this stop, so {closed} {product} was closed "
+    "instead of {size}."
+)
 STOP_PARTLY_CLOSED = (
     "The stop covered {closed} {product}. {left} is still open and this stop does not protect it."
 )
+
+
+def _join_triggered(key: str, rule: dict, mark: float, product_id: int) -> bool:
+    """Take over the user's other triggered stops on this side of the market, so that they
+    close as one order: apart, each may be under the exchange's minimum (infra-05). False
+    when this rule must wait: another one's close is not settled yet, and the position
+    could not tell the two apart, or this rule was moved meanwhile."""
+    user_id, network, side = rule["user_id"], rule["network"], str(rule["side"]).upper()
+    others = [
+        o for o in list_active_stop_loss_rules(user_id, network)
+        if o.get("rule_id") != rule.get("rule_id") and str(o.get("side") or "").upper() == side
+        and _base_product(o.get("product")) == _base_product(rule.get("product"))
+        and o.get("wallet_address") == rule.get("wallet_address")
+    ]
+    if any(isinstance(o.get("closing"), dict) for o in others):
+        return False
+    for other in others:
+        if not _should_trigger_stop_loss(side, mark, float(other.get("stop_price") or 0)) \
+                or _position_closed_since({**other, "user_id": user_id, "network": network}, product_id):
+            continue
+        own, more = float(rule.get("size") or 0), float(other.get("size") or 0)
+        rule["size"] = own + more if own > 0 and more > 0 else 0.0      # 0 = the whole position
+        # Saved before the other one ends: a crash in between must not lose protection.
+        if not _save_if_active(key, rule):
+            return False
+        if not _retire(_rule_key(user_id, network, str(other.get("product")), str(other.get("rule_id"))),
+                       other, "joined"):
+            rule["size"] = own                                           # moved or cleared meanwhile
+    return True
 
 
 def _process_rule(key: str, rule: dict, price_source: Callable[[str], dict], now: float) -> list[dict]:
@@ -243,7 +280,7 @@ def _process_rule(key: str, rule: dict, price_source: Callable[[str], dict], now
             rule["closing"] = None
             size = max(0.0, size - closed_before)
             if closed_before > _SIZE_EPS and (held <= _SIZE_EPS or size <= _SIZE_EPS):
-                return _finish(key, rule, fmt, mark or target, closed_before, held)
+                return _finish(key, rule, fmt, mark or target, closed_before, held, closed_before)
             if closed_before > _SIZE_EPS:
                 rule["size"] = size
             if not triggered:
@@ -252,13 +289,19 @@ def _process_rule(key: str, rule: dict, price_source: Callable[[str], dict], now
         product_id = ts.get_product_id(product, network=network)
         if held <= _SIZE_EPS or _position_closed_since(rule, int(product_id or 0)):
             return [_notice(rule, STOP_REMOVED_CLOSED, **fmt)] if _retire(key, rule, "position_closed") else []
+        rule["size"] = size
+        if not _join_triggered(key, rule, mark, int(product_id or 0)):
+            _save_if_active(key, rule)                 # what its own last close did is settled
+            return []
+        size = float(rule["size"])
         want = min(size, held) if size > 0 else held
         # Recorded first: a crash or a lost reply must not lead to a second close.
         rule["closing"] = {"since": now, "open_before": held, "size": want}
         if not _save_if_active(key, rule):
             return []                                  # moved or cleared meanwhile
         result = ts.close_position(
-            user_id, product, size=want, network=network, side=side, cancel_open_orders=False)
+            user_id, product, size=want, network=network, side=side, cancel_open_orders=False,
+            protective=True)
     except Exception as exc:  # noqa: BLE001 - unread or interrupted is not closed: kept armed, retried and reported
         # An exception out of the close itself leaves the marker: it may have been sent.
         logger.warning("stop-loss close failed user=%s %s %s: %s", user_id, network, product, exc)
@@ -269,7 +312,9 @@ def _process_rule(key: str, rule: dict, price_source: Callable[[str], dict], now
     filled = float(result.get("cancelled") or 0)
     if result.get("success"):
         rule["closing"] = None
-        return _finish(key, rule, fmt, mark, closed_before + (filled or want), max(0.0, held - (filled or want)))
+        closed = filled or want
+        return _finish(
+            key, rule, fmt, mark, closed_before + closed, max(0.0, held - closed), closed_before + want)
     if not result.get("outcome_unknown"):
         rule["closing"] = None
     else:
@@ -277,7 +322,8 @@ def _process_rule(key: str, rule: dict, price_source: Callable[[str], dict], now
     if filled > 0 and size > 0:
         rule["size"] = max(0.0, size - filled)
         if rule["size"] <= _SIZE_EPS:
-            return _finish(key, rule, fmt, mark, closed_before + filled, max(0.0, held - filled))
+            return _finish(key, rule, fmt, mark, closed_before + filled, max(0.0, held - filled),
+                           closed_before + want)
     return _keep_and_report(key, rule, fmt, mark, str(result.get("error") or "unknown error"), now)
 
 
@@ -302,7 +348,7 @@ def _user_loc(rule: dict, text: str) -> str:
     return _loc(text, get_user_language(int(rule["user_id"])))
 
 
-def _finish(key: str, rule: dict, fmt: dict, mark: float, closed: float, left: float) -> list[dict]:
+def _finish(key: str, rule: dict, fmt: dict, mark: float, closed: float, left: float, asked: float) -> list[dict]:
     from src.nadobro.trading import trade_service as ts
 
     rule["triggered_at"] = _now_iso()
@@ -311,6 +357,9 @@ def _finish(key: str, rule: dict, fmt: dict, mark: float, closed: float, left: f
         f"{_user_loc(rule, '🛑 Stop-loss executed for')} {fmt['product']}.",
         f"{_user_loc(rule, 'Trigger')}: ${fmt['price']} | {_user_loc(rule, 'Mark')}: ${mark:,.2f}",
     ]
+    if closed > asked + _SIZE_EPS:
+        lines.append(_notice(rule, STOP_GREW, closed=f"{closed:g}", size=f"{asked:g}",
+                             product=fmt["product"])["text"])
     if left > _SIZE_EPS:
         lines.append(_notice(rule, STOP_PARTLY_CLOSED, closed=f"{closed:g}", left=f"{left:g}",
                              product=fmt["product"])["text"])

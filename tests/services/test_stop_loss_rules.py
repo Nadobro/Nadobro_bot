@@ -32,7 +32,7 @@ class Venue:
         self.pos, self.isolated = pos, isolated     # signed; ``isolated`` sits on a child
         self.child_seen = True
         self.orders, self.resting, self.cancelled, self.lost, self.fill = [], {}, [], False, 1.0
-        self.unread = False
+        self.unread, self.min_usd = False, 0.0       # ``min_usd``: the market's minimum order
 
     def _isolated_subaccounts(self, refresh=False):
         return [("0xchild", BTC)] if self.isolated else []
@@ -56,8 +56,12 @@ class Venue:
         self.resting.pop(digest)
         return {"success": True}
 
-    def place_market_order(self, pid, size, is_buy=False, reduce_only=False, sender=None, **_k):
+    def place_market_order(self, pid, size, is_buy=False, reduce_only=False, sender=None, never_grow=False, **_k):
         assert reduce_only
+        if size * 58_800 < self.min_usd:
+            if never_grow:
+                return {"success": False, "error": "too small", "min_notional_block": True}
+            size = min(self.min_usd / 58_800, abs(self.pos))
         self.orders.append((round(size, 8), "buy" if is_buy else "sell"))
         done = size * self.fill
         if sender == "0xchild":
@@ -279,6 +283,89 @@ def test_a_partial_close_only_leaves_the_rest_to_close(w):
     w.v.fill, w.now = 1.0, w.now + 30
     w.scan()
     assert w.v.pos == pytest.approx(0.4) and w.active() == []
+
+
+def test_a_whole_close_that_could_not_be_read_is_not_sent_twice(w):
+    w.v.pos = 0.1
+    w.arm()
+    real = w.v.place_market_order
+
+    def _fill_then_deny(*a, **k):
+        w.v.unread = True
+        return real(*a, **k)
+
+    w.v.place_market_order = _fill_then_deny
+    w.mark(58_900.0)
+    assert "failed" in w.scan()[0]["text"] and len(w.active()) == 1
+    w.v.unread, w.now = False, w.now + 30
+    assert "executed" in w.scan()[0]["text"]
+    assert w.v.orders == [(0.1, "sell")] and w.active() == []
+
+
+def test_a_close_by_hand_that_is_not_confirmed_does_not_hold_back_the_stop(w, monkeypatch):
+    from datetime import datetime, timezone
+
+    w.now = ts.time.time()
+    row = {"product_id": BTC, "status": "pending", "order_type": "MARKET_CLOSE", "side": "short", "size": 0.1,
+           "error_message": ts._SUBMIT_UNKNOWN_PREFIX, "created_at": datetime.now(timezone.utc).isoformat()}
+    monkeypatch.setattr(ts, "get_trades_by_user", lambda *a, **k: [row])
+    w.v.pos = 0.3
+    w.arm(size=0.1)
+    w.mark(58_900.0)
+    assert "executed" in w.scan()[0]["text"] and w.v.pos == pytest.approx(0.2)
+
+
+# -- the exchange's minimum order ----------------------------------------------------
+def test_two_stops_that_are_each_under_the_minimum_close_as_one_order(w):
+    w.v.pos, w.v.min_usd = 0.0034, 100.0         # two $102 opens at 60,000, each with a stop
+    w.arm(size=0.0017)
+    w.arm(size=0.0017, stop=58_950.0)
+    w.arm(size=0.0017, stop=50_000.0)
+    w.arm(size=0.0017, side="SHORT", stop=50_000.0)
+    w.mark(58_800.0)
+    assert len(w.scan()) == 1
+    assert w.v.orders == [(0.0034, "sell")] and w.v.pos == 0
+
+
+def test_joined_stops_leave_the_rest_of_the_position_and_the_other_stops_alone(w):
+    w.v.pos = 0.5
+    w.arm(size=0.1)
+    w.arm(size=0.1, stop=58_950.0)
+    w.arm(size=0.1, stop=50_000.0)
+    w.mark(58_800.0)
+    w.scan()
+    assert w.v.orders == [(0.2, "sell")] and [r["stop_price"] for r in w.active()] == [50_000.0]
+
+
+def test_a_small_stop_on_a_larger_position_closes_the_smallest_order_the_exchange_takes(w):
+    w.v.pos, w.v.min_usd = 0.01, 100.0
+    w.arm(size=0.001)
+    w.mark(58_800.0)
+    note = w.scan()[0]["text"]
+    grown = 100 / 58_800
+    assert w.v.orders == [(round(grown, 8), "sell")] and w.v.pos == pytest.approx(0.01 - grown) and w.active() == []
+    assert "minimum order size" in note and f"{grown:g} BTC-PERP was closed instead of 0.001" in note
+    assert f"{0.01 - grown:g} is still open" in note
+
+
+def test_a_stop_waits_while_another_ones_close_is_unconfirmed(w, monkeypatch):
+    """The position cannot tell whose close filled, so the second would report the first
+    one's fill as its own and never close."""
+    w.v.pos = 0.3
+    w.arm(size=0.1)
+    w.arm(size=0.1, stop=58_500.0)
+    w.v.lost, real = True, w.v.get_all_positions
+    monkeypatch.setattr(w.v, "get_all_positions", lambda refresh=False: [{"product_id": BTC, "signed_amount": 0.3}])
+    w.mark(58_900.0)
+    w.scan()                                     # sold, but nothing shows it yet
+    monkeypatch.setattr(w.v, "get_all_positions", real)
+    w.v.lost, w.now = False, w.now + 5
+    w.mark(58_400.0)
+    assert w.scan() == [] and len(w.v.orders) == 1
+    w.now += 30
+    w.scan()
+    w.scan()
+    assert w.v.orders == [(0.1, "sell")] * 2 and w.v.pos == pytest.approx(0.1) and w.active() == []
 
 
 # -- moved, cleared ------------------------------------------------------------------

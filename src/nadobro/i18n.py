@@ -3339,6 +3339,13 @@ _TEXTS = {
         "ru": "ℹ️ Ваш стоп-лосс по {product} на ${price} ({network}) удалён: он был установлен для кошелька, который больше не привязан. Сделок не было. Проверьте позицию этого кошелька на Nado.",
         "ko": "ℹ️ {product} ${price} ({network})의 손절이 제거되었습니다. 더 이상 연결되지 않은 지갑에 설정된 손절입니다. 거래는 없었습니다. Nado에서 해당 지갑의 포지션을 확인하세요.",
     },
+    "The exchange's minimum order size is larger than this stop, so {closed} {product} was closed instead of {size}.": {
+        "zh": "交易所的最小下单量大于该止损的数量，因此平仓了 {closed} {product}，而不是 {size}。",
+        "fr": "La taille minimale d'ordre de la plateforme dépasse celle de ce stop : {closed} {product} ont été clôturés au lieu de {size}.",
+        "ar": "الحد الأدنى لحجم الأمر في المنصة أكبر من حجم هذا الوقف، لذلك أُغلق {closed} من {product} بدلًا من {size}.",
+        "ru": "Минимальный размер ордера на бирже больше этого стопа, поэтому закрыто {closed} {product} вместо {size}.",
+        "ko": "거래소의 최소 주문 수량이 이 손절 수량보다 커서 {size} 대신 {product} {closed}를 청산했습니다.",
+    },
     "The stop covered {closed} {product}. {left} is still open and this stop does not protect it.": {
         "zh": "该止损覆盖了 {closed} {product}。仍有 {left} 未平仓，且不受此止损保护。",
         "fr": "Le stop couvrait {closed} {product}. {left} reste ouvert et n'est pas protégé par ce stop.",

@@ -51,6 +51,7 @@ from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_
 logger = logging.getLogger(__name__)
 
 TRADE_CARD_SESSION_KEY = "trade_card_session"
+TRADE_CARD_CONFIRMED_KEY = "trade_card_confirmed"
 TRADE_CARD_TTL_SECONDS = 900
 
 
@@ -456,7 +457,8 @@ def _session_matches_query(session: dict, query, session_id: str) -> bool:
 
 async def _execute_card_trade(query, context: CallbackContext, telegram_id: int, session: dict, *, network: str):
     """Place the card's order on ``network`` — the network the card was built on,
-    already verified by the caller to still be the user's network."""
+    already verified by the caller to still be the user's network. The caller has also
+    taken the session, so that a second tap finds nothing to place."""
     direction = session.get("direction", "long")
     order_type = session.get("order_type", "market")
     product = session.get("product", "BTC")
@@ -466,10 +468,7 @@ async def _execute_card_trade(query, context: CallbackContext, telegram_id: int,
 
     if is_trading_paused():
         await _edit_message_safely(query, "⏸ Trading is temporarily paused by admin\\.", home_card_kb())
-        _clear_trade_card_session(context)
         return
-    # Cleared before the first wait: a second tap on Confirm must find nothing to place.
-    _clear_trade_card_session(context)
     wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _edit_message_safely(query, f"⚠️ {escape_md(wallet_msg)}", home_card_kb())
@@ -519,6 +518,8 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
     action = parts[3]
     value = parts[4] if len(parts) > 4 else ""
 
+    if action == "confirm" and context.user_data.get(TRADE_CARD_CONFIRMED_KEY) == session_id:
+        return True  # a second tap: the first one is placing the trade and answers for both
     session = _get_trade_card_session(context, touch=True)
     if not session:
         logger.info("trade_card_expired telegram_id=%s", telegram_id)
@@ -542,6 +543,12 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
         _clear_trade_card_session(context)
         await _render_home_on_card(query, telegram_id)
         return True
+
+    if action == "confirm":
+        # Taken before the first wait: updates run side by side, and a second tap must
+        # find nothing to place.
+        _clear_trade_card_session(context)
+        context.user_data[TRADE_CARD_CONFIRMED_KEY] = session_id
 
     # PREVIEW-NETWORK-BIND: the card (product list, leverage cap, price) was
     # built on session["network"]. It is never re-stamped: once the user is on

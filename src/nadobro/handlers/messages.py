@@ -1205,6 +1205,9 @@ async def _move_to_confirm(update, context, telegram_id, flow):
 
 
 async def _execute_trade_flow(update, context, telegram_id, flow):
+    # Taken before the first wait: updates run side by side, and a second Confirm must
+    # find nothing to place.
+    _clear_trade_flow(context)
     direction = flow.get("direction", "long")
     order_type = flow.get("order_type", "market")
     product = flow.get("product", "BTC")
@@ -1218,8 +1221,6 @@ async def _execute_trade_flow(update, context, telegram_id, flow):
     if not same_network(network, current_network):
         await _refuse_stale_trade_flow(update, context, telegram_id, network, current_network)
         return
-
-    _clear_trade_flow(context)
 
     if is_trading_paused():
         await _reply_loc(update.message, 

@@ -2510,3 +2510,42 @@ def test_a_moved_stop_replaces_the_old_one():
 
     src = inspect.getsource(ts.apply_tp_sl_to_open_position)
     assert src.index("_arm_stop_loss_rule(") < src.index("clear_stop_loss_rules(\n")   # never without a stop
+
+
+def test_two_small_stops_at_the_same_level_still_close(monkeypatch):
+    """infra-05 / orders-close-grown-to-min: each stop's own size had fallen under the
+    exchange's minimum, so both were refused on every scan while the price kept falling.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    import json
+
+    sl, closes, _ = _armed_stop(monkeypatch, live=0.0034)
+    base = {"active": True, "user_id": 1, "network": "mainnet", "product": "BTC-PERP", "side": "LONG", "size": 0.0017,
+            "stop_price": 59_000.0, "wallet_address": "0xa", "created_at": "2026-01-01T00:00:00+00:00"}
+    rows = {f"stop_loss:1:mainnet:BTC-PERP:{r}": json.dumps({**base, "rule_id": r}) for r in "ab"}
+
+    def _cas(_q, params):
+        if not json.loads(rows[params[2]])["active"]:
+            return None
+        rows[params[2]] = params[0]
+        return {"key": params[2]}
+
+    monkeypatch.setattr(sl, "query_all", lambda *_a: [{"key": k, "value": v} for k, v in rows.items()])
+    monkeypatch.setattr(sl, "execute_returning", _cas)
+    sl.process_stop_losses({"mainnet": {"BTC": {"mid": 58_800.0}}}.get)
+    assert [(c["size"], c["protective"]) for c in closes] == [(0.0034, True)]
+    assert not any(json.loads(v)["active"] for v in rows.values())
+
+
+def test_a_wallet_switch_does_not_end_a_stop():
+    """orders-stale-sl-rule: relinking the first wallet read its old position row as closed
+    and dropped the stop. Behaviour: tests/services/test_stop_loss_rules_db.py."""
+    pytest.importorskip("psycopg2")
+    import inspect
+
+    from src.nadobro.trading import stop_loss_service as sl
+    from src.nadobro.venue import nado_sync
+
+    assert "wallet_switch" in inspect.getsource(nado_sync._write_positions)
+    src = inspect.getsource(sl._position_closed_since)
+    assert "IS DISTINCT FROM 'wallet_switch'" in src and "c.subaccount" in src

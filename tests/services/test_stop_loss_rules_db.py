@@ -32,11 +32,15 @@ def db():
     _wipe()
 
 
-def _position(execute, opened, closed, *, pid=PID, iso=False):
+WALLET, OTHER = "0x" + "a" * 40, "0x" + "b" * 40
+
+
+def _position(execute, opened, closed, *, pid=PID, iso=False, wallet=WALLET):
     execute(
-        "INSERT INTO positions (user_id, network, product_id, isolated, pair, side, size, status, opened_at, closed_at) "
-        "VALUES (%s, %s, %s, %s, 'BTC-PERP', 'long', 0.1, %s, %s, %s)",
-        (UID, NET, pid, iso, "closed" if closed else "open", _ago(opened), _ago(closed) if closed else None))
+        "INSERT INTO positions (user_id, network, product_id, isolated, pair, side, size, status, opened_at, closed_at, "
+        "subaccount) VALUES (%s, %s, %s, %s, 'BTC-PERP', 'long', 0.1, %s, %s, %s, %s)",
+        (UID, NET, pid, iso, "closed" if closed else "open", _ago(opened), _ago(closed) if closed else None,
+         wallet and wallet + "0" * 24))
 
 
 @pytest.mark.parametrize("rows,stale", [
@@ -54,8 +58,38 @@ def test_whether_the_stops_own_position_is_gone(db, rows, stale):
 
     for opened, closed, *iso in rows:
         _position(db, opened, closed, iso=bool(iso and iso[0]))
-    rule = {"user_id": UID, "network": NET, "created_at": _ago(7_200)}
+    rule = {"user_id": UID, "network": NET, "created_at": _ago(7_200), "wallet_address": WALLET}
     assert sl._position_closed_since(rule, PID) is stale
+
+
+@pytest.mark.parametrize("wallet", [OTHER, None])
+def test_only_a_position_of_the_rules_own_wallet_can_end_it(db, wallet):
+    from src.nadobro.trading import stop_loss_service as sl
+
+    _position(db, 9_000, 3_000, wallet=wallet)
+    rule = {"user_id": UID, "network": NET, "created_at": _ago(7_200), "wallet_address": WALLET}
+    assert sl._position_closed_since(rule, PID) is False
+
+
+def test_linking_another_wallet_and_coming_back_keeps_the_stop(db):
+    """The sync ends the old wallet's row on a switch; the position itself stayed open."""
+    from src.nadobro.trading import stop_loss_service as sl
+    from src.nadobro.venue.nado_sync import _write_positions
+
+    held = [{"product_id": PID, "isolated": False, "symbol": "BTC-PERP", "is_long": True, "amount": 0.1}]
+    rule = {"user_id": UID, "network": NET, "created_at": _ago(2_400), "wallet_address": WALLET}
+
+    def _sync(wallet, positions, then):
+        _write_positions(UID, NET, positions, subaccount=wallet + "0" * 24)
+        db("UPDATE positions SET opened_at = opened_at - make_interval(secs => %s), "
+           "closed_at = closed_at - make_interval(secs => %s) WHERE user_id = %s", (then, then, UID))
+
+    _sync(WALLET, held, 3_600)
+    _sync(OTHER, [], 600)
+    _sync(WALLET, held, 600)
+    assert sl._position_closed_since(rule, PID) is False
+    _sync(WALLET, [], 600)                       # now it is really closed
+    assert sl._position_closed_since(rule, PID) is True
 
 
 def test_a_cleared_rule_is_not_brought_back_by_an_older_copy(db):
