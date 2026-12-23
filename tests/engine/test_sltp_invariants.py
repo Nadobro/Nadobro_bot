@@ -2220,6 +2220,20 @@ def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strat
     assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
 
 
+def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
+    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
+    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
+
+    for field in ("sl_pct", "tp_pct"):
+        assert _zero_turns_it_off("mid", field, 0.0)
+        assert not _zero_turns_it_off("mid", field, 0.01)
+        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
+    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
+    assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
+
+
 def test_a_cycle_can_never_bring_a_stopped_run_back():
     """lifecycle-stop-undone-by-inflight-cycle: Stop does not wait for a cycle
     that is working, so nothing inside a cycle may save its copy of the run

@@ -207,6 +207,13 @@ def _loc_fmt(template: str, **values: object) -> str:
     return localize_text(template).format(**{k: escape_md(str(v)) for k, v in values.items()})
 
 
+def _zero_turns_it_off(strategy_id: str, field: str, value: float) -> bool:
+    """Mid's TP and SL take exactly 0 as "off", below their normal minimum. Shared by
+    the tapped and the typed path (config-mid-typed-zero-sltp-rejected). A run whose
+    leverage makes a missing stop unsafe is still refused by the start guard."""
+    return strategy_id == "mid" and field in ("tp_pct", "sl_pct") and value == 0
+
+
 def _align_session_size(strategies: dict, strategy_id: str, field: str) -> None:
     """Keep the margin and the cycle size one number for the maker family.
 
@@ -274,8 +281,8 @@ def _running_step_bp(strategy_id: str, conf: dict) -> float:
 
 
 def _ladder_spread_text(strategy_id: str, conf: dict) -> str:
-    """The Grid / D-Grid spread as set and, when the engine raises it, the step that runs."""
-    key = "dgrid_spread_bp" if strategy_id == "dgrid" else "spread_bp"
+    """A ladder's spread as set and, when the engine raises it, the step that runs."""
+    key = {"dgrid": "dgrid_spread_bp", "rgrid": "rgrid_spread_bp"}.get(strategy_id, "spread_bp")
     raw, step = float(conf.get(key, conf.get("spread_bp", 5.0)) or 0.0), _running_step_bp(strategy_id, conf)
     if step <= raw + 0.05:
         return f"{raw:.1f} bp"
@@ -1208,12 +1215,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             _lev_user = get_user(telegram_id)
             _lev_net = _lev_user.network_mode.value if _lev_user else "mainnet"
             lo, hi = _leverage_bound(_lev_product, _lev_net)
-        mid_sltp_disabled = (
-            strategy_id == "mid"
-            and field in {"tp_pct", "sl_pct"}
-            and value == 0
-        )
-        if not mid_sltp_disabled and (value < lo or value > hi):
+        if not _zero_turns_it_off(strategy_id, field, value) and (value < lo or value > hi):
             return
         if field == "mm_duration_minutes" and 0 < value < 1:
             return      # neither "until stopped" nor a whole minute
