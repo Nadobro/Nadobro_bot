@@ -178,6 +178,37 @@ def test_the_conditional_save_against_postgres():
         execute("DELETE FROM bot_state WHERE key = %s", (br._state_key(uid, NET),))
 
 
+@pytest.mark.skipif(not os.environ.get("NADO_TEST_DATABASE_URL"), reason="needs the local test database")
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_a_row_stored_before_values_were_cleaned_can_still_be_saved(bad):
+    """json.dumps wrote NaN and Infinity as bare words; Postgres refuses to read them,
+    so the run could not be saved, nor stood down on boot."""
+    from src.nadobro.db import execute, init_db
+    from src.nadobro.strategy import bot_runtime as br
+
+    init_db()
+    uid = 990043
+    key = br._state_key(uid, NET)
+    live = {"running": True, "strategy_session_id": 7, "note": "NaN"}
+
+    def _old_row(**over):
+        execute("INSERT INTO bot_state (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET "
+                "value = EXCLUDED.value", (key, json.dumps({**live, "deep": {"x": [bad]}, **over})))
+
+    try:
+        _old_row()
+        assert br._save_state_if_live(uid, NET, {**live, "runs": 2}) is True
+        assert br._load_state(uid, NET)["runs"] == 2
+        for over in ({"running": False}, {"strategy_session_id": 8}):
+            _old_row(**over)
+            assert br._save_state_if_live(uid, NET, {**live, "runs": 3}) is False
+            stored = br._load_state(uid, NET)
+            assert stored["runs"] == 0 and stored["note"] == "NaN"
+            assert {k: stored[k] for k in over} == over
+    finally:
+        execute("DELETE FROM bot_state WHERE key = %s", (key,))
+
+
 def test_the_first_cycle_of_a_start_finds_its_run_live(rig):  # noqa: F811
     """The build check reads the stored row, so Start must have saved it (with its
     session id) before the kickoff - or a start would silently place nothing."""

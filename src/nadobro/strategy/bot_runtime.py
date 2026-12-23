@@ -433,6 +433,9 @@ def _load_state(telegram_id: int, network: str) -> dict:
 BOOT_ID = pending_cleanup.BOOT_ID
 
 
+_PG_INVALID_TEXT = "22P02"         # invalid_text_representation: not JSON
+
+
 def _finite(value):
     """``value`` with NaN/Infinity as None: json.dumps writes them as bare words
     that Postgres rejects as JSON, which would fail every later conditional save."""
@@ -455,18 +458,34 @@ def _save_state_if_live(telegram_id: int, network: str, state: dict) -> bool:
     new Start) that landed while the cycle was working is never overwritten with
     the copy the cycle loaded before it (lifecycle-stop-undone-by-inflight-cycle).
     Start and Stop themselves use the unconditional ``_save_state``."""
-    row = execute_returning(
-        """UPDATE bot_state SET value = %s, updated_at = %s
-           WHERE key = %s
-             AND value::jsonb ->> 'running' = 'true'
-             AND COALESCE(value::jsonb ->> 'strategy_session_id', '') = %s
-           RETURNING key""",
-        (
-            json.dumps(_finite(state)), datetime.now(timezone.utc).isoformat(),
-            _state_key(telegram_id, network), str(state.get("strategy_session_id") or ""),
-        ),
+    key = _state_key(telegram_id, network)
+
+    def _save() -> bool:
+        return execute_returning(
+            """UPDATE bot_state SET value = %s, updated_at = %s
+               WHERE key = %s
+                 AND value::jsonb ->> 'running' = 'true'
+                 AND COALESCE(value::jsonb ->> 'strategy_session_id', '') = %s
+               RETURNING key""",
+            (
+                json.dumps(_finite(state)), datetime.now(timezone.utc).isoformat(),
+                key, str(state.get("strategy_session_id") or ""),
+            ),
+        ) is not None
+
+    try:
+        return _save()
+    except Exception as exc:
+        if getattr(exc, "pgcode", None) != _PG_INVALID_TEXT:
+            raise
+    # The STORED row holds a NaN or Infinity, from before every save cleaned them.
+    # Clean it in place, unless somebody wrote it meanwhile, and ask again.
+    raw = get_bot_state_raw(key)
+    execute_returning(
+        "UPDATE bot_state SET value = %s WHERE key = %s AND value = %s RETURNING key",
+        (json.dumps(_finite(json.loads(raw or "{}"))), key, raw),
     )
-    return row is not None
+    return _save()
 
 
 def is_run_live(telegram_id: int, network: str, state: dict) -> bool:
