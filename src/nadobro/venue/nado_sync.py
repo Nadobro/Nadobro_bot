@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -1366,7 +1366,9 @@ def _write_matches(
     # the finalize rollup at STOP — but a session's CLOSE fills sync AFTER stop, so
     # without re-rolling up here the shareable card would miss the close turnover.
     touched_sessions: set[int] = set()
-    for match in matches:
+    # Oldest first (the venue pages newest first): a close is judged against what
+    # the run held after everything that happened before it.
+    for match in sorted(matches, key=lambda m: _safe_idx(m.get("submission_idx")) or 0):
         submission_idx = match.get("submission_idx")
         if submission_idx is None:
             continue
@@ -1472,6 +1474,15 @@ def _write_matches(
             except Exception:  # noqa: BLE001 - recovery is best-effort
                 pass
         session_id, source, intent_found, intent_pid, intent_pname = _back_link_intent(digest, network)
+        if not intent_found and digest:
+            # A limit close the user placed carries no digest tag; its own order
+            # row says as much. Without this the time window below took it for an
+            # engine fill whose link was lost.
+            intent_found = bool(query_one(
+                f"SELECT 1 AS hit FROM {table} WHERE order_digest = %s AND user_id = %s "
+                f"AND order_type = 'LIMIT_CLOSE' AND source = 'manual' LIMIT 1",
+                (digest, int(user_id)),
+            ))
         if int(product_id or 0) == 0 and intent_pid:
             # Close tags carry the product (link_digest_intent): the only
             # product source for an instantly-filled close that never rested
@@ -1590,7 +1601,7 @@ def _write_matches(
                             user_id, product_id, submission_idx, _rec_size,
                             float(base_h), _skew * 100.0, float(price_h),
                         )
-                execute(
+                if not _store_fill(
                     f"""
                     UPDATE {table} SET
                       submission_idx = %s,
@@ -1653,7 +1664,8 @@ def _write_matches(
                         float(base_h), _timestamp_or_now(match.get("timestamp")),
                         recorder_row["id"],
                     ),
-                )
+                ):
+                    continue
                 inserted += 1
                 _maybe_increment_session_win_loss(session_id, pnl_x18)
                 continue
@@ -1698,7 +1710,7 @@ def _write_matches(
         # partially-filled close reconciles its first match and inserts the rest.
         if digest:
             _placeholder = query_one(
-                f"SELECT id, size FROM {table} WHERE user_id = %s "
+                f"SELECT id, size, order_type FROM {table} WHERE user_id = %s "
                 f"AND order_digest = %s AND submission_idx IS NULL ORDER BY id DESC LIMIT 1",
                 (int(user_id), digest),
             )
@@ -1708,7 +1720,10 @@ def _write_matches(
                 # hid the close from its own session.
                 booked_session = _session_of_close(
                     user_id, network, insert_pid, digest,
-                    close_base=(1 if base_amount >= 0 else -1) * abs(Decimal(str(_placeholder.get("size") or 0))),
+                    order_base=(1 if base_amount >= 0 else -1) * abs(Decimal(str(_placeholder.get("size") or 0))),
+                    # Only what filled counts for an order that rested: the run may
+                    # have traded since it was placed, and reduce-only caps the fill.
+                    filled_base=base_amount if _placeholder.get("order_type") == "LIMIT_CLOSE" else None,
                     tagged_session=session_id, source=source, intent_found=intent_found,
                     ts=_timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
                 )
@@ -1716,7 +1731,7 @@ def _write_matches(
                 if booked_session is not None:
                     session_id = booked_session
                     booked_source = source = source if source != "manual" else "strategy"
-                execute(
+                if not _store_fill(
                     f"""
                     UPDATE {table}
                     SET submission_idx = %s, fill_fee = %s, fee_x18 = %s,
@@ -1737,13 +1752,14 @@ def _write_matches(
                     (submission_idx, f"{fee_h:f}", fee_x18, base_x18, quote_x18,
                      float(base_h), float(base_h), float(price_h), float(price_h), booked_source,
                      float(base_h), insert_pid, insert_pname, session_id, _placeholder["id"]),
-                )
+                ):
+                    continue
                 _stamp_venue_fields_on_row(network, int(_placeholder["id"]), match, insert_pid)
                 if session_id:
                     touched_sessions.add(int(session_id))
                 continue
 
-        execute(
+        if not _store_fill(
             f"""
             INSERT INTO {table} (
               user_id, product_id, product_name, order_type, side, size,
@@ -1792,7 +1808,8 @@ def _write_matches(
                 # venue leverage from the positions table, or NULL when unknown.
                 fill_leverage,
             ),
-        )
+        ):
+            continue
         inserted += 1
         _maybe_increment_session_win_loss(session_id, pnl_x18)
 
@@ -1825,56 +1842,92 @@ def _write_matches(
     return inserted
 
 
+def _store_fill(sql: str, params: tuple) -> bool:
+    """Write one fill; ``False`` when a unique index already holds it.
+
+    One refused row must not abort the sync. It happens when the per-user dedupe
+    index could not be built at boot (db.init_db) and the old one, which allows a
+    ``submission_idx`` once across all users, still stands."""
+    try:
+        execute(sql, params)
+        return True
+    except Exception as exc:
+        if getattr(exc, "pgcode", None) != "23505":  # unique_violation
+            raise
+        logger.warning("fill not stored, a unique index already holds it: %s", exc)
+        return False
+
+
 def _session_of_close(
-    user_id: int, network: str, product_id: int, digest: str, *, close_base: Decimal,
-    tagged_session: int | None, source: str, intent_found: bool, ts: Any, subaccount: str | None,
+    user_id: int, network: str, product_id: int, digest: str, *, order_base: Decimal,
+    filled_base: Decimal | None = None, tagged_session: int | None, source: str, intent_found: bool,
+    ts: Any, subaccount: str | None,
 ) -> int | None:
-    """The session a market close must be booked to, or ``None`` to leave it manual.
+    """The session a close order must be booked to, or ``None`` to leave it manual.
 
     Either the run's own flatten (its digest is tagged with the session), or the
-    user tapping Close on a position a live run holds: that loss is the run's, and
+    user closing by hand what a live run holds: that loss is the run's, and
     without it the SL rail hands the run its whole loss budget back and prices
     every later fill against inventory that is gone.
-
-    Only a close no larger than the run's own net position, and for a tapped one
-    only a close of exactly that position, is booked. A whole-account flatten
-    must never land on a run that held a fraction of it.
     """
-    from src.nadobro.models.database import get_session_net_base_at
+    from src.nadobro.models.database import FILL_TIME_SKEW_SECONDS, get_run_and_other_base_at
 
-    tapped = tagged_session is None and source == "manual" and intent_found
-    if tapped:
+    by_hand = tagged_session is None and source == "manual" and intent_found
+    if by_hand:
         session_id = _resolve_session_by_window(user_id, network, product_id, ts, subaccount=subaccount)
     else:
         session_id = tagged_session if source != "manual" else None
     if session_id is None:
         return None
+    # What the run held when the close filled. Venue fill times are whole seconds, and
+    # the engine stamps its own fills when it sees them: one that filled just before
+    # the close can carry a later time, so look again with that slack.
+    moments = [ts + timedelta(seconds=s) for s in (1, FILL_TIME_SKEW_SECONDS)] if by_hand else [None]
     try:
-        held = get_session_net_base_at(
-            int(session_id), int(user_id), network, int(product_id), at=ts if tapped else None,
+        theirs = any(
+            _close_is_the_runs(
+                *get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=at),
+                order_base, filled_base=filled_base, by_hand=by_hand,
+            ) for at in moments
         )
     except Exception:  # policy: degrade-ok(unknown holding: the close stays manual, as recorded)
         logger.warning("session holding unreadable sid=%s: close %s left as manual", session_id, digest, exc_info=True)
         return None
-    if not _close_matches_holding(held, close_base, exact=tapped):
+    if not theirs:
         return None
-    if tapped:
+    if by_hand:
         # Later parts of the same order must follow the first one.
-        import json
+        from src.nadobro.trading.order_intents import link_digest_intent
 
-        execute(
-            "UPDATE order_intents SET value = COALESCE(value, '{}'::jsonb) || %s::jsonb WHERE order_digest = %s",
-            (json.dumps({"source": "strategy", "strategy_session_id": int(session_id)}), digest),
+        link_digest_intent(
+            digest, network, source="strategy", strategy_session_id=int(session_id), product_id=int(product_id),
         )
     return int(session_id)
 
 
-def _close_matches_holding(held: Decimal, close_base: Decimal, *, exact: bool) -> bool:
-    """Whether a signed close takes a holding down (``exact``: to flat), within 1%."""
-    if held == 0 or close_base == 0 or (held > 0) == (close_base > 0):
-        return False
-    ratio = abs(close_base) / abs(held)
-    return ratio <= Decimal("1.01") and (not exact or ratio >= Decimal("0.99"))
+def _close_is_the_runs(
+    run: Decimal, other: Decimal, order_base: Decimal, *, filled_base: Decimal | None, by_hand: bool,
+) -> bool:
+    """Whether a signed close reduces the ``run``'s own position (1% tolerance).
+
+    Never when it is larger: a whole-account flatten must not land on a run that
+    held a fraction of it. A close by hand is ambiguous while the account holds
+    more on the same side (``other``), so there it must equal the run's position.
+    With nothing beside the run every reducing close is the run's, in parts too.
+    ``other`` on the opposite side is closes that were left manual: the run's
+    recorded position is already smaller by that much.
+    """
+    def share(close: Decimal, held: Decimal) -> Decimal:
+        """Part of ``held`` the close takes down; 0 when it does not reduce it."""
+        return -close / held if held and (held > 0) == (run > 0) and (close > 0) != (held > 0) else Decimal(0)
+
+    most = Decimal("1.01")
+    if not by_hand:
+        return 0 < share(order_base, run) <= most
+    if Decimal("0.99") <= share(order_base, run) <= most:
+        return True
+    alone = abs(other) <= abs(run) / 100 or (other > 0) != (run > 0)
+    return alone and 0 < share(order_base if filled_base is None else filled_base, run + other) <= most
 
 
 def _stamp_fill_wallet(user_id: int, network: str, matches: list[dict[str, Any]], subaccount: str) -> None:

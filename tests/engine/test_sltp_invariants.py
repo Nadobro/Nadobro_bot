@@ -1748,13 +1748,13 @@ class _PositionsDenied:
         return None
 
 
-def _snapshot_with_denied_positions(monkeypatch, *, rows, mark, session=None):
+def _snapshot_with_denied_positions(monkeypatch, *, rows, mark, session=None, metrics=None):
     pytest.importorskip("psycopg2")
     from src.nadobro.models import database as dbm
     from src.nadobro.trading import live_session
 
     monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a, **_k: rows)
-    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: {})
+    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: metrics or {})
     monkeypatch.setattr(dbm, "get_session_turnover", lambda *_a, **_k: {})
     monkeypatch.setattr(dbm, "count_open_orders_for_product", lambda *_a, **_k: 1)
     return live_session.get_live_session_snapshot(
@@ -1795,39 +1795,85 @@ def test_a_stale_position_is_revalued_at_the_live_mark_when_the_venue_read_fails
 
 
 def test_a_take_profit_never_fires_on_an_estimated_position(monkeypatch):
-    """unknownoutcomesiblings-02: a position closed since the last sync would
-    count its gain twice (realized + stale uPnL)."""
+    """unknownoutcomesiblings-02: profit is only taken on a position actually read."""
     snap = _snapshot_with_denied_positions(monkeypatch, rows=[_stale_row()], mark=63000.0)
     assert snap["session_pnl_net"] == pytest.approx(60.0)
     assert _run_rail_once(snap, sl=10.0, tp=20.0) == (None, None)
 
 
 def test_a_loss_closed_by_hand_is_booked_to_the_run_that_held_it(monkeypatch):
-    """sameproductcontention-8: the user taps Close on a live run's position. That
+    """sameproductcontention-8: the user closes a live run's position by hand. That
     close was tagged 'manual' and left out of the session, so the SL rail gave the
-    run its whole loss budget back. It is the run's when it closes exactly what the
-    run held, and never when it is a larger, whole-account close."""
+    run its whole loss budget back. It is the run's, in parts too, and never when it
+    is a larger, whole-account close or may be the user's own position."""
     pytest.importorskip("psycopg2")
+    from datetime import datetime, timezone
     from decimal import Decimal as D
 
     from src.nadobro.models import database as dbm
+    from src.nadobro.trading import order_intents
     from src.nadobro.venue import nado_sync as ns
 
-    held = {"base": D("0.01")}
+    account = {}
     monkeypatch.setattr(ns, "_resolve_session_by_window", lambda *_a, **_k: 77)
-    monkeypatch.setattr(ns, "execute", lambda *_a, **_k: None)
-    monkeypatch.setattr(dbm, "get_session_net_base_at", lambda *_a, **_k: held["base"])
+    monkeypatch.setattr(order_intents, "link_digest_intent", lambda *_a, **_k: True)
+    monkeypatch.setattr(dbm, "get_run_and_other_base_at", lambda *_a, **_k: (account["run"], account["other"]))
 
-    def booked(close, *, tagged=None, source="manual", intent=True):
-        return ns._session_of_close(1, "mainnet", 2, "0xd", close_base=D(close), tagged_session=tagged,
-                                    source=source, intent_found=intent, ts=None, subaccount=None)
+    def booked(order, *, run="0.01", other="0", filled=None, tagged=None, source="manual"):
+        account.update(run=D(run), other=D(other))
+        return ns._session_of_close(1, "mainnet", 2, "0xd", order_base=D(order), filled_base=filled and D(filled),
+                                    tagged_session=tagged, source=source, intent_found=True,
+                                    ts=datetime.now(timezone.utc), subaccount=None)
 
     assert booked("-0.01") == 77                                   # exactly the run's long
+    assert booked("0.01", run="-0.01") == 77                       # ... or its short
+    assert booked("-0.004") == 77                                  # a part of it, nothing else to close
     assert booked("0.01") is None                                  # not a close of a long
-    assert booked("-0.004") is None                                # the user's own partial trade
-    held["base"] = D("0.0032")
-    assert booked("-0.02785") is None                              # whole-account flatten
-    assert booked("-0.02785", tagged=5, source="strategy") is None
-    assert booked("-0.0032", tagged=5, source="strategy") == 5     # the run's own stop
-    held["base"] = D("0")
-    assert booked("-0.01") is None
+    assert booked("-0.01", run="0") is None
+    assert booked("-0.02785", run="0.0032") is None                # whole-account flatten
+    # The user holds 0.01 of their own beside the run: only the run's exact size is the run's.
+    assert booked("-0.004", other="0.01") is None
+    assert booked("-0.02", other="0.01") is None
+    assert booked("-0.01", other="0.01") == 77
+    # A larger close left manual took the run's first 0.01 too; it bought 0.01 again.
+    assert booked("-0.01", run="0.02", other="-0.01") == 77
+    assert booked("-0.015", run="0.02", other="-0.01") is None
+    # A limit close for 0.01 filled after the run was down to 0.005.
+    assert booked("-0.01", run="0.005", filled="-0.005") == 77
+    # the run's own stop
+    assert booked("-0.02785", run="0.0032", tagged=5, source="strategy") is None
+    assert booked("-0.0032", run="0.0032", tagged=5, source="strategy") == 5
+
+
+def test_a_position_closed_since_the_last_read_loses_its_money_once(monkeypatch):
+    """unknownoutcomesiblings-02: 0.01 BTC bought @60000 on $100 and closed @59400
+    is -6%. With the position read throttled, the stored row still shows the lot:
+    realized -6 plus the row's -6 fired a 10% SL at 6%."""
+    pytest.importorskip("psycopg2")
+    from datetime import datetime, timezone
+
+    from src.nadobro.models import database as dbm
+
+    def fill(side, price, ts):
+        return {"product_id": 2, "side": side, "fill_size": 0.01, "fill_price": price, "isolated": False,
+                "filled_at": datetime.fromtimestamp(ts, timezone.utc)}
+
+    def snapshot(fills, *, mark, realized):
+        monkeypatch.setattr(dbm, "_session_fill_rows", lambda *_a, **_k: fills)
+        metrics = {"realized_pnl": realized, "last_fill_ts": fills[-1]["filled_at"].timestamp()}
+        return _snapshot_with_denied_positions(
+            monkeypatch, rows=[_stale_row(size="0.01", synced_ts=1000.0)], mark=mark, metrics=metrics)
+
+    opened, closed = fill("long", 60000, 500), fill("short", 59400, 1100)
+    snap = snapshot([opened, closed], mark=59400.0, realized=-6.0)
+    assert snap["session_pnl_net"] == pytest.approx(-6.0) and snap["net_base"] == 0
+    assert _run_rail_once(snap, sl=10.0, tp=0.0) == (None, None)
+    # The run bought back at 59400: from there on, only the new lot moves.
+    again = [opened, closed, fill("long", 59400, 1200)]
+    assert snapshot(again, mark=59400.0, realized=-6.0)["session_pnl_net"] == pytest.approx(-6.0)
+    snap = snapshot(again, mark=59000.0, realized=-6.0)
+    assert snap["session_pnl_net"] == pytest.approx(-10.0) and snap["net_base"] == pytest.approx(0.01)
+    assert _run_rail_once(snap, sl=10.0, tp=0.0) == ((True, None), "sl_hit")
+    # The engine noticed the opening fill only after the sync that already showed it.
+    late = [fill("long", 60000, 1100)]
+    assert snapshot(late, mark=59400.0, realized=0.0)["session_pnl_net"] == pytest.approx(-6.0)

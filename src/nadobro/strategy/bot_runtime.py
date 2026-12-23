@@ -3622,8 +3622,7 @@ async def _evaluate_session_pnl_rail(
         # above targets the realized net loss at -sl_pct.
         reason = "sl_hit"
     elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost >= tp_pct:
-        # Never on an estimate: a last-known position that has since been closed
-        # would count its gain twice (realized + stale uPnL).
+        # Never on an estimate: profit is only taken on a position actually read.
         # Symmetric: the TP also clears NET (profit is what the user actually nets)
         # — including the flatten's own fee (GRIDFAM-2026-09-27-SL-CLOSE-FEE).
         reason = "tp_hit"

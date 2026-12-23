@@ -1051,8 +1051,8 @@ def settle_closed_manual_positions(user_id: int, network: str) -> None:
             AND t.status IN ('filled', 'closed', 'partially_filled')
             AND (p.subaccount IS NULL OR t.subaccount IS NULL
                  OR left(lower(p.subaccount), 42) = left(lower(t.subaccount), 42))
-            AND (CASE WHEN p.side = 'long' THEN t.side IN ('short', 'sell')
-                      ELSE t.side IN ('long', 'buy') END)
+            AND (CASE WHEN p.side = 'long' THEN lower(t.side) IN ('short', 'sell')
+                      ELSE lower(t.side) IN ('long', 'buy') END)
             AND COALESCE(t.filled_at, t.created_at) > p.opened_at
             AND COALESCE(t.filled_at, t.created_at) < COALESCE(p.next_open, now())
         ),
@@ -1507,27 +1507,41 @@ def _session_match_where(session_id: int, user_id: Optional[int] = None) -> tupl
     )
 
 
-def get_session_net_base_at(
+# One fill row as signed base. Rows spell the side long/short, a limit close BUY/SELL.
+_SIDE_SIGN = "(CASE WHEN lower(side) IN ('long', 'buy') THEN 1 WHEN lower(side) IN ('short', 'sell') THEN -1 ELSE 0 END)"
+_FILL_BASE = "ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))"
+
+
+def get_run_and_other_base_at(
     session_id: int, user_id: int, network: str, product_id: int, *, at=None,
-) -> Decimal:
-    """Signed base the run held on one product, from its own counted fills, up to
-    ``at`` (``None`` = all of them). Raises when it cannot be read."""
-    where, params = _session_match_where(session_id, user_id)
-    if at is not None:
-        where += " AND COALESCE(filled_at, created_at) <= %s"
-        params.append(at)
+) -> tuple[Decimal, Decimal]:
+    """``(run, other)``: the signed base a run held on one product from its own
+    counted fills, and what the account held beside it there (the position the run
+    started on top of, plus every venue fill since that is not counted in the run).
+    Up to ``at`` (``None`` = all fills). Raises when it cannot be read."""
     row = query_one(
         f"""
-        SELECT COALESCE(SUM(
-                 CASE WHEN side = 'long' THEN 1 WHEN side = 'short' THEN -1 ELSE 0 END
-                 * ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))
-               ), 0) AS held
-          FROM {_trades_table(network)}
-         WHERE {where} AND product_id = %s AND status IN ('filled', 'closed', 'partially_filled')
+        WITH run AS (
+          SELECT started_at, COALESCE((config_snapshot->>'baseline_size')::numeric, 0) AS baseline
+            FROM strategy_sessions WHERE id = %s
+        ), fills AS (
+          SELECT {_SIDE_SIGN} * {_FILL_BASE} AS base, submission_idx,
+                 COALESCE(filled_at, created_at) AS ts,
+                 (strategy_session_id = %s AND COALESCE(source, '') <> 'manual') IS TRUE AS counted
+            FROM {_trades_table(network)}
+           WHERE user_id = %s AND product_id = %s
+             AND status IN ('filled', 'closed', 'partially_filled')
+        )
+        SELECT COALESCE(SUM(base) FILTER (WHERE counted), 0) AS run,
+               COALESCE(SUM(base) FILTER (WHERE NOT counted AND submission_idx IS NOT NULL
+                                            AND ts >= (SELECT started_at FROM run)), 0)
+                 + COALESCE((SELECT baseline FROM run), 0) AS other
+          FROM fills
+         WHERE %s::timestamptz IS NULL OR ts <= %s
         """,
-        (*params, int(product_id)),
-    )
-    return Decimal(str((row or {}).get("held") or 0))
+        (int(session_id), int(session_id), int(user_id), int(product_id), at, at),
+    ) or {}
+    return Decimal(str(row.get("run") or 0)), Decimal(str(row.get("other") or 0))
 
 
 def _session_realized_pnl(
@@ -1550,8 +1564,17 @@ def _derive_session_realized_pnl(
     where: str,
     params: list,
     session_id: int,
-) -> float | None:
-    """Replay this session's fills to realize closed legs while residual inventory remains.
+) -> float:
+    """Replay this session's fills to realize closed legs while residual inventory
+    remains (gross of fees, see ``_gross_realized``)."""
+    rows = _session_fill_rows(table, where, params, session_id)
+    realized = _gross_realized(rows)
+    _log_session_replay_diagnostics(session_id, rows, realized)
+    return realized
+
+
+def _session_fill_rows(table: str, where: str, params: list, session_id: int) -> list[dict]:
+    """A session's own counted fills in time order, as its PnL replay reads them.
 
     SESSION-PNL-CONTAMINATION (2026-07-27): a run reported realized +$205.72 when
     its own fills were worth ~$1.56. The replay had closed 0.03256 BTC against a
@@ -1565,9 +1588,7 @@ def _derive_session_realized_pnl(
     pinned here. This is the same class of leak the product+time-window fallback
     caused (see ``_session_match_where``), from the opposite direction.
     """
-    from src.nadobro.quant.portfolio_calculator import realized_pnl_windows_from_rows
-
-    rows = query_all(
+    return query_all(
         f"""
         SELECT
           COALESCE(NULLIF(product_id, 0), (
@@ -1589,16 +1610,66 @@ def _derive_session_realized_pnl(
         """,
         (int(session_id), *tuple(params), int(session_id)),
     )
+
+
+def _gross_realized(rows: list[dict]) -> float:
     # GROSS of fees (GRIDFAM-2026-09-27-RAIL-FEE-2X): the venue quote_filled is
     # net of fee, so pricing fills at |quote|/base baked the round-tripped fees
     # into realized PnL — and every consumer ALSO subtracts ``fees`` (the SL/TP
     # rail's session_pnl_net, the stored (realized - total_fees)/volume Cost/$1M).
     # Replay at the real match price; fees stay the standalone metric.
-    realized = float(
-        realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0
-    )
-    _log_session_replay_diagnostics(session_id, rows, realized)
-    return realized
+    from src.nadobro.quant.portfolio_calculator import realized_pnl_windows_from_rows
+
+    return float(realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0)
+
+
+# How far a fill's recorded time may sit from the venue read that first showed it:
+# the engine stamps a fill when its poll sees it, minutes late in a throttled cycle.
+FILL_TIME_SKEW_SECONDS = 300.0
+
+
+def get_run_fills_missing_from_position(
+    session_id: int, user_id: int, network: str, product_id: int, *, run_size: float, synced_ts: float,
+) -> dict | None:
+    """What a run's own fills changed since a stored position row was read, or
+    ``None`` when the row already reflects them all. ``run_size`` is the run's
+    signed size in that row.
+
+    Returns the signed ``base`` they added, their ``cost`` (sum of base x price)
+    and the ``realized`` PnL they booked. The missing fills are the newest ones
+    whose removal gives ``run_size``; the recorded times pick between several
+    such points (a close and re-entry of the same size) and decide alone when
+    none matches. Raises when the fills cannot be read."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    where, params = _session_match_where(session_id, user_id)
+    rows = [r for r in _session_fill_rows(_trades_table(network), where, params, int(session_id))
+            if int(r.get("product_id") or 0) == int(product_id)]
+    fills = [_fill_signed_base_price_ts(r, gross_of_fees=True) for r in rows]
+    size = Decimal(str(run_size))
+    held = sum((f[1] for f in fills if f), Decimal(0))
+    by_time, matches = 0, []
+    for k in range(len(rows) + 1):
+        if abs(held - size) <= Decimal("0.01") * max(abs(held), abs(size)):
+            matches.append(k)
+        if k == len(rows):
+            break
+        # +1: venue fill times are whole seconds, rounded down.
+        age = rows[-1 - k]["filled_at"].timestamp() + 1 - float(synced_ts)
+        if age <= -FILL_TIME_SKEW_SECONDS:
+            break
+        by_time += age > 0
+        fill = fills[-1 - k]
+        held -= fill[1] if fill else 0
+    missing = min(matches, key=lambda k: abs(k - by_time), default=by_time)
+    if not missing:
+        return None
+    newest = [f for f in fills[-missing:] if f]
+    return {
+        "base": float(sum(f[1] for f in newest)),
+        "cost": float(sum(f[1] * f[2] for f in newest)),
+        "realized": _gross_realized(rows) - _gross_realized(rows[:-missing]),
+    }
 
 
 # Realized PnL beyond this multiple of the session's own price range x traded
@@ -1690,22 +1761,12 @@ def get_session_live_metrics(
               -- The session's OWN net open base and signed cash flow, so PnL can
               -- be marked to the live mid against THIS run's position only (no
               -- account-aggregate contamination). base/quote prefer venue x18.
-              COALESCE(SUM(
-                CASE WHEN side = 'long'
-                       THEN  ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))
-                     WHEN side = 'short'
-                       THEN -ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))
-                     ELSE 0 END
-              ), 0) AS net_base,
-              COALESCE(SUM(
-                CASE WHEN side = 'short'
-                       THEN  ABS(COALESCE(NULLIF(quote_filled_x18, 0) / 1e18,
-                                          ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)))
-                     WHEN side = 'long'
-                       THEN -ABS(COALESCE(NULLIF(quote_filled_x18, 0) / 1e18,
-                                          ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)))
-                     ELSE 0 END
-              ), 0) AS signed_cash,
+              COALESCE(SUM({_SIDE_SIGN} * {_FILL_BASE}), 0) AS net_base,
+              COALESCE(SUM(-{_SIDE_SIGN} * ABS(COALESCE(
+                NULLIF(quote_filled_x18, 0) / 1e18,
+                ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
+              ))), 0) AS signed_cash,
+              EXTRACT(EPOCH FROM MAX(COALESCE(filled_at, created_at))) AS last_fill_ts,
               -- Realized PnL building blocks (flat-aware decision below). The
               -- venue per-match realized_pnl_x18 is authoritative; the recorder
               -- buy/sell cash-flow is ONLY equal to realized PnL when the run is
@@ -1718,11 +1779,7 @@ def get_session_live_metrics(
                 WHERE source = 'strategy' AND fill_price IS NOT NULL AND submission_idx IS NULL
               ) AS pending_sync,
               COALESCE(SUM(
-                CASE WHEN side = 'short'
-                       THEN  ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
-                     WHEN side = 'long'
-                       THEN -ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
-                     ELSE 0 END
+                -{_SIDE_SIGN} * ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
               ) FILTER (WHERE fill_price IS NOT NULL), 0) AS recorder_gross
             FROM {table}
             WHERE {where}
@@ -1752,6 +1809,7 @@ def get_session_live_metrics(
         "net_base": net_base,
         "signed_cash": float(row.get("signed_cash") or 0),
         "realized_pnl": realized,
+        "last_fill_ts": float(row.get("last_fill_ts") or 0),
     }
 
 
@@ -3081,10 +3139,8 @@ def get_session_net_base_by_product(session_id: int, network: str) -> dict[int, 
     rows = query_all(
         f"""
         SELECT product_id,
-               COALESCE(SUM(CASE WHEN LOWER(side) = 'long'
-                                 THEN COALESCE(fill_size, 0) ELSE 0 END), 0) AS bought,
-               COALESCE(SUM(CASE WHEN LOWER(side) = 'short'
-                                 THEN COALESCE(fill_size, 0) ELSE 0 END), 0) AS sold
+               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} > 0), 0) AS bought,
+               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} < 0), 0) AS sold
           FROM {table}
          WHERE strategy_session_id = %s
            AND COALESCE(fill_size, 0) > 0

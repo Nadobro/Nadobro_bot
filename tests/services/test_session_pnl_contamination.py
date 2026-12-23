@@ -59,7 +59,7 @@ def test_fills_predating_the_session_are_excluded_by_the_query():
     """The guard lives in SQL: the replay window starts at started_at."""
     import inspect
 
-    sql = inspect.getsource(db._derive_session_realized_pnl)
+    sql = inspect.getsource(db._session_fill_rows)
     assert "started_at" in sql, "session replay must be bounded by started_at"
     assert ">= COALESCE(" in sql
     # session_id is bound twice (product fallback + started_at), around `where`.

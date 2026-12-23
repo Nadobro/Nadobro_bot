@@ -290,7 +290,9 @@ def get_live_session_snapshot(
     the product since the run started.
     """
     from src.nadobro.models.database import (
+        FILL_TIME_SKEW_SECONDS,
         count_open_orders_for_product,
+        get_run_fills_missing_from_position,
         get_session_live_metrics,
         get_session_turnover,
     )
@@ -326,7 +328,21 @@ def get_live_session_snapshot(
             mark_f = _f(mp.get("mid"), 0.0)
         except Exception:  # noqa: BLE001 - display/guard path must never raise
             logger.debug("live mark read failed pid=%s", product_id, exc_info=True)
-    if position_estimated and mark_f > 0 and pos.get("entry_cost") is not None:
+    # A stored row (``entry_cost`` marks one) is older than the run's newest fills:
+    # ``realized`` has them, the row does not, and a position closed since would
+    # lose the same money twice (unknownoutcomesiblings-02).
+    missing = None
+    last_fill_ts = _f(metrics.get("last_fill_ts"))
+    row_ts = _f(pos.get("synced_ts"))
+    if "entry_cost" in pos and mark_f > 0 and last_fill_ts > row_ts - FILL_TIME_SKEW_SECONDS:
+        try:
+            missing = get_run_fills_missing_from_position(
+                session_id, int(telegram_id), network, int(product_id),
+                run_size=total_size - baseline_size, synced_ts=row_ts,
+            )
+        except Exception:  # noqa: BLE001 - keep the stored row: the stop stays armed
+            logger.warning("fills since the stored position unreadable session=%s", session_id, exc_info=True)
+    if (position_estimated or missing) and mark_f > 0 and pos.get("entry_cost") is not None:
         # The venue position could not be read but the price could: value the last
         # known size/entry at the live mark instead of trusting a frozen uPnL.
         total_upnl = total_size * mark_f - _f(pos.get("entry_cost"))
@@ -339,6 +355,13 @@ def get_live_session_snapshot(
     run_size = total_size - baseline_size
     baseline_upnl = baseline_size * (mark_f - baseline_entry) if (baseline_size and mark_f > 0) else 0.0
     unrealized = total_upnl - baseline_upnl
+    if missing:
+        # Each missing fill is worth base x (mark - price); take out what
+        # ``realized`` already counts of it.
+        run_size += missing["base"]
+        unrealized += missing["base"] * mark_f - missing["cost"] - missing["realized"]
+        if abs(run_size) <= 1e-9:
+            run_size = unrealized = 0.0
 
     session_pnl = realized + unrealized - funding_paid
     margin = _resolve_margin(state, session)
@@ -417,6 +440,7 @@ def get_live_session_snapshot(
         # False: the venue position could not be read and nothing is stored, so
         # every position/uPnL figure above is a placeholder (never "flat").
         "position_known": position_known,
-        # True: the figures come from an old stored row, not a current read.
+        # True: the figures come from an old stored row (brought up to date with
+        # the run's own fills since), not a current read.
         "position_estimated": position_estimated,
     }

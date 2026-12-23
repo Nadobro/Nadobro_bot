@@ -623,6 +623,168 @@ def test_a_strategy_stops_own_close_is_counted_in_its_session():
                  ) == pytest.approx(1196)
 
 
+def _hand_close(order_type, idx, size, price, *, digest, filled=None):
+    """The user closes ``size`` by hand (Close / typed close, or a limit close) and it fills."""
+    from src.nadobro.trading.order_intents import link_digest_intent
+
+    # limit_close_position stores the order side in capitals and tags no digest.
+    side, status = ("SELL", "pending") if order_type == "LIMIT_CLOSE" else ("short", "closed")
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, price, status, "
+          "order_digest, source, filled_at) VALUES (%s,2,'BTC-PERP',%s,%s,%s,%s,%s,%s,'manual', "
+          "CASE WHEN %s = 'closed' THEN now() END)", U1, order_type, side, size, price, status, digest, status)
+    if order_type != "LIMIT_CLOSE":
+        link_digest_intent(digest, "testnet", source="manual", product_id=2)
+    return _match(idx, base=-(filled or size), price=price, digest=digest, ts=time.time())
+
+
+def _engine_buy(sid, size, price, digest="0xledgeropen2", *, seen_late_s=0):
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+          "fill_price, status, order_digest, source, strategy_session_id, filled_at) VALUES "
+          "(%s,2,'BTC-PERP','LIMIT_MAKER','long',%s,%s,%s,%s,'filled',%s,'strategy',%s, now() + %s * interval '1 second')",
+          U1, size, size, price, price, digest, sid, seen_late_s)
+
+
+KINDS = ["MARKET_CLOSE", "LIMIT_CLOSE"]
+
+
+@pytest.mark.parametrize("first", KINDS)
+@pytest.mark.parametrize("one_page", [False, True])
+def test_a_position_closed_by_hand_in_two_parts_leaves_its_whole_loss_in_the_session(first, one_page):
+    from src.nadobro.models.database import get_session_net_base_by_product
+
+    sid = _live_run()
+    a = _hand_close(first, 9010, 0.004, 59600, digest="0xledgerhand1")
+    if not one_page:
+        _write(U1, [a])
+        assert _metrics(sid)["net_base"] == pytest.approx(0.006)
+        assert float(get_session_net_base_by_product(sid, "testnet")[2]) == pytest.approx(0.006)
+    b = _hand_close("MARKET_CLOSE", 9011, 0.006, 59000, digest="0xledgerhand2")
+    _write(U1, [b, a] if one_page else [b])             # the venue pages newest first
+    m = _metrics(sid)
+    assert m["realized_pnl"] == pytest.approx(-7.6) and m["net_base"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("seen_late_s", [0, 60])        # the engine stamps a fill when its poll sees it
+@pytest.mark.parametrize("first", KINDS)
+def test_a_hand_close_after_the_run_bought_again_is_counted(first, seen_late_s):
+    sid = _live_run()
+    _write(U1, [_hand_close(first, 9020, 0.01, 60000, digest="0xledgerhand1")])
+    _engine_buy(sid, 0.01, 60000, seen_late_s=seen_late_s)
+    _write(U1, [_hand_close("MARKET_CLOSE", 9021, 0.01, 59000, digest="0xledgerhand2")])
+    m = _metrics(sid)
+    assert m["realized_pnl"] == pytest.approx(-10.0) and m["net_base"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_partial_hand_close_beside_the_users_own_position_stays_manual(kind):
+    """The user already held 0.02 when the run started: which one they reduce is unknown."""
+    sid = _live_run()
+    _exec("UPDATE strategy_sessions SET config_snapshot = '{\"baseline_size\": 0.02}' WHERE id = %s", sid)
+    part = _hand_close(kind, 9030, 0.004, 59600, digest="0xledgerhand1", filled=0.003)
+    _write(U1, [part])
+    _write(U1, [_match(9031, base=-0.001, price=59600, digest="0xledgerhand1", ts=time.time())])
+    m = _metrics(sid)
+    assert m["realized_pnl"] == 0.0 and m["net_base"] == pytest.approx(0.01)
+    assert {(r["source"], r["strategy_session_id"]) for r in _all(
+        "SELECT source, strategy_session_id FROM trades_testnet WHERE order_digest = '0xledgerhand1'")
+            } == {("manual", None)}
+
+
+def test_a_resting_limit_close_the_run_has_outgrown_counts_what_it_filled():
+    """Placed for 0.01; the run sold 0.005 itself before it filled the other 0.005."""
+    sid = _live_run()
+    fill = _hand_close("LIMIT_CLOSE", 9041, 0.01, 59000, digest="0xledgerhand1", filled=0.005)
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+          "fill_price, status, order_digest, source, strategy_session_id, filled_at) VALUES "
+          "(%s,2,'BTC-PERP','LIMIT_MAKER','short',0.005,0.005,60000,60000,'filled','0xledgersell','strategy',%s,"
+          "now() - interval '1 minute')", U1, sid)
+    _write(U1, [fill])
+    m = _metrics(sid)
+    assert m["realized_pnl"] == pytest.approx(-5.0) and m["net_base"] == pytest.approx(0.0)
+
+
+def test_a_position_the_user_limit_closed_gets_its_exit_price():
+    """The settlement compared the side with lower-case names only; a limit close stores SELL."""
+    from src.nadobro.models.database import settle_closed_manual_positions
+
+    _open_row(size="0.01", entry="60000")
+    _write(U1, [_hand_close("LIMIT_CLOSE", 9045, 0.01, 59000, digest="0xledgerhand1")])
+    _exec("UPDATE positions SET status = 'closed', closed_at = now() WHERE user_id = %s", U1)
+    settle_closed_manual_positions(U1, "testnet")
+    row = _one("SELECT close_price, close_realized_pnl FROM positions WHERE user_id = %s", U1)
+    assert (float(row["close_price"] or 0), float(row["close_realized_pnl"] or 0)) == pytest.approx((59000, -10))
+
+
+class _PositionsDenied:
+    def __init__(self, mark):
+        self.mark = mark
+
+    def get_all_positions(self):
+        raise RuntimeError("positions read budget-denied")
+
+    def get_market_price(self, _pid):
+        return {"mid": self.mark}
+
+    def get_open_orders(self, *_a, **_k):
+        return None
+
+
+@pytest.mark.parametrize("closed_by", ["user", "engine"])
+@pytest.mark.parametrize("row_age_s", [30, 180])        # a fresh row, and one past the staleness limit
+def test_a_closed_positions_loss_is_not_counted_twice_while_the_summary_is_throttled(closed_by, row_age_s):
+    """unknownoutcomesiblings-02: the summary (gateway) is denied, the fills page (archive) is served."""
+    from src.nadobro.trading.live_session import get_live_session_snapshot
+
+    _link(SUB_A)
+    sid = _live_run()
+    _sync(VenueClient(SUB_A, summary=_summary(size="0.01", entry="60000", pnl="-6")), reason="poll")
+    _exec("UPDATE positions SET synced_at = now() - %s * interval '1 second' WHERE user_id = %s", row_age_s, U1)
+    if closed_by == "user":
+        fill = _hand_close("MARKET_CLOSE", 9050, 0.01, 59400, digest="0xledgerhand1")
+    else:
+        _close_row(0.01, 59400, session=sid, source="strategy")
+        _exec("UPDATE trades_testnet SET filled_at = now() WHERE order_digest = '0xledgerclose'")
+        fill = _match(9050, base=-0.01, price=59400, digest="0xledgerclose", ts=time.time())
+
+    def snapshot(mark):
+        return get_live_session_snapshot(
+            U1, "testnet", dict(_one("SELECT * FROM strategy_sessions WHERE id = %s", sid)),
+            state={"notional_usd": 100.0}, client=_PositionsDenied(mark))
+
+    assert snapshot(59400.0)["session_pnl_net"] == pytest.approx(-6.0)     # the fill has not synced yet
+    _sync(VenueClient(SUB_A, matches=[fill], summary=None))
+    s = snapshot(59400.0)
+    assert (s["realized_pnl"], s["unrealized_pnl"], s["net_base"]) == pytest.approx((-6.0, 0.0, 0.0))
+    # The engine buys back at 59400: the stop still sees that lot fall.
+    _engine_buy(sid, 0.01, 59400)
+    s = snapshot(59000.0)
+    assert s["session_pnl_net"] == pytest.approx(-10.0) and s["net_base"] == pytest.approx(0.01)
+
+
+def test_a_fill_the_old_global_index_refuses_does_not_abort_the_sync():
+    """accounting-shared-submission-idx: the index swap failed at boot, the old index still stands."""
+    from src.nadobro.db import init_db
+
+    _exec("DROP INDEX trades_testnet_user_submission_idx")
+    _exec("CREATE UNIQUE INDEX trades_testnet_submission_idx ON trades_testnet (submission_idx) "
+          "WHERE submission_idx IS NOT NULL")
+    try:
+        _write(U1, [_match(555, base="-1", digest="0xledgermaker"), _match(557, digest="0xledgermaker2")])
+        _hand_close("LIMIT_CLOSE", 557, 1, 100, digest="0xledgerhand1")
+        _exec("UPDATE trades_testnet SET user_id = %s WHERE order_digest = '0xledgerhand1'", U2)
+        page = [_match(558, digest="0xledgerz"), _match(557, base="-1", digest="0xledgerhand1"),
+                _match(555, digest="0xledgertaker"), _match(554, digest="0xledgery")]
+        assert _write(U2, page) == 2
+        assert [int(r["submission_idx"]) for r in _all(
+            "SELECT submission_idx FROM trades_testnet WHERE user_id = %s AND submission_idx IS NOT NULL "
+            "ORDER BY submission_idx", U2)] == [554, 558]
+    finally:
+        init_db()                                       # the next boot completes the swap
+    assert _write(U2, page) >= 1
+    assert int(_one("SELECT COUNT(*) AS n FROM trades_testnet WHERE user_id = %s AND submission_idx IS NOT NULL",
+                    U2)["n"]) == 4
+
+
 # --- the fill queue's volume credit ------------------------------------------
 # accounting-testnet-fill-counted-mainnet, accounting-limit-close-volume-double,
 # accounting-limit-order-expired-after-2h (status promotion, sync-first credit)
