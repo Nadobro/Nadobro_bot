@@ -986,8 +986,8 @@ async def _handle_strategy(query, data, context, telegram_id):
             "close_offset_bp": (1, 1000),
             "cycle_notional_usd": (1, 1000000),
             "session_notional_cap_usd": (0, 10000000),
-            "inventory_soft_limit_usd": (1, 1000000),
-            "inventory_hard_limit_usd": (1, 1000000),
+            "inventory_soft_limit_usd": (0, 1000000),
+            "inventory_hard_limit_usd": (0, 1000000),
             "expected_budget_usd": (0, 1000000),
             "quote_ttl_seconds": (5, 86400),
             "min_spread_bp": (0.1, 200),
@@ -2436,15 +2436,25 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         else:
             bias_str = "NEUTRAL"
         if section == "risk":
-            soft_limit = float(conf.get("inventory_soft_limit_usd", notional * 0.6) or 0.0)
-            hard_limit = float(conf.get("inventory_hard_limit_usd", soft_limit * 1.25) or 0.0)
+            # 0 = auto: resolved exactly as the engine mapping does (soft = the
+            # deployed position size, hard = soft x 1.25).
+            _deployed_card = notional * _mm_effective_leverage(conf)
+            soft_limit = float(conf.get("inventory_soft_limit_usd") or 0.0)
+            _soft_auto = soft_limit <= 0
+            if _soft_auto:
+                soft_limit = _deployed_card
+            hard_limit = float(conf.get("inventory_hard_limit_usd") or 0.0)
+            _hard_auto = hard_limit <= 0
+            hard_limit = max(soft_limit, soft_limit * 1.25 if _hard_auto else hard_limit)
+            _inv_auto_tag = " (auto)" if (_soft_auto and _hard_auto) else ""
             expected_budget = float(conf.get("expected_budget_usd", 0.0) or 0.0)
+            _budget_str = f"${expected_budget:,.0f}" if expected_budget > 0 else "OFF"
             return (
                 "⚙️ *MID MODE · Risk*\n\n"
                 f"Take profit: *{escape_md(f'{tp_pct:.2f}%')}* of margin\n"
                 f"Stop loss: *{escape_md(f'{sl_pct:.2f}%')}* of margin\n\n"
-                f"Inventory protection: *{escape_md(f'${soft_limit:,.0f} soft / ${hard_limit:,.0f} hard')}*\n"
-                f"Expected budget: *{escape_md(f'${expected_budget:,.0f}')}*\n\n"
+                f"Inventory protection: *{escape_md(f'${soft_limit:,.0f} soft / ${hard_limit:,.0f} hard{_inv_auto_tag}')}*\n"
+                f"Expected budget: *{escape_md(_budget_str)}*\n\n"
                 "Soft inventory widens and rebalances both sides\\. Hard inventory leaves only "
                 "the reducing quote\\. Expected budget stops new exposure after cumulative "
                 "loss and costs reach the limit\\."
@@ -2993,9 +3003,9 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("Custom SL", callback_data="strategy:input:mid:sl_pct"),
                 ],
                 [
-                    InlineKeyboardButton("Soft $60", callback_data="strategy:set:mid:inventory_soft_limit_usd:60"),
-                    InlineKeyboardButton("Hard $75", callback_data="strategy:set:mid:inventory_hard_limit_usd:75"),
-                    InlineKeyboardButton("Budget $10", callback_data="strategy:set:mid:expected_budget_usd:10"),
+                    InlineKeyboardButton("Soft Auto", callback_data="strategy:set:mid:inventory_soft_limit_usd:0"),
+                    InlineKeyboardButton("Hard Auto", callback_data="strategy:set:mid:inventory_hard_limit_usd:0"),
+                    InlineKeyboardButton("Budget Off", callback_data="strategy:set:mid:expected_budget_usd:0"),
                 ],
                 [
                     InlineKeyboardButton("Custom Soft", callback_data="strategy:input:mid:inventory_soft_limit_usd"),
@@ -3400,7 +3410,7 @@ def _build_strategy_preview_text(
         else cycle_notional_cfg
     )
     required_margin = margin_usd if strategy_id in ("grid", "rgrid", "mid") else (cycle_notional / leverage if leverage > 0 else cycle_notional)
-    inventory_soft_limit = float(conf.get("inventory_soft_limit_usd", margin_usd * 0.6))
+    inventory_soft_limit = float(conf.get("inventory_soft_limit_usd") or margin_usd * 0.6)
     recommended_buffer = max(5.0, required_margin * 0.20)
     recommended_available = required_margin + (inventory_soft_limit / max(leverage, 1.0)) + recommended_buffer
     mid_str = f"${fmt_price(mid, product)}" if mid > 0 else "N/A"

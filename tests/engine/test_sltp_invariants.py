@@ -208,6 +208,33 @@ def test_every_default_config_clears_its_own_fee_floor(strategy):
         assert ok, (strategy, lev, msg)
 
 
+@pytest.mark.parametrize("margin,lev", [(100.0, 5), (100.0, 50), (2000.0, 10)])
+def test_mid_default_inventory_limit_scales_with_the_position(margin, lev):
+    """MID-FIXED-DOLLAR-LIMITS: at defaults the inventory ceiling must be at
+    least the side's own deployment — a fixed $75 cap under a $500+ quote muted
+    that side after one fill — and the dollar budget latch is off (the session
+    stop-loss is the loss limit)."""
+    from src.nadobro.strategy.strategy_registry import runtime_strategy_default
+
+    state = dict(runtime_strategy_default("mid"))
+    state.update({"notional_usd": margin, "cycle_notional_usd": margin, "leverage": lev})
+    cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=lev)
+    assert cfg["inventory_soft_limit_quote"] >= cfg["order_amount_quote"]
+    assert cfg["max_base_quote"] >= cfg["order_amount_quote"]
+    assert cfg["expected_budget_usd"] == 0
+
+
+def test_an_explicit_mid_inventory_limit_is_what_runs():
+    from src.nadobro.strategy.strategy_registry import runtime_strategy_default
+
+    state = dict(runtime_strategy_default("mid"))
+    state.update({"notional_usd": 100.0, "leverage": 5,
+                  "inventory_soft_limit_usd": 120.0, "inventory_hard_limit_usd": 200.0})
+    cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=5)
+    assert cfg["inventory_soft_limit_quote"] == Decimal("120.0")
+    assert cfg["max_base_quote"] == Decimal("200.0")
+
+
 def test_default_mm_leverage_is_five_not_the_pair_maximum():
     """MM-DEFAULT-LEVERAGE-PAIR-MAX: with no leverage chosen the grid/MM family
     runs at 5x (capped by the pair); an explicit choice is honoured up to the

@@ -278,9 +278,14 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         # Mid Mode accepts directional_bias as a float in [-1.0, +1.0] (Tread spec).
         # 0.0 == neutral; ±1.0 maxes the side tilt and triggers the +20% margin uplift.
         "directional_bias": 0.0,
-        "inventory_soft_limit_usd": 60.0,
-        "inventory_hard_limit_usd": 75.0,
-        "expected_budget_usd": 10.0,
+        # MID-FIXED-DOLLAR-LIMITS (2026-12-23): 0 = AUTO. These were fixed
+        # dollars ($60 / $75 / $10) regardless of size, so a $500 quote filled
+        # once and the $75 cap muted that side for good, and the $10 budget
+        # latched a large session silently. Auto scales with the deployed size
+        # (engine_runtime mid mapping); the session stop-loss is the loss limit.
+        "inventory_soft_limit_usd": 0.0,
+        "inventory_hard_limit_usd": 0.0,
+        "expected_budget_usd": 0.0,
         "mid_execution_mode": "normal",
     },
     "dn": {
@@ -418,9 +423,14 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "vol_sensitivity": 0.0,
         "quote_ttl_seconds": 90,
         "directional_bias": 0.0,
-        "inventory_soft_limit_usd": 60.0,
-        "inventory_hard_limit_usd": 75.0,
-        "expected_budget_usd": 10.0,
+        # MID-FIXED-DOLLAR-LIMITS (2026-12-23): 0 = AUTO. These were fixed
+        # dollars ($60 / $75 / $10) regardless of size, so a $500 quote filled
+        # once and the $75 cap muted that side for good, and the $10 budget
+        # latched a large session silently. Auto scales with the deployed size
+        # (engine_runtime mid mapping); the session stop-loss is the loss limit.
+        "inventory_soft_limit_usd": 0.0,
+        "inventory_hard_limit_usd": 0.0,
+        "expected_budget_usd": 0.0,
         "mid_execution_mode": "normal",
     },
     "dn": {

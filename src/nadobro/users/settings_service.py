@@ -33,6 +33,34 @@ MID_SL_MIGRATION = "mid_sl_5pct_2026_12"
 _OLD_MID_SL_DEFAULTS: dict[str, dict[str, float]] = {"mid": {"sl_pct": 0.5}}
 
 
+# MID-FIXED-DOLLAR-LIMITS: Mid's inventory limits and expected budget were fixed
+# dollars saved into every blob with the defaults. A stored value that exactly
+# equals the old default becomes 0 (= auto, scales with the position size); any
+# other value is the user's own and is kept.
+MID_LIMITS_MIGRATION = "mid_fixed_dollar_limits_auto_2026_12"
+_OLD_MID_LIMIT_DEFAULTS: dict[str, float] = {
+    "inventory_soft_limit_usd": 60.0,
+    "inventory_hard_limit_usd": 75.0,
+    "expected_budget_usd": 10.0,
+}
+
+
+def _migrate_mid_fixed_dollar_limits(strategies: dict) -> bool:
+    cfg = strategies.get("mid") if isinstance(strategies, dict) else None
+    if not isinstance(cfg, dict):
+        return False
+    changed = False
+    for key, old_val in _OLD_MID_LIMIT_DEFAULTS.items():
+        try:
+            current = float(cfg.get(key))
+        except (TypeError, ValueError):
+            continue
+        if abs(current - old_val) < 1e-9:
+            cfg[key] = 0.0
+            changed = True
+    return changed
+
+
 def _migrate_grid_family_sl_default(strategies: dict) -> bool:
     """Replace a stored grid-family SL that exactly equals its OLD default with
     GRID_FAMILY_DEFAULT_SL_PCT, key by key. Returns True if anything changed.
@@ -79,7 +107,7 @@ def _default_settings() -> dict:
         "strategies": _default_strategy_settings(),
         # A brand-new blob already carries the new defaults, so it is born
         # migrated — otherwise a later explicit 0.5% would be "migrated" away.
-        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION],
+        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION],
     }
 
 
@@ -156,6 +184,9 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                 if MID_SL_MIGRATION not in loaded_migrations:
                     _migrate_mid_sl_default(settings.get("strategies"))
                     loaded_migrations.append(MID_SL_MIGRATION)
+                if MID_LIMITS_MIGRATION not in loaded_migrations:
+                    _migrate_mid_fixed_dollar_limits(settings.get("strategies"))
+                    loaded_migrations.append(MID_LIMITS_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
             pass

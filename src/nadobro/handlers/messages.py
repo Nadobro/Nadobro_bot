@@ -1684,11 +1684,11 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         "close_offset_bp": (1, 1000),
         "cycle_notional_usd": (1, 1000000),
         "session_notional_cap_usd": (0, 10000000),
-        "inventory_soft_limit_usd": (1, 1000000),
+        "inventory_soft_limit_usd": (0, 1000000),
         # Mirror the set-path bounds in strategy_handler (hard limit is a real
         # USD ceiling; expected budget allows 0 = disabled) so the typed and
         # tapped paths agree.
-        "inventory_hard_limit_usd": (1, 1000000),
+        "inventory_hard_limit_usd": (0, 1000000),
         "expected_budget_usd": (0, 1000000),
         "quote_ttl_seconds": (5, 86400),
         "min_spread_bp": (0.1, 200),

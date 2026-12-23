@@ -133,3 +133,23 @@ def test_mid_custom_stop_is_kept_and_a_later_half_percent_survives(store):
     blob = _saved_blob(migrations=[ss.GRID_FAMILY_SL_MIGRATION, ss.MID_SL_MIGRATION])
     store["user_settings:1:mainnet"] = json.dumps(blob)
     assert ss.get_user_settings(1)[1]["strategies"]["mid"]["sl_pct"] == 0.5
+
+
+def test_mid_fixed_dollar_limits_move_to_auto_once(store):
+    """MID-FIXED-DOLLAR-LIMITS: the old $60 / $75 / $10 defaults were saved into
+    every blob. Exactly those values become 0 (= auto, scales with size); a
+    custom limit is kept, and a $60 chosen after the migration is kept too."""
+    blob = _saved_blob()
+    blob["strategies"]["mid"].update({
+        "inventory_soft_limit_usd": 60.0, "inventory_hard_limit_usd": 300.0,
+        "expected_budget_usd": 10.0,
+    })
+    store["user_settings:1:mainnet"] = json.dumps(blob)
+    mid = ss.get_user_settings(1)[1]["strategies"]["mid"]
+    assert mid["inventory_soft_limit_usd"] == 0.0
+    assert mid["inventory_hard_limit_usd"] == 300.0       # custom — kept
+    assert mid["expected_budget_usd"] == 0.0
+
+    blob["migrations"] = [ss.MID_LIMITS_MIGRATION]
+    store["user_settings:1:mainnet"] = json.dumps(blob)
+    assert ss.get_user_settings(1)[1]["strategies"]["mid"]["inventory_soft_limit_usd"] == 60.0
