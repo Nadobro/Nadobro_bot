@@ -230,6 +230,47 @@ def _install_session_timeout(session, timeout) -> bool:
         return False
 
 
+# The verifying contract + chain id every signature needs, per network. They are
+# fixed for a deployment, so ONE successful lookup serves every later client.
+# The SDK factory looks them up again for each client, with no HTTP timeout, and
+# swallows a failure: the client it then returns has no endpoint address, chain
+# id or trigger client and can never sign (infra-06, infra-11). So the lookup is
+# ours: timed, shared, and a failure is reported instead of cached.
+_NETWORK_CONTRACTS: dict[str, tuple[str, int]] = {}
+_CONTRACTS_RETRY_AT: dict[str, float] = {}
+_CONTRACTS_RETRY_COOLDOWN_SECONDS = env_float("NADO_CONTRACTS_RETRY_COOLDOWN_SECONDS", 2.0)
+_CONTRACTS_LOCKS = {"testnet": threading.Lock(), "mainnet": threading.Lock()}
+
+
+class ContractsUnavailable(RuntimeError):
+    """The venue's signing contracts could not be read, so nothing can be signed."""
+
+
+def _network_contracts(network: str, engine_client) -> tuple[str, int]:
+    """``(endpoint_addr, chain_id)`` for ``network``; raises when unknown.
+
+    One lookup at a time per network. After a failure, callers inside the
+    cooldown fail at once rather than queueing behind (and hammering) a venue
+    that is already refusing us."""
+    known = _NETWORK_CONTRACTS.get(network)
+    if known is not None:
+        return known
+    with _CONTRACTS_LOCKS["testnet" if network == "testnet" else "mainnet"]:
+        known = _NETWORK_CONTRACTS.get(network)
+        if known is not None:
+            return known
+        if time.monotonic() < _CONTRACTS_RETRY_AT.get(network, 0.0):
+            raise ContractsUnavailable("venue contracts lookup failed moments ago")
+        try:
+            data = engine_client.get_contracts()
+            known = (str(data.endpoint_addr), int(data.chain_id))
+        except Exception as exc:
+            _CONTRACTS_RETRY_AT[network] = time.monotonic() + _CONTRACTS_RETRY_COOLDOWN_SECONDS
+            raise ContractsUnavailable(f"venue contracts lookup failed: {_format_sdk_error(exc)}") from exc
+        _NETWORK_CONTRACTS[network] = known
+        return known
+
+
 _open_orders_cache: dict[tuple[str, str, int], dict] = {}
 _positions_fallback_cache: dict[tuple[str, str], dict] = {}
 # (network, parent_hex) -> {"data": [(child_hex, product_id | None), ...], "ts": t}
@@ -322,7 +363,8 @@ def _mask_payload(value: object, *, limit: int = 600) -> str:
 #    The raw key never sits in the dict — only its truncated digest.
 #  * Key for read-only clients: ("readonly", address.lower(), network).
 #  * Returns an *already-initialized* client (we call .initialize() inside
-#    the factory) so callers never re-init.
+#    the factory) so callers never re-init. A client that could NOT be
+#    initialized is returned but never cached: the next call tries again.
 #  * Signer rotation detection: when a caller asks for a signing client and
 #    the cached key for the user differs from the new private_key hash, the
 #    old entry is evicted before constructing the new one. Callers route
@@ -339,7 +381,14 @@ import hashlib  # noqa: E402
 
 _NADO_CLIENT_CACHE: "dict[tuple, NadoClient]" = {}
 _NADO_CLIENT_CACHE_USER_INDEX: "dict[int, set[tuple]]" = {}
+# Guards the dicts only. NEVER hold it across network I/O: every user's order,
+# cancel and read path takes it (infra-11).
 _NADO_CLIENT_CACHE_LOCK = threading.RLock()
+# Bumped by every eviction. A client whose build overlapped one is not cached,
+# or an unlinked signer's client would come back right after being dropped.
+_NADO_CLIENT_CACHE_EPOCH = 0
+# cache_key -> [lock, waiters]: one build per key, dropped with its last waiter.
+_NADO_CLIENT_BUILDS: "dict[tuple, list]" = {}
 _NADO_CLIENT_CACHE_STATS = {
     "signer_hit": 0, "signer_miss": 0, "signer_rotate": 0,
     "readonly_hit": 0, "readonly_miss": 0,
@@ -403,19 +452,34 @@ def get_or_create_signing_client(
             _NADO_CLIENT_CACHE_STATS["signer_hit"] += 1
             return cached
         _NADO_CLIENT_CACHE_STATS["signer_miss"] += 1
-        client = NadoClient(private_key, network, main_address=main_address)
-        # Initialize INSIDE the cache build so callers don't re-pay the
-        # ~400 ms cost on every retrieval.
-        try:
-            client.initialize()
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "get_or_create_signing_client: initialize() raised; caching uninitialized client for %s",
-                _mask_address(getattr(client, "address", "")), exc_info=True,
-            )
-        _NADO_CLIENT_CACHE[cache_key] = client
-        _track_user_key(user_id, cache_key)
-        return client
+        build = _NADO_CLIENT_BUILDS.setdefault(cache_key, [threading.Lock(), 0])
+        build[1] += 1
+    try:
+        with build[0]:
+            with _NADO_CLIENT_CACHE_LOCK:
+                cached = _NADO_CLIENT_CACHE.get(cache_key)   # a concurrent build won
+                if cached is not None:
+                    return cached
+                epoch = _NADO_CLIENT_CACHE_EPOCH
+            client = NadoClient(private_key, network, main_address=main_address)
+            # Initialize here so callers don't re-pay the build on every
+            # retrieval. ``initialize`` reports failure instead of raising.
+            if client.initialize():
+                with _NADO_CLIENT_CACHE_LOCK:
+                    if epoch == _NADO_CLIENT_CACHE_EPOCH:
+                        _NADO_CLIENT_CACHE[cache_key] = client
+                        _track_user_key(user_id, cache_key)
+            else:
+                logger.warning(
+                    "signing client for %s on %s is not ready; not cached, the next call retries",
+                    _mask_address(getattr(client, "address", "")), network,
+                )
+            return client
+    finally:
+        with _NADO_CLIENT_CACHE_LOCK:
+            build[1] -= 1
+            if build[1] <= 0 and _NADO_CLIENT_BUILDS.get(cache_key) is build:
+                _NADO_CLIENT_BUILDS.pop(cache_key, None)
 
 
 def get_or_create_readonly_client(
@@ -444,7 +508,9 @@ def get_or_create_readonly_client(
 def invalidate_client_cache_for_user(user_id: int) -> int:
     """Drop every cached client (signing + readonly) associated with the
     given user_id. Call this from the wallet rotation / unlink paths."""
+    global _NADO_CLIENT_CACHE_EPOCH
     with _NADO_CLIENT_CACHE_LOCK:
+        _NADO_CLIENT_CACHE_EPOCH += 1
         keys = _NADO_CLIENT_CACHE_USER_INDEX.pop(int(user_id), set())
         for k in list(keys):
             _NADO_CLIENT_CACHE.pop(k, None)
@@ -454,7 +520,9 @@ def invalidate_client_cache_for_user(user_id: int) -> int:
 
 def clear_nado_client_cache() -> None:
     """Wipe the entire cache. Mainly for tests and emergency operator use."""
+    global _NADO_CLIENT_CACHE_EPOCH
     with _NADO_CLIENT_CACHE_LOCK:
+        _NADO_CLIENT_CACHE_EPOCH += 1
         _NADO_CLIENT_CACHE.clear()
         _NADO_CLIENT_CACHE_USER_INDEX.clear()
         _NADO_CLIENT_CACHE_STATS["clear_all"] += 1
@@ -525,14 +593,15 @@ class NadoClient:
             logger.error(f"Failed to derive address from private key: {e}")
 
     def initialize(self):
+        # Key BEFORE flag: a concurrent winner sets the flag and then drops the
+        # key, so a missing key on a signing client means "already done" and can
+        # never be mistaken for a read-only client.
+        private_key = self.private_key
         if self._initialized:
             return True
         try:
-            from nado_protocol.client import create_nado_client, NadoClientMode
-
-            mode = NadoClientMode.TESTNET if self.network == "testnet" else NadoClientMode.MAINNET
-            self.client = create_nado_client(mode, self.private_key)
-            self._install_sdk_timeouts()
+            # Assigned only once usable: a half-built client must not be reachable.
+            self.client = self._build_sdk_client(private_key)
             signer = getattr(getattr(self.client, "context", None), "signer", None)
             signer_address = getattr(signer, "address", None)
             if signer_address:
@@ -550,29 +619,92 @@ class NadoClient:
             return True
         except ImportError:
             logger.warning("nado_protocol not installed, using REST API fallback")
-            self._initialized = False
             return False
         except Exception as e:
             logger.error(f"Failed to initialize Nado client: {e}")
-            self._initialized = False
             return False
 
-    def _install_sdk_timeouts(self) -> None:
+    def _build_sdk_client(self, private_key: Optional[str]):
+        """The SDK's ``create_nado_client``, with two differences: every HTTP
+        session gets its timeout BEFORE the first request, and a signing client
+        without verifying contracts is an error instead of a client that can
+        never sign. A read-only client signs nothing and works without them."""
+        from nado_protocol.client import NadoClient as SdkClient
+        from nado_protocol.client import NadoClientMode, client_mode_to_setup
+        from nado_protocol.client.context import NadoClientContext
+        from nado_protocol.contracts import NadoContracts, NadoContractsContext
+        from nado_protocol.contracts.loader import load_deployment
+        from nado_protocol.contracts.types import NadoNetwork
+        from nado_protocol.engine_client import EngineClient
+        from nado_protocol.engine_client.types import EngineClientOpts
+        from nado_protocol.indexer_client import IndexerClient
+        from nado_protocol.indexer_client.types import IndexerClientOpts
+        from nado_protocol.trigger_client import TriggerClient
+        from nado_protocol.trigger_client.types import TriggerClientOpts
+
+        mode = NadoClientMode.TESTNET if self.network == "testnet" else NadoClientMode.MAINNET
+        engine_url, indexer_url, trigger_url, network_name = client_mode_to_setup(mode)
+        network = NadoNetwork(network_name)
+        deployment = load_deployment(network)
+        signer = None
+        if private_key is not None:
+            from eth_account import Account
+            signer = Account.from_key(private_key)
+
+        engine = EngineClient(EngineClientOpts(url=engine_url, signer=signer))
+        ctx = NadoClientContext(
+            signer=signer,
+            engine_client=engine,
+            trigger_client=None,
+            indexer_client=IndexerClient(IndexerClientOpts(url=indexer_url)),
+            contracts=NadoContracts(
+                deployment.node_url,
+                NadoContractsContext(
+                    network=network,
+                    **{
+                        name: getattr(deployment, name)
+                        for name in (
+                            "endpoint_addr", "querier_addr", "perp_engine_addr", "spot_engine_addr",
+                            "clearinghouse_addr", "offchain_exchange_addr", "airdrop_addr",
+                            "staking_addr", "foundation_rewards_airdrop_addr",
+                        )
+                    },
+                ),
+            ),
+        )
+        self._install_sdk_timeouts(ctx)
+        try:
+            endpoint_addr, chain_id = _network_contracts(self.network, engine)
+        except ContractsUnavailable as exc:
+            if exc.__cause__ is not None:
+                self._record_gateway_error(exc.__cause__)  # type: ignore[arg-type]
+            if signer is not None:
+                raise
+            logger.warning("Nado read-only client built without contracts network=%s: %s", self.network, exc)
+            return SdkClient(ctx)
+        engine.endpoint_addr = endpoint_addr
+        engine.chain_id = chain_id
+        trigger = TriggerClient(TriggerClientOpts(url=trigger_url, signer=signer))
+        trigger.endpoint_addr = endpoint_addr
+        trigger.chain_id = chain_id
+        ctx.trigger_client = trigger
+        self._install_sdk_timeouts(ctx)
+        return SdkClient(ctx)
+
+    def _install_sdk_timeouts(self, ctx) -> None:
         """Attach a (connect, read) timeout to every SDK ``requests.Session``.
 
-        ``EngineClient`` (query+execute), ``IndexerClient`` and the optional
-        ``TriggerClient`` each own one ``self.session``; the SDK never passes
+        ``EngineClient`` (query+execute), its nonce querier, ``IndexerClient`` and
+        the optional ``TriggerClient`` each own one session; the SDK never passes
         ``timeout=`` on its calls, so without this a hung connection wedges the
         worker thread permanently. Best-effort: any structural drift in the SDK
         is swallowed so client init never fails on account of this hardening.
         """
         timeout = (_SDK_CONNECT_TIMEOUT_SECONDS, _SDK_READ_TIMEOUT_SECONDS)
-        ctx = getattr(self.client, "context", None)
-        if ctx is None:
-            return
         installed = 0
-        for attr in ("engine_client", "indexer_client", "trigger_client"):
-            sub = getattr(ctx, attr, None)
+        subs = [getattr(ctx, attr, None) for attr in ("engine_client", "indexer_client", "trigger_client")]
+        subs.append(getattr(subs[0], "_querier", None))
+        for sub in subs:
             if sub is None:
                 continue
             if _install_session_timeout(getattr(sub, "session", None), timeout):
@@ -5003,8 +5135,9 @@ def get_nado_client(private_key: str, network: str = "testnet", main_address: st
     # Keep the legacy address-keyed dict populated so existing
     # ``clear_client_cache(address=...)`` consumers still flush correctly.
     signer_address = client.address
-    if signer_address:
-        _client_cache[_cache_key_for(signer_address, network)] = client
+    if signer_address and client._initialized:
+        with _NADO_CLIENT_CACHE_LOCK:
+            _client_cache[_cache_key_for(signer_address, network)] = client
     if main_address and client.main_address != main_address:
         # Subaccount can drift if the caller re-uses the same signer with a
         # different main wallet (sub-account on a different account).
@@ -5014,31 +5147,36 @@ def get_nado_client(private_key: str, network: str = "testnet", main_address: st
 
 
 def clear_client_cache(address: str = None, network: str = None):
-    """Legacy clear by address/network. Also reaches into the digest cache
-    by walking the user index — but since we don't have the user_id here,
-    we do a best-effort scan of the digest cache for matching addresses."""
-    if address and network:
-        cache_key = _cache_key_for(address, network)
-        cached = _client_cache.pop(cache_key, None)
-        if cached is not None:
-            # Best-effort: remove from the digest cache too. The digest key
-            # is keyed by sha256(private_key); we don't have the pk here,
-            # so we scan the small cache for instances pointing at this
-            # address.
-            with _NADO_CLIENT_CACHE_LOCK:
-                stale = [
-                    k for k, v in _NADO_CLIENT_CACHE.items()
-                    if k[0] == "signer"
-                    and k[2] == network
-                    and getattr(v, "address", "").lower() == str(address).lower()
-                ]
-                for k in stale:
-                    _NADO_CLIENT_CACHE.pop(k, None)
-    else:
-        _client_cache.clear()
-        with _NADO_CLIENT_CACHE_LOCK:
+    """Drop one wallet's signing clients (or, with no arguments, everything).
+
+    ``address`` may be the main wallet or the linked signer: the unlink and
+    network-switch paths pass the MAIN address, while these caches are keyed by
+    signer, so matching the signer alone evicted nothing."""
+    global _NADO_CLIENT_CACHE_EPOCH
+    with _NADO_CLIENT_CACHE_LOCK:
+        _NADO_CLIENT_CACHE_EPOCH += 1
+        if not (address and network):
+            _client_cache.clear()
             _NADO_CLIENT_CACHE.clear()
             _NADO_CLIENT_CACHE_USER_INDEX.clear()
+            return
+        target = str(address).lower()
+
+        def _owned(client) -> bool:
+            return target in {
+                str(getattr(client, "address", "") or "").lower(),
+                str(getattr(client, "main_address", "") or "").lower(),
+            }
+
+        _client_cache.pop(_cache_key_for(address, network), None)
+        suffix = f"_{network}"
+        for legacy_key in [k for k, v in _client_cache.items() if k.endswith(suffix) and _owned(v)]:
+            _client_cache.pop(legacy_key, None)
+        for key in [
+            k for k, v in _NADO_CLIENT_CACHE.items()
+            if k[0] == "signer" and k[2] == network and _owned(v)
+        ]:
+            _NADO_CLIENT_CACHE.pop(key, None)
 
 
 def clear_linked_signer_cache(
