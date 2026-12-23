@@ -137,34 +137,59 @@ def _build_messages(payload: dict, *, today_str: str) -> list[dict]:
     ]
 
 
-def _validate_numbers(rendered: str, payload: dict) -> str:
-    """Strip any $ figures the model invented that aren't in the input payload."""
-    allowed: set[str] = set()
+_UNIT_SCALE = {
+    "k": 1e3, "thousand": 1e3,
+    "m": 1e6, "mn": 1e6, "million": 1e6,
+    "b": 1e9, "bn": 1e9, "billion": 1e9,
+    "t": 1e12, "tn": 1e12, "trillion": 1e12,
+}
+# "$1.2 billion", "$400M", "$81,267.55"; also "80K" and "1.2 billion" without the $.
+_FIGURE_RE = re.compile(
+    r"(\$?)(?<![\d.,])(\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"((?:mn|bn|tn|[kmbt])\b|\s?(?:thousand|million|billion|trillion)\b)?",
+    re.IGNORECASE,
+)
+
+
+def _figure_value(match: re.Match) -> float:
+    unit = (match.group(3) or "").strip().lower()
+    return float(match.group(2).replace(",", "")) * _UNIT_SCALE.get(unit, 1.0)
+
+
+def _payload_figures(payload: dict) -> list[float]:
+    """Every dollar amount the model was given: market rows, news and edges."""
+    figures: list[float] = []
+    texts: list[str] = []
     for row in payload.get("market_data", {}).get("rows", []):
-        mid = row.get("mid_usd")
-        if isinstance(mid, (int, float)):
-            allowed.add(f"{mid:.2f}")
-            allowed.add(f"{mid:,.2f}")
-            allowed.add(f"{mid:.0f}")
-    if not allowed:
-        return rendered
+        figures += [
+            float(row[key]) for key in ("mid_usd", "high_24h", "low_24h")
+            if isinstance(row.get(key), (int, float))
+        ]
+        texts += [str(row.get(key) or "") for key in ("volume_24h_usd", "open_interest_usd")]
+    for items in payload.get("news_bundle", {}).get("by_category", {}).values():
+        texts += [f"{item.get('title') or ''} {item.get('summary') or ''}" for item in items]
+    texts += [f"{e.get('title') or ''} {e.get('detail') or ''}" for e in payload.get("edge_findings", [])]
+    figures += [
+        _figure_value(m) for text in texts for m in _FIGURE_RE.finditer(text)
+        if m.group(1) or m.group(3)
+    ]
+    return figures
+
+
+def _validate_numbers(rendered: str, payload: dict) -> str:
+    """Blank any $ figure the model invented, i.e. one that is not in its input."""
+    allowed = _payload_figures(payload)
 
     def _check(match: re.Match) -> str:
-        amount = match.group(1).replace(",", "")
-        try:
-            value = float(amount)
-        except ValueError:
+        value = _figure_value(match)
+        if not match.group(1) or any(abs(value - ok) < 0.05 * max(ok, 1.0) for ok in allowed):
             return match.group(0)
-        for ok in allowed:
-            ok_value = float(ok.replace(",", ""))
-            if abs(value - ok_value) / max(ok_value, 1.0) < 0.05:
-                return match.group(0)
         return "$—"
 
-    return re.sub(r"\$([\d,]+(?:\.\d+)?)", _check, rendered)
+    return _FIGURE_RE.sub(_check, rendered)
 
 
-def _render_body(parsed: dict, payload: dict, *, today_str: str) -> str:
+def _render_body(parsed: dict, *, today_str: str) -> str:
     """Render the brief body using standard markdown (**bold**) for the existing
     `format_ai_response` converter to translate to Telegram MarkdownV2."""
     snapshot_lines = parsed.get("snapshot_lines") or []
@@ -193,9 +218,7 @@ def _render_body(parsed: dict, payload: dict, *, today_str: str) -> str:
         lines.append("")
         lines.append(f"🎯 **Actionable Insight**: {insight}")
 
-    body = "\n".join(lines)
-    body = _validate_numbers(body, payload)
-    return body
+    return "\n".join(lines)
 
 
 async def render_morning_brief(
@@ -255,14 +278,17 @@ async def render_morning_brief(
     except Exception as exc:
         logger.warning("morning brief LLM call failed: %s", exc)
 
-    if not isinstance(parsed, dict) or not parsed:
+    from_model = isinstance(parsed, dict) and bool(parsed)
+    if not from_model:
         parsed = _fallback_render(snapshot, news_bundle)
 
     sources = list(news_bundle.sources_used)
     if snapshot.fear_greed_value is not None:
         sources.append("F&G")
 
-    body = _render_body(parsed, payload, today_str=today_str)
+    body = _render_body(parsed, today_str=today_str)
+    if from_model:
+        body = _validate_numbers(body, payload)
     result = BriefRenderResult(text=body, sources=sources, generated_at=now)
     _BRIEF_CACHE[cache_key] = (now, result)
     return result.text, result.sources
