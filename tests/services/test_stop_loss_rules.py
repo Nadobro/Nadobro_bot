@@ -1,11 +1,12 @@
 """Bot-side stop-loss rules act on their own network, wallet, side and size only.
 
 orders-sl-wrong-network-price / copydesk-02 / infra-04, orders-stale-sl-rule /
-copydesk-03 / infra-05, orders-sl-move-not-replaced.
+copydesk-03 / infra-05, orders-sl-move-not-replaced, ownership-P7 / ownership-P8.
 """
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
+from src.nadobro.trading import live_session as ls  # noqa: E402
 from src.nadobro.trading import order_intents as oi  # noqa: E402
 from src.nadobro.trading import stop_loss_service as sl  # noqa: E402
 from src.nadobro.trading import trade_service as ts  # noqa: E402
@@ -81,7 +83,7 @@ def w(monkeypatch):
     """Rules in a dict store, the real close path, a venue that moves by what fills."""
     p = monkeypatch.setattr
     w = SimpleNamespace(v=Venue(), rows={}, wallet=WALLET, stale=False, tags={}, now=1_000.0,
-                        prices={NET: {"BTC": {"mid": 60_000.0}}}, asked=[])
+                        prices={NET: {"BTC": {"mid": 60_000.0}}}, asked=[], run=None)
     p(sl, "query_all", lambda _q, params=(): [
         {"key": k, "value": v} for k, v in list(w.rows.items()) if k.startswith(params[0].rstrip("%"))])
     p(sl, "set_bot_state", lambda k, v: w.rows.__setitem__(k, json.dumps(v)))
@@ -96,6 +98,7 @@ def w(monkeypatch):
     p(sl, "execute_returning", _cas, raising=False)
     p(sl, "query_one", lambda *_a: {"x": 1} if w.stale else None, raising=False)
     p(sl.time, "time", lambda: w.now)
+    p(ls, "run_on_market", lambda *a: w.run, raising=False)
     user = lambda _u: SimpleNamespace(  # noqa: E731
         main_address=w.wallet, language="en", network_mode=SimpleNamespace(value=NET))
     p(ts, "get_user", user)
@@ -452,3 +455,232 @@ def test_a_stop_message_shows_the_price_of_a_cheap_market(w):
     w.mark(0.0037)
     text = w.scan()[0]["text"]
     assert "$0.003712" in text and "$0.0037" in text and "$0.00 " not in text
+
+
+# -- a strategy run on the same market -----------------------------------------------
+@pytest.fixture
+def beside(w, monkeypatch):
+    """``beside(run, user)``: a live run and the user hold these on one netted account."""
+    fills, own = [], [0.0]
+    w.ledger_down, w.unrecorded, w.fills = False, False, fills
+
+    def _fill(base, source="manual", close=False, ago=0.0):
+        fills.append({"order_digest": f"0xf{len(fills)}", "source": source, "reduce_only": close, "synced": True,
+                      "close_row": False, "side": "long" if base > 0 else "short", "base": abs(base), "price": 60_000.0,
+                      "at": datetime.now(timezone.utc) - timedelta(seconds=ago)})
+
+    def _load(*_a):
+        if w.ledger_down:
+            raise RuntimeError("database is down")
+        return list(fills)
+
+    def _record(_uid, _pid, size, _open, close_side, *_a, **_k):
+        if not w.unrecorded:
+            _fill(size if close_side == "long" else -size, close=True)
+
+    def _trade(base):                                  # a fill of the run's own
+        w.v.pos, own[0] = round(w.v.pos + base, 10), own[0] + base
+
+    def _set(run, user, **others):
+        w.run = {"id": 5, "product_id": BTC, "strategy": "mid", "started_at": "2026-01-01T00:00:00+00:00"}
+        own[0], w.v.pos = run, round(run + user + sum(others.values()), 10)
+        _fill(user, ago=60)
+        for source, base in others.items():
+            _fill(base, source, ago=60)
+
+    monkeypatch.setattr(ls, "_load_foreign_fills", _load)
+    monkeypatch.setattr(ls, "_load_own_base", lambda *_a: own[0])
+    monkeypatch.setattr(ts, "_record_close_in_db", _record)
+    w.fill, w.run_trades = _fill, _trade
+    w.user_holds = lambda: sum(f["base"] if f["side"] == "long" else -f["base"] for f in fills if f["source"] == "manual")
+    return _set
+
+
+@pytest.mark.parametrize("side,sign,mark", [("LONG", 1, 58_900.0), ("SHORT", -1, 59_100.0)])
+@pytest.mark.parametrize("user,sold", [(0.1, 0.0), (0.15, 0.05)])
+def test_a_stop_outlives_the_opposite_run_that_hides_its_position(w, beside, side, sign, mark, user, sold):
+    beside(-0.1 * sign, user * sign)
+    w.arm(side, size=user)
+    w.mark(mark)
+    note = w.scan()[0]["text"]
+    assert f"Closed: {sold:g}. Not closed yet: 0.1." in note and "opposite side" in note
+    assert w.v.pos == 0 and w.active()[0]["size"] == pytest.approx(0.1)
+    for _ in range(3):
+        w.now += 20
+        assert w.scan() == []                          # said once
+    w.run_trades(0.04 * sign)                          # the run covers part of its side
+    w.now += 20
+    assert "Closed: 0.04. Not closed yet: 0.06." in w.scan()[0]["text"]
+    w.run_trades(0.5 * sign)
+    w.now += 20
+    assert "executed" in w.scan()[0]["text"]
+    assert w.active() == [] and w.user_holds() == pytest.approx(0) and w.v.pos == pytest.approx(0.44 * sign)
+
+
+def test_the_stop_never_sells_the_runs_part(w, beside):
+    beside(0.1, 0.1)
+    w.arm(size=0.2)                                    # set from the account's whole position
+    w.mark(58_900.0)
+    assert "executed" in w.scan()[0]["text"]
+    assert w.v.orders == [(0.1, "sell")] and w.v.pos == 0.1 and w.active() == []
+
+
+@pytest.mark.parametrize("ratio", [0.5, 1, 2])
+def test_closing_the_users_part_by_hand_ends_its_stop(w, beside, ratio):
+    beside(0.1, 0.1 * ratio)
+    w.arm(size=0.1 * ratio)
+    w.arm("SHORT", stop=70_000.0)
+    assert ts.close_position(UID, "BTC", size=0.1 * ratio, network=NET)["success"] is True
+    assert [r["side"] for r in w.active()] == ["SHORT"]
+
+
+def test_closing_some_of_the_users_part_by_hand_keeps_its_stop_for_the_rest(w, beside):
+    beside(0.1, 0.1)
+    w.arm()
+    ts.close_position(UID, "BTC", size=0.04, network=NET)
+    assert len(w.active()) == 1
+    w.mark(58_900.0)
+    assert "executed" in w.scan()[0]["text"]
+    assert w.v.orders[-1] == (0.06, "sell") and w.v.pos == 0.1 and w.active() == []
+
+
+def test_a_stop_whose_position_ended_unnoticed_is_removed_even_if_a_newer_one_is_open(w, beside):
+    beside(0.1, 0.1)
+    w.arm()
+    w.fill(-0.1, close=True, ago=-1)                   # a take profit
+    w.fill(0.1, ago=-2)
+    w.mark(58_900.0)
+    assert "Nothing was traded" in w.scan()[0]["text"]
+    assert w.v.orders == [] and w.active() == []
+
+
+def test_copied_and_desk_positions_are_not_the_users_part(w, beside):
+    beside(0.1, 0.1, copy=0.2, desk=0.3)
+    w.arm(size=0.7)
+    w.mark(58_900.0)
+    w.scan()
+    assert w.v.orders == [(0.1, "sell")] and w.active() == []
+
+
+def test_an_unreadable_ledger_sells_nothing_and_keeps_reminding(w, beside):
+    beside(0.1, 0.1)
+    w.arm()
+    w.ledger_down = True
+    w.mark(58_900.0)
+    told = 0
+    for _ in range(40):                                # ten minutes
+        told += len(w.scan())
+        w.now += 16
+    assert told >= 2 and w.v.orders == [] and len(w.active()) == 1
+    w.ledger_down = False
+    assert "executed" in w.scan()[0]["text"] and w.v.pos == 0.1
+
+
+def test_a_part_that_is_not_recorded_yet_is_waited_for_and_then_reported_once(w, beside):
+    beside(0.1, 0.1)
+    w.arm()
+    hidden = [w.fills.pop()]
+    w.mark(58_900.0)
+    assert w.scan() == [] and len(w.active()) == 1
+    for _ in range(8):
+        w.now += 16
+        hidden += [n["text"] for n in w.scan()]
+    assert len(hidden) == 2 and "Close your part by hand, or stop the strategy" in hidden[1]
+    assert w.v.orders == []
+    w.fills.append(hidden[0])
+    w.now += 16
+    assert "executed" in w.scan()[0]["text"] and w.v.pos == 0.1
+
+
+@pytest.mark.parametrize("recorded,other_lot", [(True, 0.0), (False, 0.0), (True, 0.2), (False, 0.2)])
+def test_a_lost_close_is_not_repeated_out_of_what_is_left(w, beside, recorded, other_lot):
+    beside(0.1, 0.1 + other_lot)
+    w.arm()
+    w.v.lost = True
+    real, w.v.get_all_positions = w.v.get_all_positions, lambda refresh=False: [
+        {"product_id": BTC, "signed_amount": 0.2 + other_lot}]     # the fill shows late
+    w.mark(58_900.0)
+    w.scan()
+    w.v.get_all_positions, w.v.lost = real, False
+    w.run_trades(0.1)                                  # hides the drop in the net
+    for step in (30, 40, 20):
+        w.now += step
+        w.scan()
+    assert w.v.orders == [(0.1, "sell")] and len(w.active()) == 1
+    if recorded:
+        w.fill(-0.1, close=True)                       # the venue's fill reaches our tables
+    w.now += 40
+    assert "executed" in w.scan()[0]["text"]
+    assert w.v.orders == [(0.1, "sell")] and w.v.pos == pytest.approx(0.2 + other_lot) and w.active() == []
+
+
+def test_a_lost_close_that_never_arrived_is_not_taken_for_the_runs_own_sale(w, beside):
+    beside(0.1, 0.1)
+    w.arm()
+    w.v.lost, w.v.fill = True, 0.0
+    w.mark(58_900.0)
+    w.scan()
+    w.v.lost, w.v.fill = False, 1.0
+    w.run_trades(-0.1)                                 # looks as if the stop had filled
+    w.now += 70
+    assert "executed" in w.scan()[0]["text"] and w.v.pos == 0 and w.active() == []
+
+
+def test_an_unrecorded_sale_of_the_run_is_not_taken_for_the_lost_close(w, beside):
+    beside(0.1, 0.1)
+    w.arm()
+    w.v.lost, w.v.fill = True, 0.0
+    w.mark(58_900.0)
+    w.scan()
+    w.v.lost, w.v.fill = False, 1.0
+    w.v.pos = 0.1                                      # the run sold; its fill is not on record yet
+    w.now += 200
+    w.scan()
+    assert len(w.active()) == 1 and len(w.v.orders) == 1
+    w.v.pos = 0.2
+    w.run_trades(-0.1)                                 # now it is
+    w.now += 20
+    assert "executed" in w.scan()[0]["text"] and w.v.pos == 0 and w.active() == []
+
+
+def test_a_lost_close_is_settled_after_the_run_ended_too(w, beside, monkeypatch):
+    from src.nadobro.models import database
+
+    beside(0.1, 0.1)
+    run = w.run
+    monkeypatch.setattr(database, "get_strategy_session_by_id", lambda sid, **_k: run if sid == 5 else None)
+    w.arm()
+    w.v.lost, w.v.fill = True, 0.0
+    w.mark(58_900.0)
+    w.scan()
+    w.v.lost, w.v.fill, w.run = False, 1.0, None
+    w.run_trades(-0.1)                                 # its Stop sold its own part
+    w.now += 70
+    assert "executed" in w.scan()[0]["text"] and w.v.pos == 0 and w.active() == []
+
+
+def test_a_stop_waits_while_it_cannot_tell_whether_a_run_is_live(w, monkeypatch):
+    w.v.pos = 0.1
+    w.arm()
+    monkeypatch.setattr(ls, "run_on_market", lambda *a: 1 / 0, raising=False)
+    w.mark(58_900.0)
+    assert "failed" in w.scan()[0]["text"] and w.v.orders == [] and len(w.active()) == 1
+
+
+def test_a_stop_below_the_minimum_order_never_grows_into_the_runs_part(w, beside):
+    beside(0.1, 0.001)
+    w.v.min_usd = 100.0
+    w.arm(size=0.001)
+    w.mark(58_800.0)
+    assert "minimum order" in w.scan()[0]["text"]
+    assert w.v.orders == [] and len(w.active()) == 1
+    w.run_trades(-0.1)                                 # the run is out: the whole net is the user's
+    w.now += 20
+    assert "executed" in w.scan()[0]["text"] and w.v.pos == 0
+
+
+def test_flattening_the_account_keeps_the_stop_of_a_hidden_part(w, beside):
+    beside(-0.1, 0.15)
+    w.arm(size=0.15)
+    assert ts.close_position(UID, "BTC", network=NET)["success"] is True and w.v.pos == 0
+    assert len(w.active()) == 1 and w.user_holds() == pytest.approx(0.1)

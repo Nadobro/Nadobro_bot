@@ -2949,13 +2949,13 @@ def test_a_level_that_would_fire_at_once_is_refused():
     assert _tp_sl_error(True, 0.0, None, 55.0) is not None      # an unread price judges nothing
 
 
-def _armed_stop(monkeypatch, *, live, side="LONG", network="mainnet"):
-    """One bot-side stop at 59000 for 0.1 BTC; ``live`` = what is open on the rule's side."""
+def _armed_stop(monkeypatch, *, live, side="LONG", network="mainnet", size=0.1):
+    """One bot-side stop at 59000 for ``size`` BTC; ``live`` = what is open on the rule's side."""
     from src.nadobro.trading import stop_loss_service as sl
     from src.nadobro.trading import trade_service as ts
 
     rule = {"active": True, "rule_id": "r", "user_id": 1, "network": network, "product": "BTC-PERP", "side": side,
-            "size": 0.1, "stop_price": 59_000.0, "wallet_address": "0xa", "created_at": "2026-01-01T00:00:00+00:00"}
+            "size": size, "stop_price": 59_000.0, "wallet_address": "0xa", "created_at": "2026-01-01T00:00:00+00:00"}
     closes, saved = [], []
     p = monkeypatch.setattr
     p(sl, "query_all", lambda *_a: [{"key": "stop_loss:1:mainnet:BTC-PERP:r", "value": rule}])
@@ -2964,6 +2964,7 @@ def _armed_stop(monkeypatch, *, live, side="LONG", network="mainnet"):
     p(sl, "_linked_wallet", lambda _u: "0xa")
     p("src.nadobro.i18n.get_user_language", lambda _u: "en")
     p(ts, "get_product_id", lambda *a, **k: 2)
+    p("src.nadobro.trading.live_session.run_on_market", lambda *_a: None, raising=False)
     p(ts, "open_size_on_side", lambda *a, **k: live)
     p(ts, "after_position_closed", lambda *a, **k: [])
     p(ts, "close_position", lambda _u, _p, **k: closes.append(k) or {"success": True, "cancelled": k["size"]})
@@ -3781,3 +3782,45 @@ def test_a_phase_flip_does_not_sell_the_users_position():
         assert not [o for o in adapter.placed if o.order_type is OrderType.MARKET]
 
     asyncio.run(run())
+
+
+def _stop_beside_run(monkeypatch, *, run, user, stop_size):
+    """An armed long stop while a run and the user hold these on one netted account."""
+    from datetime import datetime, timezone
+
+    from src.nadobro.trading import live_session as ls
+    from src.nadobro.trading import trade_service as ts
+
+    net = run + user
+    sl, closes, saved = _armed_stop(monkeypatch, live=max(net, 0.0), size=stop_size)
+    fill = {"order_digest": "0xuser", "source": "manual", "side": "long", "base": user, "price": 60_000.0,
+            "synced": True, "at": datetime(2025, 12, 31, tzinfo=timezone.utc)}
+    p = monkeypatch.setattr
+    p(ls, "run_on_market", lambda *_a: {"id": 5, "product_id": 2, "started_at": "x"}, raising=False)
+    p(ls, "_load_foreign_fills", lambda *_a: [fill] if user else [])
+    p(ls, "_load_own_base", lambda *_a: run)
+    p(ts, "open_sizes", lambda *_a: (max(net, 0.0), max(-net, 0.0)), raising=False)
+    notices = sl.process_stop_losses({"mainnet": {"BTC": {"mid": 58_900.0}}}.get)
+    return closes, saved, notices
+
+
+@pytest.mark.parametrize("user,sold", [(0.1, 0.0), (0.15, 0.05)])
+def test_a_stop_is_not_dropped_while_an_opposite_run_hides_the_position(monkeypatch, user, sold):
+    """ownership-P7: the size came from the account's net, so a run short as much as the
+    user was long removed the user's stop, or closed a third of it and removed it.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    closes, saved, notices = _stop_beside_run(monkeypatch, run=-0.1, user=user, stop_size=user)
+    assert [round(c["size"], 9) for c in closes] == ([sold] if sold else [])
+    assert '"active": true' in saved[-1] and "stays armed" in notices[0]["text"]
+
+
+@pytest.mark.parametrize("user", [0.0, 0.04, 0.1])
+def test_a_stop_never_sells_more_than_the_users_part_beside_a_run(monkeypatch, user):
+    """ownership-P8: the user closed their part by hand, the stop stayed armed because the
+    account was not flat, and then sold the run's position.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    closes, _saved, _notices = _stop_beside_run(monkeypatch, run=0.1, user=user, stop_size=0.1)
+    assert [round(c["size"], 9) for c in closes] == ([user] if user else [])
+    assert all(c["never_grow"] for c in closes)

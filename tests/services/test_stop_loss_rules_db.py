@@ -21,6 +21,8 @@ def db():
     init_db()
 
     def _wipe():
+        for t in ("trades_mainnet", "strategy_sessions"):
+            execute(f"DELETE FROM {t} WHERE user_id = %s", (UID,))
         for t in ("positions", "users"):
             execute(f"DELETE FROM {t} WHERE {'user_id' if t == 'positions' else 'telegram_id'} = %s", (UID,))
         execute("DELETE FROM bot_state WHERE key LIKE %s", (f"stop_loss:{UID}:%",))
@@ -103,6 +105,69 @@ def test_a_cleared_rule_is_not_brought_back_by_an_older_copy(db):
     assert sl.clear_stop_loss_rules(UID, NET, "BTC", reason="replaced", keep_rule_id=keep) == 1
     assert sl._save_if_active(key, copy) is False
     assert [r["rule_id"] for r in sl.list_active_stop_loss_rules(UID, NET)] == [keep]
+
+
+def _run(execute, started, stopped=None):
+    from src.nadobro.db import execute_returning
+
+    return execute_returning(
+        "INSERT INTO strategy_sessions (user_id, strategy, product_id, product_name, network, started_at, stopped_at, "
+        "status) VALUES (%s, 'mid', %s, 'BTC', %s, %s, %s, %s) RETURNING id",
+        (UID, PID, NET, _ago(started), _ago(stopped) if stopped else None, "stopped" if stopped else "running"))["id"]
+
+
+def _fill(execute, name, side, size, ago, **tag):
+    from src.nadobro.trading import order_intents as oi
+
+    digest = f"0xslTP{name}"
+    oi.link_digest_intent(digest, NET, product_id=PID, **{"source": "manual", **tag})
+    execute(
+        "INSERT INTO trades_mainnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+        "fill_price, status, order_digest, filled_at, created_at) "
+        "VALUES (%s, %s, 'BTC-PERP', 'MARKET', %s, %s, %s, 100, 100, 'filled', %s, %s, %s)",
+        (UID, PID, side, size, size, digest, _ago(ago), _ago(ago)))
+
+
+def test_the_live_run_on_a_market_and_the_users_part_beside_it(db):
+    from src.nadobro.trading import live_session as ls
+
+    assert ls.run_on_market(UID, NET, PID) is None
+    _run(db, 9_000, 8_000)
+    assert ls.run_on_market(UID, NET, PID) is None
+    sid = _run(db, 7_000)
+    run = ls.run_on_market(UID, NET, PID)
+    assert run["id"] == sid and ls.run_on_market(UID, NET, 4) is None
+    assert ls.run_on_market(UID, "testnet", PID) is None
+    _fill(db, "run", "short", 25, 6_000, source="strategy", strategy_session_id=sid)
+    _fill(db, "user", "long", 30, 5_000)
+    _fill(db, "copy", "long", 7, 4_900, source="copy")
+    lot = ls.user_lot(UID, NET, run)
+    assert (lot.net, lot.others) == (30, -18) and (lot.on("LONG"), lot.on("SHORT")) == (30, 0)
+    assert lot.proven(12, "LONG") == 30 and lot.proven(-18, "LONG") == 0 and lot.proven(12, "SHORT") == 0
+
+
+@pytest.mark.parametrize("stopped,reopened,user_closed,stale", [
+    (None, None, False, False),         # still flat, the run still hides the user's position
+    (None, 1_000, False, False),
+    (500, 1_000, False, False),         # the run let go of it and stopped later
+    (None, 1_000, True, True),          # the user's own position did end
+    (2_000, None, False, True),         # flat when the run ended: nothing was left of either
+    (2_000, 1_000, False, True),        # and what is open now is newer
+])
+def test_a_flat_account_beside_a_run_does_not_end_the_stop(db, stopped, reopened, user_closed, stale):
+    """ownership-P7: the run's opposite position made the account flat, not a close."""
+    from src.nadobro.trading import stop_loss_service as sl
+
+    sid = _run(db, 8_000, stopped)
+    _fill(db, "run", "short", 25, 7_500, source="strategy", strategy_session_id=sid)
+    _fill(db, "user", "long", 25, 7_300)
+    _position(db, 7_500, 3_000)
+    if reopened:
+        _position(db, reopened, None)
+    if user_closed:
+        _fill(db, "close", "short", 25, 2_900, reduce_only=True)
+    rule = {"user_id": UID, "network": NET, "side": "LONG", "created_at": _ago(7_200), "wallet_address": WALLET}
+    assert sl._position_closed_since(rule, PID) is stale
 
 
 def test_only_take_profits_are_recognised_as_such(db):

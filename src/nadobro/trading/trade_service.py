@@ -2381,6 +2381,19 @@ def _cancel_bot_take_profits(client, network: str, product_id: int, *, keep: str
     return ok
 
 
+def open_sizes(telegram_id: int, product: str, network: str) -> tuple[float, float]:
+    """``(long, short)`` open on a product across every margin subaccount, read from the
+    venue. RAISES when it cannot be read."""
+    product_id = get_product_id(product, network=network)
+    client = get_user_nado_client(telegram_id, network=network)
+    if product_id is None or not client:
+        raise RuntimeError("Wallet not initialized or market unknown.")
+    entry = _normalize_net_positions(client.get_all_positions(refresh=True) or []).get(int(product_id))
+    long, short = (sum(abs(float(leg.get("signed_amount") or 0)) for leg in _legs_on_side(entry, side))
+                   for side in ("LONG", "SHORT"))
+    return long, short
+
+
 def open_size_on_side(telegram_id: int, product: str, network: str, side: str, *, refresh: bool = False) -> float:
     """How much is open on one side ("LONG"/"SHORT") of a product, across every margin
     subaccount. RAISES when it cannot be read: unknown is never "flat"."""
@@ -2401,11 +2414,18 @@ def _legs_on_side(entry: dict | None, side: str | None) -> list[dict]:
 
 def after_position_closed(
     telegram_id: int, product: str, network: str, *, cancel_take_profit: bool = False, since: str | None = None,
+    whole: bool = True,
 ) -> list[str]:
     """A close left the product flat, so the stops set for it are over: left armed, one
     would fire on the next position there (orders-stale-sl-rule). ``since``: when the close
-    began; a stop set after that belongs to a newer position. Returns warnings for the user."""
-    from src.nadobro.trading.stop_loss_service import clear_stop_loss_rules, list_active_stop_loss_rules
+    began; a stop set after that belongs to a newer position. Returns warnings for the user.
+
+    While a strategy runs on the product the account's net says nothing about the user's own
+    part, so the order tags decide (ownership-P7, -P8). That is also why a close of less than
+    the net (``whole=False``) can have ended it."""
+    from src.nadobro.trading import live_session
+    from src.nadobro.trading.stop_loss_service import (
+        clear_stop_loss_rules, list_active_stop_loss_rules, lot_closed)
 
     warnings: list[str] = []
     try:
@@ -2415,11 +2435,24 @@ def after_position_closed(
                     for r in list_active_stop_loss_rules(telegram_id, network))
         if not (armed or cancel_take_profit) or not client or product_id is None:
             return []
-        # Past the cached list of isolated accounts: a live position must keep its stop.
-        if _normalize_net_positions(client.get_all_positions(refresh=True) or []).get(int(product_id)):
+        run = live_session.run_on_market(telegram_id, network, int(product_id))
+        if not whole and run is None:
             return []
+        # Past the cached list of isolated accounts: a live position must keep its stop.
+        flat = whole and not _normalize_net_positions(
+            client.get_all_positions(refresh=True) or []).get(int(product_id))
+        if run is None and not flat:
+            return []
+        lot = live_session.user_lot(telegram_id, network, run) if run else None
+
+        def _over(rule: dict) -> bool:
+            return lot is None or (flat and not lot.on(str(rule.get("side") or "").upper())) or lot_closed(rule, lot)
+
         if armed:
-            clear_stop_loss_rules(telegram_id, network, product, reason="position_closed", created_before=since)
+            clear_stop_loss_rules(telegram_id, network, product, reason="position_closed", created_before=since,
+                                  only=_over)
+        if lot is not None and lot.net:
+            return []
         if cancel_take_profit and not _cancel_bot_take_profits(client, network, int(product_id)):
             warnings.append(_loc(OLD_TP_MAY_REMAIN))
     except Exception:  # noqa: BLE001 - the close itself is done; the trigger-time check still guards a stale stop
@@ -3163,12 +3196,14 @@ def _place_reducing(place, *args, may_grow, **kwargs) -> dict:
 def _close_leg(
     client, *, telegram_id: int, network: str, product_id: int, leg: dict, target: float, product_open: float,
     leverage: float, slippage_pct: float, source: str, strategy_session_id: int | None, protective: bool = False,
+    never_grow: bool = False,
 ) -> dict:
     """Market-close ``target`` of one leg and establish what really closed.
 
     ``protective``: a triggered stop. It is grown to the venue minimum rather than refused
     (``filled`` may then exceed ``target``), and an unconfirmed close by hand does not hold
-    it back: it keeps its own record of a lost close.
+    it back: it keeps its own record of a lost close. ``never_grow``: except where the rest
+    of the leg is somebody else's.
 
     Returns ``filled`` plus, when it is less than ``target``, ``error``; ``pending`` holds
     the lost or unconfirmed submit. The rest is sent again only once a shortfall is
@@ -3203,11 +3238,12 @@ def _close_leg(
         r = _place_reducing(
             client.place_market_order, product_id, size, is_buy=direction < 0, slippage_pct=slippage_pct,
             isolated_only=iso_only, isolated_margin=iso_margin, sender=sender,
-            may_grow=lambda whole=whole: whole or protective,
+            may_grow=lambda whole=whole: whole or (protective and not never_grow),
         )
         lost = _may_be_live(r)
         if not r.get("success") and not lost:
             out["error"] = _min_size_message(name) if r.get("min_notional_block") else str(r.get("error") or "unknown")
+            out["min_notional_block"] = bool(r.get("min_notional_block"))
             return out
         digest = str(r.get("digest") or "")
         # Tag the close digest with its true origin BEFORE the venue match syncs. Close
@@ -3379,7 +3415,7 @@ def close_position(
             client, telegram_id=telegram_id, network=selected_network, product_id=product_id, leg=leg,
             target=target, product_open=pos_size - total_filled, leverage=leverage,
             slippage_pct=close_slippage_pct, source=source, strategy_session_id=strategy_session_id,
-            protective=bool(kwargs.get("protective")),
+            protective=bool(kwargs.get("protective")), never_grow=bool(kwargs.get("never_grow")),
         )
         total_filled += res["filled"]
         if res.get("error"):
@@ -3394,7 +3430,8 @@ def close_position(
         if failed.get("pending") is not None:
             return {**out, "pending": True, "outcome_unknown": True, **failed["pending"],
                     "error": progress + failed["error"]}
-        return {**out, "error": f"{progress}Failed to close position: {failed['error']}"}
+        return {**out, "error": f"{progress}Failed to close position: {failed['error']}",
+                "min_notional_block": bool(failed.get("min_notional_block"))}
 
     still_open: bool | None = False
     if full_close_requested:
@@ -3443,6 +3480,8 @@ def close_position(
             after_position_closed(telegram_id, product_name, selected_network, since=began)
         if not post_pos or not float(post_pos.get("signed_amount", 0) or 0):
             _end_desk_plans_on_closed(telegram_id, selected_network, [product_name])
+    elif source == "manual" and not only_side:
+        after_position_closed(telegram_id, product_name, selected_network, since=began, whole=False)
 
     payload = {
         "success": True,
