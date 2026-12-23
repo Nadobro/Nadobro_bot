@@ -22,6 +22,22 @@ from src.nadobro.handlers.callbacks import _edit_loc  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
+def _current_price(telegram_id: int, product: str, entry: float) -> float:
+    """Live mid, or ``entry`` when it cannot be read. Venue IO: worker thread only."""
+    from src.nadobro.users.user_service import get_user_readonly_client
+
+    try:
+        client = get_user_readonly_client(telegram_id)
+        user = get_user(telegram_id)
+        network = user.network_mode.value if user else "mainnet"
+        pid = get_product_id(product, network=network, client=client) if client else None
+        if pid is None:
+            return entry
+        return float(client.get_market_price(pid).get("mid") or entry)
+    except Exception:
+        return entry
+
+
 async def _handle_bro(query, data, telegram_id, context):
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -169,10 +185,9 @@ async def _handle_bro(query, data, telegram_id, context):
         )
 
     elif action == "status":
-        from src.nadobro.strategy.bot_runtime import get_user_bot_status
         from src.nadobro.trading.budget_guard import get_budget_status
         from src.nadobro.users.settings_service import get_strategy_settings
-        bot_status = get_user_bot_status(telegram_id)
+        bot_status = await run_blocking(get_user_bot_status, telegram_id)
         _, bro_conf = get_strategy_settings(telegram_id, "bro")
         bro_settings = {"budget_usd": bro_conf.get("budget_usd", 500), "risk_level": bro_conf.get("risk_level", "balanced"), "max_loss_pct": bro_conf.get("max_loss_pct", 15)}
 
@@ -254,7 +269,7 @@ async def _handle_bro(query, data, telegram_id, context):
             )
             return
 
-        bot_status = get_user_bot_status(telegram_id)
+        bot_status = await run_blocking(get_user_bot_status, telegram_id)
         bro_state = bot_status.get("bro_state", {}) if bot_status else {}
         trades_log = bro_state.get("trades_log", [])
 
@@ -275,28 +290,16 @@ async def _handle_bro(query, data, telegram_id, context):
             reasoning = matching_trade.get("reasoning", "No entry data") if matching_trade else "Opened before current session"
             signals = matching_trade.get("signals", []) if matching_trade else []
 
-            from src.nadobro.users.user_service import get_user_readonly_client as _get_ro
-            ro = _get_ro(telegram_id)
-            current_price = entry
-            if ro:
-                try:
-                    user = get_user(telegram_id)
-                    network = user.network_mode.value if user else "mainnet"
-                    pid = get_product_id(product, network=network, client=ro)
-                    if pid is not None:
-                        mp = ro.get_market_price(pid)
-                        current_price = float(mp.get("mid", entry))
-                except Exception:
-                    pass
+            current_price = await run_blocking(_current_price, telegram_id, product, entry)
 
             explanation = await run_blocking(
                 explain_position,
                 product, side, entry, current_price, pnl, reasoning, signals,
             )
             if explanation:
-                explanations.append(f"*{escape_md(product)} {escape_md(side.upper())}* \\(${escape_md(f'{notional:.0f}')} PnL=${escape_md(f'{pnl:+.2f}')}\\)\n{escape_md(explanation)}")
+                explanations.append(f"*{escape_md(product)} {escape_md(side.upper())}* \\(${escape_md(f'{notional:.0f}')} PnL\\=${escape_md(f'{pnl:+.2f}')}\\)\n{escape_md(explanation)}")
             else:
-                explanations.append(f"*{escape_md(product)} {escape_md(side.upper())}* \\(${escape_md(f'{notional:.0f}')} PnL=${escape_md(f'{pnl:+.2f}')}\\)\n_{escape_md(reasoning[:150])}_")
+                explanations.append(f"*{escape_md(product)} {escape_md(side.upper())}* \\(${escape_md(f'{notional:.0f}')} PnL\\=${escape_md(f'{pnl:+.2f}')}\\)\n_{escape_md(reasoning[:150])}_")
 
         text = "🧠 *Why These Positions?*\n\n" + "\n\n".join(explanations)
         from src.nadobro.handlers.keyboards import bro_action_kb
@@ -314,7 +317,7 @@ async def _handle_bro(query, data, telegram_id, context):
         budget = bro_conf.get("budget_usd", 500)
         bro_profile = bro_conf.get("bro_profile", "normal")
 
-        bot_status = get_user_bot_status(telegram_id)
+        bot_status = await run_blocking(get_user_bot_status, telegram_id)
         bro_state = bot_status.get("bro_state", {}) if bot_status else {}
         decisions_log = bro_state.get("decisions_log", [])
 
