@@ -14,6 +14,12 @@ import pytest
 
 from tests.handlers.strategy_card_rig import UID, cards  # noqa: F401
 
+
+
+async def _declines(*_a, **_k):
+    return False
+
+
 KEY = f"strategy_pending_input:{UID}"
 
 
@@ -90,7 +96,7 @@ def _margin(chat):
 @pytest.mark.parametrize("restarted", [False, True])
 @pytest.mark.parametrize("left_by", [
     "strategy:config_section:grid:setup", "strategy:config:grid", "strategy:preview:grid",
-    "strategy:set:grid:spread_bp:10", "portfolio:view", "points:view", "home:mode",
+    "strategy:set:grid:spread_bp:10", "portfolio:view", "points:view", "home:mode", "card:trade:start",
 ])
 def test_any_other_button_ends_the_prompt(chat, left_by, restarted):
     margin = _margin(chat)
@@ -130,8 +136,6 @@ def test_the_prompt_still_takes_the_number_it_asked_for(chat):
 @pytest.mark.parametrize("text", ["close all", "Close everything", "close 0.5 btc", "what is my pnl?"])
 def test_a_command_typed_at_the_prompt_is_obeyed(chat, monkeypatch, text):
     if "pnl" in text:       # not a position command: it goes on to the views
-        async def _declines(*_a, **_k):
-            return False
         monkeypatch.setattr("src.nadobro.handlers.messages.handle_position_management_intent", _declines)
         monkeypatch.setattr("src.nadobro.handlers.desk_handler.handle_desk_text", _declines)
     chat.no_relay()

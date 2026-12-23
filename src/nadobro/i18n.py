@@ -1096,6 +1096,20 @@ _LABELS = {
         "ru": "✅ Подтвердить",
         "ko": "✅ 확인",
     },
+    "Until stopped": {
+        "zh": "直到手动停止",
+        "fr": "Jusqu'à l'arrêt",
+        "ar": "حتى الإيقاف",
+        "ru": "До остановки",
+        "ko": "중지할 때까지",
+    },
+    "POV Off": {
+        "zh": "关闭 POV",
+        "fr": "POV désactivé",
+        "ar": "إيقاف POV",
+        "ru": "POV выкл.",
+        "ko": "POV 끄기",
+    },
 }
 
 
@@ -3779,6 +3793,63 @@ _TEXTS = {
         "ar": "✅ تمت إعادة تعيين المفتاح! تم مسح المُوقّع المخزن. اضغط على 👛 المحفظة لربط مفتاح 1CT جديد.",
         "ru": "✅ Ключ сброшен! Сохранённый подписант удалён. Нажмите 👛 Кошелёк, чтобы привязать новый ключ 1CT.",
         "ko": "✅ 키가 초기화되었습니다! 저장된 서명자가 삭제되었습니다. 👛 월렛을 눌러 새 1CT 키를 연결하세요.",
+    },
+    # -- strategy cards: sizes, limits and presets as they will run --
+    "*Standard preset applied*\n✅ Preset overrides cleared, back to default leverage \\({lev}\\)\\. Position \\= *{position}* \\(margin × leverage\\)\\. Pick a Lev button to override\\.": {
+        "zh": "*已应用标准预设*\n✅ 预设覆盖已清除，恢复默认杠杆 \\({lev}\\)。仓位 \\= *{position}* \\(保证金 × 杠杆\\)。点击 Lev 按钮可更改。",
+        "fr": "*Préréglage Standard appliqué*\n✅ Réglages du préréglage effacés, retour au levier par défaut \\({lev}\\)\\. Position \\= *{position}* \\(marge × levier\\)\\. Choisissez un bouton Lev pour le changer\\.",
+        "ar": "*تم تطبيق الإعداد القياسي*\n✅ أُزيلت قيم الإعداد السابق وعادت الرافعة إلى الافتراضي \\({lev}\\)\\. حجم المركز \\= *{position}* \\(الهامش × الرافعة\\)\\. اختر زر Lev للتغيير\\.",
+        "ru": "*Применён пресет Standard*\n✅ Значения пресета сброшены, плечо снова по умолчанию \\({lev}\\)\\. Позиция \\= *{position}* \\(маржа × плечо\\)\\. Нажмите кнопку Lev, чтобы изменить\\.",
+        "ko": "*Standard 프리셋 적용됨*\n✅ 프리셋 값이 해제되어 기본 레버리지 \\({lev}\\)로 돌아갔습니다\\. 포지션 \\= *{position}* \\(마진 × 레버리지\\)\\. 변경하려면 Lev 버튼을 누르세요\\.",
+    },
+    "Now in force: stop *{sl}* and take profit *{tp}* of margin, levels *{levels}*, spread *{spread}*\\.": {
+        "zh": "当前生效：止损为保证金的 *{sl}*，止盈为保证金的 *{tp}*，层数 *{levels}*，价差 *{spread}*。",
+        "fr": "En vigueur : stop *{sl}* et take profit *{tp}* de la marge, niveaux *{levels}*, spread *{spread}*\\.",
+        "ar": "القيم السارية الآن: وقف الخسارة *{sl}* وجني الربح *{tp}* من الهامش، المستويات *{levels}*، السبريد *{spread}*\\.",
+        "ru": "Сейчас действует: стоп *{sl}* и тейк\\-профит *{tp}* от маржи, уровни *{levels}*, спред *{spread}*\\.",
+        "ko": "현재 적용: 손절 마진의 *{sl}*, 익절 마진의 *{tp}*, 레벨 *{levels}*, 스프레드 *{spread}*\\.",
+    },
+    "⚠️ Cycle size *{cycle}* opens up to *{position}*, but the stop, take profit and start check use your *{margin}* margin\\. Set the margin again to make them match\\.": {
+        "zh": "⚠️ 每轮金额 *{cycle}* 最多会开出 *{position}* 的仓位，但止损、止盈和启动检查使用的是您的 *{margin}* 保证金。请重新设置保证金以使两者一致。",
+        "fr": "⚠️ La taille de cycle *{cycle}* ouvre jusqu'à *{position}*, mais le stop, le take profit et le contrôle de démarrage utilisent votre marge de *{margin}*\\. Redéfinissez la marge pour les aligner\\.",
+        "ar": "⚠️ حجم الدورة *{cycle}* يفتح مركزاً يصل إلى *{position}*، لكن وقف الخسارة وجني الربح وفحص البدء تعتمد على هامشك *{margin}*\\. أعد ضبط الهامش ليتطابقا\\.",
+        "ru": "⚠️ Размер цикла *{cycle}* открывает до *{position}*, но стоп, тейк\\-профит и проверка при старте считаются от вашей маржи *{margin}*\\. Задайте маржу заново, чтобы они совпали\\.",
+        "ko": "⚠️ 사이클 크기 *{cycle}* 는 최대 *{position}* 까지 포지션을 열지만, 손절, 익절, 시작 점검은 마진 *{margin}* 기준입니다\\. 두 값을 맞추려면 마진을 다시 설정하세요\\.",
+    },
+    "Stops at a net loss of *{loss}* \\({pct} of {margin} margin\\)": {
+        "zh": "净亏损达到 *{loss}* 时停止 \\({margin} 保证金的 {pct}\\)",
+        "fr": "S'arrête à une perte nette de *{loss}* \\({pct} de {margin} de marge\\)",
+        "ar": "يتوقف عند خسارة صافية قدرها *{loss}* \\({pct} من هامش {margin}\\)",
+        "ru": "Остановка при чистом убытке *{loss}* \\({pct} от маржи {margin}\\)",
+        "ko": "순손실 *{loss}* 에서 중지 \\(마진 {margin} 의 {pct}\\)",
+    },
+    "⚠️ Recommended balance: about *{total}* \\({leg} to buy the spot leg plus {leg} margin for the 1x short\\)\\. With less, one of the legs may not open\\.": {
+        "zh": "⚠️ 建议余额：约 *{total}* \\(买入现货 {leg}，另加 1x 空单保证金 {leg}\\)。余额不足时，其中一腿可能无法开仓。",
+        "fr": "⚠️ Solde recommandé : environ *{total}* \\({leg} pour acheter le spot plus {leg} de marge pour le short 1x\\)\\. Avec moins, une des jambes peut ne pas s'ouvrir\\.",
+        "ar": "⚠️ الرصيد الموصى به: حوالي *{total}* \\({leg} لشراء الجزء الفوري و {leg} هامشاً للبيع على المكشوف 1x\\)\\. برصيد أقل قد لا يُفتح أحد الجزأين\\.",
+        "ru": "⚠️ Рекомендуемый баланс: около *{total}* \\({leg} на покупку спота и {leg} маржи для шорта 1x\\)\\. Если меньше, одна из ног может не открыться\\.",
+        "ko": "⚠️ 권장 잔액: 약 *{total}* \\(현물 매수 {leg} \\+ 1x 숏 마진 {leg}\\)\\. 이보다 적으면 한쪽 레그가 열리지 않을 수 있습니다\\.",
+    },
+    "ℹ️ This change applies from the next Start\\.": {
+        "zh": "ℹ️ 此更改从下次启动起生效。",
+        "fr": "ℹ️ Ce changement s'applique au prochain démarrage\\.",
+        "ar": "ℹ️ يسري هذا التغيير من التشغيل التالي\\.",
+        "ru": "ℹ️ Изменение вступит в силу со следующего запуска\\.",
+        "ko": "ℹ️ 이 변경은 다음 시작부터 적용됩니다\\.",
+    },
+    "⚠️ Enter 1 minute or more, or `0` to run until you stop it\\.": {
+        "zh": "⚠️ 请输入 1 分钟或更长时间，或输入 `0` 一直运行到您停止为止。",
+        "fr": "⚠️ Entrez 1 minute ou plus, ou `0` pour tourner jusqu'à l'arrêt manuel\\.",
+        "ar": "⚠️ أدخل دقيقة واحدة أو أكثر، أو `0` للتشغيل حتى توقفه بنفسك\\.",
+        "ru": "⚠️ Введите 1 минуту или больше либо `0`, чтобы работать до ручной остановки\\.",
+        "ko": "⚠️ 1분 이상을 입력하거나, 직접 중지할 때까지 실행하려면 `0` 을 입력하세요\\.",
+    },
+    "{spread} bp (runs at {step} bp, the minimum step)": {
+        "zh": "{spread} bp（实际以最小步长 {step} bp 运行）",
+        "fr": "{spread} bp (appliqué à {step} bp, le pas minimum)",
+        "ar": "{spread} bp (يعمل عند {step} bp، وهو أصغر خطوة)",
+        "ru": "{spread} bp (работает с {step} bp, минимальный шаг)",
+        "ko": "{spread} bp (최소 간격인 {step} bp로 실행)",
     },
 }
 

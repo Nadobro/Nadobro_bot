@@ -277,7 +277,13 @@ def _ladder_spread_text(strategy_id: str, conf: dict) -> str:
     """The Grid / D-Grid spread as set and, when the engine raises it, the step that runs."""
     key = "dgrid_spread_bp" if strategy_id == "dgrid" else "spread_bp"
     raw, step = float(conf.get(key, conf.get("spread_bp", 5.0)) or 0.0), _running_step_bp(strategy_id, conf)
-    return f"{raw:.1f} bp" + (f" (runs at {step:.1f} bp, the minimum step)" if step > raw + 0.05 else "")
+    if step <= raw + 0.05:
+        return f"{raw:.1f} bp"
+    from src.nadobro.i18n import localize_text
+
+    # Plain text: every caller escapes it.
+    return localize_text("{spread} bp (runs at {step} bp, the minimum step)").format(
+        spread=f"{raw:.1f}", step=f"{step:.1f}")
 
 
 def _preset_values_line(strategy_id: str, conf: dict) -> str:
