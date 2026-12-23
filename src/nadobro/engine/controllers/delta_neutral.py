@@ -83,6 +83,8 @@ class DNPhase(Enum):
 
 
 class DeltaNeutralController(Controller):
+    resumes_interrupted_start = True
+
     def __init__(self, **kwargs: object) -> None:
         super().__init__(name="delta_neutral", **kwargs)  # type: ignore[arg-type]
         self.long_pair = str(self.cfg("trading_pair_long"))
@@ -360,6 +362,14 @@ class DeltaNeutralController(Controller):
                 user_id=self.user_id, controller_id=self.id, adapter=self.adapter,
                 inventory=self.inventory,
             )
+            # Ours from here on: a cycle timeout can cut the spawn short with the
+            # order at the venue. The orchestrator then finishes it, and _tick_opening
+            # finds the leg by this id.
+            ex.finish_when_interrupted = True
+            if side is TradeType.BUY:
+                self.long_id = ex.id
+            else:
+                self.short_id = ex.id
             ok = await self.spawn_executor(
                 ex, ExecutorRequest(order_amount_quote=amount_quote, position_size_quote=amount_quote)
             )
@@ -496,7 +506,10 @@ class DeltaNeutralController(Controller):
         # If the short underfilled, trim the long so the hedge is balanced from
         # the start rather than waiting for the drift gate to react.
         await self._rebalance_after_open()
+        await self._hold()
 
+    async def _hold(self) -> None:
+        """Both legs are open: start the hold."""
         now = time.time()
         self.opened_at = now
         if self.first_cycle_open_ts is None:
@@ -507,7 +520,27 @@ class DeltaNeutralController(Controller):
         self.last_funding_rate = self.entry_funding_rate
         self.funding_unfavorable_count = 0
         self._last_funding_poll_ts = None
+        self._cycle_counts = True
         self.phase = DNPhase.HOLDING
+
+    async def _tick_opening(self) -> None:
+        """An open that a cycle timeout cut short. Its orders have been seen through
+        by the orchestrator: go on from the legs that are there."""
+        legs = [self._ex(self.long_id), self._ex(self.short_id)]
+        if all(ex is not None and not ex.is_terminated for ex in legs):
+            await self._hold()               # an uneven fill is the drift gate's
+            return
+        if any(ex is not None and (not ex.is_terminated or _dec(getattr(ex, "entry_base", 0) or 0) > 0)
+               for ex in legs):
+            self._emit_dn("leg_rollback", "the open was cut short with one leg in place")
+            self._abort_cycles = True
+            await self._close_both_now(CloseType.EARLY_STOP)
+            return
+        logger.warning("delta_neutral: the open was cut short before any leg was in place; "
+                       "trying again (controller=%s)", self.id)
+        self.long_id = self.short_id = None
+        self.wait_until = time.time() + _OPEN_RETRY_SECONDS
+        self.phase = DNPhase.WAITING
 
     def _wait_for_a_readable_account(self, pairs: list[str]) -> None:
         """Put the open off: what the account holds on ``pairs`` is unknown, and a
@@ -654,14 +687,16 @@ class DeltaNeutralController(Controller):
         (gather(return_exceptions=True)) — a throttled cancel on one leg left
         it open with no retry and no signal."""
         self.last_close_type = close_type
-        for eid in (self.long_id, self.short_id):
-            await self._safe_stop(eid, close_type)
+        # First, so that a cycle timeout between the two stops leaves CLOSING to
+        # finish them.
         self.phase = DNPhase.CLOSING
         self._close_deadline = time.time() + self.close_deadline_seconds
         self._close_stuck_notified = False
         self._residual_ids = []
         self._residual_attempts = 0
         self._residual_alerted = False
+        for eid in (self.long_id, self.short_id):
+            await self._safe_stop(eid, close_type)
 
     def _both_legs_terminated(self) -> bool:
         for eid in (self.long_id, self.short_id):
@@ -746,11 +781,11 @@ class DeltaNeutralController(Controller):
                     oc, user_id=self.user_id, controller_id=self.id,
                     adapter=self.adapter, inventory=self.inventory,
                 )
+                self._residual_ids.append(sweep.id)    # before it can be cut short
                 ok = await self.spawn_executor(
                     sweep, ExecutorRequest(order_amount_quote=value)
                 )
                 if ok:
-                    self._residual_ids.append(sweep.id)
                     logger.warning(
                         "delta_neutral: sweeping residual %s %s on %s (attempt %s)",
                         side.name, net, pair, self._residual_attempts,
@@ -785,13 +820,17 @@ class DeltaNeutralController(Controller):
         for ex in self.my_executors(active_only=True):
             await self.orchestrator.tick(ex.id)
 
+        if self.orchestrator.finishing(self.id):
+            return                           # what it placed is not known yet
         if self.phase is DNPhase.HOLDING:
             await self._tick_holding()
         elif self.phase is DNPhase.CLOSING:
             await self._tick_closing()
         elif self.phase is DNPhase.WAITING:
             await self._tick_waiting()
-        # OPENING is only transient inside _open_cycle; DONE is terminal.
+        elif self.phase is DNPhase.OPENING:
+            await self._tick_opening()
+        # DONE is terminal.
 
     async def _tick_holding(self) -> None:
         # Leg integrity FIRST: the drift gate below needs both leg values > 0,

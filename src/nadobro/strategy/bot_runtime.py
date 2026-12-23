@@ -5436,6 +5436,13 @@ async def _run_cycle(
                     "held could not be confirmed. Please check your balance on Nado. Error: {error}",
                     error=str(close_res.get("error") or close_res.get("errors") or "unknown"), **fmt,
                 )
+            elif reason in ("buy_spawn_failed", "sell_spawn_failed"):
+                await _notify(
+                    telegram_id,
+                    "⚠️ {strategy} stopped on {market} ({network}) before it was done: it could not place "
+                    "its next order. Volume traded: ${vol}. Start it again to go on.",
+                    vol=f"{float(vol_usd or 0):,.0f}", **fmt,
+                )
             elif vol_usd:
                 await _notify(
                     telegram_id,

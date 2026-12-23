@@ -11,10 +11,11 @@ Implemented in Phase 1.
 from __future__ import annotations
 
 import abc
+import asyncio
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import AsyncIterator, List, Optional
+from typing import Any, AsyncIterator, Coroutine, List, Optional
 
 from src.nadobro.engine.types import OrderType, TradeType
 from src.nadobro.utils.env import env_int
@@ -33,6 +34,19 @@ from src.nadobro.utils.env import env_int
 # must not resize orders as a side effect). <=0 disables it. Read at call time so
 # a redeploy — or a test monkeypatch — picks up the new value.
 _OPENING_CAP_PER_CYCLE = env_int("NADO_MAX_OPENINGS_PER_CYCLE", 20)
+
+
+# Placements still being sent or tracked, for every adapter in the process. Each is
+# its own task, so cancelling the caller (SIGTERM, a cycle timeout) cannot stop an
+# order that is already on its way from being tracked and linked to its run.
+inflight_placements: set["asyncio.Task[Any]"] = set()
+
+
+def track_inflight(step: Coroutine[Any, Any, Any]) -> "asyncio.Task[Any]":
+    task = asyncio.ensure_future(step)
+    inflight_placements.add(task)
+    task.add_done_callback(inflight_placements.discard)
+    return task
 
 
 class OrderState(Enum):
@@ -520,6 +534,12 @@ class NadoAdapterBase(abc.ABC):
         ANSWERED and simply does not list the coin (an account that never held it),
         rather than because the read failed. Only for "may I open?"."""
         return False
+
+    def fill_is_final(self, order_id: str) -> bool:
+        """Is the CANCELLED that ``order_status`` last returned for this order the
+        last word on its size? False while the fills archive may still list a fill
+        that beat the cancel: asking again can then show more filled."""
+        return True
 
     async def funding_since(self, trading_pair: str, since_ts: float) -> Decimal:
         """Net funding the user has *received* on ``trading_pair`` since

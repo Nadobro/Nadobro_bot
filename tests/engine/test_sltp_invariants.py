@@ -2567,3 +2567,76 @@ def test_mid_never_opens_against_a_position_the_user_already_closed():
             await orch.tick_controller(c.id)
         assert not asks()
     asyncio.run(go())
+
+
+def _volume_bot(adapter, **cfg):
+    from src.nadobro.engine.controllers.volume_bot import VolumeBotController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+
+    orch = ExecutorOrchestrator()
+    return orch, VolumeBotController(
+        controller_id="v", user_id=1, adapter=adapter, inventory=InventoryRepository(),
+        orchestrator=orch, configs={
+            "trading_pair": "KBTC", "total_amount_quote": "100", "target_volume_usd": "1000",
+            **cfg})
+
+
+def test_a_volume_run_does_not_walk_away_from_what_it_bought():
+    """mmengine-vol-one-reject-ends-session: one refused sell ended the run with the
+    base still held. Behaviour: tests/engine/controllers/test_volume_bot_recovery.py."""
+    import asyncio
+
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
+    orch, c = _volume_bot(adapter)
+
+    async def go():
+        await orch.spawn_controller(c)
+        adapter.fill_order(adapter.placed[0].id)
+        adapter.fail_on, adapter.fail_remaining = {"place_order"}, 3
+        await orch.tick_controller(c.id)
+        assert not c.completed and c.volume_metrics()["vol_open_base"] > 0
+        c._retry_at = 0.0
+        await orch.tick_controller(c.id)
+        assert adapter.placed[-1].amount_base == c.entry_base
+    asyncio.run(go())
+
+
+def test_a_volume_leg_never_has_two_orders_out():
+    """mmengine-vol-cross-remainder-stall and the late-fill follow-up: a cancel that
+    failed, or whose fill is not listed yet, is not a free slot. The next order would
+    trade the same amount again."""
+    import asyncio
+
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
+    adapter.fill_is_final = lambda _oid: False
+    orch, c = _volume_bot(adapter)
+
+    async def go():
+        await orch.spawn_controller(c)
+        for _ in range(3):
+            c.leg_quoted_ts = 1.0                              # long due for a requote
+            await orch.tick_controller(c.id)
+        assert len(adapter.placed) == 1
+        adapter.fill_is_final = lambda _oid: True
+        await orch.tick_controller(c.id)
+        assert len(adapter.placed) == 2
+    asyncio.run(go())
+
+
+def test_a_hedge_open_that_was_cut_short_is_always_served():
+    """Follow-up of the unknown-outcome work: no tick handled OPENING, so a leg whose
+    placement outlived its cycle stayed open alone.
+    Behaviour: tests/engine/controllers/test_dn_interrupted_open.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
+
+    assert "self.phase is DNPhase.OPENING" in inspect.getsource(DN.on_tick)
+    leg = inspect.getsource(DN._spawn_leg)
+    assert leg.index("self.long_id = ex.id") < leg.index("self.spawn_executor(")
+    assert leg.index("finish_when_interrupted = True") < leg.index("self.spawn_executor(")

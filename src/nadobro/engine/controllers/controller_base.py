@@ -91,6 +91,10 @@ def ladder_recenter_threshold_bp(
 
 
 class Controller(abc.ABC):
+    # True: an ``on_start`` cut short by a cycle timeout is taken up by the next
+    # ``on_tick``, so the controller stays ACTIVE instead of being built again.
+    resumes_interrupted_start: bool = False
+
     def __init__(
         self,
         *,

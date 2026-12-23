@@ -59,6 +59,13 @@ class Executor(abc.ABC):
     # Executors that don't open new exposure simply ignore it.
     suppress_new_entries: bool = False
 
+    # True: when the caller of ``orchestrator.spawn`` is cancelled (a cycle timeout,
+    # SIGTERM) while the entry is on the wire, ``on_create`` still runs to its end,
+    # so what the order filled has an owner. For executors that place ONE entry.
+    finish_when_interrupted: bool = False
+    # A placement's reply was lost and the order cannot be tracked: it may be live.
+    lost_untracked: bool = False
+
     def __init__(
         self,
         *,
@@ -162,6 +169,7 @@ class Executor(abc.ABC):
                 # polls it and on_stop cancels it.
                 if exc.order is not None:
                     return cast(T, exc.order)
+                self.lost_untracked = True
                 self._terminate(CloseType.FAILED)
                 raise ExecutorFailed(f"{label or 'adapter op'} not retried: {exc}") from exc
             except AdapterError as exc:
