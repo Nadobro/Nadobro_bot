@@ -190,7 +190,7 @@ class Rig:
             "notional_usd": 100.0, "interval_seconds": 60, **extra,
         }
         if strategy == "vol":
-            state["vol_market"] = "spot"
+            state.setdefault("vol_market", "spot")
         self.kv[KEY] = json.dumps(state)
         return state
 

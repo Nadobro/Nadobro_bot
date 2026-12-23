@@ -1296,31 +1296,33 @@ async def _boot_stand_down_one(telegram_id: int, network: str, state: dict, stra
         return True
 
 
+def _boot_cancel_product_ids(network: str, state: dict, strategy: str) -> list[int]:
+    """The products a stood-down run can have resting orders on; [] when unknown."""
+    product = str(state.get("product") or "")
+    pids = list(pending_cleanup.product_ids_for(strategy, product, network) or [])
+    if _is_legacy_vol_perp_state(state):
+        # A Volume row from before the spot-only cutover rests on the perp book.
+        perp = pending_cleanup.product_ids_for("grid", product, network)
+        pids += [p for p in perp or [] if p not in pids]
+    return pids
+
+
 async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, strategy: str, pending) -> None:
     from src.nadobro.strategy.engine_runtime import deterministic_controller_id
-    from src.nadobro.trading.trade_service import cancel_resting_orders_for_user
 
     # 1) Cancel THIS strategy's resting venue orders (fail-loud). Leave the open
     #    position — the user decides its fate; a redeploy must never flatten it.
-    #    AUDIT-BOOT-2026-09-04-UNSCOPED-CANCEL: scope to the strategy's product so a
-    #    user's unrelated manual limit orders on other markets are not wiped on every
-    #    restart. ONLY the single-perp maker strategies (grid/rgrid/dgrid/mid) have all
-    #    their resting orders on one perp product that get_product_id (perp catalog)
-    #    resolves. vol is SPOT and dn is two-leg (spot+perp) — a perp-pid scope would
-    #    MISS their orders, so those stay UNSCOPED (cancel-only, every product) rather
-    #    than orphan a resting order. Unresolved product also falls back to unscoped.
-    only_pid = None
-    if strategy in ("grid", "rgrid", "dgrid", "mid"):
-        try:
-            _product = str(state.get("product") or "").strip()
-            if _product and _product.upper() != "MULTI":
-                only_pid = get_product_id(_product, network=network)
-        except Exception:  # policy: degrade-ok(unresolved product -> unscoped cancel; still cancel-only)
-            only_pid = None
+    #    Always scoped to the products the run traded: an account-wide cancel took
+    #    the user's take-profits and limits on every other market with it on each
+    #    redeploy (bootshutdownwindow-06). Products that cannot be resolved are
+    #    reported as not cancelled, never widened to the whole account.
+    pids = await run_blocking_sdk(_boot_cancel_product_ids, network, state, strategy)
+    if pending is not None and pids:
+        pending.entry["product_ids"] = pids      # what a retry has to sweep
     other_wallet = await _boot_db(_is_other_wallet, telegram_id, state.get("wallet_address"))
     try:
         cancel = {"success": False} if other_wallet else await run_blocking_sdk(
-            cancel_resting_orders_for_user, telegram_id, network, only_pid=only_pid
+            cancel_orders_on_products, telegram_id, network, pids
         )
         order_ok = bool(cancel.get("success"))
     except Exception:  # noqa: BLE001 - reported below as not confirmed, and kept for a retry
@@ -1339,7 +1341,7 @@ async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, st
     #     ones are reconciled by the next run.) Best-effort; an unconfirmed sweep
     #     is reported like an unconfirmed cancel.
     kept_stop = False
-    if strategy in ("grid", "rgrid", "dgrid", "mid") and only_pid is not None and not other_wallet:
+    if strategy in ("grid", "rgrid", "dgrid", "mid") and pids and not other_wallet:
         try:
             from src.nadobro.strategy.venue_triggers import cancel_session_trigger_orders_for_state
             from src.nadobro.trading.trade_service import get_user_nado_client
@@ -1352,8 +1354,8 @@ async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, st
                 if not _sweep.get("success"):
                     order_ok = False
                     logger.warning(
-                        "boot stand-down: venue trigger sweep not confirmed user=%s pid=%s: %s",
-                        telegram_id, only_pid, _sweep.get("error"),
+                        "boot stand-down: venue trigger sweep not confirmed user=%s pids=%s: %s",
+                        telegram_id, pids, _sweep.get("error"),
                     )
         except Exception:  # noqa: BLE001 - never block the stand-down on the sweep
             logger.warning("boot stand-down: venue trigger sweep failed user=%s", telegram_id, exc_info=True)
@@ -1377,8 +1379,11 @@ async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, st
         )
         await _save_state_async(telegram_id, network, state)
     # Not confirmed: kept for Stop / /stop_all / the network switch (never re-arms).
+    # A run that names no market at all could never be retried: the owner is told
+    # below, but a record would only lock the network switch for good.
+    retriable = str(state.get("product") or "").strip().upper() not in ("", "MULTI")
     await run_blocking_db(functools.partial(
-        pending_cleanup.end, pending, ok=order_ok, error="resting orders not confirmed cancelled",
+        pending_cleanup.end, pending, ok=order_ok or not retriable, error="resting orders not confirmed cancelled",
     ))
     await run_blocking_db(_finalize_session, state, "redeploy_stand_down")
     # 4) Notify the owner. Resuming is strictly user-initiated.

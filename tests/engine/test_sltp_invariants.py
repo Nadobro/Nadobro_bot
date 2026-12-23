@@ -1880,3 +1880,18 @@ def test_a_run_never_acts_on_a_wallet_linked_after_it_started():
     guard = cycle.index("_is_other_wallet")
     for later in ("close_delta_neutral_legs", "get_user_nado_client", "_run_sltp_safety_rails("):
         assert guard < cycle.index(later), later
+
+
+def test_no_strategy_cleanup_cancels_orders_on_other_markets():
+    """bootshutdownwindow-06: every cancel sweep the runtime makes names a product;
+    unscoped it also takes the user's take-profits on every other market.
+    Behaviour: tests/strategy/test_boot_cancel_scope.py."""
+    import ast
+
+    calls = [
+        n for n in ast.walk(_bot_runtime_tree()) if isinstance(n, ast.Call)
+        and any(isinstance(r, ast.Name) and r.id == "cancel_resting_orders_for_user" for r in (n.func, *n.args))
+    ]
+    assert calls
+    for call in calls:
+        assert "only_pid" in {kw.arg for kw in call.keywords}, call.lineno
