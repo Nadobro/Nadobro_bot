@@ -338,7 +338,7 @@ def fmt_positions(positions, prices=None, mode_label: str | None = None):
 
         lines.append(
             f"{_loc('Size')}: *{escape_md(f'{amount:.4f}')} {escape_md(base)}* \\| "
-            f"{_loc('uPnL')}: {pnl_emoji} *{escape_md(pnl_str)}*"
+            f"{_loc_md('uPnL')}: {pnl_emoji} *{escape_md(pnl_str)}*"
         )
         lines.append(
             f"{_loc('Entry')}: {escape_md(f'${price_text(entry)}')} \\| "
@@ -1393,15 +1393,32 @@ def fmt_stop_all_result(ok: bool, backend_msg: str, hint: str) -> str:
     )
 
 
+def _revoke_steps() -> list[str]:
+    """Turning 1CT off, in the order that is safe: the bot signs its cancels and
+    closes with that key, so whatever still runs afterwards is out of its reach."""
+    steps = (
+        "Stop everything here first: send /stop\\_all, then cancel open orders and close positions in 📁 Portfolio",
+        "Open Nado → Settings",
+        "1\\-Click Trading → Advanced 1CT",
+        "Disable the toggle and save",
+    )
+    return [f"{n}\\. {_loc(step)}" for n, step in enumerate(steps, start=1)]
+
+
+def _revoke_warning() -> str:
+    return _loc(
+        "⚠️ Once 1\\-Click Trading is off, Nadobro can no longer cancel orders or close positions for you\\."
+    )
+
+
 def fmt_revoke_card() -> str:
     """1CT revoke steps (MarkdownV2)."""
     return (
-        "🔄 *Revoke 1CT Key \\(Nado\\)*\n"
+        f"🔄 *{_loc('Revoke 1CT Key')} \\(Nado\\)*\n"
         f"{md2_rule()}\n\n"
-        "1\\. Open Nado → Settings\n"
-        "2\\. 1\\-Click Trading → Advanced 1CT\n"
-        "3\\. Disable the toggle and save\n\n"
-        "_Your main wallet never moves\\. Re\\-link anytime from Wallet Vault\\._"
+        + "\n".join(_revoke_steps())
+        + f"\n\n{_revoke_warning()}\n\n"
+        + _ui_footer_hint("Your main wallet never moves\\. Re\\-link anytime from Wallet Vault\\.")
     )
 
 
@@ -1523,12 +1540,9 @@ def fmt_wallet_revoke_steps_card() -> str:
             md2_rule(),
             _ui_section(
                 "Steps",
-                [
-                    "├ 1\\. Open Nado → Settings",
-                    "├ 2\\. 1\\-Click Trading → Advanced 1CT",
-                    "└ 3\\. Disable the toggle and save",
-                ],
+                [f"{'└' if step.startswith('4') else '├'} {step}" for step in _revoke_steps()],
             ),
+            _revoke_warning(),
             _ui_footer_hint("You can also reset Nadobro's stored signer below if you want to link a new key\\."),
         ]
     )
