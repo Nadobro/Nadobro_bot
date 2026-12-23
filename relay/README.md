@@ -14,9 +14,11 @@ A FastAPI + Telethon relay that proxies DM conversations between Nadobro users a
 
 - **Nadobro side:** LOWIQPTS pending refresh state is stored in in-memory `bot_data`. Use **one running bot process per Telegram bot token** (single Fly Machine or one webhook worker group with sticky routing). Multiple unrelated processes backing the same token will drop pending rows so replies like `0` or inline **Yes** fall through to other handlers.
 
-- **Relay side:** One Telethon account talks to @lowiqpts for every user, and replies carry no session id, so only **one conversation is open at a time**. Another user's `POST /sessions/start` gets `channel_busy` at once. When someone else is waiting, the holder gives way after `RELAY_SESSION_IDLE_SECONDS` without a message or `RELAY_SESSION_MAX_SECONDS` in total. A new conversation can start `RELAY_SESSION_HANDOFF_SECONDS` after the last one ended.
+- **Relay side:** One Telethon account talks to @lowiqpts for every user, and replies carry no session id, so only **one conversation is open at a time**. Another user's `POST /sessions/start` gets `channel_busy` at once.
+  - A message we sent keeps the channel until @lowiqpts answers it, even if the user cancelled, for at most `RELAY_ANSWER_WAIT_SECONDS`. The late answer to a cancelled conversation is dropped.
+  - With nothing unanswered, a holder gives way to a waiting user after `RELAY_SESSION_IDLE_SECONDS` without a message or `RELAY_SESSION_MAX_SECONDS` in total. The next conversation can start `RELAY_SESSION_HANDOFF_SECONDS` after the last message.
 
-- **Reply routing:** A reply that names the wallet of a finished conversation is dropped. A very late reply without a wallet address (for example an image) cannot be told apart and goes to the open conversation. Raise the idle limit if @lowiqpts gets slower.
+- **Reply routing:** A reply that names the wallet of a finished conversation is dropped. Any message from @lowiqpts counts as the answer to the oldest unanswered message, so if it ever sends an interim "working on it" note, or answers after `RELAY_ANSWER_WAIT_SECONDS`, a report without a wallet address could still reach the next user. Raise the limits if that happens.
 
 ## Prerequisites
 
@@ -79,8 +81,9 @@ client.disconnect()
 | `RELAY_AUTH_TOKEN` | Yes | — | Shared secret for Bearer auth (same as `LOWIQPTS_RELAY_AUTH_TOKEN` in Nadobro) |
 | `LOWIQPTS_USERNAME` | No | `lowiqpts` | Telegram username to DM |
 | `SESSION_PATH` | No | `/data/relay.session` | Path to Telethon session file |
-| `RELAY_SESSION_IDLE_SECONDS` | No | `300` | Silence after which a conversation gives way to a waiting user |
-| `RELAY_SESSION_MAX_SECONDS` | No | `900` | Total time after which a conversation gives way to a waiting user |
+| `RELAY_ANSWER_WAIT_SECONDS` | No | `1800` | How long an unanswered message keeps the channel (@lowiqpts can take 20+ minutes) |
+| `RELAY_SESSION_IDLE_SECONDS` | No | `300` | Silence after which a conversation with nothing unanswered gives way to a waiting user |
+| `RELAY_SESSION_MAX_SECONDS` | No | `900` | Total time after which a conversation with nothing unanswered gives way to a waiting user |
 | `RELAY_SESSION_HANDOFF_SECONDS` | No | `10` | Quiet time between two users' conversations |
 | `PORT` | No | `8080` | HTTP server port |
 

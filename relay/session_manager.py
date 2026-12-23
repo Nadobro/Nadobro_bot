@@ -39,13 +39,18 @@ async def _claim_conversation(conn, telegram_user_id: int) -> bool:
 
     All users share one Telegram account talking to @lowiqpts and its replies
     carry no session id, so two open conversations would swap reports. One is
-    open at a time. A holder gives way only when someone else asks, so a slow
-    answer is still waited for while the channel is not wanted. Bot polling does
-    not count as activity: it goes on for abandoned conversations too.
+    open at a time, and a message we sent keeps the channel until it is answered
+    (``awaiting_reply_since``), even when its conversation was cancelled: the
+    answer would otherwise land in the next user's conversation. @lowiqpts can
+    take 20+ minutes, so only RELAY_ANSWER_WAIT_SECONDS ends that wait.
+
+    With nothing unanswered, a holder gives way when someone else asks. Bot
+    polling does not count as activity: it goes on for abandoned conversations.
     """
     await conn.execute(
         "SELECT pg_advisory_xact_lock($1::int, $2::int)", _CLAIM_LOCK_K1, _CLAIM_LOCK_K2
     )
+    answer_wait = _env_seconds("RELAY_ANSWER_WAIT_SECONDS", 1800)
     expired = await conn.fetch(
         """
         UPDATE relay_sessions
@@ -53,28 +58,43 @@ async def _claim_conversation(conn, telegram_user_id: int) -> bool:
         WHERE status = 'active' AND telegram_user_id <> $1
           AND (updated_at < now() - make_interval(secs => $2::double precision)
                OR created_at < now() - make_interval(secs => $3::double precision))
+          AND (awaiting_reply_since IS NULL
+               OR awaiting_reply_since < now() - make_interval(secs => $4::double precision))
         RETURNING id
         """,
         telegram_user_id,
         _env_seconds("RELAY_SESSION_IDLE_SECONDS", 300),
         _env_seconds("RELAY_SESSION_MAX_SECONDS", 900),
+        answer_wait,
     )
     for row in expired:
         logger.info("Session %s gave way to a waiting user", row["id"])
     # The short quiet period keeps a trailing message of the last conversation
-    # from landing in the next one.
+    # (the image after its summary) from landing in the next one.
     busy = await conn.fetchval(
         """
         SELECT 1 FROM relay_sessions
         WHERE telegram_user_id <> $1
-          AND (status = 'active' OR updated_at > now() - make_interval(secs => $2::double precision))
+          AND (status = 'active'
+               OR updated_at > now() - make_interval(secs => $2::double precision)
+               OR awaiting_reply_since > now() - make_interval(secs => $3::double precision))
         LIMIT 1
         """,
         telegram_user_id,
         _env_seconds("RELAY_SESSION_HANDOFF_SECONDS", 10),
+        answer_wait,
     )
     if busy:
         return False
+    # Whatever other users still had unanswered is past the wait: given up on, so
+    # it must not use up an answer to this conversation.
+    await conn.execute(
+        """
+        UPDATE relay_sessions SET awaiting_reply_since = NULL
+        WHERE telegram_user_id <> $1 AND awaiting_reply_since IS NOT NULL
+        """,
+        telegram_user_id,
+    )
     await conn.execute(
         """
         UPDATE relay_sessions SET status = 'closed', updated_at = now()
@@ -83,6 +103,43 @@ async def _claim_conversation(conn, telegram_user_id: int) -> bool:
         telegram_user_id,
     )
     return True
+
+
+async def _send_in_session(session_id: str, send) -> dict:
+    """Send one message for an open conversation, on the shared channel.
+
+    It is recorded as unanswered before it goes out, so a fast reply cannot be
+    missed. A send that raises stays recorded: it may have been delivered."""
+    pool = get_pool()
+    sent = False
+
+    async def _turn():
+        nonlocal sent
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE relay_sessions SET awaiting_reply_since = now(), updated_at = now()
+                WHERE id = $1 AND status = 'active'
+                """,
+                session_id,
+            )
+        if result == "UPDATE 0":
+            return  # closed while waiting for the channel: no longer ours to use
+        sent = True
+        await send()
+
+    ok = await lowiq_turn.run_exclusive_lowiq_channel(
+        pool,
+        timeout_seconds=float(os.environ.get("RELAY_LOWIQ_CHANNEL_WAIT_SECONDS", "180") or "180"),
+        coro=_turn,
+    )
+    if not ok:
+        return {
+            "ok": False,
+            "error": "channel_busy",
+            "detail": "LOWIQPTS relay channel is busy; retry shortly.",
+        }
+    return {"ok": True} if sent else {"ok": False, "error": "session_closed"}
 
 
 async def create_session(
@@ -94,7 +151,6 @@ async def create_session(
     pool = get_pool()
     session_id = _generate_session_id()
     entity = await get_lowiqpts_entity()
-    wait_sec = float(os.environ.get("RELAY_LOWIQ_CHANNEL_WAIT_SECONDS", "180") or "180")
 
     async with pool.acquire() as conn:
         try:
@@ -123,22 +179,20 @@ async def create_session(
         except asyncpg.UniqueViolationError:
             return _channel_busy()
 
-    async def _send_nado():
-        await send_message(entity, f"/nado {wallet}")
-
     try:
-        ok = await lowiq_turn.run_exclusive_lowiq_channel(
-            pool,
-            timeout_seconds=wait_sec,
-            coro=_send_nado,
+        result = await _send_in_session(
+            session_id, lambda: send_message(entity, f"/nado {wallet}")
         )
-        if not ok:
+        if not result["ok"]:
             async with pool.acquire() as conn:
                 await conn.execute(
-                    "UPDATE relay_sessions SET status = 'failed', updated_at = now() WHERE id = $1",
+                    """
+                    UPDATE relay_sessions SET status = 'failed', updated_at = now()
+                    WHERE id = $1 AND status = 'active'
+                    """,
                     session_id,
                 )
-            return _channel_busy()
+            return result
     except Exception as e:
         logger.error(
             "Telegram send failed for session %s, cleaning up: %s",
@@ -157,9 +211,8 @@ async def create_session(
     return {"ok": True, "session_id": session_id}
 
 
-async def reply_to_session(session_id: str, text: str) -> dict:
+async def _session_problem(session_id: str) -> Optional[dict]:
     pool = get_pool()
-    wait_sec = float(os.environ.get("RELAY_LOWIQ_CHANNEL_WAIT_SECONDS", "180") or "180")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT id, status FROM relay_sessions WHERE id = $1",
@@ -169,32 +222,18 @@ async def reply_to_session(session_id: str, text: str) -> dict:
         return {"ok": False, "error": "session_not_found"}
     if row["status"] != "active":
         return {"ok": False, "error": "session_closed"}
+    return None
 
+
+async def reply_to_session(session_id: str, text: str) -> dict:
+    problem = await _session_problem(session_id)
+    if problem:
+        return problem
     entity = await get_lowiqpts_entity()
-
-    async def _send_reply():
-        await send_message(entity, text)
-
-    ok = await lowiq_turn.run_exclusive_lowiq_channel(
-        pool,
-        timeout_seconds=wait_sec,
-        coro=_send_reply,
-    )
-    if not ok:
-        return {
-            "ok": False,
-            "error": "channel_busy",
-            "detail": "LOWIQPTS relay channel is busy; retry shortly.",
-        }
-
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE relay_sessions SET updated_at = now() WHERE id = $1",
-            session_id,
-        )
-
-    logger.info("Reply sent in session %s: %s", session_id, text[:40])
-    return {"ok": True}
+    result = await _send_in_session(session_id, lambda: send_message(entity, text))
+    if result["ok"]:
+        logger.info("Reply sent in session %s: %s", session_id, text[:40])
+    return result
 
 
 async def close_session(session_id: str, reason: Optional[str] = None) -> dict:
@@ -212,43 +251,17 @@ async def close_session(session_id: str, reason: Optional[str] = None) -> dict:
 
 
 async def reply_option_to_session(session_id: str, option_text: str, source_message_id: int) -> dict:
-    pool = get_pool()
-    wait_sec = float(os.environ.get("RELAY_LOWIQ_CHANNEL_WAIT_SECONDS", "180") or "180")
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT id, status FROM relay_sessions WHERE id = $1",
-            session_id,
-        )
-    if not row:
-        return {"ok": False, "error": "session_not_found"}
-    if row["status"] != "active":
-        return {"ok": False, "error": "session_closed"}
-
+    problem = await _session_problem(session_id)
+    if problem:
+        return problem
     entity = await get_lowiqpts_entity()
-
-    async def _click_option():
-        await click_message_button(entity, int(source_message_id), str(option_text))
-
-    ok = await lowiq_turn.run_exclusive_lowiq_channel(
-        pool,
-        timeout_seconds=wait_sec,
-        coro=_click_option,
+    result = await _send_in_session(
+        session_id,
+        lambda: click_message_button(entity, int(source_message_id), str(option_text)),
     )
-    if not ok:
-        return {
-            "ok": False,
-            "error": "channel_busy",
-            "detail": "LOWIQPTS relay channel is busy; retry shortly.",
-        }
-
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE relay_sessions SET updated_at = now() WHERE id = $1",
-            session_id,
-        )
-
-    logger.info("Option clicked in session %s: %s", session_id, option_text[:40])
-    return {"ok": True}
+    if result["ok"]:
+        logger.info("Option clicked in session %s: %s", session_id, option_text[:40])
+    return result
 
 
 async def get_active_session_ids() -> list[str]:
