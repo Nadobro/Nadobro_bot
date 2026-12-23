@@ -338,6 +338,11 @@ def test_the_user_reads_that_the_position_was_closed_not_that_the_plan_was_cance
 
 # -- messages -------------------------------------------------------------------
 
+def test_a_parked_market_order_is_not_called_resting():
+    state = {"entry_started": True, "open_orders": [{"leg": "entry", "order_type": "MARKET"}]}
+    assert desk_runtime._parked_details(limit(), state)["also"] == ["parked_no_fill", "parked_fills"]
+
+
 def test_every_ending_has_a_template_that_formats():
     import inspect
     import re

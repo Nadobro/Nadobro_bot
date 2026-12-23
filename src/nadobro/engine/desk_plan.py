@@ -167,7 +167,7 @@ class ExecutionPlan:
     def twap_slices(self) -> Optional[int]:
         if self.algo != "twap" or not self.duration_minutes or not self.interval_seconds:
             return None
-        return max(1, int((self.duration_minutes * 60) // self.interval_seconds))
+        return twap_slice_count(self.duration_minutes * 60, self.interval_seconds)
 
     def describe(self) -> str:
         """One-line summary for logs, alerts, AND the 'My Desk' plan list."""
@@ -248,6 +248,72 @@ def _opt_int(v) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
+# TWAP slices
+# ---------------------------------------------------------------------------
+
+def twap_slice_count(total_seconds: float, interval_seconds: float) -> int:
+    # The interval can be total / n, and that division must give n back.
+    return max(1, int(total_seconds / interval_seconds + 1e-9))
+
+
+def min_slice_usd(min_notional: float, lot: float, mid: float) -> float:
+    """What a planned slice must be worth, so that it still clears the venue
+    minimum after rounding down to the lot and a small move of the price."""
+    return min_notional * 1.05 + lot * mid
+
+
+def fit_interval(total_seconds: float, interval_seconds: float, notional: float, slice_floor: float) -> float:
+    """The interval at which no slice of ``notional`` is worth less than
+    ``slice_floor``: fewer and larger slices, never a larger total."""
+    if slice_floor <= 0:
+        return interval_seconds
+    most = max(1, int(notional / slice_floor))
+    if twap_slice_count(total_seconds, interval_seconds) <= most:
+        return interval_seconds
+    return total_seconds / most
+
+
+# ---------------------------------------------------------------------------
+# Exit prices against the entry
+# ---------------------------------------------------------------------------
+
+def entry_reference(plan: ExecutionPlan, mid: float) -> float:
+    """The price the entry is expected to fill around: the mid once its trigger
+    is met, or the limit when that is the better one."""
+    ref, trig = mid, plan.entry_trigger
+    if trig is not None and trig.kind == "pct_move" and trig.pct:
+        ref = mid * (1 + trig.pct / 100.0)
+    elif trig is not None and trig.price:
+        if trig.kind == "price_above":
+            ref = max(mid, trig.price)
+        elif trig.kind == "price_below":
+            ref = min(mid, trig.price)
+        elif trig.kind == "price_cross":
+            ref = trig.price
+    if plan.algo == "limit" and plan.limit_price and plan.limit_price > 0:
+        ref = min(ref, plan.limit_price) if plan.side == "buy" else max(ref, plan.limit_price)
+    return ref
+
+
+def exit_price_problems(plan: ExecutionPlan, ref: float) -> list[str]:
+    """Exit prices on the wrong side of an entry at ``ref``: such a plan would
+    open and close at once."""
+    from src.nadobro.utils.visual import price as _px
+
+    ex = plan.exits
+    if ex is None or plan.side not in SIDES or ref <= 0:
+        return []
+    is_long, out = plan.side == "buy", []
+    for label, px, above in (("Take-profit", ex.tp_price, is_long), ("Stop-loss", ex.sl_price, not is_long)):
+        if px is None or px <= 0 or (px > ref if above else px < ref):
+            continue
+        out.append(
+            f"{label} {_px(px)} must be {'above' if above else 'below'} the entry price "
+            f"(about {_px(ref)}) for a {'buy' if is_long else 'sell'}, or it would close at once.")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Deterministic validation — the gate the LLM cannot cross
 # ---------------------------------------------------------------------------
 
@@ -259,12 +325,14 @@ def validate_plan(
     max_leverage: Optional[int] = None,
     mid_price: Optional[float] = None,
     min_notional_usd: float = 10.0,
+    lot: float = 0.0,
 ) -> list[str]:
     """Return human-readable problems; empty list == structurally valid.
 
     Catalog sets are injected so tests never hit the network and callers can
     cache. ``mid_price`` enables the notional check when available (the
-    preview step always fetches it; parse-time validation may skip it).
+    preview step always fetches it; parse-time validation may skip it). ``lot``
+    is the venue's size step: the order is rounded down to it, never up.
     """
     problems: list[str] = []
 
@@ -307,11 +375,19 @@ def validate_plan(
             problems.append("USD size must be positive.")
         if plan.size_base is not None and plan.size_quote is not None:
             problems.append("Give size as base amount OR USD value, not both.")
-    if mid_price and plan.size_base is not None:
-        if plan.size_base * mid_price < min_notional_usd:
-            problems.append(f"Order is below the ${min_notional_usd:.0f} minimum size.")
-    if plan.size_quote is not None and plan.size_quote < min_notional_usd:
+    unit = plan.limit_price if plan.algo == "limit" and plan.limit_price else mid_price
+    asked = plan.size_quote
+    if plan.size_base is not None:
+        asked = plan.size_base * mid_price if mid_price else None
+    if asked is not None and asked < min_notional_usd:
         problems.append(f"Order is below the ${min_notional_usd:.0f} minimum size.")
+    elif asked is not None and unit and unit > 0 and lot > 0:
+        base = plan.size_base if plan.size_base is not None else asked / unit
+        placed = int(base / lot + 1e-9) * lot * unit
+        if placed < min_notional_usd * (1 - 1e-9):
+            problems.append(
+                f"Order is ${placed:,.2f} once rounded down to the {lot:g} size step of Nado, "
+                f"below the ${min_notional_usd:.0f} minimum size. Ask for a little more.")
 
     # -- market-specific rules
     if plan.market == "spot":
@@ -385,6 +461,8 @@ def validate_plan(
             problems.append("Give stop-loss as percent OR price, not both.")
         if plan.market == "spot" and plan.side == "sell":
             problems.append("Exits only apply when buying — a spot sell IS the exit.")
+        elif mid_price:
+            problems += exit_price_problems(plan, entry_reference(plan, mid_price))
 
     return problems
 

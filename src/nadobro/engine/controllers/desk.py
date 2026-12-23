@@ -44,6 +44,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from src.nadobro.engine.controllers.controller_base import Controller
 from src.nadobro.engine.desk_plan import (
     ExecutionPlan,
+    entry_reference,
+    exit_price_problems,
     trigger_satisfied,
 )
 from src.nadobro.engine.executors.order_executor import OrderExecutor, OrderExecutorConfig
@@ -53,6 +55,7 @@ from src.nadobro.engine.risk import ExecutorRequest
 from src.nadobro.engine.types import (
     CloseType,
     ExecutionStrategy,
+    OrderType,
     PositionAction,
     TradeType,
     _dec,
@@ -92,6 +95,13 @@ UNSETTLED_LATE_S = 30.0
 # An order that is off the book but whose fills stay unreadable for this many
 # ticks ends the plan: what it owns is not known, so nothing more is placed.
 FILLS_UNKNOWN_MAX = 24
+# The same for an entry of this session whose market orders rest nothing but whose
+# fills stay unreadable: past this, the part that is known gets its exits.
+FILLS_WAIT_S = 120.0
+
+FILLS_UNREAD = "what its orders filled could not be read. Check Portfolio before running it again"
+SEND_CUT = ("sending the order was interrupted and its outcome is unknown. "
+            "Check Portfolio before running it again")
 
 ENDED_ELSEWHERE = "the position was closed outside the Desk"
 
@@ -109,6 +119,8 @@ class _PlanRun:
     target_quote: Decimal = Decimal(0)   # total entry notional, set at fire time
     deadline_ts: float = 0.0             # limit-entry expiry
     entry_started: bool = False
+    entry_sending: bool = False          # a first order is on the wire
+    unread: Decimal = Decimal(0)         # size (coins or USD) of orders of unknown outcome
     entry_done: bool = False
     exit_reason: str = ""
     pending_failure: str = ""            # set by sync recovery; failed on next advance
@@ -163,10 +175,12 @@ def _exec_fees(ex) -> Decimal:
     return _dec(getattr(ex, "_fees_paid_quote", 0) or 0)
 
 
-def _open_order(ex) -> Optional[NadoOrder]:
-    """The order of ``ex`` that may still rest or fill, if any."""
-    order = getattr(ex, "order", None) or getattr(ex, "current_order", None)
-    return order if order is not None and not order.state.is_terminal else None
+def _live_orders(ex) -> List[NadoOrder]:
+    """The orders of ``ex`` that may still rest or fill."""
+    orders = getattr(ex, "open_orders", None)
+    if orders is None:
+        orders = [getattr(ex, "order", None)]
+    return [o for o in orders if o is not None and not o.state.is_terminal]
 
 
 def _order_record(order: NadoOrder, leg: str) -> Dict[str, Any]:
@@ -255,6 +269,8 @@ class DeskController(Controller):
             self._plans_provider, self._claim_trigger, self._finish, self._checkpoint,
         )):
             raise ValueError("DeskController requires plans_provider/claim_trigger/finish/checkpoint")
+        # The user confirmed an exact size: too small is refused, never grown.
+        self.adapter.grow_openings = False
         self._runs: Dict[str, _PlanRun] = {}
         self._events: List[Dict[str, Any]] = []
         self._mid_cache: Dict[str, Decimal] = {}
@@ -306,6 +322,7 @@ class DeskController(Controller):
             "filled_quote": str(quote),
             "fees": str(fees),
             "target_quote": str(run.target_quote),
+            "unread": str(run.unread),
             "deadline_ts": run.deadline_ts,
             "hwm": str(run.hwm) if run.hwm is not None else None,
             "lwm": str(run.lwm) if run.lwm is not None else None,
@@ -324,9 +341,8 @@ class DeskController(Controller):
         """Every order of the plan that may still rest or fill."""
         out = [dict(o) for o in run.carry]
         for exec_id, leg in ((run.entry_exec_id, "entry"), (run.exit_exec_id, "exit")):
-            order = _open_order(self.orchestrator.get(exec_id)) if exec_id else None
-            if order is not None:
-                out.append(_order_record(order, leg))
+            if exec_id:
+                out += [_order_record(o, leg) for o in _live_orders(self.orchestrator.get(exec_id))]
         return out
 
     async def _save(self, run: _PlanRun) -> bool:
@@ -348,12 +364,12 @@ class DeskController(Controller):
         then call it again (stopping an ended executor re-tries its cancel)."""
         if ex is None:
             return True
-        if not ex.is_terminated or _open_order(ex) is not None:
+        if not ex.is_terminated or _live_orders(ex):
             try:
                 await ex.on_stop(CloseType.EARLY_STOP)
             except Exception:  # noqa: BLE001 - unconfirmed; tried again
                 logger.warning("desk[%s]: executor stop failed", self.user_id, exc_info=True)
-        return ex.is_terminated and _open_order(ex) is None
+        return ex.is_terminated and not _live_orders(ex)
 
     @property
     def has_runs(self) -> bool:
@@ -454,6 +470,7 @@ class DeskController(Controller):
         run.prior_quote = _dec(state.get("filled_quote") or 0)
         run.prior_fees = _dec(state.get("fees") or 0)
         run.target_quote = _dec(state.get("target_quote") or 0)
+        run.unread = _dec(state.get("unread") or 0)
         run.deadline_ts = float(state.get("deadline_ts") or 0)
         run.notified = set(state.get("notified") or [])
         run.exit_reason = str(state.get("exit_reason") or "")
@@ -622,6 +639,14 @@ class DeskController(Controller):
         leverage = int(plan.leverage or 1) if plan.market == "perp" else 1
         side = self._entry_side(plan)
 
+        if run.prior_base <= 0 and run.unread <= 0:
+            # The price moved since the card. Past its own stop or target the plan
+            # would open and close at once.
+            wrong = exit_price_problems(plan, entry_reference(plan, float(mid)))
+            if wrong:
+                await self._fail(run, "nothing was placed. " + " ".join(wrong))
+                return
+
         if run.target_quote <= 0:
             run.target_quote = (
                 _dec(plan.size_quote) if plan.size_quote
@@ -631,11 +656,11 @@ class DeskController(Controller):
         # a moving price would trade more or fewer coins than were confirmed.
         remaining_base: Optional[Decimal] = None
         if plan.size_base:
-            remaining_base = _dec(plan.size_base) - run.prior_base
+            remaining_base = _dec(plan.size_base) - run.prior_base - run.unread
             remaining_quote = remaining_base * mid
             left = remaining_base / _dec(plan.size_base)
         else:
-            remaining_quote = run.target_quote - run.prior_quote
+            remaining_quote = run.target_quote - run.prior_quote - run.unread
             left = remaining_quote / run.target_quote if run.target_quote > 0 else Decimal(0)
         if remaining_quote <= 0:
             run.entry_done = True
@@ -660,7 +685,7 @@ class DeskController(Controller):
             interval = float(plan.interval_seconds or 30)
             # Resume case: scale duration to the remaining fraction, floor at
             # one interval so the config stays valid.
-            if run.prior_quote > 0:
+            if run.prior_quote > 0 or run.unread > 0:
                 total_secs = max(interval, total_secs * float(left))
             twap_cfg = TWAPExecutorConfig(
                 product, side, remaining_quote, total_secs, interval,
@@ -686,7 +711,9 @@ class DeskController(Controller):
             if plan.algo == "limit" and run.deadline_ts <= 0:
                 run.deadline_ts = time.time() + self.LIMIT_ENTRY_TTL_SECONDS
 
+        run.entry_sending = True         # stays set when this tick is cut short here
         ok = await self.spawn_executor(ex, ExecutorRequest(order_amount_quote=remaining_quote))
+        run.entry_sending = False
         if not ok:
             await self._entry_refused(run, ex)
             return
@@ -721,14 +748,17 @@ class DeskController(Controller):
             if kind == "stopped" or now - run.entry_wait_since < ENTRY_WAIT_S:
                 return
             text = "Nado kept limiting requests, so the order was not placed"
-        if run.prior_base > 0:
-            # Part of a TWAP is already bought: end the entry there and guard it.
-            run.entry_done = True
-            run.dirty = True
-            self._emit("entry_cut", run.plan, error=text)
-            await self._entry_finished(run)
+        await self._cut_entry(run, text)
+
+    async def _cut_entry(self, run: _PlanRun, why: str, event: str = "entry_cut") -> None:
+        """The entry ends early. What it filled is kept and guarded."""
+        run.entry_done = True
+        run.dirty = True
+        if run.prior_base <= 0:
+            await self._fail(run, why)
             return
-        await self._fail(run, text)
+        self._emit(event, run.plan, error=why, filled_base=str(run.prior_base))
+        await self._entry_finished(run)
 
     async def _tick_entry(self, run: _PlanRun) -> None:
         plan = run.plan
@@ -736,11 +766,10 @@ class DeskController(Controller):
             await self._entry_finished(run)
             return
         if run.entry_exec_id is None:
-            if run.entry_started and plan.algo != "twap":
+            if run.entry_started and (plan.algo != "twap" or run.entry_sending):
                 # The tick that sent it was cut short, so it may be live.
                 self._carry_lost_entry(run, self._state_dict(run))
-                await self._fail(run, "sending the order was interrupted and its outcome is unknown. "
-                                      "Check Portfolio before running it again")
+                await self._cut_entry(run, SEND_CUT)
                 return
             # recovered remainder (or spawn pending): need a mid to size it
             if not await self._market_open(plan):
@@ -776,19 +805,34 @@ class DeskController(Controller):
 
         expired = bool(run.deadline_ts and time.time() > run.deadline_ts)  # limit entries only
         if not ex.is_terminated and not expired:
+            if plan.algo == "market":
+                self._unsettled(run)     # it rests nothing: only its fills are late
             self._notify_progress(run)
             run.dirty = True
             return
 
         # Expired, or ended by a failed poll: its order may still be live, and
         # the entry is over only when that order is.
+        unread: List[NadoOrder] = []
         if not await self._pull(ex):
             self._unsettled(run)
-            return
+            unread = _live_orders(ex)
+            if (not unread or any(o.order_type is not OrderType.MARKET for o in unread)
+                    or time.time() - run.unsettled_since < FILLS_WAIT_S):
+                return
         run.unsettled_since = 0.0
 
         # Entry executor finished — absorb and move on.
         self._absorb_entry(run, ex)
+        if unread or run.unread > 0:
+            if run.prior_base <= 0:      # the runner's sweep goes on reading them
+                run.carry += [_order_record(o, "entry") for o in unread]
+            await self._cut_entry(run, FILLS_UNREAD, "entry_unread")
+            return
+        failure = str(getattr(ex, "failure", "") or "")
+        if failure:
+            await self._cut_entry(run, "Nado did not accept the order: " + failure[:200])
+            return
         run.entry_done = True
         await self._entry_finished(run)
 
@@ -797,6 +841,7 @@ class DeskController(Controller):
         run.prior_base += _exec_filled_base(ex)
         run.prior_quote += _exec_filled_quote(ex)
         run.prior_fees += _exec_fees(ex)
+        run.unread += _dec(getattr(ex, "unread", 0) or 0)
         run.entry_exec_id = None
         run.dirty = True
 

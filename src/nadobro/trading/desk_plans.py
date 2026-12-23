@@ -33,6 +33,8 @@ from src.nadobro.engine.desk_plan import (  # noqa: F401 - re-exports
     ExecutionPlan,
     ExitPlan,
     describe_trigger,
+    fit_interval,
+    min_slice_usd,
     resolve_trigger,
     trigger_satisfied,
     validate_plan,

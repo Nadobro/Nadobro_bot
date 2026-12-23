@@ -157,6 +157,10 @@ class NadoAdapterBase(abc.ABC):
 
     connector_name: str = "nado"
 
+    # False = an opening order that the venue finds too small is refused, not grown
+    # to the venue minimum. The Desk sets it: its user confirmed an exact size.
+    grow_openings: bool = True
+
     # -- per-cycle placement budget (see _OPENING_CAP_PER_CYCLE) --------------
     # State is lazy (getattr-defaulted) so every concrete adapter — live,
     # simulated, or a test double — inherits the budget without changing its

@@ -331,6 +331,11 @@ _EVENT_TEXT = {
         "⚠️ Desk: {summary} stops buying or selling early: {error}. "
         "What it filled is kept and its exits stay on."
     ),
+    "entry_unread": (
+        "⚠️ Desk: Nado did not report what every order of {summary} filled. "
+        "The plan goes on with the {filled_base} {product} it knows of, and any take profit or stop loss "
+        "covers only that. Check Portfolio for the rest."
+    ),
     "order_unsettled": (
         "⚠️ Desk: Nado has not confirmed yet that an order of {summary} is over. "
         "Still checking. The plan goes on once that is known."
@@ -387,6 +392,7 @@ _EVENT_TEXT = {
     "parked_position": "Open from this plan: {filled_base} {product} at ~{vwap}, with no take profit or stop loss.",
     "parked_no_fill": "It had filled nothing when it was last checked.",
     "parked_order": "Its resting order is being cancelled. You get a message when Nado confirms it.",
+    "parked_fills": "What its last orders filled is still being read. You get a message when it is known.",
     "parked_slice": "One of its orders may still rest on the book. Check your open orders.",
     "parked_closing": "Its close had already been sent and may have gone through.",
 }
@@ -600,10 +606,15 @@ def _parked_details(plan: Any, state: Dict[str, Any]) -> Dict[str, Any]:
         out["vwap"] = f"{Decimal(str(state.get('filled_quote') or 0)) / base:.6g}"
     else:
         also.append("parked_no_fill")
-    legs = {o.get("leg") for o in state.get("open_orders") or []}
-    if "entry" in legs:
+    orders = state.get("open_orders") or []
+    legs = {o.get("leg") for o in orders}
+    # A market order rests nothing: only what it filled is still to be read.
+    kinds = {o.get("order_type") == "MARKET" for o in orders if o.get("leg") == "entry"}
+    if False in kinds:
         also.append("parked_order")
-    elif (getattr(plan, "algo", "") == "twap" and getattr(plan, "exec_mode", "") == "maker"
+    if True in kinds:
+        also.append("parked_fills")
+    if not kinds and (getattr(plan, "algo", "") == "twap" and getattr(plan, "exec_mode", "") == "maker"
           and not state.get("entry_done")):
         also.append("parked_slice")
     if state.get("exit_sent") or "exit" in legs:

@@ -2575,3 +2575,79 @@ def test_a_price_outage_does_not_end_a_leg_and_its_stop_still_fires():
         assert ex.close_type is CloseType.STOP_LOSS
 
     asyncio.run(body())
+
+
+# --------------------------------------------------------------------------- #
+# Desk TWAPs and exit prices. In full: tests/engine/controllers/test_desk_slices.py
+# --------------------------------------------------------------------------- #
+
+def _run_twap(venue, quote, n, mode="TAKER", during=None):
+    """Work ``quote`` USD in ``n`` slices, calling ``during(slot)`` before each."""
+    import asyncio
+
+    from src.nadobro.engine.executors.twap_executor import TWAPExecutor, TWAPExecutorConfig
+    from src.nadobro.engine.types import TradeType
+
+    async def body():
+        ex = TWAPExecutor(
+            TWAPExecutorConfig("ETH-PERP", TradeType.BUY, Decimal(quote), n * 20, 20, mode=mode),
+            user_id=1, controller_id="c", adapter=venue)
+        await ex.on_create()
+        for slot in range(1, n + 2):
+            if during is not None:
+                during(slot)
+            ex.start_ts -= 20
+            await ex.on_tick()
+        return ex
+
+    return asyncio.run(body())
+
+
+def test_a_twap_is_never_grown_past_the_confirmed_size():
+    """copydesk-01-twap-slice-min-notional: $500 in 120 slices sent 120 x the $100
+    minimum. Every order must clear the minimum, and all of them add up to $500."""
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100, min_notional=100)
+    _run_twap(v, 500, 120)
+    sent = [o.amount_base * 100 for o in v.placed]
+    assert sum(sent) == 500 and min(sent) >= 100
+
+
+def test_a_twap_books_fills_that_are_listed_late():
+    """copydesk-11-twap-taker-fills-lost / mmengine-twap-taker-fills-lost: a taker slice
+    was read once, at its placement. The stop then covered less than was bought."""
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100)
+    v.hide_next = 4
+    ex = _run_twap(v, 500, 5, during=lambda slot: slot == 5 and v.unlisted.clear())
+    assert v.bought() == Decimal(5) and ex.filled_base == Decimal(5)
+
+
+def test_a_twap_places_no_maker_slice_over_one_that_may_rest(monkeypatch):
+    """mmengine-twap-places-after-failed-cancel."""
+    from unittest.mock import AsyncMock
+
+    from src.nadobro.engine.adapter.base import AdapterError
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100)
+    monkeypatch.setattr(v, "cancel_order", AsyncMock(side_effect=AdapterError("cancel down")))
+    _run_twap(v, 500, 5, mode="MAKER")
+    assert len(v.placed) == 1
+
+
+def test_a_desk_stop_on_the_wrong_side_of_the_entry_is_refused():
+    """copydesk-21-desk-tpsl-side-unchecked: it closed the position as soon as it opened."""
+    from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan, validate_plan
+
+    def problems(side, **exits):
+        return validate_plan(
+            ExecutionPlan(algo="market", market="perp", product="ETH", side=side, size_base=1.0,
+                          exits=ExitPlan(**exits)),
+            perp_symbols={"ETH"}, spot_symbols=set(), mid_price=100.0)
+
+    assert problems("buy", sl_price=110.0) and problems("sell", sl_price=90.0)
+    assert problems("buy", tp_price=90.0) and problems("sell", tp_price=110.0)
+    assert not problems("buy", sl_price=90.0, tp_price=110.0)
