@@ -83,6 +83,7 @@ class Rig:
         self.engine_stops: list[tuple] = []
         self.settings: dict = {}
         self.paused = False
+        self.desk_plans: list[dict] = []
         self.venue = FakeVenue()
         self.user = SimpleNamespace(
             network_mode=SimpleNamespace(value=NET), main_address=WALLET, language="en",
@@ -113,6 +114,7 @@ class Rig:
         p(mdb, "get_open_position_product_ids", lambda *a, **k: [])
         p(mdb, "get_open_position_rows_for_product", lambda *a, **k: [])
         p(br, "is_trading_paused", lambda: self.paused)
+        p("src.nadobro.trading.desk_store.list_active_plans", lambda *_a: list(self.desk_plans))
         p(br, "_notify", self._notify)
         p(ss, "get_strategy_settings", lambda u, s: (NET, dict(self.settings)))
         p(br, "get_strategy_settings", lambda u, s: (NET, dict(self.settings)))

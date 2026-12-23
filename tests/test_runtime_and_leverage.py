@@ -934,7 +934,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
             def get_all_positions(self):
                 return []
 
-            def get_open_orders(self, _product_id):
+            def get_open_orders(self, _product_id, refresh=False):
                 return []
 
             def get_balance(self):
@@ -948,7 +948,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
 
         with patch.object(bot_runtime, "get_user_readonly_client", return_value=FakeClient()), patch.object(
             bot_runtime, "get_product_id", return_value=2
-        ):
+        ), patch("src.nadobro.trading.desk_store.list_active_plans", return_value=[]):
             ok, msg = bot_runtime._run_mm_start_guard(1, "mainnet", "BTC", 3.0, state)
 
         self.assertTrue(ok, msg)

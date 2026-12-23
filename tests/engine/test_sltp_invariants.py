@@ -1909,3 +1909,17 @@ def test_a_trading_pause_never_skips_the_stop_loss():
     before_rails = pause[:pause.index("_run_sltp_safety_rails(")]
     assert before_rails.count('return True, "maintenance_pause"') == 1
     assert '"maintenance_pause"' in pause[pause.rindex("_run_sltp_safety_rails("):]
+
+
+def test_the_start_guard_never_reads_a_denied_book_as_empty():
+    """sameproductcontention-9: get_open_orders returns None when the read was
+    denied; only a refresh read says so. Behaviour: tests/strategy/test_start_guard_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+
+    class _Denied:
+        def get_open_orders(self, _pid, refresh=False, sender=None):
+            return None if refresh else []
+
+    with pytest.raises(RuntimeError):
+        bot_runtime._open_orders_before_start(_Denied(), "mainnet", 2)

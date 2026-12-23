@@ -1451,6 +1451,34 @@ def _active_position_size_for_product(client, product_id: int) -> float | None:
         return None
 
 
+def _open_orders_before_start(client, network: str, product_id: int) -> list:
+    """Every order resting on the product. RAISES when a book could not be read: a
+    denied read is not an empty book (sameproductcontention-9). Isolated-only
+    markets rest their orders on child subaccounts, so those are read too."""
+    from src.nadobro.trading.trade_service import _order_sender_params, is_product_id_isolated_only
+
+    isolated = is_product_id_isolated_only(product_id, network=network, client=client)
+    orders: list = []
+    for sender in (_order_sender_params(client, network) if isolated else [None]):
+        rows = client.get_open_orders(product_id, refresh=True, **({"sender": sender} if sender else {}))
+        if rows is None:
+            raise RuntimeError("open-orders read denied")
+        orders.extend(rows)
+    return orders
+
+
+def _active_desk_plans_on(telegram_id: int, network: str, product: str) -> list:
+    """The user's armed or running perp desk plans on ``product``. RAISES when unreadable."""
+    from src.nadobro.trading import desk_store
+
+    base = product.upper().removesuffix("-PERP")
+    return [
+        plan for plan in (r.get("plan") for r in desk_store.list_active_plans(telegram_id, network))
+        if str(getattr(plan, "market", None) or "perp").lower() != "spot"
+        and str(getattr(plan, "product", None) or "").upper().removesuffix("-PERP") == base
+    ]
+
+
 def _run_mm_start_guard(telegram_id: int, network: str, product: str, leverage: float, state: dict, strategy: str = "") -> tuple[bool, str]:
     client = get_user_readonly_client(telegram_id, network=network) or get_user_nado_client(telegram_id, network=network)
     if not client:
@@ -1478,9 +1506,20 @@ def _run_mm_start_guard(telegram_id: int, network: str, product: str, leverage: 
         )
 
     try:
-        open_orders = client.get_open_orders(product_id) or []
-    except Exception:
-        open_orders = []
+        open_orders = _open_orders_before_start(client, network, product_id)
+        desk_plans = _active_desk_plans_on(telegram_id, network, product)
+    except Exception:  # noqa: BLE001 - "could not read" is never "nothing there"
+        logger.warning("start guard: orders on product %s unreadable", product_id, exc_info=True)
+        return False, _user_text(
+            "Could not read your open orders on {product}. Nothing was started - please retry in a moment.",
+            product=f"{product.upper()}-PERP",
+        )
+    if desk_plans:
+        return False, _user_text(
+            "A desk plan is active on {product}. Cancel it in /desk first, or start the bot on another market: "
+            "both would trade the same position.",
+            product=f"{product.upper()}-PERP",
+        )
     if open_orders:
         return (
             False,
