@@ -2768,7 +2768,7 @@ def _materialize_dn_leg_meta(
 _OVERLAY_FUNDING_TTL = 300.0
 _OVERLAY_FUNDING_CACHE: Dict[tuple, tuple[float, Optional[float]]] = {}
 # Persist the overlay signal only when the APPLIED action changed, plus a
-# heartbeat so Night HOWL still sees a quiet-but-alive overlay.
+# heartbeat so the audit log still shows a quiet-but-alive overlay.
 #
 # The heartbeat doubles as the sampling floor for signal grading
 # (``llm/signal_scorer.py``): every row written here becomes one labeled example
@@ -2992,7 +2992,7 @@ async def _maybe_apply_overlay(
             else:
                 state.pop("overlay_tp_pct", None)
 
-        # Persist the signal + applied action for Night HOWL / audit (off loop).
+        # Persist the signal + applied action for audit (off loop).
         # Throttled: only when the APPLIED action changed, plus a heartbeat —
         # an unconditional insert every tick bloats overlay_signals by ~2k
         # rows/day/session without adding information.

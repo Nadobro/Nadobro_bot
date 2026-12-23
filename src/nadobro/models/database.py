@@ -2452,7 +2452,7 @@ def insert_overlay_signal(data: dict) -> Optional[int]:
 
 def get_overlay_signals(user_id: int, network: str, since=None, limit: int = 500) -> list:
     """Recent financial-overlay signals for a user/network (newest first). Used
-    by Night HOWL to explain what the overlay did. ``[]`` on any error."""
+    for audit. ``[]`` on any error."""
     try:
         clauses = ["user_id = %s", "network = %s"]
         params: list = [int(user_id), str(network)]

@@ -1028,7 +1028,7 @@ def init_db():
             logger.info("strategy_sessions table verified/created")
 
         # --- overlay_signals (migrations/0017_overlay_signals.sql) ---
-        # Financial-overlay signal + action log; powers Night HOWL analysis.
+        # Financial-overlay signal + action log; kept for audit and signal grading.
         with conn.cursor() as cur:
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS overlay_signals (

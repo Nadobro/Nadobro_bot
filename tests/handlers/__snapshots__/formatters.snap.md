@@ -100,7 +100,6 @@ _Your trading bro, right here in chat\._
 /brief \- Your full morning market brief
 /news \- Latest market news \(add a category to filter\)
 /airdrop \- Ink airdrop allocation for your wallet \(or any 0x address\)
-/howl \- Your saved Night HOWL reports \(`list` or a date to browse\)
 /mm\_status \- Live market\-making dashboard \(GRID / RGRID / DGRID / Mid\)
 /mm\_fills \- Recent fills on your active MM strategy
 /stop\_all \- Stop every running strategy and flatten bot exposure

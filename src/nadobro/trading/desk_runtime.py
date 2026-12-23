@@ -14,7 +14,7 @@ matches the engine strategies, which already skip auto-restore on startup
 (``restore_running_bots(enabled=False)``). Operators can restore the legacy
 resume-across-deploys behavior with ``NADO_DESK_RESUME_ON_RESTART=1``.
 
-Runs in the scheduler process only (like alerts/HOWL), so multiprocess
+Runs in the scheduler process only (like alerts), so multiprocess
 strategy workers never race it. All DB and SDK calls go through
 ``run_blocking`` — nothing here may block the event loop.
 """

@@ -1591,7 +1591,6 @@ def fmt_help():
         "/brief \\- Your full morning market brief\n"
         "/news \\- Latest market news \\(add a category to filter\\)\n"
         "/airdrop \\- Ink airdrop allocation for your wallet \\(or any 0x address\\)\n"
-        "/howl \\- Your saved Night HOWL reports \\(`list` or a date to browse\\)\n"
         "/mm\\_status \\- Live market\\-making dashboard \\(GRID / RGRID / DGRID / Mid\\)\n"
         "/mm\\_fills \\- Recent fills on your active MM strategy\n"
         "/stop\\_all \\- Stop every running strategy and flatten bot exposure\n"

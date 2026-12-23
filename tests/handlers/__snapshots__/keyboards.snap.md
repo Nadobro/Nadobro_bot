@@ -61,7 +61,6 @@ Each cell is `[label] → callback_data`.
 ```
 [▶ Start Alpha Agent] → strategy:start:bro:MULTI
 [⚙️ Advanced] → bro:config  |  [📋 Game Plan] → bro:gameplan
-[🐺 HOWL Report] → bro:howl
 [◀ Back] → nav:strategy_hub  |  [🏠 Home] → nav:main
 ```
 

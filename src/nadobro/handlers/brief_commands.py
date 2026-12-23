@@ -17,65 +17,6 @@ from src.nadobro.users.user_service import get_or_create_user
 logger = logging.getLogger(__name__)
 
 
-async def _run_blocking_safe(fn, *args):
-    try:
-        from src.nadobro.core.async_utils import run_blocking
-
-        return await run_blocking(fn, *args)
-    except Exception:  # noqa: BLE001
-        logger.warning("night howl command read failed", exc_info=True)
-        return None
-
-
-async def cmd_night_howl(update: Update, context: CallbackContext) -> None:
-    """``/howl`` — show the user's saved Night HOWL report(s).
-
-    ``/howl``            → latest saved report
-    ``/howl list``       → the dates of saved reports
-    ``/howl YYYY-MM-DD`` → a specific saved report
-    """
-    chat = update.effective_chat
-    if chat is None or update.effective_user is None:
-        return
-    telegram_id = update.effective_user.id
-    network = _network_for(telegram_id)
-    from src.nadobro.llm.night_howl_service import get_report, list_report_dates
-
-    arg = str(context.args[0]).strip().lower() if context.args else ""
-
-    if arg == "list":
-        dates = await _run_blocking_safe(list_report_dates, telegram_id, network)
-        if not dates:
-            await chat.send_message(
-                "🌙 No Night HOWL reports saved yet. You'll get your first one at "
-                "8am local time after a day of trading."
-            )
-            return
-        body = "🌙 *Saved Night HOWL reports*\n" + "\n".join(f"• `{d}`" for d in dates)
-        body += "\n\nView one with `/howl YYYY-MM-DD`."
-        await chat.send_message(body, parse_mode=ParseMode.MARKDOWN)
-        return
-
-    date = arg or None
-    report = await _run_blocking_safe(get_report, telegram_id, network, date)
-    if not report or not report.get("markdown"):
-        # Plain text on purpose: ``date`` is the raw user argument — sending
-        # it inside Markdown lets a stray backtick unbalance the entities,
-        # Telegram rejects the message, and the user gets total silence.
-        await chat.send_message(
-            "🌙 No Night HOWL report found"
-            + (f" for {date}." if date else " yet.")
-            + " Reports are generated each morning at your local 8am after you've "
-            "traded. See dates with /howl list."
-        )
-        return
-    try:
-        await chat.send_message(report["markdown"], parse_mode=ParseMode.MARKDOWN)
-    except Exception:  # policy: degrade-ok(saved report may carry unbalanced markdown)
-        from src.nadobro.handlers.render_utils import plain_text_fallback
-
-        await chat.send_message(plain_text_fallback(report["markdown"]))
-
 _BRIEF_RATE_LIMIT_SECONDS = 300
 _LAST_BRIEF_KEY = "last_brief_ts"
 

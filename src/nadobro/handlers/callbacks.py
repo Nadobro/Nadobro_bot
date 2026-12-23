@@ -283,8 +283,6 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
             await _handle_copy(query, data, context, telegram_id)
         elif data.startswith("bro:"):
             await _handle_bro(query, data, telegram_id, context)
-        elif data.startswith("howl:"):
-            await _handle_howl(query, data, telegram_id, context)
         elif data.startswith("desk:"):
             from src.nadobro.handlers.desk_handler import handle_desk_callback
 
@@ -1030,74 +1028,6 @@ async def _handle_bro(query, data, telegram_id, context):
     return await _impl(query, data, telegram_id, context)
 
 
-
-
-async def _handle_howl(query, data, telegram_id, context):
-    parts = data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
-
-    if action == "approve" and len(parts) >= 3:
-        index = int(parts[2])
-        from src.nadobro.llm.howl_service import approve_howl_suggestion, get_pending_howl, format_howl_message
-        ok, msg = approve_howl_suggestion(telegram_id, network, index)
-        pending = get_pending_howl(telegram_id, network)
-        if pending:
-            text = format_howl_message(pending)
-            suggestions = pending.get("suggestions", [])
-            pending_count = sum(1 for s in suggestions if s.get("status", "pending") == "pending")
-            from src.nadobro.llm.howl_ui import howl_approval_kb
-            # format_howl_message is HTML; escape_md-wrapping it both killed
-            # the intended formatting AND (post-HTML) showed raw tags.
-            from src.nadobro.utils.visual import esc as _esc
-            await _edit_loc(query,
-                f"{'✅' if ok else '⚠️'} {_esc(msg)}\n\n{text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=howl_approval_kb(len(suggestions)) if pending_count > 0 else back_kb("strategy:preview:bro"),
-            )
-        else:
-            prefix = "✅" if ok else "⚠️"
-            await _edit_loc(query, "{prefix} {msg}", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb("strategy:preview:bro"), prefix=prefix, msg=escape_md(msg))
-
-    elif action == "reject" and len(parts) >= 3:
-        index = int(parts[2])
-        from src.nadobro.llm.howl_service import reject_howl_suggestion, get_pending_howl, format_howl_message
-        ok, msg = reject_howl_suggestion(telegram_id, network, index)
-        pending = get_pending_howl(telegram_id, network)
-        if pending:
-            text = format_howl_message(pending)
-            suggestions = pending.get("suggestions", [])
-            pending_count = sum(1 for s in suggestions if s.get("status", "pending") == "pending")
-            from src.nadobro.llm.howl_ui import howl_approval_kb
-            from src.nadobro.utils.visual import esc as _esc
-            await _edit_loc(query,
-                f"{'❌' if ok else '⚠️'} {_esc(msg)}\n\n{text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=howl_approval_kb(len(suggestions)) if pending_count > 0 else back_kb("strategy:preview:bro"),
-            )
-        else:
-            prefix = "❌" if ok else "⚠️"
-            await _edit_loc(query, "{prefix} {msg}", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb("strategy:preview:bro"), prefix=prefix, msg=escape_md(msg))
-
-    elif action == "approve_all":
-        from src.nadobro.llm.howl_service import approve_howl_suggestion, get_pending_howl
-        pending = get_pending_howl(telegram_id, network)
-        if pending:
-            results = []
-            for i, s in enumerate(pending.get("suggestions", [])):
-                if s.get("status", "pending") == "pending":
-                    ok, msg = approve_howl_suggestion(telegram_id, network, i)
-                    results.append(f"{'✅' if ok else '⚠️'} {msg}")
-            summary = "\n".join(results) if results else "No pending suggestions"
-            await _edit_loc(query, escape_md(summary), parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb("strategy:preview:bro"))
-        else:
-            await _edit_loc(query, "No pending HOWL suggestions\\.", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb("strategy:preview:bro"))
-
-    elif action == "dismiss":
-        from src.nadobro.llm.howl_service import dismiss_all_howl
-        dismiss_all_howl(telegram_id, network)
-        await _edit_loc(query, "🐺 HOWL suggestions dismissed\\.", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb("strategy:preview:bro"))
 
 
 def _get_user_settings(telegram_id: int, context: CallbackContext) -> dict:

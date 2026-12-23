@@ -16,7 +16,7 @@ all from chat.
 - Copy trading (poll-based live path in `trading/copy_service.py`)
 - Price/funding alerts and vault deposit-capacity watches
 - AI layer through a single LLM gateway (NanoGPT; per-task model env vars): AI chat,
-  Night HOWL analyst, edge scanner, signals, morning brief, knowledge/vector retrieval
+  edge scanner, signals, morning brief, knowledge/vector retrieval
 - Cost-aware backtester (fees + funding + slippage) driving the same controllers as live
 
 ## Repo layout
@@ -39,7 +39,7 @@ src/nadobro/
                          # archive indexer, product catalog, market feed, gateway budgets
   market_data/           # non-venue data: CMC/HL/X clients, news, scanners, price tracker
   llm/                   # LLM gateway + providers, AI chat, knowledge/vector store,
-                         # analysts (HOWL, edge, signals, briefs), managed agent
+                         # analysts (edge, signals, briefs), managed agent
   engine/                # Engine v2: orchestrator, controllers, executors, risk, backtester
   trading/               # order/trade domain: placement, closes, digest intents,
                          # attribution persistence, desk, copy trading, readiness/budgets

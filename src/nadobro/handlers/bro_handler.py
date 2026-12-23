@@ -330,27 +330,3 @@ async def _handle_bro(query, data, telegram_id, context):
             text = "📋 *Game Plan*\n\nCouldn't generate a plan right now\\. Try again later\\."
         from src.nadobro.handlers.keyboards import bro_action_kb
         await _edit_loc(query, text, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=bro_action_kb())
-
-    elif action == "howl":
-        from src.nadobro.llm.howl_service import get_pending_howl, format_howl_message
-        from src.nadobro.llm.howl_ui import howl_approval_kb
-        user = get_user(telegram_id)
-        network = user.network_mode.value if user else "mainnet"
-        pending = get_pending_howl(telegram_id, network)
-        if pending:
-            text = format_howl_message(pending)
-            suggestions = pending.get("suggestions", [])
-            pending_count = sum(1 for s in suggestions if s.get("status", "pending") == "pending")
-            # format_howl_message is HTML — send it as such, never MD-escaped.
-            await _edit_loc(query,
-                text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=howl_approval_kb(len(suggestions)) if pending_count > 0 else back_kb("strategy:preview:bro"),
-            )
-        else:
-            from src.nadobro.handlers.keyboards import bro_action_kb
-            await _edit_loc(query, 
-                "🐺 *HOWL*\n\nNo pending optimization suggestions\\.\nHOWL runs nightly and will notify you when it has suggestions\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=bro_action_kb(),
-            )
