@@ -3973,7 +3973,9 @@ class NadoClient:
         side outright. A close must shrink or fail, never grow.
         Note reduce_only cannot carry this: the engine adapter STRIPS it for spot
         because the venue rejects reduce-only spot orders (error_code 5000)."""
-        if not self._initialized or not self.client:
+        # A strategy keeps one client for its whole run: build it now if the build
+        # failed when the run started, instead of refusing every order until restart.
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized. Please try /start again."}
 
         # Per-wallet execute budget (600 weight/min). Place w/ spot leverage = 1.
@@ -4329,7 +4331,9 @@ class NadoClient:
             # Nothing to cancel — this is a plain placement; do NOT invent an
             # empty-digest cancel_and_place (the venue would reject it).
             return {"success": False, "error": "cancel_and_place requires at least one digest"}
-        if not self._initialized or not self.client:
+        # A strategy keeps one client for its whole run: build it now if the build
+        # failed when the run started, instead of refusing every order until restart.
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized. Please try /start again."}
 
         # One execute-budget charge for BOTH legs: cancel weight == #digests,
@@ -4547,7 +4551,7 @@ class NadoClient:
         is the venue's own confirmation that those products hold no orders for
         this sender — it does not assume an unreadable book is empty.
         Wallet execute budget; never touches positions."""
-        if not self._initialized or not self.client:
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized"}
         pids = sorted({int(p) for p in (product_ids or []) if p is not None})
         if not pids:
@@ -4632,7 +4636,7 @@ class NadoClient:
     def cancel_order(
         self, product_id: int, digest: str, sender: Optional[str] = None, _retry_count: int = 0
     ) -> dict:
-        if not self._initialized or not self.client:
+        if not self._ensure_sdk_client():
             return {"success": False, "error": "Client not initialized"}
 
         eff_sender = (sender or "").strip() or self.subaccount_hex

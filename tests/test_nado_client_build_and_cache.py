@@ -209,3 +209,28 @@ def test_clear_client_cache_matches_main_and_signer_address(monkeypatch, which):
     assert client not in nc._NADO_CLIENT_CACHE.values()
     assert client not in nc._client_cache.values()
     assert other in nc._NADO_CLIENT_CACHE.values(), "another user's client must survive"
+
+
+@pytest.mark.parametrize("send", ["place_order", "cancel_and_place"])
+def test_a_strategy_holding_an_unready_client_can_trade_once_the_venue_answers(monkeypatch, send):
+    """A run keeps the client it started with. Started during a 429 it refused every
+    quote with "Client not initialized" until it was stopped and restarted."""
+    up = []
+
+    def get_contracts(self):
+        if not up:
+            raise RuntimeError("HTTP 429 Too Many Requests")
+        return CONTRACTS
+
+    monkeypatch.setattr(EngineClient, "get_contracts", get_contracts)
+    client = nc.get_nado_client(_key(), "mainnet", main_address=MAIN)
+    # Everything past the readiness check is stubbed: nothing may reach the network.
+    monkeypatch.setattr(nc.NadoClient, "_gateway_allowed", lambda self, **_k: False)
+    order = {
+        "place_order": lambda: client.place_order(2, 1.0, 99.0),
+        "cancel_and_place": lambda: client.cancel_and_place(
+            product_id=2, cancel_digests=["0x" + "ab" * 32], size=1.0, price=99.0),
+    }[send]
+    assert "not initialized" in order()["error"]
+    up.append(1)
+    assert order().get("rate_limited"), "still refused although the venue answers again"
