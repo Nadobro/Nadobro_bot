@@ -750,3 +750,35 @@ def test_a_venue_match_promotes_the_status_of_its_order(order_type, side, before
     _write(U1, [_match(9103, base=0.1 if side == "long" else -0.1, price=60000, digest="0xledgerq7")])
     assert _one("SELECT status FROM trades_testnet WHERE id = %s", tid)["status"] == after
     assert len(get_analytics_fills(U1, "testnet")) == 1
+
+
+# --- accounting-desk-volume-skipped-on-sync-race ------------------------------
+
+def _desk_fill(digest, base, price=50000):
+    from src.nadobro.engine.types import TradeType
+    from src.nadobro.trading import engine_persistence
+
+    with patch.object(engine_persistence, "_resolve_engine_fill_product", return_value=(2, "BTC-PERP")):
+        engine_persistence.DbTradeRecorder().record(
+            f"desk:{U1}:testnet", "BTC-PERP", TradeType.BUY, base, price, "0", order_id=digest)
+
+
+def _desk_rows(digest):
+    return [(float(r["fill_size"]), r["via_nadobro"]) for r in _all(
+        "SELECT fill_size, via_nadobro FROM trades_testnet WHERE order_digest = %s ORDER BY id", digest)]
+
+
+def test_a_desk_fill_the_venue_sync_recorded_first_is_credited(referred):
+    _write(U1, [_match(9201, base=0.1, price=50000, digest="0xledgerdesk1")])
+    _desk_fill("0xledgerdesk1", "0.1")
+    assert referred() == ((5000.0, 0.0, 5000.0), 1, [("testnet", 5000.0, 1)])
+    assert _desk_rows("0xledgerdesk1") == [(0.1, True)]
+
+
+def test_each_part_of_a_desk_order_is_credited_when_the_sync_runs_in_between(referred):
+    _desk_fill("0xledgerdesk2", "0.05")
+    _write(U1, [_match(9202, base=0.05, price=50000, digest="0xledgerdesk2")])
+    _desk_fill("0xledgerdesk2", "0.05")
+    _write(U1, [_match(9203, base=0.05, price=50000, digest="0xledgerdesk2")])
+    assert referred()[0] == (5000.0, 0.0, 5000.0)
+    assert _desk_rows("0xledgerdesk2") == [(0.05, True), (0.05, True)]
