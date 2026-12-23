@@ -23,7 +23,7 @@ class _StopLoop(BaseException):
     pass
 
 
-def _drive(monkeypatch, connect, *, clock=None, rounds=5):
+async def _drive(monkeypatch, connect, *, clock=None, rounds=5):
     """Run ``_run`` with a scripted connection; return the sleeps it took."""
     ws, slept, connects = NadoPortfolioWs(), [], []
     now = clock or [0.0]
@@ -50,7 +50,7 @@ def _drive(monkeypatch, connect, *, clock=None, rounds=5):
     monkeypatch.setattr(nado_ws.random, "uniform", lambda *_: 0.0)
     monkeypatch.setattr(nado_ws.time, "monotonic", lambda: now[0])
     with pytest.raises(_StopLoop):
-        asyncio.run(ws._run(PortfolioWsSubscription(7, "mainnet", A)))
+        await ws._run(PortfolioWsSubscription(7, "mainnet", A))
     return slept, syncs
 
 
@@ -58,7 +58,7 @@ def test_normal_close_backs_off_like_an_error(monkeypatch):
     async def closes_at_once(_now):
         return None
 
-    slept, syncs = _drive(monkeypatch, closes_at_once)
+    slept, syncs = asyncio.run(_drive(monkeypatch, closes_at_once))
     assert slept == [1.0, 2.0, 4.0, 8.0, 16.0], "a normal close reconnected without a delay"
     assert syncs == ["ws_reconnect"] * 5
     assert not ws_health.is_healthy(7, "mainnet")
@@ -71,29 +71,27 @@ def test_backoff_resets_only_after_a_connection_that_lasted(monkeypatch):
         now[0] += next(lasted)
         raise RuntimeError("dropped")
 
-    slept, _ = _drive(monkeypatch, closes_later)
+    slept, _ = asyncio.run(_drive(monkeypatch, closes_later))
     assert slept == [1.0, 2.0, 1.0, 2.0, 4.0]
 
 
-def _live_sockets(monkeypatch, body):
-    async def main():
-        ws, live = NadoPortfolioWs(), []
+async def _live_sockets(monkeypatch, body):
+    ws, live = NadoPortfolioWs(), []
 
-        async def fake_connect(sub):
-            live.append(sub.subaccount)
-            ws_health.mark_connected(sub.user_id, sub.network)
-            try:
-                await asyncio.Event().wait()
-            finally:
-                live.remove(sub.subaccount)
-
-        monkeypatch.setattr(ws, "_connect_once", fake_connect)
+    async def fake_connect(sub):
+        live.append(sub.subaccount)
+        ws_health.mark_connected(sub.user_id, sub.network)
         try:
-            await body(ws, live)
+            await asyncio.Event().wait()
         finally:
-            await ws.stop()
-        assert live == []
-    asyncio.run(main())
+            live.remove(sub.subaccount)
+
+    monkeypatch.setattr(ws, "_connect_once", fake_connect)
+    try:
+        await body(ws, live)
+    finally:
+        await ws.stop()
+    assert live == []
 
 
 def test_relinked_wallet_moves_the_stream_to_the_new_subaccount(monkeypatch):
@@ -105,7 +103,7 @@ def test_relinked_wallet_moves_the_stream_to_the_new_subaccount(monkeypatch):
         assert live == [B], f"still streaming {live}"
         # The replaced task's teardown must not mark the NEW connection down.
         assert ws_health.is_healthy(7, "mainnet")
-    _live_sockets(monkeypatch, body)
+    asyncio.run(_live_sockets(monkeypatch, body))
 
 
 def test_resubscribing_the_same_wallet_keeps_the_connection(monkeypatch):
@@ -116,4 +114,4 @@ def test_resubscribing_the_same_wallet_keeps_the_connection(monkeypatch):
         ws.subscribe(PortfolioWsSubscription(7, "mainnet", A.upper().replace("0X", "0x")))
         await REAL_SLEEP(0.01)
         assert ws._tasks[(7, "mainnet")] is task and live == [A]
-    _live_sockets(monkeypatch, body)
+    asyncio.run(_live_sockets(monkeypatch, body))
