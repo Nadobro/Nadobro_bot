@@ -75,8 +75,25 @@ def install_test_stubs() -> None:
         class _TelegramError(Exception):
             pass
 
-        class _BadRequest(_TelegramError):
+        class _NetworkError(_TelegramError):
             pass
+
+        class _BadRequest(_NetworkError):
+            pass
+
+        class _TimedOut(_NetworkError):
+            pass
+
+        class _Forbidden(_TelegramError):
+            pass
+
+        class _ChatMigrated(_TelegramError):
+            pass
+
+        class _RetryAfter(_TelegramError):
+            def __init__(self, retry_after):
+                super().__init__(f"Retry in {retry_after} seconds")
+                self.retry_after = retry_after
 
         telegram_constants.ParseMode = _ParseMode
         telegram_constants.ChatAction = _ChatAction
@@ -96,6 +113,11 @@ def install_test_stubs() -> None:
         telegram_mod.WebAppInfo = _WebAppInfo
         telegram_error.TelegramError = _TelegramError
         telegram_error.BadRequest = _BadRequest
+        telegram_error.NetworkError = _NetworkError
+        telegram_error.TimedOut = _TimedOut
+        telegram_error.Forbidden = _Forbidden
+        telegram_error.ChatMigrated = _ChatMigrated
+        telegram_error.RetryAfter = _RetryAfter
 
         sys.modules["telegram"] = telegram_mod
         sys.modules["telegram.constants"] = telegram_constants

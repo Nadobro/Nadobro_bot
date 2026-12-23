@@ -1448,7 +1448,9 @@ async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, st
     other_wallet = await _boot_db(_is_other_wallet, telegram_id, state.get("wallet_address"))
     try:
         cancel = {"success": False} if other_wallet else await run_blocking_sdk(
-            cancel_orders_on_products, telegram_id, network, pids
+            cancel_orders_on_products, telegram_id, network, pids,
+            session_id=None if _is_legacy_vol_perp_state(state)      # its old orders carry no tag
+            else _own_orders_session(strategy, state.get("strategy_session_id")),
         )
         order_ok = bool(cancel.get("success"))
     except Exception:  # noqa: BLE001 - reported below as not confirmed, and kept for a retry
@@ -1546,6 +1548,8 @@ def _available_quote_balance_for_network(client) -> float | None:
     """
     try:
         bal = client.get_balance() or {}
+        if not bal or bal.get("unavailable"):
+            return None
         balances = bal.get("balances", {}) or {}
         return float(balances.get(0, balances.get("0", 0.0)) or 0.0)
     except Exception:  # noqa: BLE001 - intentional: surface read failures
@@ -2534,10 +2538,19 @@ def _cancel_leftover_resting_orders(telegram_id: int, network: str, state: dict,
     return res
 
 
-def cancel_orders_on_products(telegram_id: int, network: str, product_ids) -> dict:
+def _own_orders_session(strategy: str, run_id) -> int | None:
+    """The session a cancel is limited to. A Volume run trades a spot pair the user may
+    trade too, so its sweeps take only its own orders, like its stop does
+    (sameproductcontention-10). 0 = a Volume run whose session is not known."""
+    if strategy != "vol":
+        return None
+    return int(run_id) if str(run_id or "").isdigit() else 0
+
+
+def cancel_orders_on_products(telegram_id: int, network: str, product_ids, *, session_id: int | None = None) -> dict:
     """Cancel-only sweep of the user's resting orders on each of ``product_ids``
     (every resting order on those products — the precision of every stop path's
-    sweep). Success only when EVERY product's book is confirmed clear (DENIED !=
+    sweep — or only those ``session_id`` placed). Success only when EVERY product's book is confirmed clear (DENIED !=
     EMPTY); no products means nothing could be scoped, which is a failure — never
     widen to an unscoped cancel. Positions are never touched."""
     pids = [int(p) for p in (product_ids or [])]
@@ -2549,7 +2562,8 @@ def cancel_orders_on_products(telegram_id: int, network: str, product_ids) -> di
     cancelled = 0
     errors: list[str] = []
     for pid in pids:
-        leg = cancel_resting_orders_for_user(telegram_id, network, only_pid=pid)
+        scope = {} if session_id is None else {"only_session_id": session_id}
+        leg = cancel_resting_orders_for_user(telegram_id, network, only_pid=pid, **scope)
         cancelled += int(leg.get("cancelled_orders") or 0)
         if not leg.get("success"):
             errors.append(str(leg.get("error") or f"product {pid}: cancel not confirmed"))
@@ -2600,7 +2614,8 @@ def retry_pending_cleanups(telegram_id: int, network: str, only_key: str | None 
             continue
         errors: list[str] = []
         try:
-            swept = cancel_orders_on_products(telegram_id, network, pids)
+            swept = cancel_orders_on_products(
+                telegram_id, network, pids, session_id=_own_orders_session(strategy, entry.get("run_id")))
             res["cancelled_orders"] = int(swept.get("cancelled_orders") or 0)
             if not swept.get("success"):
                 errors.append(str(swept.get("error")))
@@ -2663,6 +2678,23 @@ def _left_open_fmt(close_res: dict, network: str, state: dict) -> dict | None:
     return {
         "side": "LONG" if left > 0 else "SHORT", "size": f"{abs(left):g}", "network": network,
         "product": f"{str(state.get('product') or '').upper().removesuffix('-PERP')}-PERP",
+        "strategy": _strategy_display_name(str(state.get("strategy") or "")),
+    }
+
+
+_LEFT_ORDERS_TEXT = (
+    "ℹ️ {count} resting {product} order(s) on {network} were not placed by {strategy}, so they were "
+    "left in place. Check Orders if you want to cancel them."
+)
+
+
+def _left_orders_fmt(close_res: dict, network: str, state: dict) -> dict | None:
+    """Fields of ``_LEFT_ORDERS_TEXT`` when a Volume stop left the user's own orders."""
+    count = int(close_res.get("orders_left") or 0) if close_res.get("success") else 0
+    if not count:
+        return None
+    return {
+        "count": count, "network": network, "product": str(state.get("product") or "").upper(),
         "strategy": _strategy_display_name(str(state.get("strategy") or "")),
     }
 
@@ -2796,6 +2828,9 @@ async def _stop_session_steps(
         left_open = _left_open_fmt(close_res, network, state)
         if left_open:
             await _notify(telegram_id, _LEFT_OPEN_TEXT, **left_open)
+        left_orders = _left_orders_fmt(close_res, network, state)
+        if left_orders:
+            await _notify(telegram_id, _LEFT_ORDERS_TEXT, **left_orders)
     except Exception:  # noqa: BLE001 - the record below must still be written
         logger.warning("session %s report failed user=%s", reason, telegram_id, exc_info=True)
     triggers_ok = await _clear_stopped_run_triggers(client, network, state, flat=closed)
@@ -2966,7 +3001,7 @@ def _stop_running_strategy_steps(
     only once all of it is confirmed. A crash or an unconfirmed venue half leaves
     it pending for Stop / /stop_all / the network switch to retry.
     Returns ``{"engine_ok", "engine_error", "cleanup_ok", "cleanup_error",
-    "triggers_ok", "left_open_note"}``."""
+    "triggers_ok", "left_open_note", "left_orders_note"}``."""
     pending = pending_cleanup.begin(telegram_id, network, state, stop_reason) if cancel_orders else None
     state["running"] = False
     _save_state(telegram_id, network, state)
@@ -2991,7 +3026,7 @@ def _stop_running_strategy_steps(
     engine_ok, engine_error = _stop_engine_runtime_for_state(telegram_id, network, state)
 
     cleanup_ok, cleanup_error = True, None
-    triggers_ok, left_open_note = True, ""
+    triggers_ok, left_open_note, left_orders_note = True, "", ""
     if cancel_orders and _is_other_wallet(telegram_id, state.get("wallet_address")):
         cleanup_ok, cleanup_error = False, _other_wallet_error(state)
     elif cancel_orders:
@@ -3030,6 +3065,8 @@ def _stop_running_strategy_steps(
         cleanup_error = None if cleanup_ok else str(close_res.get("error") or "unknown")
         left_open = _left_open_fmt(close_res, network, state)
         left_open_note = _user_text(_LEFT_OPEN_TEXT, **left_open) if left_open else ""
+        left_orders = _left_orders_fmt(close_res, network, state)
+        left_orders_note = _user_text(_LEFT_ORDERS_TEXT, **left_orders) if left_orders else ""
 
     pending_cleanup.end(
         pending,
@@ -3045,6 +3082,7 @@ def _stop_running_strategy_steps(
         "cleanup_error": cleanup_error,
         "triggers_ok": triggers_ok,
         "left_open_note": left_open_note,
+        "left_orders_note": left_orders_note,
     }
 
 
@@ -3098,6 +3136,7 @@ def stop_user_bot(telegram_id: int, cancel_orders: bool = True) -> tuple[bool, s
     parts = [
         "Strategy bot stopped. Open orders cancellation requested.",
         str(res.get("left_open_note") or ""),
+        str(res.get("left_orders_note") or ""),
         _session_fee_truth_summary(state),
     ]
     return True, "\n".join(p for p in parts if p)
@@ -3192,8 +3231,7 @@ def stop_all_user_bots(telegram_id: int, cancel_orders: bool = True) -> tuple[bo
                 close_errors.append(f"{network}: {res['cleanup_error']}")
             if not res["triggers_ok"]:
                 close_errors.append(f"{network}: venue trigger orders not confirmed cancelled")
-            if res.get("left_open_note"):
-                left_open_notes.append(str(res["left_open_note"]))
+            left_open_notes += [str(res[k]) for k in ("left_open_note", "left_orders_note") if res.get(k)]
             stopped += 1
         except Exception as exc:
             key = str(row.get("key", ""))

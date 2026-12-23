@@ -16,7 +16,7 @@ class _FakeRO:
         self.mid = mid
         self.pid = pid
 
-    def get_balance(self):
+    def get_balance(self, force=False):
         return {"balances": {self.pid: self.size}}
 
     def get_market_price(self, _pid):

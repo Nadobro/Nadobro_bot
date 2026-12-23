@@ -145,6 +145,13 @@ def fills(monkeypatch):
     from src.nadobro.trading import trade_service as ts
     from src.nadobro.venue import nado_archive
 
+    def _archive(_net, digests, strict=False):
+        if f.archive is None:
+            if strict:
+                raise nado_archive.ArchiveReadUnavailable("denied")
+            return {}
+        return {d: f.archive[d] for d in digests if d in f.archive}
+
     init_db()
     uid, sid = 990188, 990188
 
@@ -156,21 +163,22 @@ def fills(monkeypatch):
         archive: dict = {}
         closed: list = []
         session = sid
+        off_book = True
 
         def tag(self, digest):
             execute("INSERT INTO order_intents (intent_id, status, value, order_digest, updated_at) "
                     "VALUES (%s, 'filled', %s::jsonb, %s, now())",
                     (f"engine:{digest}", json.dumps({"source": "strategy", "strategy_session_id": sid}), digest))
 
-        def row(self, digest, side, size, product=SPOT):
+        def row(self, digest, side, size, product=SPOT, status="filled"):
             execute("INSERT INTO trades_mainnet (user_id, product_id, product_name, order_type, side, size, fill_size, "
                     "price, status, order_digest, source, strategy_session_id, filled_at, created_at) VALUES "
-                    "(%s, %s, 'X', 'market', %s, 1, %s, 100, 'filled', %s, 'strategy', %s, now(), now())",
-                    (uid, product, side, size, digest, sid))
+                    "(%s, %s, 'X', 'market', %s, 1, %s, 100, %s, %s, 'strategy', %s, now(), now())",
+                    (uid, product, side, size, status, digest, sid))
 
-        def indexed(self, digest, amount, product=SPOT):
+        def indexed(self, digest, amount, product=SPOT, asked=None):
             self.archive[digest] = {"digest": digest, "product_id": product, "fill_size": abs(amount),
-                                    "fill_price": 100.0, "fee": 0.01, "original_amount": amount}
+                                    "fill_price": 100.0, "fee": 0.01, "original_amount": asked or amount}
 
         def rows(self):
             return [(r["order_digest"], r["side"], float(r["fill_size"] or 0)) for r in query_all(
@@ -183,7 +191,9 @@ def fills(monkeypatch):
     f = Fills()
     f.archive, f.closed = {}, []
     p = monkeypatch.setattr
-    p(nado_archive, "query_orders_by_digests", lambda _n, ds: {d: f.archive[d] for d in ds if d in f.archive})
+    p(nado_archive, "query_orders_by_digests", _archive)
+    p(sl, "cancel_resting_orders_for_user", lambda *_a, only_pid, only_session_id: (
+        {"success": f.off_book} if (only_pid, only_session_id) == (SPOT, sid) else 1 / 0))
     p(ts, "get_product_name", lambda pid, **_k: f"P{pid}")
     p(sl, "get_spot_product_id", lambda *_a, **_k: SPOT)
     p(sl, "get_spot_metadata", lambda *_a, **_k: {"symbol": "KBTC"})
@@ -240,3 +250,79 @@ def test_a_close_that_is_not_recorded_yet_is_not_made_twice(fills, strategy):
 def test_volume_sells_what_its_fills_say_not_what_the_old_state_says(fills):
     fills.row("0xlate_buy", "long", 0.5)
     assert fills.cleanup("vol", vol_open_base=9.0)["success"] and fills.closed == [0.5]
+
+
+# -- the first Stop: its state is a copy from before the controller's last fills -------
+def _stop(state):
+    from src.nadobro.strategy import strategy_lifecycle as sl
+
+    return sl.cleanup_strategy_positions(
+        990188, NET, {"strategy": "vol", "product": "BTC", "strategy_session_id": 990188, **state})
+
+
+def test_a_stop_does_not_sell_again_what_the_run_sold_after_its_state_was_saved(fills):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.row("0xlate_sell", "short", 0.5)
+    assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [0.0]
+
+
+def test_a_stop_waits_for_a_sell_whose_size_is_not_known_yet(fills):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.row("0xlate_sell", "short", None)
+    res = _stop({"vol_open_base": 0.5})
+    assert not res["success"] and "could not confirm" in res["error"].lower()
+    assert fills.closed == [0.0], "its resting orders are still cancelled"
+
+
+@pytest.mark.parametrize("strategy", ["dn", "vol"])
+def test_a_sell_whose_reply_was_lost_is_not_made_twice(fills, strategy):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.row("0xlate_sell", "short", None, status="pending")
+    assert not fills.cleanup(strategy, vol_open_base=0.5)["success"]
+
+
+@pytest.mark.parametrize("recorded,sold", [(0.5, 0.5), (0.7, 0.5), (None, 0.5)])
+def test_a_stop_still_sells_what_the_run_holds(fills, recorded, sold):
+    if recorded:
+        fills.row("0xlate_buy", "long", recorded)
+    assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [sold]
+
+
+def test_a_sell_that_only_left_its_tag_is_not_made_twice(fills):
+    """The engine ended before it read the fill, so no trades row exists for it."""
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.tag("0xlate_buy")
+    fills.tag("0xlate_sell")
+    fills.indexed("0xlate_buy", 0.5)
+    fills.indexed("0xlate_sell", -0.5)
+    assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [0.0]
+    assert fills.rows() == [("0xlate_buy", "long", 0.5), ("0xlate_sell", "short", 0.5)]
+
+
+def test_a_sell_that_filled_further_than_recorded_counts_in_full(fills):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.row("0xlate_sell", "short", 0.2)
+    fills.tag("0xlate_sell")
+    fills.indexed("0xlate_sell", -0.4, asked=-0.5)
+    assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [pytest.approx(0.1)]
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_quote_that_never_filled_does_not_block_the_stop(fills, listed):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.tag("0xlate_quote")
+    if listed:
+        fills.indexed("0xlate_quote", 0, asked=-0.5)
+    assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [0.5]
+
+
+@pytest.mark.parametrize("unknown", ["archive", "book"])
+def test_a_quote_nobody_can_account_for_sells_nothing(fills, unknown):
+    fills.row("0xlate_buy", "long", 0.5)
+    fills.tag("0xlate_quote")
+    if unknown == "archive":
+        fills.archive = None
+    else:
+        fills.off_book = False                   # it may still fill after our own sell
+    res = _stop({"vol_open_base": 0.5})
+    assert not res["success"] and "nothing was sold" in res["error"] and fills.closed == [0.0]

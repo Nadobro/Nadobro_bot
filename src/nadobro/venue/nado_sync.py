@@ -1167,7 +1167,8 @@ def _write_positions(
         # wallet's position, even when both hold the same product.
         execute(
             """
-            UPDATE positions SET closed_at = now(), synced_at = now(), status = 'closed'
+            UPDATE positions SET closed_at = now(), synced_at = now(), status = 'closed',
+                metadata = metadata || '{"closed_by": "wallet_switch"}'::jsonb
             WHERE user_id = %s AND network = %s AND closed_at IS NULL
               AND subaccount IS NOT NULL AND left(lower(subaccount), 42) <> left(lower(%s), 42)
             """,

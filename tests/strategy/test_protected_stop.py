@@ -33,7 +33,8 @@ def test_a_cycle_timeout_does_not_abort_the_stop_loss(rig, pending_cleanup_store
 
     async def _go():
         await rig.job(safety_only=True)
-        await _until(lambda: rig.notes)
+        # The record is settled just after the user is told.
+        await _until(lambda: rig.notes and not pending_cleanup_store.rows)
     asyncio.run(_go())
     assert rig.venue.pos == {}, "the timeout left the position open"
     assert any("SL hit" in n for n in rig.notes)

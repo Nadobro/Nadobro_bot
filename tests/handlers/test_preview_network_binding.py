@@ -641,7 +641,8 @@ async def _card_to(h: Harness, *, order_type: str, stop_after: str = "confirm") 
     if order_type == "limit":
         if stop_after == "size":
             return sid
-        await h.say("95000")
+        await h.say("95000")   # straight to the preview: a limit order has no TP/SL step
+        return sid
     await h.tap(h.button(trade_card_cb(sid, "tpsl", "skip")))
     return sid
 

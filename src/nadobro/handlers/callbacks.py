@@ -787,7 +787,8 @@ async def _handle_leverage(query, data, telegram_id, context):
 async def _handle_exec_trade(query, data, telegram_id, context):
     # Confirm carries the network its preview card was priced on.
     data, card_network = unbind_cb(data)
-    pending = context.user_data.get("pending_trade")
+    # Taken before the first wait: a second tap must find nothing to place.
+    pending = context.user_data.pop("pending_trade", None)
     if not pending:
         await _edit_loc(query, 
             "⚠️ No pending trade found\\. Please start again\\.",
@@ -804,8 +805,8 @@ async def _handle_exec_trade(query, data, telegram_id, context):
     current_network = await active_network(telegram_id)
     slot_ok = same_network(built_network, current_network)
     if not (slot_ok and same_network(card_network, current_network)):
-        if not slot_ok:
-            context.user_data.pop("pending_trade", None)
+        if slot_ok:
+            context.user_data.setdefault("pending_trade", pending)
         await refuse_query(
             query,
             kind="exec_trade",
@@ -818,6 +819,7 @@ async def _handle_exec_trade(query, data, telegram_id, context):
         return
     readiness = await run_blocking(check_trading_readiness, telegram_id)
     if not readiness.ok:
+        context.user_data.setdefault("pending_trade", pending)
         await _show_trading_readiness_block(query, readiness)
         return
 
@@ -826,8 +828,6 @@ async def _handle_exec_trade(query, data, telegram_id, context):
     size = pending.get("size", 0)
     leverage = pending.get("leverage", 1)
     slippage_pct = pending.get("slippage_pct", _get_user_settings(telegram_id, context).get("slippage", 1))
-
-    context.user_data.pop("pending_trade", None)
 
     from src.nadobro.handlers.messages import execute_action_directly
     await execute_action_directly(query, context, telegram_id, {

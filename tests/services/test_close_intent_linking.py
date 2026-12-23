@@ -121,7 +121,6 @@ def _close_position_with_mocks(client=None, cancel_return=(0, []), **close_kwarg
          patch.object(trade_service, "_cancel_open_orders_for_product", return_value=cancel_return), \
          patch.object(trade_service, "_iter_position_legs",
                       return_value=[{"subaccount": None, "signed_amount": 0.5}]), \
-         patch.object(trade_service, "_net_abs_for_subaccount", return_value=(0.5, 1)), \
          patch.object(trade_service, "is_product_id_isolated_only", return_value=False), \
          patch.object(trade_service, "_resolve_fill_data", return_value=None), \
          patch.object(trade_service, "_get_post_fill_price", return_value=100.0), \

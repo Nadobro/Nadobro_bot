@@ -465,6 +465,18 @@ def humanize_exchange_error(error) -> str:
     return s
 
 
+def order_not_confirmed(result: dict) -> bool:
+    """The exchange never answered (or a matching order is still waiting for its answer):
+    the order may be live, so the reply must not say it failed."""
+    return bool(result.get("outcome_unknown") or result.get("pending"))
+
+
+def order_failure_text(result: dict, failed_header: str) -> str:
+    error = humanize_exchange_error(result.get("error") or _loc("Unknown error"))
+    header = f"⚠️ *{_loc_md('Order not confirmed')}*" if order_not_confirmed(result) else failed_header
+    return f"{header}\n\n{escape_md(error)}"
+
+
 def fmt_trade_result(result):
     if result.get("success"):
         r_price = result.get("price", 0)
@@ -507,8 +519,7 @@ def fmt_trade_result(result):
             lines.insert(3, f"📋 *{_loc_md('Type')}:* {escape_md(order_type)}")
         return "\n".join(lines)
     else:
-        error = humanize_exchange_error(result.get("error", _loc("Unknown error")))
-        return f"❌ *{_loc('Trade Failed')}*\n\n{escape_md(error)}"
+        return order_failure_text(result, f"❌ *{_loc('Trade Failed')}*")
 
 
 def fmt_bracket_result(result: dict) -> str:
@@ -535,9 +546,9 @@ def fmt_bracket_result(result: dict) -> str:
                 lines.append(
                     f"⚠️ *{_loc_md('Stop Loss')}:* {escape_md(str(result.get('sl_error', _loc('Failed to arm SL rule.'))))}"
                 )
+        lines += [f"⚠️ {escape_md(str(w))}" for w in result.get("warnings") or []]
         return "\n".join(lines)
-    err = humanize_exchange_error(result.get("error", _loc("Unknown error")))
-    return f"❌ *{_loc('Trade Failed')}:* TP/SL\n\n{escape_md(err)}"
+    return order_failure_text(result, f"❌ *{_loc('Trade Failed')}:* TP/SL")
 
 
 def fmt_limit_close_result(result: dict) -> str:
@@ -556,8 +567,7 @@ def fmt_limit_close_result(result: dict) -> str:
             f"🌐 *{_loc_md('Network:')}* {escape_md(result.get('network', '?'))}",
         ]
         return "\n".join(lines)
-    err = humanize_exchange_error(result.get("error", _loc("Unknown error")))
-    return f"❌ *{_loc('Trade Failed')}:* limit close\n\n{escape_md(err)}"
+    return order_failure_text(result, f"❌ *{_loc('Trade Failed')}:* limit close")
 
 
 def fmt_network_switch_result(result) -> str:

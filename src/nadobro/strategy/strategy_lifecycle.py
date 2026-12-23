@@ -157,17 +157,22 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
     }
 
 
-def _record_unseen_fills(telegram_id: int, network: str, session_id: int, *, placed: bool) -> bool:
+def _record_unseen_fills(
+    telegram_id: int, network: str, session_id: int, *, may_rest: bool, off_book: bool = False,
+) -> bool:
     """Bring this run's recorded fills up to date, so that a close sized from them is
     neither too small (a leg that filled while Stop was running) nor a second one (a
     close whose fill is not recorded yet). Returns whether every order is accounted
-    for. ``placed`` also checks the orders the engine tagged but recorded no fill of:
-    right for Delta Neutral, whose every order takes. RAISES when the database cannot
-    be read."""
+    for. RAISES when the database cannot be read.
+
+    An order the engine tagged but recorded no fill of must have filled for Delta Neutral,
+    whose every order takes. A Volume order (``may_rest``) may have rested unfilled, or
+    filled further than recorded: there the archive listing no more is an answer too, once
+    it had time to list a fill and the order is ``off_book``."""
     from src.nadobro.db import execute, query_all
     from src.nadobro.models.database import insert_trade
     from src.nadobro.trading.trade_service import get_product_name
-    from src.nadobro.venue.nado_archive import query_orders_by_digests
+    from src.nadobro.venue.nado_archive import ArchiveReadUnavailable, query_orders_by_digests
 
     net = "testnet" if str(network).lower() == "testnet" else "mainnet"
     table = f"trades_{net}"
@@ -175,65 +180,103 @@ def _record_unseen_fills(telegram_id: int, network: str, session_id: int, *, pla
     unseen = {r["order_digest"] for r in query_all(
         f"""
         SELECT order_digest FROM {table}
-         WHERE strategy_session_id = %s AND order_digest IS NOT NULL AND status = 'filled'
+         WHERE strategy_session_id = %s AND order_digest IS NOT NULL AND status IN ('filled', 'pending')
            AND created_at > now() - interval '10 minutes'
          GROUP BY order_digest HAVING COALESCE(MAX(fill_size), 0) = 0
         """, (int(session_id),),
     ) or []}
-    if placed:
-        unseen |= {r["order_digest"] for r in query_all(
-            f"""
-            SELECT oi.order_digest FROM order_intents oi
-             WHERE oi.status = 'filled' AND oi.updated_at > now() - interval '10 minutes'
-               AND oi.value->>'strategy_session_id' = %s
-               AND NOT EXISTS (SELECT 1 FROM {table} t
-                                WHERE t.order_digest = oi.order_digest AND COALESCE(t.fill_size, 0) > 0)
-            """, (str(session_id),),
-        ) or []}
+    tagged = {r["order_digest"]: float(r["recorded"]) for r in query_all(
+        f"""
+        SELECT oi.order_digest, COALESCE(SUM(t.fill_size), 0) AS recorded
+          FROM (SELECT DISTINCT order_digest FROM order_intents
+                 WHERE status = 'filled' AND updated_at > now() - interval '10 minutes'
+                   AND order_digest IS NOT NULL AND value->>'strategy_session_id' = %s) oi
+          LEFT JOIN {table} t ON t.order_digest = oi.order_digest
+         GROUP BY oi.order_digest
+        """, (str(session_id),),
+    ) or []}
+    resting: dict[str, float] = {}                      # digest -> size on record
+    if may_rest:
+        resting = {digest: size for digest, size in tagged.items() if digest not in unseen}
+    else:
+        unseen |= {digest for digest, size in tagged.items() if size <= 0}
     deadline = time.monotonic() + _FILL_CONFIRM_SECONDS
-    while unseen:
-        for digest, order in (query_orders_by_digests(net, sorted(unseen)) or {}).items():
+    answered = True
+    while unseen or resting:
+        try:
+            orders, answered = query_orders_by_digests(net, sorted({*unseen, *resting}), strict=True) or {}, True
+        except ArchiveReadUnavailable:
+            orders, answered = {}, False
+        for digest, order in orders.items():
             size, price, pid = order.get("fill_size") or 0, order.get("fill_price"), order.get("product_id")
             amount = order.get("original_amount") or 0
-            if digest not in unseen or size <= 0 or pid is None or not amount:
+            recorded = resting.get(digest, 0.0)
+            if (digest not in unseen and digest not in resting) or size <= 0 or pid is None or not amount:
                 continue
-            fill = {"fill_size": size, "fill_price": price, "fill_fee": order.get("fee") or 0}
-            execute(
-                f"UPDATE {table} SET fill_size = %s, fill_price = %s, fill_fee = %s "
-                "WHERE order_digest = %s AND strategy_session_id = %s AND COALESCE(fill_size, 0) = 0",
-                (*fill.values(), digest, int(session_id)),
-            )
-            if not query_all(f"SELECT 1 FROM {table} WHERE order_digest = %s LIMIT 1", (digest,)):
-                insert_trade({
-                    "user_id": int(telegram_id), "product_id": int(pid),
-                    "product_name": get_product_name(int(pid), network=net), "order_type": "match",
-                    "side": "long" if amount > 0 else "short", "size": size, "price": price, "status": "filled",
-                    "order_digest": digest, "strategy_session_id": int(session_id), "source": "strategy",
-                    "via_nadobro": True, **fill,
-                }, network=net)
+            new = size - recorded
+            if new > size * 1e-6:
+                fill = {"fill_size": new, "fill_price": price, "fill_fee": (order.get("fee") or 0) * new / size}
+                execute(
+                    f"UPDATE {table} SET fill_size = %s, fill_price = %s, fill_fee = %s "
+                    "WHERE order_digest = %s AND strategy_session_id = %s AND COALESCE(fill_size, 0) = 0",
+                    (*fill.values(), digest, int(session_id)),
+                )
+                if recorded or not query_all(f"SELECT 1 FROM {table} WHERE order_digest = %s LIMIT 1", (digest,)):
+                    insert_trade({
+                        "user_id": int(telegram_id), "product_id": int(pid),
+                        "product_name": get_product_name(int(pid), network=net), "order_type": "match",
+                        "side": "long" if amount > 0 else "short", "size": new, "price": price, "status": "filled",
+                        "order_digest": digest, "strategy_session_id": int(session_id), "source": "strategy",
+                        "via_nadobro": True, **fill,
+                    }, network=net)
             unseen.discard(digest)
-        if not unseen or time.monotonic() >= deadline:
+            if digest in resting:
+                resting[digest] = max(recorded, size)
+                if resting[digest] >= abs(amount) * (1 - 1e-6):
+                    del resting[digest]                  # full: nothing more can come
+        if not (unseen or resting) or time.monotonic() >= deadline:
             break
         time.sleep(1.0)
-    return not unseen
+    return not unseen and (not resting or (answered and off_book))
 
 
 def cleanup_after_late_cycle(telegram_id: int, network: str, state: dict[str, Any]) -> dict[str, Any]:
     """Close what a Delta Neutral or Volume run bought after its stop had already
     cleaned up. Sized from the recorded fills only: ``state`` is the copy a cycle loaded
     before that stop, and what it says is held may have been sold since."""
-    if normalize_strategy_id(str(state.get("strategy") or "")) == "vol":
-        from src.nadobro.models.database import get_session_net_base_by_product
+    return cleanup_strategy_positions(telegram_id, network, {**state, "vol_size_from_fills": True})
 
-        session_id = int(state.get("strategy_session_id") or 0)
-        spot_pid = get_spot_product_id(
-            normalize_volume_spot_symbol(str(state.get("product") or "")), network=network)
-        if not session_id or spot_pid is None or not _record_unseen_fills(
-                telegram_id, network, session_id, placed=False):
-            return {"success": False, "error": "could not read what the run still holds"}
-        held = get_session_net_base_by_product(session_id, network).get(int(spot_pid), 0)
-        state = {**state, "vol_open_base": max(0.0, float(held))}
-    return cleanup_strategy_positions(telegram_id, network, state)
+
+def _volume_size_still_held(
+    telegram_id: int, network: str, state: dict[str, Any], spot_pid: int,
+) -> float | None:
+    """What a Volume stop may sell: the size in ``state``, but no more than the run's
+    recorded fills say it still holds. ``state`` was loaded before the engine stopped, so
+    a sell that filled since is missing from it, and selling that size again would take
+    the user's own coins. ``None`` = a recent order's fill could not be confirmed."""
+    fills_only = bool(state.get("vol_size_from_fills"))
+    size = float("inf") if fills_only else _volume_spot_managed_size(state)
+    session_id = int(state.get("strategy_session_id") or 0)
+    if size <= 0:
+        return size
+    if not session_id:
+        return None if fills_only else size
+    from src.nadobro.models.database import get_session_net_base_by_product
+
+    try:
+        # Off the book first: a sell that still rests could fill after ours.
+        cleared = cancel_resting_orders_for_user(
+            telegram_id, network, only_pid=spot_pid, only_session_id=session_id)
+        if not _record_unseen_fills(
+                telegram_id, network, session_id, may_rest=True, off_book=bool(cleared.get("success"))):
+            return None
+        held = get_session_net_base_by_product(session_id, network)
+    except Exception:  # noqa: BLE001 - unknown: the caller sells nothing and says so
+        logger.warning("volume stop: fills unreadable session=%s", session_id, exc_info=True)
+        return None
+    if spot_pid not in held:
+        return 0.0 if fills_only else size       # nothing recorded for the run at all
+    return min(size, max(0.0, float(held[spot_pid])))
 
 
 def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, Any]) -> dict[str, Any]:
@@ -245,7 +288,7 @@ def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, 
     if strategy == "dn":
         # The legs are closed from the recorded fills, so a leg placed moments ago has
         # to be among them.
-        complete = not session_id or _record_unseen_fills(telegram_id, network, int(session_id), placed=True)
+        complete = not session_id or _record_unseen_fills(telegram_id, network, int(session_id), may_rest=False)
         res = close_delta_neutral_legs(
             telegram_id,
             str(state.get("product") or ""),
@@ -263,15 +306,23 @@ def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, 
         if spot_pid is None:
             return {"success": True, "skipped": True}
         sym = str((get_spot_metadata(prod, network=network) or {}).get("symbol") or prod).upper()
-        return stop_volume_spot_cleanup(
+        held = _volume_size_still_held(telegram_id, network, state, int(spot_pid))
+        res = stop_volume_spot_cleanup(
             telegram_id,
             int(spot_pid),
             sym,
             network=network,
             slippage_pct=slippage_pct,
             strategy_session_id=session_id,
-            max_base_size=_volume_spot_managed_size(state),
+            max_base_size=held or 0.0,
         )
+        if held is None:
+            return {
+                **res, "success": False,
+                "error": f"could not confirm how much {sym} the run still holds, so nothing was sold - "
+                         "check Portfolio and sell it there",
+            }
+        return res
 
     # Grid / D-Grid / R-Grid / Mid are single-product strategies — scope the
     # flatten to the product they traded instead of sweeping every perp market

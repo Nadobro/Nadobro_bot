@@ -25,7 +25,7 @@ from src.nadobro.handlers.formatters import (
     fmt_close_all_confirm,
     fmt_bracket_result,
     fmt_limit_close_result,
-    humanize_exchange_error,
+    order_failure_text,
 )
 from src.nadobro.handlers.intent_parser import parse_trade_intent, parse_position_management_intent
 from src.nadobro.users.admin_service import is_trading_paused
@@ -38,11 +38,12 @@ from src.nadobro.trading.trade_service import (
     execute_limit_order,
     get_account_and_performance_snapshot,
     limit_close_position,
+    LIMIT_TPSL_REFUSED,
 )
 from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_readonly_client, get_user
 from src.nadobro.config import get_product_id, get_product_max_leverage
 from src.nadobro.venue.nado_tooling_service import tooling_enabled
-from src.nadobro.core.async_utils import run_blocking
+from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk
 from src.nadobro.trading.text_trade_pending import (
     TEXT_TRADE_PENDING_TTL_SECONDS,
     clear_text_trade_pending,
@@ -52,6 +53,7 @@ from src.nadobro.trading.text_trade_pending import (
 )
 
 PENDING_TEXT_TRADE_KEY = "pending_text_trade"
+_TEXT_TRADE_CONFIRMING_KEY = "text_trade_confirming"
 logger = logging.getLogger(__name__)
 
 
@@ -189,6 +191,20 @@ def pending_expired(pending: dict, ttl_seconds: float) -> bool:
 
 
 async def handle_pending_text_trade_confirmation(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
+    if text.strip().lower() not in _CONFIRM_WORDS:
+        return await _answer_pending_text_trade(update, context, telegram_id, text)
+    # Updates run side by side, and the pending trade is also kept in the database: a
+    # second "confirm" sent while the first one is at work must not place it again.
+    if context.user_data.get(_TEXT_TRADE_CONFIRMING_KEY):
+        return True
+    context.user_data[_TEXT_TRADE_CONFIRMING_KEY] = True
+    try:
+        return await _answer_pending_text_trade(update, context, telegram_id, text)
+    finally:
+        context.user_data.pop(_TEXT_TRADE_CONFIRMING_KEY, None)
+
+
+async def _answer_pending_text_trade(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
     pending = context.user_data.get(PENDING_TEXT_TRADE_KEY)
     lang = get_active_language()
     normalized = text.strip().lower()
@@ -248,13 +264,14 @@ async def handle_pending_text_trade_confirmation(update, context: CallbackContex
     if is_trading_paused():
         await _reply_md_safe(update.message, localize_text("⏸ Trading is temporarily paused by admin\\.", lang))
         return True
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
+    await run_blocking(clear_text_trade_pending, int(telegram_id))
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
+        context.user_data[PENDING_TEXT_TRADE_KEY] = pending
         await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
         return True
 
-    context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
-    await run_blocking(clear_text_trade_pending, int(telegram_id))
     from src.nadobro.handlers.messages import execute_action_directly
     payload = {k: v for k, v in pending.items() if k != "_ts"}
     await execute_action_directly(update, context, telegram_id, {"type": "execute_trade", "payload": payload})
@@ -315,7 +332,7 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
         )
         return True
 
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
         return True
@@ -329,11 +346,15 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
             "Example: `buy 0\\.01 BTC 5x market` or `sell 0\\.2 ETH limit 3200`",
         )
         return True
+    if intent.get("order_type") == "limit" and (intent.get("tp") or intent.get("sl")):
+        await _reply_md_safe(update.message, f"⚠️ {escape_md(localize_text(LIMIT_TPSL_REFUSED, lang))}")
+        return True
 
     settings = _settings_for_user(telegram_id)
     # Stamped with the network the intent was parsed on (one read for the whole
     # preview), never re-read and never guessed (PREVIEW-NETWORK-BIND).
-    payload = _enrich_trade_payload(telegram_id, intent, settings, network=network_of(user))
+    payload = await run_blocking_sdk(
+        _enrich_trade_payload, telegram_id, intent, settings, network=network_of(user))
     if payload.get("network") is None:
         # No network could be read: neither preview nor auto-execute a trade
         # that would have to be bound to a guess.
@@ -357,8 +378,8 @@ async def handle_position_management_intent(update, context: CallbackContext, te
     """NL: TP/SL, market close, limit close, close all — must run before trade intents."""
     user = get_user(telegram_id)
     network = user.network_mode.value if user else "mainnet"
-    client = get_user_readonly_client(telegram_id)
-    intent = parse_position_management_intent(text, network=network, client=client)
+    intent = await run_blocking_sdk(lambda: parse_position_management_intent(
+        text, network=network, client=get_user_readonly_client(telegram_id)))
     if not intent:
         return False
 
@@ -378,7 +399,7 @@ async def handle_position_management_intent(update, context: CallbackContext, te
         )
         return True
 
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
         return True
@@ -504,5 +525,4 @@ async def execute_pending_text_close(context, telegram_id: int) -> tuple[bool, s
             f"Closed {escape_md(str(result.get('cancelled', 0)))} "
             f"{escape_md(str(result.get('product', product)))}\\."
         )
-    err = humanize_exchange_error(result.get("error", "unknown"))
-    return True, f"❌ *Close failed*\n\n{escape_md(err)}"
+    return True, order_failure_text(result, "❌ *Close failed*")
