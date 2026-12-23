@@ -99,24 +99,46 @@ def _extract_digest(place_result: dict) -> Optional[str]:
                 v = data.get(key)
                 if v:
                     return str(v)
-    return None
+    # The order's own digest, computed before it was sent.
+    return str(place_result.get("local_digest") or "") or None
 
 
-def _row_is_reduce_only_stop(row: dict) -> bool:
-    """Best-effort: does a ``get_trigger_orders`` row look like one of OUR
-    reduce-only stop triggers (reduce_only + a mid-price trigger)? Conservative —
-    returns False when the row doesn't clearly expose it, so the reconcile sweep
-    never cancels a trigger it can't identify. (Validate the row shape on
-    testnet and tighten this if needed.)"""
-    if not isinstance(row, dict):
-        return False
-    ro = row.get("reduce_only")
-    if ro is None:
-        ro = row.get("reduceOnly")
-    if ro is not True:
-        return False
-    blob = str(row).lower()
-    return "mid_price_below" in blob or "mid_price_above" in blob
+def _load_rail_stops(network: str, digests: list[str]) -> set[str]:
+    """Which of ``digests`` (lower case) the rail placed: tagged reduce-only for a
+    strategy session by :func:`tag_stop`. An engine trigger carries another kind of
+    tag and a user's own TP/SL none. RAISES when unreadable."""
+    from src.nadobro.db import query_all
+
+    rows = query_all(
+        """
+        SELECT lower(order_digest) AS digest
+          FROM order_intents
+         WHERE lower(order_digest) = ANY(%s)
+           AND intent_id LIKE %s
+           AND value->>'source' = 'strategy'
+           AND value->>'reduce_only' = 'true'
+        """,
+        (digests, f"close:{network}:%"),
+    )
+    return {str(r["digest"]) for r in rows or []}
+
+
+async def tag_stop(network: str, stop: dict, session_id: Any) -> None:
+    """Tag a tracked stop's digests as this session's. The venue does not say that a
+    trigger is reduce-only, or whose it is, so the tag is what lets a later run find a
+    stop left behind. It also books the stop's fill to the session. Best-effort."""
+    from src.nadobro.core.async_utils import run_blocking_db
+    from src.nadobro.trading.order_intents import link_digest_intent
+
+    for digest in (stop or {}).get("digests") or []:
+        try:
+            await run_blocking_db(
+                link_digest_intent, str(digest), network, source="strategy",
+                strategy_session_id=int(session_id) if session_id else None,
+                product_id=int(stop.get("product_id") or 0) or None, reduce_only=True,
+            )
+        except Exception:  # noqa: BLE001 - the stop itself is armed and tracked
+            logger.warning("venue stop: tag failed digest=%s network=%s", digest, network, exc_info=True)
 
 
 async def _list_triggers(client, product_id: int) -> Optional[list]:
@@ -151,9 +173,11 @@ async def _cancel_digests(client, product_id: int, digests: Iterable[str]) -> bo
 async def reconcile_venue_stops(
     client, product_id: int, *, keep_digests: Iterable[str] = ()
 ) -> Optional[int]:
-    """Orphan sweep: cancel OUR resting reduce-only stop triggers for
-    ``product_id`` (except ``keep_digests``). Call on session start to clear
-    stops a prior run left behind (the in-``state`` tracker is wiped on start).
+    """Orphan sweep: cancel the rail's resting stops for ``product_id`` (except
+    ``keep_digests``). Call on session start to clear stops a prior run left behind
+    (the in-``state`` tracker is wiped on start). A trigger's row does not show that it
+    is reduce-only, or whose it is: only the tag written at placement says so
+    (:func:`tag_stop`), and one without it is left alone.
     Returns the count cancelled, or ``None`` when that is not confirmed (the list
     or the registry could not be read, or the cancel was denied). No-op when
     disabled."""
@@ -162,32 +186,22 @@ async def reconcile_venue_stops(
     rows = await _list_triggers(client, int(product_id))
     if rows is None:
         return None
-    keep = {str(d) for d in (keep_digests or [])}
-    orphans: list[str] = []
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
-        dig = str(r.get("digest") or r.get("order_digest") or "").strip()
-        if not dig or dig in keep:
-            continue
-        if _row_is_reduce_only_stop(r):
-            orphans.append(dig)
-    # Never cancel a reduce-only stop the ENGINE placed and still manages — the
-    # Reverse Grid's trailing stop is a reduce-only mid-price trigger too, linked
-    # to its session in ``order_intents`` at placement. The rail's stop (placed
-    # here) carries no such link, so it is still swept. (2026-09-16)
-    if orphans:
-        try:
-            from src.nadobro.core.async_utils import run_blocking_db
-            from src.nadobro.models.database import get_bot_linked_digests
+    from src.nadobro.engine.adapter.nado import _pending_trigger_digest
 
-            net = str(getattr(client, "network", "") or "")
-            linked = await run_blocking_db(get_bot_linked_digests, net, orphans) if net else set()
-            if linked:
-                orphans = [d for d in orphans if d.lower() not in linked]
-        except Exception:  # noqa: BLE001 - registry unreadable: sweep nothing rather than the engine's stop
-            logger.debug("venue stop reconcile: intent lookup failed pid=%s", product_id, exc_info=True)
-            return None
+    keep = {str(d).lower() for d in (keep_digests or [])}
+    pending = [d.lower() for d in map(_pending_trigger_digest, rows) if d]
+    candidates = [d for d in pending if d not in keep]
+    net = str(getattr(client, "network", "") or "")
+    if not candidates or not net:
+        return 0
+    try:
+        from src.nadobro.core.async_utils import run_blocking_db
+
+        ours = await run_blocking_db(_load_rail_stops, net, candidates)
+    except Exception:  # noqa: BLE001 - registry unreadable: sweep nothing we cannot vouch for
+        logger.debug("venue stop reconcile: intent lookup failed pid=%s", product_id, exc_info=True)
+        return None
+    orphans = [d for d in candidates if d in ours]
     if not await _cancel_digests(client, int(product_id), orphans):
         return None
     return len(orphans)
@@ -326,6 +340,8 @@ async def sync_session_venue_stop(
                 "placed_ts": _now,
                 "digests": [digest] if digest else [],
             }
+            await tag_stop(str(getattr(client, "network", "") or ""), state[_STATE_KEY],
+                           state.get("strategy_session_id"))
             return True
         if res.get("outcome_unknown") and res.get("digest"):
             # The reply was lost, so this stop may be live. Keep its digest so the
@@ -334,6 +350,8 @@ async def sync_session_venue_stop(
                 "product_id": pid, "is_long": is_long, "stop_price": float(stop_price),
                 "size": 0.0, "placed_ts": _now, "digests": [str(res["digest"])],
             }
+            await tag_stop(str(getattr(client, "network", "") or ""), state[_STATE_KEY],
+                           state.get("strategy_session_id"))
             return True
         # Placement failed — drop the tracker so the next poll retries rather than
         # assuming a stop is resting on the venue.

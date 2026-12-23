@@ -2876,9 +2876,9 @@ def _sweep_bot_trigger_orders_sync(
         )
         if keep_protective and not cancel_stale_stop:
             return
-        # The rail's OWN reduce-only venue stop (strategy/venue_stop.py) is not
-        # intent-linked, so the sweep above never selects it — cancel it through its
-        # tracker here so a manual Stop leaves no reduce-only trigger behind that
+        # The rail's OWN reduce-only venue stop (strategy/venue_stop.py) is only
+        # intent-linked best-effort, so the sweep above can miss it — cancel it through
+        # its tracker here so a manual Stop leaves no reduce-only trigger behind that
         # could clip the user's next position on this product (SL/TP trace
         # 2026-09-16; it used to linger until the NEXT run's first reconcile).
         try:

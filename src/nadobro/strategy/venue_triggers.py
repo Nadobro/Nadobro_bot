@@ -125,8 +125,8 @@ async def cancel_session_trigger_orders_for_state(
     the session when it is unknown, so a leftover from an earlier run on the same
     product is cleared too). The run's own persisted digests
     (``grid_trigger_digests``) are unioned in; with ``keep_protective`` the run's
-    reduce-only stop (``grid_stop_digest``) is left armed because the position is
-    being left open. Only the single-perp strategies own triggers."""
+    reduce-only stop (``grid_stop_digest``) and the rail's (``_venue_stop``) are left
+    armed because the position is being left open. Only the single-perp strategies own triggers."""
     strategy = str(state.get("strategy") or "").lower()
     if strategy not in ("grid", "rgrid", "dgrid", "mid"):
         return {"success": True, "cancelled": 0, "skipped": "not a single-perp strategy"}
@@ -147,7 +147,16 @@ async def cancel_session_trigger_orders_for_state(
     except (TypeError, ValueError):
         sid_int = None
     extra = state.get("grid_trigger_digests") or []
-    exclude = [state.get("grid_stop_digest")] if (keep_protective and state.get("grid_stop_digest")) else []
+    exclude: list = []
+    if keep_protective:
+        # The run's own stop and the rail's. The rail's gets its tag again: a stop from
+        # before stops were tagged would stay on the venue for good.
+        rail = state.get("_venue_stop") or {}
+        exclude = [d for d in [state.get("grid_stop_digest"), *(rail.get("digests") or [])] if d]
+        if rail:
+            from src.nadobro.strategy.venue_stop import tag_stop
+
+            await tag_stop(network, rail, sid_int)
     return await cancel_bot_trigger_orders(
         client, network, int(pid), session_id=sid_int,
         extra_digests=[d for d in extra if d], exclude_digests=exclude,

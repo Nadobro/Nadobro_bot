@@ -2590,3 +2590,31 @@ def test_dgrid_never_closes_a_position_it_did_not_open(manual):
         assert ctrl.gate_reason == "venue_foreign_position"
 
     asyncio.run(run())
+
+
+def test_the_orphan_sweep_reads_the_venues_real_rows():
+    """Handover (d), VENUE-STOP-ORPHAN: a trigger row nests its digest and never says it
+    is reduce-only, so a sweep keyed on either cancelled nothing. The tag written when the
+    stop is placed says it is ours. Behaviour: tests/services/test_venue_stop.py."""
+    import asyncio
+    from unittest import mock
+
+    from src.nadobro.core import async_utils
+    from src.nadobro.strategy import venue_stop
+
+    row = {"status": "waiting_price", "order": {
+        "product_id": 2, "digest": "0xLEFT", "trigger": {
+            "price_trigger": {"price_requirement": {"mid_price_below": "1"}}}}}
+    manual = {**row, "order": {**row["order"], "digest": "0xmanual"}}
+    client = mock.AsyncMock(network="mainnet")
+    client.get_trigger_orders.return_value = [row, manual]
+    client.cancel_trigger_orders.return_value = {"success": True}
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+
+    with mock.patch.dict("os.environ", {"NADO_VENUE_STOP_ENABLED": "1"}), \
+         mock.patch.object(async_utils, "run_blocking_db", inline), \
+         mock.patch.object(venue_stop, "_load_rail_stops", lambda _net, ds: {"0xleft"} & set(ds)):
+        assert asyncio.run(venue_stop.reconcile_venue_stops(client, 2)) == 1
+    client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xleft"])

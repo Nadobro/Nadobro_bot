@@ -213,41 +213,6 @@ def test_a_user_widened_stop_shrinks_the_rung_never_grows_it():
         assert plan.rung_quote * 4 * (band + TAKER_ROUND_TRIP_RATE) <= Decimal("2.0") + Decimal("1e-9")
 
 
-def test_the_rails_orphan_sweep_keeps_the_engines_linked_stop(monkeypatch):
-    """`reconcile_venue_stops` cancels reduce-only mid-price stops it did not place;
-    the Reverse Grid's trailing stop is one too — but it is intent-linked, so it
-    must survive the sweep (the rail's own unlinked stop is still swept)."""
-    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
-    from src.nadobro.strategy.venue_stop import reconcile_venue_stops
-
-    class _C:
-        network = "mainnet"
-
-        def __init__(self):
-            self.cancelled = []
-
-        async def get_trigger_orders(self, *, product_ids=None, **kw):
-            return [
-                {"digest": "0xengine", "reduce_only": True, "trigger": {"mid_price_below": "1"}},
-                {"digest": "0xrail", "reduce_only": True, "trigger": {"mid_price_below": "1"}},
-            ]
-
-        async def cancel_trigger_orders(self, *, product_id, digests):
-            self.cancelled.append(list(digests))
-            return {"success": True}
-
-    async def _db(fn, *a, **k):
-        return fn(*a, **k)
-
-    c = _C()
-    with ExitStack() as es:
-        es.enter_context(mock.patch("src.nadobro.core.async_utils.run_blocking_db", _db))
-        es.enter_context(mock.patch("src.nadobro.models.database.get_bot_linked_digests",
-                                    lambda network, ds, session_id=None: {"0xengine"}))
-        n = asyncio.run(reconcile_venue_stops(c, 2))
-    assert n == 1 and c.cancelled == [["0xrail"]]
-
-
 def _recording_sweep_mocks(calls: dict):
     """Async doubles for the sweep + the rail's stop cancel, driven by the SYNC
     stop path under test (which runs them through its own event loop)."""
@@ -287,3 +252,24 @@ def test_manual_stop_cancels_the_rails_venue_stop_and_sweeps_triggers(monkeypatc
     assert "keep_protective=not bool(close_res.get(\"success\"))" in src
     assert src.index("close_res = cleanup_strategy_positions(telegram_id, network, state)") < src.index(
         "keep_protective=not bool(close_res.get(\"success\"))")
+
+
+def test_the_rails_stop_is_kept_while_the_position_stays_open():
+    """Handover (d): the rail's stop is tagged now, so the sweep selects it. A boot
+    stand-down leaves the position open and must leave that stop armed too, and tag it
+    (a stop placed by the build before has none) so the next run can clear it."""
+    from src.nadobro.trading import order_intents
+
+    c = _Client([_row("0xrung"), _row("0xRAIL")])
+    state = {"strategy": "grid", "product": "BTC", "strategy_session_id": 9,
+             "_venue_stop": {"product_id": 2, "digests": ["0xRAIL"]}}
+    tagged = []
+    with mock.patch("src.nadobro.config.get_product_id", lambda *_a, **_k: 2), \
+         mock.patch.object(order_intents, "link_digest_intent",
+                           lambda d, net, **kw: tagged.append((d, net, kw)) or True):
+        res = _run(vt.cancel_session_trigger_orders_for_state(c, "mainnet", state, keep_protective=True),
+                   _linked("0xrung", "0xrail"))
+        assert c.cancelled == [(2, ["0xrung"])] and res["kept_protective"] == ["0xrail"]
+        assert [(d, net, kw["reduce_only"]) for d, net, kw in tagged] == [("0xRAIL", "mainnet", True)]
+        _run(vt.cancel_session_trigger_orders_for_state(c, "mainnet", state), _linked("0xrung", "0xrail"))
+        assert sorted(c.cancelled[-1][1]) == ["0xrail", "0xrung"], "flat: it goes as well"
