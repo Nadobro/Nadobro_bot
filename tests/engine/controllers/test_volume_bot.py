@@ -8,6 +8,7 @@ from tests.engine._mock_nado import MockNadoAdapter
 from src.nadobro.engine.controllers.volume_bot import VolumeBotController
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+from src.nadobro.engine.types import TradeType
 
 
 def _vb_kwargs(configs, *, adapter=None):
@@ -609,6 +610,63 @@ def test_session_loss_limit_fires_on_a_held_losing_bag():
         assert c.stop_reason == "session_loss_limit"
         assert c.entry_base - c.sold_base == 0              # nothing left held
         assert c.session_realized_pnl_usd < Decimal("-2")
+
+    asyncio.run(body())
+
+
+def test_a_partly_filled_resting_sell_is_not_marked_as_a_full_bag():
+    """VOL-STUCK-BAG review: fills on the LIVE sell are booked only when it
+    terminates. Marking the whole buy at the bid turned 0.6 already sold at 100
+    into a phantom -$5 and fired the $3 stop on a true loss of about -$2."""
+    async def body():
+        adapter, orch, c = _held_bag({
+            "vol_max_cycle_loss_bp": 5, "vol_session_loss_limit_usd": "3",
+        })
+        await orch.spawn_controller(c)
+        adapter.fill_order(orch.get(c.buy_id).order.id, price=Decimal("100"))
+        await orch.tick_controller(c.id)
+        sell = orch.get(c.sell_id)
+        adapter.fill_order(
+            sell.order.id, amount=sell.order.amount_base * Decimal("0.6"),
+            price=Decimal("100"), partial=True,
+        )
+        adapter.set_mid(Decimal("95"))
+        c._last_bag_check_ts = 0.0
+        await orch.tick_controller(c.id)
+
+        assert c._open_cycle_pnl(Decimal("95")) > Decimal("-2.1")
+        assert c._emergency_exit_reason == ""
+        assert c.completed is False
+
+    asyncio.run(body())
+
+
+def test_an_unreadable_book_during_a_cross_never_places_a_second_sell():
+    """VOL-CROSS-ORPHANS-SELL: a failed book read inside the cross flipped the
+    controller to market_closed with the sell still LIVE; the next tick placed a
+    second sell for the same base — two fills against one buy."""
+    async def body():
+        adapter, orch, c = _held_bag({
+            "vol_max_cycle_loss_bp": 5, "vol_session_loss_limit_usd": "2",
+        })
+        await orch.spawn_controller(c)
+        adapter.fill_order(orch.get(c.buy_id).order.id, price=Decimal("100"))
+        await orch.tick_controller(c.id)
+        first_sell = orch.get(c.sell_id)
+
+        adapter.fail_on = {"order_book"}
+        adapter.fail_remaining = 1
+        assert await c._cross_leg(first_sell, TradeType.SELL) is False
+        assert c.phase == "pending_close_fill"
+        assert c.sell_id == first_sell.id
+        assert first_sell.order.id not in adapter.cancelled
+
+        await orch.tick_controller(c.id)
+        live_sells = [
+            o for o in adapter._orders.values()
+            if o.side is TradeType.SELL and o.id not in adapter.cancelled
+        ]
+        assert len(live_sells) == 1
 
     asyncio.run(body())
 

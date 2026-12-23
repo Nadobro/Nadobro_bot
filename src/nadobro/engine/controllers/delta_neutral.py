@@ -227,10 +227,12 @@ class DeltaNeutralController(Controller):
         if venue == 0:
             return Decimal(0), Decimal(0)
 
-        # NET un-sold base this controller is accountable for. Perp exposure is
-        # position-scoped (it nets out on the venue), so only spot needs the cap.
-        if pair != self.long_pair:
-            return venue, Decimal(0)
+        # NET base this controller is accountable for, on BOTH legs.
+        # DN-SWEEP-CLOSES-USER-PERP (2026-12-23): the perp leg used to return the
+        # whole venue position ("it nets out on the venue"), so a start over a
+        # user's own -2 short swept all of it with a reduce-only BUY. The perp is
+        # capped at this session's own net short exactly as the spot is capped at
+        # its own net buys, and only on the side the session is actually on.
 
         # DN-ATTRIBUTION: prefer the PERSISTED per-session fills. The in-memory
         # hold is not a reliable answer to "what did this session buy?" —
@@ -240,7 +242,7 @@ class DeltaNeutralController(Controller):
         # trades_<network> rows for that session correctly show 0.0031 bought vs
         # 0.00155 sold, so this can close a genuine orphan while still never
         # reaching a balance the session did not buy.
-        owned: Optional[Decimal] = None
+        owned_signed: Optional[Decimal] = None
         provider = self.cfg("session_fill_provider")
         if callable(provider):
             try:
@@ -248,17 +250,23 @@ class DeltaNeutralController(Controller):
                 if inspect.isawaitable(result):
                     result = await result
                 if result is not None:
-                    owned = abs(_dec(result))
+                    owned_signed = _dec(result)
             except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(fall back to the in-memory book below)
                 logger.warning(
                     "delta_neutral: session-fill attribution failed on %s: %s", pair, exc,
                 )
-        if owned is None:
+        if owned_signed is None:
             if self.inventory is None:
                 return venue, Decimal(0)
             hold = self.inventory.get(self.user_id, pair, self.id)
-            owned = abs(_dec(getattr(hold, "buy_amount_base", 0) or 0)
-                        - _dec(getattr(hold, "sell_amount_base", 0) or 0))
+            owned_signed = (_dec(getattr(hold, "buy_amount_base", 0) or 0)
+                            - _dec(getattr(hold, "sell_amount_base", 0) or 0))
+        if owned_signed == 0 or (owned_signed > 0) != (venue > 0):
+            # Nothing of ours there, or the account sits on the OTHER side (the
+            # session's leg is netted inside the user's own position): a
+            # reduce-only order would trade the user's position, not ours.
+            return Decimal(0), venue
+        owned = abs(owned_signed)
         if abs(venue) <= owned:
             return venue, Decimal(0)
         sign = Decimal(1) if venue > 0 else Decimal(-1)

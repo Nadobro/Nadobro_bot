@@ -125,11 +125,15 @@ class _FakeClient:
         return [{"product_id": 2, "signed_amount": self.signed}]
 
 
-def _close_legs(monkeypatch, *, owned, ro, perp_signed, session_id=7):
+def _close_legs(monkeypatch, *, owned, ro, perp_signed, session_id=7, fill_frac=1.0):
     closes, sells = [], []
+
+    client = _FakeClient(perp_signed)
 
     def fake_close(telegram_id, product, size=None, **kw):
         closes.append(size)
+        assert kw.get("cancel_open_orders") is False   # never wipe the user's orders
+        client.signed += size * fill_frac              # buying back a short
         return {"success": True}
 
     def fake_sell(telegram_id, asset, size, is_buy, **kw):
@@ -139,7 +143,7 @@ def _close_legs(monkeypatch, *, owned, ro, perp_signed, session_id=7):
 
     monkeypatch.setattr(ts, "get_user", lambda _t: None)
     monkeypatch.setattr(ts, "get_user_readonly_client", lambda *a, **k: ro)
-    monkeypatch.setattr(ts, "get_user_nado_client", lambda *a, **k: _FakeClient(perp_signed))
+    monkeypatch.setattr(ts, "get_user_nado_client", lambda *a, **k: client)
     monkeypatch.setattr(
         ts, "_normalize_net_positions",
         lambda rows: {int(r["product_id"]): r for r in rows},
@@ -184,6 +188,7 @@ def test_stop_never_sells_a_users_own_long_perp(monkeypatch):
     )
     assert closes == []
     assert sells == [1.0]
+    assert res["success"] is True and "inside your own long" in res["note"]
 
 
 def test_a_session_that_bought_nothing_sells_nothing(monkeypatch):
@@ -192,3 +197,15 @@ def test_a_session_that_bought_nothing_sells_nothing(monkeypatch):
     assert res["success"] is True
     assert closes == [] and sells == []
     assert ro.size == 3.0
+
+
+def test_a_partly_filled_perp_close_is_reported_not_hidden(monkeypatch):
+    """The sized close is a market order and can partly fill; close_position only
+    verifies a FULL close. The verdict is the position itself."""
+    ro = _FakeRO(size=1.0, mid=100.0)
+    res, closes, sells = _close_legs(
+        monkeypatch, owned={1: 1.0, 2: -1.0}, ro=ro, perp_signed=-2.5, fill_frac=0.4,
+    )
+    assert closes == [1.0]
+    assert res["success"] is False
+    assert "NOT fully closed" in res["error"]

@@ -380,12 +380,35 @@ class VolumeBotController(Controller):
     def _open_cycle_pnl(self, bid: Decimal) -> Decimal:
         """Net PnL of the cycle in flight if the held base were sold at ``bid``
         as taker right now (fees on both legs included)."""
-        remaining = max(Decimal(0), self.entry_base - self.sold_base)
+        # Fills on the LIVE resting sell are not in sold_* yet (they are booked
+        # when it terminates). Leaving them out marked an almost-sold bag as if
+        # all of it were still held at the bid and fired the stop early.
+        live_base, live_quote, live_fee = self._live_sell_fill()
+        sold_base = self.sold_base + live_base
+        remaining = max(Decimal(0), self.entry_base - sold_base)
         exit_value = remaining * bid * (Decimal(1) - self._taker_all_in_rate())
         return (
-            self.sold_quote - self.sold_fee_quote + exit_value
+            self.sold_quote + live_quote - self.sold_fee_quote - live_fee + exit_value
             - self.entry_quote - self.entry_fee_quote
         )
+
+    def _live_sell_fill(self) -> tuple[Decimal, Decimal, Decimal]:
+        """``(base, quote, fee)`` filled so far on the current sell executor when
+        it has not been booked into the cycle accumulators yet."""
+        zero = (Decimal(0), Decimal(0), Decimal(0))
+        if self.sell_id is None or self.sell_id in self._accounted_sells:
+            return zero
+        ex = self.orchestrator.get(self.sell_id)
+        order = getattr(ex, "order", None) if ex is not None else None
+        if order is None:
+            return zero
+        base = _dec(getattr(order, "filled_base", 0) or 0)
+        if base <= 0:
+            return zero
+        quote = _dec(getattr(order, "filled_quote", 0) or 0)
+        if quote <= 0:
+            quote = base * _dec(getattr(order, "price", 0) or 0)
+        return base, quote, _dec(getattr(order, "fee_quote", 0) or 0)
 
     def _session_loss_breached_with_bag(self, bid: Decimal) -> bool:
         """VOL-STUCK-BAG: the session limit judged INCLUDING held inventory.
@@ -743,11 +766,23 @@ class VolumeBotController(Controller):
             return True
         return await self._start_sell_cycle(remaining)
 
-    async def _cross_leg(self, ex: Executor, side: TradeType) -> bool:
+    async def _cross_leg(
+        self, ex: Executor, side: TradeType,
+        touch: Optional[tuple[Decimal, Decimal]] = None,
+    ) -> bool:
         """Finish a stalled leg with a marketable LIMIT through the touch —
         still a limit order (price-bounded), fills immediately as taker."""
-        touch = await self._touch()
         if touch is None:
+            touch = await self._touch()
+        if touch is None:
+            if side is TradeType.SELL:
+                # VOL-CROSS-ORPHANS-SELL: the sell is still LIVE on the venue.
+                # Flipping to market_closed here made the next tick place a
+                # SECOND sell for the same base without cancelling this one —
+                # two fills against one buy, the extra out of the user's own
+                # coins. One unreadable book is not a closed market: leave the
+                # resting sell as it is and try again next tick.
+                return False
             self._enter_market_closed()
             return False
         bid, ask = touch
@@ -1124,7 +1159,8 @@ class VolumeBotController(Controller):
                             self.trading_pair, self.id,
                         )
                         self._emergency_exit_reason = "session_loss_limit"
-                        await self._cross_leg(sell_ex, TradeType.SELL)
+                        # Reuse the book just read: a second read can fail.
+                        await self._cross_leg(sell_ex, TradeType.SELL, touch)
                         return
                 # Maker-only rescue mechanic (see the buy leg above).
                 if (

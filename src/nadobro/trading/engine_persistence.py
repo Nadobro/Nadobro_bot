@@ -184,6 +184,34 @@ def resolve_running_session_id(strategy: str, user_id: int, network: str) -> Opt
     return int(row["id"]) if row and row.get("id") is not None else None
 
 
+# How long after a session is finalized its engine may still be flattening.
+_STOPPING_SESSION_WINDOW_SECONDS = 600
+
+
+def resolve_stopping_session_id(strategy: str, user_id: int, network: str) -> Optional[int]:
+    """The session that was JUST stopped for this strategy/user/network.
+
+    STOP-FILLS-UNATTRIBUTED (2026-12-23): Stop finalizes the session (status
+    leaves 'running') and only then stops the engine, whose executors close
+    their positions. Those closing fills found no running session and were
+    dropped — so the session's persisted net still showed its legs OPEN, and the
+    Delta Neutral cleanup that sizes from that net sold the leg a second time,
+    out of the user's own coins. A fill arriving with no running session, within
+    this window of a stop, belongs to the session being stopped.
+    """
+    from src.nadobro.db import query_one
+
+    row = query_one(
+        "SELECT id FROM strategy_sessions "
+        "WHERE user_id = %s AND network = %s AND strategy = %s AND status <> 'running' "
+        "AND stopped_at IS NOT NULL "
+        "AND stopped_at >= NOW() - make_interval(secs => %s) "
+        "ORDER BY stopped_at DESC LIMIT 1",
+        (int(user_id), str(network), str(strategy), int(_STOPPING_SESSION_WINDOW_SECONDS)),
+    )
+    return int(row["id"]) if row and row.get("id") is not None else None
+
+
 def resolve_session_id_for_controller(controller_id: str) -> Optional[int]:
     parsed = _parse_controller_id(controller_id)
     if parsed is None:
@@ -251,7 +279,16 @@ class DbTradeRecorder:
     """
 
     def _resolve_session_id(self, strategy: str, user_id: int, network: str) -> Optional[int]:
-        return resolve_running_session_id(strategy, user_id, network)
+        running = resolve_running_session_id(strategy, user_id, network)
+        if running is not None:
+            return running
+        # A new run is always 'running' and wins above; this only catches the
+        # closing fills of the run that is being stopped right now.
+        try:
+            return resolve_stopping_session_id(strategy, user_id, network)
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(no attribution, as before this fallback existed)
+            _recorder_logger.debug("stopping-session lookup failed", exc_info=True)
+            return None
 
     def record(
         self,

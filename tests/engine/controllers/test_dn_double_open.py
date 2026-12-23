@@ -517,3 +517,31 @@ def test_no_provider_configured_keeps_the_previous_book_behaviour():
         sweepable, _ = await c._sweepable_net_base("BTC-USDT0")
         assert sweepable == Decimal("0.00155")
     asyncio.run(body())
+
+
+def test_the_perp_sweep_never_touches_a_position_the_session_did_not_open():
+    """DN-SWEEP-CLOSES-USER-PERP: the perp leg returned the WHOLE venue position
+    as sweepable, so a start over the user's own -2 short bought all of it back.
+    The perp is capped at this session's own net short, on its own side only."""
+    async def body():
+        perp = "BTC-PERP"
+        adapter = MockNadoAdapter(mid=Decimal("63890"), venue_held={perp: Decimal("-2")})
+        orch = ExecutorOrchestrator()
+        inv = InventoryRepository()
+        c = _controller(adapter, orch, inventory=inv)
+        perp = c.short_pair
+        adapter.venue_held = {perp: Decimal("-2")}
+
+        # The session opened nothing: all of it is the user's.
+        assert await c._sweepable_net_base(perp) == (Decimal(0), Decimal("-2"))
+
+        # The session shorted 0.5 of it: only that much is ours to buy back.
+        inv.apply_fill(1, perp, c.id, TradeType.SELL, Decimal("0.5"), Decimal("63890"), Decimal(0))
+        assert await c._sweepable_net_base(perp) == (Decimal("-0.5"), Decimal("-1.5"))
+
+        # The account is net LONG there (our short is netted inside the user's
+        # long): a reduce-only order would sell THEIR long. Leave it.
+        adapter.venue_held = {perp: Decimal("3")}
+        assert await c._sweepable_net_base(perp) == (Decimal(0), Decimal("3"))
+
+    asyncio.run(body())

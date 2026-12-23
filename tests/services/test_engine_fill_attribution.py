@@ -180,3 +180,40 @@ def test_recorder_still_skips_sessionless_non_desk_fill():
             "0.01", "63000", "0.4", order_id="0xstale",
         )
     assert inserted == []
+
+
+def test_a_fill_during_stop_is_attributed_to_the_session_being_stopped():
+    """STOP-FILLS-UNATTRIBUTED: Stop finalizes the session and THEN the engine
+    closes its legs. With no 'running' session those closing fills were dropped,
+    the session's persisted net still showed the legs open, and the Delta
+    Neutral cleanup sold the leg again out of the user's own coins."""
+    rec = DbTradeRecorder()
+    with patch(
+        "src.nadobro.trading.engine_persistence.resolve_running_session_id", return_value=None,
+    ), patch(
+        "src.nadobro.trading.engine_persistence.resolve_stopping_session_id", return_value=167,
+    ):
+        assert rec._resolve_session_id("dn", 42, "mainnet") == 167
+    # A new run is 'running' and always wins over a just-stopped one.
+    with patch(
+        "src.nadobro.trading.engine_persistence.resolve_running_session_id", return_value=168,
+    ), patch(
+        "src.nadobro.trading.engine_persistence.resolve_stopping_session_id", return_value=167,
+    ):
+        assert rec._resolve_session_id("dn", 42, "mainnet") == 168
+
+
+def test_the_stopping_session_lookup_is_bounded_and_excludes_running():
+    seen: list = []
+
+    def fake_query_one(sql, params):
+        seen.append((sql, params))
+        return {"id": 167}
+
+    from src.nadobro.trading import engine_persistence as ep
+
+    with patch("src.nadobro.db.query_one", side_effect=fake_query_one):
+        assert ep.resolve_stopping_session_id("dn", 42, "mainnet") == 167
+    sql, params = seen[0]
+    assert "status <> 'running'" in sql and "stopped_at >= NOW()" in sql
+    assert params == (42, "mainnet", "dn", ep._STOPPING_SESSION_WINDOW_SECONDS)

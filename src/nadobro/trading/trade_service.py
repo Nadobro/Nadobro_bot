@@ -2651,6 +2651,13 @@ def close_position(
     except Exception as exc:
         order_errors.append(f"{_UNKNOWN_BOOK}: isolated senders could not be enumerated ({exc})")
         pre_close_senders = [None]
+    # ``cancel_open_orders=False``: a caller that closes only ITS OWN slice of the
+    # position (Delta Neutral, whose legs are market orders and rest nothing)
+    # must not wipe the user's own resting orders on the product.
+    cancel_open_orders = bool(kwargs.get("cancel_open_orders", True))
+    if not cancel_open_orders:
+        pre_close_senders = []
+        order_errors = []
     for snd in pre_close_senders:
         c_count, c_errs = _cancel_open_orders_for_product(client, product_id, sender=snd)
         cancelled_orders += c_count
@@ -2800,9 +2807,13 @@ def close_position(
     # a cache/empty fallback and never returns None, so the position side cannot fail
     # loud here — the order side is the session-312 mechanism.)
     # AUDIT-SWEEP-2026-09-04-CLOSE-ALL-UNKNOWN-BOOK-POS-BRANCH
-    still_resting, verify_errors = _resting_orders_by_sender(
-        client, only_pid=product_id, known_pids=[product_id], network=selected_network,
-    )
+    if cancel_open_orders:
+        still_resting, verify_errors = _resting_orders_by_sender(
+            client, only_pid=product_id, known_pids=[product_id], network=selected_network,
+        )
+    else:
+        # Orders left resting are the user's own and are not ours to judge.
+        still_resting, verify_errors = {}, []
     post_open_orders = sum(len(d) for d in still_resting.values())
     for err in verify_errors:
         logger.warning("close verify: open-orders read failed for %s — %s", product, err)
@@ -2942,15 +2953,16 @@ def _dn_session_owned_base(strategy_session_id: int | None, network: str) -> dic
         return None
 
 
-def _venue_position_is_short(telegram_id: int, product_id: int | None, network: str) -> bool:
-    """True only when the account's net position on ``product_id`` is short."""
+def _venue_signed_position(telegram_id: int, product_id: int | None, network: str) -> float:
+    """The account's net signed position on ``product_id`` (0.0 when flat).
+    Raises when the venue cannot be read — unknown is never read as flat."""
     if product_id is None:
-        return False
+        return 0.0
     client = get_user_nado_client(telegram_id, network=network)
     if not client:
-        return False
+        raise RuntimeError("Wallet client unavailable for the position read.")
     pos = _normalize_net_positions(client.get_all_positions() or []).get(int(product_id))
-    return bool(pos) and float(pos.get("signed_amount", 0) or 0) < 0
+    return float((pos or {}).get("signed_amount", 0) or 0)
 
 
 def close_delta_neutral_legs(
@@ -3003,13 +3015,22 @@ def close_delta_neutral_legs(
     perp_close_size = max(0.0, -perp_owned)
 
     perp_result: dict = {"success": True, "skipped": True}
+    netted_short = 0.0
     try:
-        if perp_close_size > 0 and not _venue_position_is_short(
-            telegram_id, perp_product_id, selected_network
-        ):
+        pre_perp = (
+            _venue_signed_position(telegram_id, perp_product_id, selected_network)
+            if perp_close_size > 0 else 0.0
+        )
+        if perp_close_size > 0 and pre_perp >= 0:
             # The account is flat or net LONG there: a reduce-only "close" would
-            # sell the user's own long. The session's short is already netted out.
-            perp_close_size = 0.0
+            # sell the user's own long. The session's short sits netted inside it.
+            netted_short, perp_close_size = (perp_close_size if pre_perp > 0 else 0.0), 0.0
+            if netted_short > 0:
+                logger.warning(
+                    "dn close: session %s short of %s %s is netted inside the user's own "
+                    "long — not closed by the bot", strategy_session_id, netted_short, perp_product,
+                )
+        perp_close_size = min(perp_close_size, abs(pre_perp))
         close_result = (
             close_position(
                 telegram_id,
@@ -3018,10 +3039,25 @@ def close_delta_neutral_legs(
                 network=selected_network,
                 source=source,
                 strategy_session_id=strategy_session_id,
+                cancel_open_orders=False,
             )
             if perp_close_size > 0
             else {"success": False, "error": f"No open positions on {perp_product}."}
         )
+        if close_result.get("success") and perp_close_size > 0:
+            # A sized close is not verified by close_position (it only verifies a
+            # FULL close), and a market order can partly fill. Judge by the
+            # position itself so a half-closed short is never reported as done.
+            post_perp = _venue_signed_position(telegram_id, perp_product_id, selected_network)
+            closed = abs(pre_perp) - abs(post_perp)
+            if closed < perp_close_size * 0.99:
+                close_result = {
+                    "success": False,
+                    "error": (
+                        f"{perp_product} short leg NOT fully closed: {max(0.0, perp_close_size - closed):,.6f} "
+                        "still open — close it from Portfolio."
+                    ),
+                }
         if close_result.get("success") or "No open positions" in str(close_result.get("error") or ""):
             perp_result = close_result if close_result.get("success") else {"success": True, "skipped": True}
         else:
@@ -3053,12 +3089,19 @@ def close_delta_neutral_legs(
 
     success = bool(perp_result.get("success")) and bool(spot_result.get("success"))
     if success:
-        return {
+        out = {
             "success": True,
             "asset": asset,
             "perp": perp_result,
             "spot": spot_result,
         }
+        if netted_short > 0:
+            out["note"] = (
+                f"This run's {netted_short:,.6f} {perp_product} short is inside your own long "
+                f"position, so the bot left it. Your long is {netted_short:,.6f} smaller than "
+                "before the run; buy that back if you want it restored."
+            )
+        return out
 
     return {
         "success": False,
