@@ -4449,6 +4449,8 @@ async def _evaluate_session_pnl_rail(
         get_live_session_snapshot, telegram_id, network, sess,
         state=state, client=client,
     )
+    from src.nadobro.strategy.engine_runtime import note_run_venue_position
+    note_run_venue_position(telegram_id, network, strategy, snap)
     if float(snap.get("margin") or 0.0) <= 0:
         # No margin basis to measure a % against — skip rather than divide by zero.
         return None

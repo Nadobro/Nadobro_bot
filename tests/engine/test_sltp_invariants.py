@@ -2531,3 +2531,39 @@ def test_an_edit_never_loosens_a_running_volume_stop():
         state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
         er._hold_vol_run_terms(state)
         assert (state["sl_pct"], state["target_volume_usd"]) == want
+
+
+def test_mid_never_opens_against_a_position_the_user_already_closed():
+    """sameproductcontention-5-manual-close-desyncs-inventory: Mid knows only its own
+    fills, so after a hand close it rested ordinary asks against nothing and built a real
+    short up to twice its cap. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import asyncio
+    import time
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter, hold = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False), InventoryRepository()
+    orch = ExecutorOrchestrator()
+    c = MarketMakingController(
+        controller_id="m", user_id=1, adapter=adapter, inventory=hold, orchestrator=orch,
+        configs={"trading_pair": "BTC-PERP", "order_amount_quote": "100", "spread_pct": "0.001"},
+    )
+
+    def asks():
+        return [o for o in adapter._orders.values()
+                if o.side is TradeType.SELL and not o.state.is_terminal]
+
+    async def go():
+        await orch.spawn_controller(c)
+        hold.apply_fill(1, "BTC-PERP", "m", TradeType.BUY, 1, 100)
+        await orch.tick_controller(c.id)
+        assert asks()
+        for i in range(2):
+            c.note_venue_base("0", time.time() + 60 + i)
+            await orch.tick_controller(c.id)
+        assert not asks()
+    asyncio.run(go())

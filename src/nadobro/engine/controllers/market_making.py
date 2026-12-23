@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Tuple
 
 from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, AdapterThrottled
 from src.nadobro.engine.controllers.controller_base import Controller
+from src.nadobro.engine.inventory import InventoryRepository, PositionHold
 from src.nadobro.engine.executors.order_executor import OrderExecutor, OrderExecutorConfig
 from src.nadobro.engine.risk import ExecutorRequest
 from src.nadobro.engine.types import ExecutionStrategy, OrderType, TradeType, _dec
@@ -63,6 +64,8 @@ _THROTTLE_HOLD_MAX_S = env_float("NADO_THROTTLE_HOLD_MAX_SECONDS", 120.0)
 # confirm gone (see _own_unknown_replacement). No plan reaches it, so the retire
 # pass retries their cancel every tick.
 _RETIRING_LEVEL_BASE = 1000
+# A venue position read this close to our newest fill may not include it.
+_VENUE_READ_MARGIN_S = 5.0
 
 
 def _safe_levels(value: object) -> int:
@@ -104,6 +107,14 @@ class MarketMakingController(Controller):
         self.spread_bid_pct = _dec(self.cfg("spread_bid_pct", "0.001"))
         self.spread_ask_pct = _dec(self.cfg("spread_ask_pct", "0.001"))
         self.order_amount_quote = _dec(self.cfg("order_amount_quote", "10"))
+        # The rail's reads of the run's venue position (see ``_check_venue_base``).
+        self._venue_read: Optional[tuple[Decimal, float]] = None
+        self._venue_judged_at = 0.0
+        self._filled = (Decimal(0), Decimal(0))
+        self._filled_at = 0.0
+        self._venue_before_run = Decimal(0)
+        self._venue_offset = Decimal(0)
+        self._venue_misses = 0
         self.price_distance_tolerance = _dec(self.cfg("price_distance_tolerance", "0.0005"))
         _mb = self.cfg("max_base_quote")
         self.max_base_quote = _dec(_mb) if _mb is not None else None
@@ -372,8 +383,61 @@ class MarketMakingController(Controller):
     def _base_value(self, mid: Decimal) -> Decimal:
         if self.inventory is None:
             return Decimal(0)
-        hold = self.inventory.get(self.user_id, self.trading_pair, self.id)
-        return hold.net_amount_base * mid
+        hold = self._read_hold(self.inventory)
+        # Plus what the venue proved the fills do not explain (0 unless a hand close
+        # or the like was confirmed, see ``_check_venue_base``).
+        return (hold.net_amount_base + self._venue_offset) * mid
+
+    def _read_hold(self, inventory: InventoryRepository) -> PositionHold:
+        """This run's fills, noting when they last changed: the stored inventory of a
+        live run does not say."""
+        hold = inventory.get(self.user_id, self.trading_pair, self.id)
+        filled = (hold.buy_amount_base, hold.sell_amount_base)
+        if filled != self._filled:
+            self._filled, self._filled_at = filled, time.time()
+        return hold
+
+    def note_venue_base(self, base: object, read_at: float) -> None:
+        """The run's position as the venue reported it at ``read_at`` (epoch seconds),
+        read by the session SL/TP rail. Mid only; judged on the next tick, once the
+        fills up to then have been absorbed."""
+        if read_at > self._venue_judged_at:
+            self._venue_read = (_dec(base), float(read_at))
+
+    def _venue_tolerance(self, mid: Decimal) -> Decimal:
+        """The smallest difference that matters: a lot, or a tenth of one side."""
+        return max(self.adapter.lot_size(self.trading_pair),
+                   self.order_amount_quote / mid / Decimal(10))
+
+    def _check_venue_base(self, mid: Decimal) -> None:
+        """sameproductcontention-5: Mid only knows its own fills. After the user closed
+        the position by hand it went on resting ordinary asks against nothing, up to
+        twice its cap short. Two separate reads that disagree with the fills settle it."""
+        if self._venue_read is None or self.inventory is None or mid <= 0:
+            return
+        (base, read_at), self._venue_read = self._venue_read, None
+        hold = self._read_hold(self.inventory)
+        if read_at <= self._filled_at + _VENUE_READ_MARGIN_S:
+            return                      # may be older than our newest fill: proves nothing
+        self._venue_judged_at = read_at
+        if hold.buy_amount_base == 0 and hold.sell_amount_base == 0:
+            # Nothing of this run's yet, so what is there was there before it.
+            self._venue_before_run, self._venue_offset, self._venue_misses = base, Decimal(0), 0
+            return
+        offset = base - self._venue_before_run - hold.net_amount_base
+        if abs(offset) <= self._venue_tolerance(mid):
+            self._venue_offset, self._venue_misses = Decimal(0), 0
+            return
+        self._venue_misses += 1
+        if self._venue_misses < 2:
+            return
+        if self._venue_offset == 0:
+            logger.warning(
+                "mid %s: the venue holds %s base, this run's fills say %s; quoting only what "
+                "reduces the real position", self.trading_pair,
+                hold.net_amount_base + offset, hold.net_amount_base,
+            )
+        self._venue_offset = offset
 
     async def _touch_targets(self) -> Optional[tuple[Decimal, Decimal, Decimal]]:
         """(target_bid, target_ask, book_mid) glued to the touch, or None when
@@ -759,6 +823,7 @@ class MarketMakingController(Controller):
         await self._refresh_alpha(mid)
         await self._refresh_markout_widen()
         await self._refresh_levels()
+        self._check_venue_base(mid)
         base_value = self._base_value(mid)
         at_max = self.max_base_quote is not None and base_value >= self.max_base_quote
         at_min = self.min_base_quote is not None and base_value <= self.min_base_quote
@@ -790,6 +855,15 @@ class MarketMakingController(Controller):
             net = base_value
             allow_buy = allow_buy and net < 0    # buying only reduces a short
             allow_sell = allow_sell and net > 0  # selling only reduces a long
+        if self._venue_offset != 0:
+            # The rules above were judged on fills the venue contradicts. Judge the
+            # real position: only what brings it closer to flat, until they agree
+            # again or the user restarts the run.
+            real, least = base_value / mid, self._venue_tolerance(mid)
+            allow_buy, allow_sell = real < -least, real > least
+            if not self.gate_paused:
+                # A venue hold, never a gate verdict (see evaluate_quote_gate).
+                self.gate_verdict, self.gate_reason = "PAUSE", "venue_position_changed"
 
         # ATR auto-spread (Phase 3): scale the quoted spread with realized
         # volatility so captured edge stays ahead of fees as conditions move.

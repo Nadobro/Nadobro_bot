@@ -3,6 +3,8 @@ engine cycle to the next: rebuilds, live setting edits and order-size caps."""
 from __future__ import annotations
 
 import asyncio
+import time
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -25,6 +27,8 @@ def engine(monkeypatch):
 
     p = monkeypatch.setattr
     hold = InventoryRepository()
+    # Like the stored inventory a live run uses, which does not say when it changed.
+    p(hold, "get", lambda *a, _get=hold.get: replace(_get(*a), updated_at=0.0))
     adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
     p(er, "RUNTIME", er.EngineRuntime())
     p(er, "_remote_active", lambda *_a: False)
@@ -224,4 +228,116 @@ def test_fewer_delta_neutral_cycles_end_the_run_instead_of_opening_another(engin
         c.wait_until = 0.0
         res = await engine.cycle(state)
         assert res.get("done") is True and len(engine.adapter.placed) == placed
+    asyncio.run(go())
+
+
+# -- sameproductcontention-5-manual-close-desyncs-inventory ----------------------
+
+def _resting(rig, side):
+    return [o for o in rig.adapter._orders.values() if o.side is side and not o.state.is_terminal]
+
+
+def _venue(rig, base, at, **over):
+    """What the SL/TP rail read for this run after an engine cycle."""
+    rig.er.note_run_venue_position(UID, NET, "mid", {
+        "net_base": float(base), "position_synced_ts": at, "position_known": True,
+        "position_estimated": False, "position_unknown": False, **over})
+
+
+async def _hand_closed(rig, state):
+    """Mid is long one deployment, then the user closes it by hand."""
+    await rig.cycle(state)
+    _long(rig, Decimal(1))
+    await rig.cycle(state)
+    assert _resting(rig, TradeType.SELL) and not _resting(rig, TradeType.BUY)
+    return time.time() + 60
+
+
+def test_mid_stops_selling_a_position_the_user_closed_by_hand(engine):
+    async def go():
+        state = _mid()
+        t = await _hand_closed(engine, state)
+        for i in range(2):                                      # two separate reads
+            _venue(engine, 0, t + i)
+            res = await engine.cycle(state)
+        assert not _resting(engine, TradeType.SELL), "an ask that would open a real short"
+        assert not _resting(engine, TradeType.BUY)
+        assert res["engine_diag"]["gate_reason"] == "venue_position_changed"
+        # The venue agrees again: quoting goes on.
+        _venue(engine, 1, t + 5)
+        res = await engine.cycle(state)
+        assert _resting(engine, TradeType.SELL) and res["engine_diag"]["gate_verdict"] == "QUOTE"
+    asyncio.run(go())
+
+
+def test_a_hidden_short_can_still_be_bought_back(engine):
+    async def go():
+        state = _mid(notional_usd=200.0, cycle_notional_usd=200.0)
+        await engine.cycle(state)
+        _long(engine, Decimal("0.5"))
+        t = time.time() + 60
+        for i in range(2):
+            _venue(engine, -1, t + i)
+            await engine.cycle(state)
+        assert _resting(engine, TradeType.BUY) and not _resting(engine, TradeType.SELL)
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("why", ["one_read", "same_read_twice", "estimated", "unknown",
+                                 "unread", "older_than_the_last_fill", "no_timestamp", "within_a_lot"])
+def test_mid_keeps_quoting_when_the_venue_read_proves_nothing(engine, why):
+    over = {"estimated": {"position_estimated": True}, "unknown": {"position_unknown": True},
+            "unread": {"position_known": False}}.get(why, {})
+
+    async def go():
+        state = _mid()
+        t = await _hand_closed(engine, state)
+        if why == "older_than_the_last_fill":
+            t -= 120
+        for i in range(1 if why == "one_read" else 3):
+            at = 0.0 if why == "no_timestamp" else t + (0 if why == "same_read_twice" else i)
+            _venue(engine, 0.999 if why == "within_a_lot" else 0, at, **over)
+            res = await engine.cycle(state)
+        assert _resting(engine, TradeType.SELL) and res["engine_diag"]["gate_verdict"] == "QUOTE"
+    asyncio.run(go())
+
+
+def test_a_position_from_before_the_first_fill_is_not_a_hand_close(engine):
+    """A start baseline read a little late leaves a constant offset, not a change."""
+    async def go():
+        state = _mid(notional_usd=200.0, cycle_notional_usd=200.0)
+        await engine.cycle(state)
+        t = time.time() + 60
+        for i in range(3):
+            _venue(engine, 5, t + i)
+            await engine.cycle(state)
+        assert _resting(engine, TradeType.SELL) and _resting(engine, TradeType.BUY)
+        _long(engine, Decimal("0.5"))
+        for i in range(3):
+            _venue(engine, 5.5, t + 100 + i)
+            res = await engine.cycle(state)
+        # (A half-full book has no room for another whole bid: that is the cap.)
+        assert _resting(engine, TradeType.SELL) and res["engine_diag"]["gate_verdict"] == "QUOTE"
+    asyncio.run(go())
+
+
+def test_the_rail_hands_its_position_read_to_the_running_mid(engine):
+    """No extra venue read: the session rail reads the position every cycle anyway."""
+    from src.nadobro.strategy import bot_runtime as br
+    from src.nadobro.trading import live_session as ls
+    from src.nadobro.trading import session_resolver as sr
+
+    snap = {"margin": 100.0, "net_base": 0.0, "position_synced_ts": time.time() + 60,
+            "position_known": True, "position_estimated": False, "position_unknown": False}
+    engine.patch(sr, "resolve_current_strategy_session", lambda *_a, **_k: {"id": 1, "status": "running"})
+    engine.patch(ls, "get_live_session_snapshot", lambda *_a, **_k: dict(snap))
+
+    async def go():
+        state = _mid(sl_pct=5.0, tp_pct=0.0)
+        await _hand_closed(engine, state)
+        for _ in range(2):
+            await br._evaluate_session_pnl_rail(UID, NET, state, "mid", "BTC", client=None, close_coro=None)
+            await engine.cycle(state)
+            snap["position_synced_ts"] += 1
+        assert not _resting(engine, TradeType.SELL)
     asyncio.run(go())

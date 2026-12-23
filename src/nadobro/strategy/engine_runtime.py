@@ -2584,6 +2584,21 @@ def map_risk_limits(
     )
 
 
+def note_run_venue_position(
+    telegram_id: int, network: str, strategy: str, snap: Dict[str, Any]
+) -> None:
+    """Hand the session rail's position read to the running Mid controller, so it
+    notices a position the user closed by hand without a venue read of its own
+    (sameproductcontention-5). An unread, estimated or undated position says nothing."""
+    if strategy != "mid" or not snap.get("position_known") or snap.get("position_estimated") \
+            or snap.get("position_unknown"):
+        return
+    read_at = _f(snap, "position_synced_ts", 0.0)
+    controller = RUNTIME._controllers.get((telegram_id, network, strategy))  # noqa: SLF001
+    if read_at > 0 and isinstance(controller, MarketMakingController):
+        controller.note_venue_base(str(_f(snap, "net_base", 0.0)), read_at)
+
+
 def _persist_dn_progress(telegram_id: int, network: str, strategy: str) -> None:
     """Write the live DN controller progress (cycles-completed + funding-earned
     + phase) to engine_controller_state so the main process can surface it in
