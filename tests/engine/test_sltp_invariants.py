@@ -1286,6 +1286,7 @@ def test_dgrid_trend_spawn_closes_a_venue_residual_before_the_delegate_baselines
                "dgrid_trend_follow": 1, "trend_uses_trigger": True, "trend_rgrid": trend_cfg}
         dg = DynamicGridController(user_id=1, orchestrator=ExecutorOrchestrator(),
                                    adapter=a, inventory=InventoryRepository(), configs=cfg)
+        dg._phase_net = Decimal("0.5")                # what the grid phase last held
         assert dg._inventory_net_base() == 0          # the inventory gate would pass...
         assert a.venue_held["P"] == Decimal("0.5")    # ...but the venue is NOT flat
 
@@ -2557,6 +2558,35 @@ def test_the_reverse_grid_never_stops_out_a_position_it_did_not_open():
         for _ in range(3):
             await ctrl.on_tick()
         assert not [t for t in adapter._triggers.values() if t.get("kind") == "reduce"]
+        assert ctrl.gate_reason == "venue_foreign_position"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("manual", ["-50", "50"])
+def test_dgrid_never_closes_a_position_it_did_not_open(manual):
+    """sameproductcontention-4: at a phase change D-Grid market-closed whatever the venue
+    held beyond its baseline, the user's own mid-run trade included.
+    Behaviour: tests/engine/test_dgrid_phase_handoff.py."""
+    import asyncio
+
+    from src.nadobro.engine.controllers.dynamic_grid import DynamicGridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, venue_held={PRODUCT: Decimal(0)})
+        ctrl = DynamicGridController(
+            user_id=1, orchestrator=ExecutorOrchestrator(), adapter=adapter,
+            inventory=InventoryRepository(),
+            configs={"trading_pair": PRODUCT, "total_amount_quote": "100", "levels_count": 2,
+                     "dgrid_trend_follow": 1, "trend_uses_trigger": True})
+        assert await ctrl._capture_venue_baseline()
+        adapter.venue_held[PRODUCT] = Decimal(manual)
+        for phase in ("rgrid", "grid"):
+            assert await ctrl._spawn_phase(phase, MID) is False
+        assert adapter.placed == [] and adapter.venue_held[PRODUCT] == Decimal(manual)
         assert ctrl.gate_reason == "venue_foreign_position"
 
     asyncio.run(run())

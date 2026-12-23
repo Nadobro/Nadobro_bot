@@ -31,7 +31,9 @@ Over the user's short/long windows of 1m candles:
 
 Phase handoffs are flat-to-flat: RGRID→GRID flattens the delegate
 (`flatten_now`, cancelling its entry rungs first) before the ladder arms;
-GRID→RGRID stops the ladder executor (reduce-only flatten) first.
+GRID→RGRID stops the ladder executor (reduce-only flatten) first. The next phase
+arms only when that is finished: while an old order cannot be cancelled, or a close
+has not reported what it filled, the switch waits and is tried again every tick.
 
 ## Foreign positions and the run baseline (2026-09-16)
 
@@ -51,9 +53,11 @@ baseline is known; an unreadable venue defers and the card shows why. A rebuild
 of the controller mid-session (worker handoff / recovery) restores the persisted
 baseline so the run's own position is still read as the run's.
 
-Do not trade manually on a market where D-Grid is running: the venue cannot
-tell the run's fills from yours, so a later manual add is treated as the run's
-exposure (closed as a residual at the next phase change, flattened on Stop).
+A residual is closed only up to what the last phase was last known to hold, on the
+same side. Anything else on the product (your own later trade, a copy, the Desk) is
+somebody else's: D-Grid closes nothing and holds with the same message until it is
+gone. Trading by hand on a market where D-Grid runs therefore pauses it at the next
+phase change; in the trend phase it pauses at once (see `reverse_grid_strategy.md`).
 
 ## Settings (Core / Regime / Risk tabs, all wired end-to-end)
 

@@ -3581,6 +3581,10 @@ async def _run_engine_cycle_locked(
                     configs["venue_baseline"] = _dec(str(_seed))
                 except Exception:  # noqa: BLE001 - an unusable seed is no seed
                     logger.debug("venue baseline restore skipped (unusable %r)", _seed)
+                if strategy == "dgrid" and state.get("grid_net_base") is not None:
+                    # sameproductcontention-4: how much of the venue's position is the
+                    # run's own to clear. The rest belongs to somebody else.
+                    configs["venue_own_base"] = _dec(str(_f(state, "grid_net_base", 0.0)))
         # Fill-anchored (grid/rgrid) exposure VWAP must be peculiar to THIS
         # session + user. Seed it from the run's OWN recorded fills
         # (get_session_recent_fills is scoped by strategy_session_id + user_id) so

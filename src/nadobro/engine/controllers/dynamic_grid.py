@@ -242,6 +242,13 @@ class DynamicGridController(Controller):
             except Exception:  # noqa: BLE001 - an unusable seed is no seed
                 self._venue_baseline = None
         self._venue_hold_ticks: int = 0
+        # sameproductcontention-4: what the last phase was last known to hold (signed).
+        # Only that much may be closed as its residual; more is somebody else's. A
+        # rebuild gets it from the run's own telemetry; ``None`` = not known.
+        self._phase_net: Optional[Decimal] = Decimal(0)
+        if self._venue_baseline is not None:
+            _own = self.cfg("venue_own_base")
+            self._phase_net = None if _own is None else _dec(_own)
 
     async def on_start(self) -> None:
         return None
@@ -441,6 +448,11 @@ class DynamicGridController(Controller):
                            self.trading_pair, self.id, exc_info=True)
             return Decimal(0)
 
+    def _ladder_net(self) -> Decimal:
+        """What the range ladder holds, signed, from its own books (no DB read)."""
+        return sum((ex.held_base for ex in self.my_executors(active_only=True)
+                    if isinstance(ex, GridExecutor)), Decimal(0))
+
     async def _mid(self) -> Optional[Decimal]:
         try:
             return _dec(await self.adapter.mid_price(self.trading_pair))
@@ -571,6 +583,7 @@ class DynamicGridController(Controller):
 
         active = self.my_executors(active_only=True)
         if active:
+            self._phase_net = self._ladder_net()
             # Range-ladder path. Trend-capture reversal is only for the ladder
             # (R-Grid owns its own trail). Classifier already ran this tick;
             # a pullback inside a declared trend is ignored
@@ -670,6 +683,10 @@ class DynamicGridController(Controller):
                     reason, self.id,
                 )
                 return
+            # The trigger delegate is flat only once the VENUE says so. The maker one
+            # goes by the inventory, so a part of what it held may still be there.
+            held = (Decimal(0) if isinstance(self._trend, ReverseGridController)
+                    else self._inventory_net_base())
             if not await self._trend.flatten_now(mid, reason=f"dgrid {reason}"):  # type: ignore[attr-defined]
                 logger.warning(
                     "dgrid %s: trend flatten still open — deferring re-arm "
@@ -679,6 +696,7 @@ class DynamicGridController(Controller):
                 return
             self._bank_trend_counts()
             self._trend = None
+            self._phase_net = held
         # Close the live range-ladder position via the executor's reduce-only
         # flatten (GridExecutor._stop_out, keep_position=False), then re-arm.
         for ex in self.my_executors(active_only=True):
@@ -687,6 +705,13 @@ class DynamicGridController(Controller):
             except Exception:  # noqa: BLE001 - a failed close must still let us re-arm next tick
                 logger.warning("dgrid %s: stop of executor %s failed during %s",
                                self.id, ex.id, reason, exc_info=True)
+        if self.my_executors(active_only=True):
+            # Its stop-out is not finished: an order it could not cancel, or a close
+            # whose fill is not known. A new ladder now would trade next to the old
+            # one. The streak stands, so the next tick comes back here.
+            logger.warning("dgrid %s: %s waits for the %s ladder to finish its stop-out "
+                           "(controller=%s)", self.id, reason, old_phase, self.id)
+            return
         self._phase_confirm_streak = 0
         # Breakout / expansion: the position is now closed (protective), but do
         # NOT arm a fresh grid into the regime the gate says to sit out. The
@@ -1115,8 +1140,8 @@ class DynamicGridController(Controller):
         residual — the delegate would then baseline that residual out and manage
         around it, leaving a HIDDEN position for the whole RGRID cycle (invisible to
         the exposure cap, tier booking, and /status). This is the symmetric
-        counterpart of the RGRID->GRID ``flatten_now`` venue check. Close any residual
-        reduce-only and return True only once the venue confirms flat (below a ~$1
+        counterpart of the RGRID->GRID ``flatten_now`` venue check. Close a residual the
+        last phase can have left (``_phase_net``) reduce-only and return True only once the venue confirms flat (below a ~$1
         notional dust floor); defer (False) on an unreadable venue or a close that
         did not confirm — never arm the delegate onto a venue position it did not open.
         """
@@ -1140,6 +1165,17 @@ class DynamicGridController(Controller):
         if abs(residual) <= dust:
             self._venue_hold_ticks = 0
             return True                        # venue already flat (for this run)
+        own = self._phase_net
+        if own is not None and (residual * own <= 0 or abs(residual) > abs(own) + dust):
+            # sameproductcontention-4: the last phase cannot have left this. The user,
+            # a copy or the Desk holds it, and it is not ours to close.
+            self._note_venue_hold(
+                "venue_foreign_position",
+                f"{residual} base on {self.trading_pair} before {before}, of which this run "
+                f"was last known to hold {own} — holding (close it, or stop and use "
+                "another market)",
+            )
+            return False
         close_side = TradeType.SELL if residual > 0 else TradeType.BUY
         self._note_venue_hold(
             "venue_residual",
@@ -1161,7 +1197,8 @@ class DynamicGridController(Controller):
             return False
         if held2 is None:
             return False
-        flat = abs(_dec(held2) - baseline) <= dust
+        self._phase_net = _dec(held2) - baseline    # what is left of ours
+        flat = abs(self._phase_net) <= dust
         if flat:
             self.gate_verdict, self.gate_reason = "QUOTE", ""
             self._venue_hold_ticks = 0
@@ -1193,6 +1230,7 @@ class DynamicGridController(Controller):
             controller_id=self.id,
         )
         self._trend._set_active()
+        self._phase_net = Decimal(0)
         self.current_phase = variance_regime.RGRID
         self._grid_anchor_mid = _dec(mid)
         self.realized_move_bp = 0.0
@@ -1261,6 +1299,7 @@ class DynamicGridController(Controller):
         )
         if spawned:
             self.current_phase = phase
+            self._phase_net = Decimal(0)
             self._bank_trend_counts()
             self._trend = None
             self._grid_anchor_mid = _dec(mid)
@@ -1323,6 +1362,9 @@ class DynamicGridController(Controller):
             "grid_reset_side": side,
             "grid_drift_from_anchor_pct": float(self.realized_move_bp) / 100.0,
             "grid_reset_active": bool(self.reset_threshold_bp > 0),
+            # What the run itself holds; persisted so a rebuild knows how much of the
+            # venue's position is its own to clear (the trend phase reports its own).
+            "grid_net_base": float(self._ladder_net() or self._phase_net or 0),
             # The run's venue baseline (0 once captured; None until then). Persisted
             # by the runtime and restored on a rebuild (see __init__).
             "dgrid_venue_baseline": (

@@ -596,6 +596,12 @@ class GridExecutor(Executor):
         return delta_base
 
     @property
+    def held_base(self) -> Decimal:
+        """What this ladder holds, signed. From its own books: no read."""
+        net = self._net_base()
+        return net if self.open_side is TradeType.BUY else -net
+
+    @property
     def exit_pending(self) -> bool:
         """A crossing exit was sent and what it filled is not known yet."""
         return self._exit_id is not None or self.lost_order
