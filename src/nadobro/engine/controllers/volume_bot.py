@@ -208,6 +208,12 @@ class VolumeBotController(Controller):
         # flattens FIRST and only then completes, so a stop can never leave the
         # user holding base the bot opened.
         self._emergency_exit_reason = ""
+        # VOL-STUCK-BAG: the open-inventory stop check reads the book, so it is
+        # throttled; and a floor-blocked cross must not latch the leg (see
+        # _cross_leg) nor log every tick.
+        self._last_bag_check_ts = 0.0
+        self._cross_floor_blocked = False
+        self._floor_block_logged = False
 
         # Cumulative session progress. RESTORED on a rebuild (recovery / worker
         # handoff) from the state the worker persists each cycle — otherwise a
@@ -259,6 +265,7 @@ class VolumeBotController(Controller):
     _MAX_BUY_RETRIES = 3
     _MAX_SELL_ATTEMPTS = 5
     _MAX_REQUOTES_PER_CYCLE = 120
+    _BAG_CHECK_SECONDS = 5.0
 
     def _maker_fee_rate(self) -> Decimal:
         """Return positive maker fee cost as a fraction; rebates count as 0 cost."""
@@ -369,6 +376,33 @@ class VolumeBotController(Controller):
         if self.session_loss_limit_usd <= 0:
             return False
         return self.session_realized_pnl_usd <= -self.session_loss_limit_usd
+
+    def _open_cycle_pnl(self, bid: Decimal) -> Decimal:
+        """Net PnL of the cycle in flight if the held base were sold at ``bid``
+        as taker right now (fees on both legs included)."""
+        remaining = max(Decimal(0), self.entry_base - self.sold_base)
+        exit_value = remaining * bid * (Decimal(1) - self._taker_all_in_rate())
+        return (
+            self.sold_quote - self.sold_fee_quote + exit_value
+            - self.entry_quote - self.entry_fee_quote
+        )
+
+    def _session_loss_breached_with_bag(self, bid: Decimal) -> bool:
+        """VOL-STUCK-BAG: the session limit judged INCLUDING held inventory.
+
+        ``_session_loss_breached`` only sees completed round trips. A buy that
+        filled before the price fell is not a completed round trip, so the
+        limit never fired while the bot sat on a losing bag behind its per-cycle
+        loss floor — the one situation the limit exists for.
+        """
+        if self.session_loss_limit_usd <= 0:
+            return False
+        if self.entry_base - self.sold_base <= 0:
+            return False
+        return (
+            self.session_realized_pnl_usd + self._open_cycle_pnl(bid)
+            <= -self.session_loss_limit_usd
+        )
 
     def _target_reached(self) -> bool:
         return self.target_volume_usd > 0 and self.session_volume_usd >= self.target_volume_usd
@@ -523,6 +557,7 @@ class VolumeBotController(Controller):
         if new_leg:
             self.leg_started_ts = now
             self.leg_crossed = False
+            self._floor_block_logged = False
         self.leg_quoted_ts = now
 
     async def _start_buy_cycle(self) -> bool:
@@ -716,6 +751,27 @@ class VolumeBotController(Controller):
             self._enter_market_closed()
             return False
         bid, ask = touch
+        self._cross_floor_blocked = False
+        if side is TradeType.SELL and not self._emergency_exit_reason:
+            # VOL-STUCK-BAG: decide BEFORE touching anything. This check used to
+            # run after ``leg_crossed`` was latched and the resting sell was
+            # cancelled, so one blocked attempt disabled every later cross for
+            # the leg and the bag rested at the floor indefinitely. A blocked
+            # cross now leaves the leg exactly as it was and is retried; the
+            # session loss limit (judged with the bag) is what ends the wait.
+            floor = self._sell_floor()
+            cross_px = bid * (Decimal(1) - self.cross_slippage_bp / Decimal(10000))
+            if floor > 0 and cross_px < floor:
+                self._cross_floor_blocked = True
+                if not self._floor_block_logged:
+                    self._floor_block_logged = True
+                    logger.warning(
+                        "volume_bot: cross held — cross price %s is below the loss "
+                        "floor %s; sell keeps resting until the bid recovers or the "
+                        "session loss limit is reached pair=%s controller=%s",
+                        cross_px, floor, self.trading_pair, self.id,
+                    )
+                return False
         self.crosses += 1
         self.leg_crossed = True
         # Track quote notional crossed so the per-leg taker budget
@@ -755,19 +811,10 @@ class VolumeBotController(Controller):
         if remaining <= 0:
             self._finish_cycle_and_continue_marker = True
             return True
-        px = bid * (Decimal(1) - slip)
-        floor = self._sell_floor()
-        if floor > 0 and px < floor:
-            # Crossing would exceed the per-cycle loss budget: keep resting at
-            # the floor instead (bounded loss beats unbounded, but never blow
-            # through the user's cost cap silently).
-            logger.warning(
-                "volume_bot: cross skipped — bid %s below loss floor %s; "
-                "sell keeps resting pair=%s controller=%s",
-                px, floor, self.trading_pair, self.id,
-            )
-            return await self._start_sell_cycle(remaining)
-        px = self._snap(px, tick, up=False)
+        # The floor was checked before anything was cancelled (above). An
+        # emergency exit prices through it on purpose: the session limit is the
+        # larger budget and it has been reached.
+        px = self._snap(bid * (Decimal(1) - slip), tick, up=False)
         ok, new_ex = await self._spawn_order(
             TradeType.SELL, remaining, px, kind="sell_cross",
             execution=ExecutionStrategy.LIMIT, crosses_book=True,
@@ -1057,14 +1104,38 @@ class VolumeBotController(Controller):
                 leg_age = now - self.leg_started_ts if self.leg_started_ts else 0.0
                 quote_age = now - self.leg_quoted_ts if self.leg_quoted_ts else 0.0
                 was_cross = self.last_order_kind == "sell_cross"
+                # VOL-STUCK-BAG: stop on the session limit while inventory is
+                # held, then flatten through the floor. An emergency cross that
+                # only partly swept is re-priced at the fresh bid until flat.
+                if self._emergency_exit_reason:
+                    if quote_age >= max(1.0, self.taker_fill_timeout_seconds):
+                        await self._cross_leg(sell_ex, TradeType.SELL)
+                    return
+                if (
+                    self.session_loss_limit_usd > 0
+                    and now - self._last_bag_check_ts >= self._BAG_CHECK_SECONDS
+                ):
+                    self._last_bag_check_ts = now
+                    touch = await self._touch()
+                    if touch is not None and self._session_loss_breached_with_bag(touch[0]):
+                        logger.warning(
+                            "volume_bot: session loss limit reached with inventory "
+                            "held — flattening pair=%s controller=%s",
+                            self.trading_pair, self.id,
+                        )
+                        self._emergency_exit_reason = "session_loss_limit"
+                        await self._cross_leg(sell_ex, TradeType.SELL)
+                        return
                 # Maker-only rescue mechanic (see the buy leg above).
                 if (
                     not self.taker_mode
                     and not self.leg_crossed
                     and self._leg_should_cross(self._sell_leg_notional(), self.sold_quote)
                 ):
-                    await self._cross_leg(sell_ex, TradeType.SELL)
-                    return
+                    crossed = await self._cross_leg(sell_ex, TradeType.SELL)
+                    if crossed or not self._cross_floor_blocked:
+                        return
+                    # Floor-blocked: nothing was touched — keep chasing below.
                 # TAKER-REST-STALL: a sell that could not fully sweep RESTS,
                 # leaving the user holding the unsold remainder. Re-place it at
                 # the fresh bid — an exit must never be left to linger.
