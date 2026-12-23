@@ -5277,6 +5277,10 @@ async def _run_cycle(
                     "⚠️ Delta Neutral on {product} ({network}): one leg failed to open — "
                     "rolling the other back so you are not left directional.\n{detail}"
                 ),
+                "open_waiting": (
+                    "⏳ Delta Neutral on {product} ({network}): your current positions on Nado could "
+                    "not be read, so the hedge has not been opened yet. The bot keeps trying.\n{detail}"
+                ),
                 "leg_dead": (
                     "⚠️ Delta Neutral on {product} ({network}): one leg of your hedge died — "
                     "closing both legs now to avoid directional exposure.\n{detail}"

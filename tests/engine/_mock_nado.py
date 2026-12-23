@@ -46,6 +46,9 @@ class MockNadoAdapter(NadoAdapterBase):
         # venue (held_base -> None, fail safe); map a pair to 0 to model a flat,
         # readable venue for that pair.
         self.venue_held: dict = dict(venue_held or {})
+        # True = every position/balance read FAILS (denied or broken), as opposed to
+        # answering without listing the pair (balance_not_listed below).
+        self.venue_unreadable = False
         self._mid = _dec(mid)
         self._mids = [_dec(m) for m in mids] if mids else None
         self._mid_idx = 0
@@ -191,9 +194,14 @@ class MockNadoAdapter(NadoAdapterBase):
         triggered the DN sweep's sell/buy oscillator — the tests were structurally
         incapable of seeing a critical defect. Now every fill moves it."""
         self._maybe_fail("held_base")
+        if self.venue_unreadable:
+            return None
         if trading_pair not in self.venue_held:
             return None
         return _dec(self.venue_held.get(trading_pair) or 0)
+
+    def balance_not_listed(self, trading_pair: str) -> bool:
+        return not self.venue_unreadable and trading_pair not in self.venue_held
 
     async def cancel_order(self, order_id: str) -> bool:
         self._maybe_fail("cancel_order")

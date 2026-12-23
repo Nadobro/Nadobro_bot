@@ -68,6 +68,12 @@ def _int_cfg(value: object, default: int) -> int:
         return default
 
 
+# An open that could not read what the account holds tries again this much later,
+# and tells the user on the third try in a row.
+_OPEN_RETRY_SECONDS = 15.0
+_OPEN_UNREAD_NOTIFY_AFTER = 3
+
+
 class DNPhase(Enum):
     OPENING = "OPENING"
     HOLDING = "HOLDING"
@@ -160,6 +166,8 @@ class DeltaNeutralController(Controller):
         self._residual_alerted = False
         # False only while a CLOSING pass that never opened anything is in flight.
         self._cycle_counts = True
+        # Opens in a row put off because the account could not be read.
+        self._open_unread = 0
         # User-facing execution events, drained by engine_runtime each tick
         # (same transport as the regime gate's pause/resume notifications).
         self._dn_events: list[dict] = []
@@ -177,19 +185,23 @@ class DeltaNeutralController(Controller):
             return Decimal(0)
         return self.inventory.get(self.user_id, pair, self.id).net_amount_base
 
-    async def _account_net_base(self, pair: str) -> Decimal:
+    async def _account_net_base(self, pair: str) -> Optional[Decimal]:
         """Exposure on ``pair`` for the ADMISSION decision (may I open?).
 
-        Venue when readable, else the book. NO attribution cap: refusing to open
-        is always safe, so here we want the most pessimistic view available.
+        Venue truth, or ``None`` when it could not be read. The book is no stand-in
+        for a failed read: every (re)build clears it, so it says "flat" exactly when
+        a hedge was left behind (unknownoutcomesiblings-11). It does answer for a
+        coin the venue answered about and does not list. NO attribution cap:
+        refusing to open is always safe.
         """
-        book = self._net_base(pair)
         try:
             venue = await self.adapter.held_base(pair)
-        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(fall back to the book; a failed read must not look flat)
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(unknown -> the open waits)
             logger.warning("delta_neutral: held_base failed on %s: %s", pair, exc)
-            return book
-        return book if venue is None else _dec(venue)
+            return None
+        if venue is None:
+            return self._net_base(pair) if self.adapter.balance_not_listed(pair) else None
+        return _dec(venue)
 
     async def _sweepable_net_base(self, pair: str) -> tuple[Decimal, Decimal]:
         """``(sweepable, unattributable)`` base on ``pair`` for the SWEEP.
@@ -392,9 +404,13 @@ class DeltaNeutralController(Controller):
         # DN refuse to open, go CLOSING, read flat, return to WAITING and refuse
         # again: a WAITING<->CLOSING spin on a fraction of a cent.
         _existing = {}
+        _unread = []
         _tol = self._residual_tolerance_quote()
         for _p in (self.long_pair, self.short_pair):
             _n = await self._account_net_base(_p)
+            if _n is None:
+                _unread.append(_p)
+                continue
             if _n == 0:
                 continue
             try:
@@ -422,6 +438,10 @@ class DeltaNeutralController(Controller):
             self._cycle_counts = False
             await self._close_both_now(CloseType.EARLY_STOP)
             return
+        if _unread:
+            self._wait_for_a_readable_account(_unread)
+            return
+        self._open_unread = 0
         self.hedge_broken = False
         self.opened_at = None
 
@@ -470,6 +490,20 @@ class DeltaNeutralController(Controller):
         self.funding_unfavorable_count = 0
         self._last_funding_poll_ts = None
         self.phase = DNPhase.HOLDING
+
+    def _wait_for_a_readable_account(self, pairs: list[str]) -> None:
+        """Put the open off: what the account holds on ``pairs`` is unknown, and a
+        hedge opened now could sit on top of one already there. Nothing traded, so no
+        cycle counts and the run stays up."""
+        self._open_unread += 1
+        logger.warning(
+            "delta_neutral: open put off — could not read %s (try %s, controller=%s)",
+            ", ".join(pairs), self._open_unread, self.id,
+        )
+        if self._open_unread == _OPEN_UNREAD_NOTIFY_AFTER:
+            self._emit_dn("open_waiting", ", ".join(pairs))
+        self.wait_until = time.time() + _OPEN_RETRY_SECONDS
+        self.phase = DNPhase.WAITING
 
     async def _rebalance_after_open(self) -> None:
         """Trim the over-hedged long leg when the short underfilled, so the legs

@@ -443,6 +443,30 @@ def test_held_base_is_none_when_the_venue_cannot_be_read():
     asyncio.run(body())
 
 
+def test_only_a_fresh_answer_says_a_balance_is_not_listed():
+    """unknownoutcomesiblings-11: an account that never held the coin is not listed by
+    a successful read. A failed read, or a cached map served for one, says nothing."""
+    class _Cached(_CapturingClient):
+        def get_balance(self, *a, **k):
+            return {"exists": True, "balances": {0: 164.48}, "_cached": True}
+
+    class _Broken(_CapturingClient):
+        def get_balance(self, *a, **k):
+            return {"exists": False, "balances": {}}
+
+    async def body():
+        for client, not_listed in ((_BalanceClient({0: 164.48}), True), (_Cached(), False), (_Broken(), False)):
+            adapter = NadoAdapter(client, _SPOT)
+            assert await adapter.held_base("S") is None
+            assert adapter.balance_not_listed("S") is not_listed
+        adapter = NadoAdapter(_BalanceClient({0: 164.48}), _SPOT)
+        await adapter.held_base("S")
+        adapter._client = _Broken()
+        await adapter.held_base("S")
+        assert adapter.balance_not_listed("S") is False
+    asyncio.run(body())
+
+
 def test_a_spot_close_is_clamped_down_to_the_venue_balance():
     """Session 167's shape: the book asks for 0.0031, the venue holds 0.00155."""
     async def body():

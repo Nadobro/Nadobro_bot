@@ -2502,3 +2502,17 @@ def test_a_live_edit_never_drops_mids_fee_floor():
     er._apply_mid_controller_config(c, dict(cfg))
     assert floor > Decimal(str(cfg["spread_floor_half_pct"]))
     assert min(c.spread_floor_half_pct, c.spread_bid_pct, c.spread_ask_pct) >= floor
+
+
+def test_a_hedge_never_opens_over_an_account_it_could_not_read():
+    """unknownoutcomesiblings-11: a denied position read fell back to the book, which a
+    rebuild has just cleared, so a second hedge opened on top of the first.
+    Behaviour: tests/engine/controllers/test_dn_double_open.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
+
+    admission = inspect.getsource(DN._open_cycle)
+    assert admission.index("_wait_for_a_readable_account(_unread)") < admission.index("_spawn_leg(")
+    read = inspect.getsource(DN._account_net_base)
+    assert "if self.adapter.balance_not_listed(pair) else None" in read

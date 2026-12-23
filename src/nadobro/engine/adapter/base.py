@@ -515,6 +515,12 @@ class NadoAdapterBase(abc.ABC):
         """
         return None
 
+    def balance_not_listed(self, trading_pair: str) -> bool:
+        """True when the last ``held_base`` returned ``None`` because the venue
+        ANSWERED and simply does not list the coin (an account that never held it),
+        rather than because the read failed. Only for "may I open?"."""
+        return False
+
     async def funding_since(self, trading_pair: str, since_ts: float) -> Decimal:
         """Net funding the user has *received* on ``trading_pair`` since
         ``since_ts`` (epoch seconds), as a signed quote amount: positive = the
