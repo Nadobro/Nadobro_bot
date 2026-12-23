@@ -33,9 +33,9 @@ from decimal import Decimal
 from typing import Any, Dict, Optional
 
 from src.nadobro.trading import desk_store
-from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
 from src.nadobro.engine.adapter.nado import OrderRegistry, _OrderRef
-from src.nadobro.engine.controllers.desk import settle_order, unidentified_entry
+from src.nadobro.engine.controllers.desk import DESK_EXIT, settle_order, unidentified_entry
 from src.nadobro.utils.env import env_bool
 
 logger = logging.getLogger(__name__)
@@ -173,6 +173,12 @@ def _desk_configs(
     async def spot_open(product: str) -> bool:
         return await run_blocking(_spot_market_open_sync, product, network)
 
+    async def others_base(pair: str) -> Decimal:
+        from src.nadobro.trading.live_session import others_base as read
+
+        assert known is not None
+        return Decimal(str(await run_blocking_db(read, uid, network, known.products[pair].product_id)))
+
     return {
         "trading_pair": "DESK",
         "plans_provider": plans_provider,
@@ -181,6 +187,7 @@ def _desk_configs(
         "checkpoint": checkpoint,
         "spot_open": spot_open,
         "wallet": wallet,
+        "others_base": others_base if known is not None else None,
     }
 
 
@@ -202,6 +209,7 @@ async def _linked_wallet(telegram_id: int) -> Optional[tuple[str, str]]:
 
 async def _ensure_session(telegram_id: int, network: str) -> bool:
     from src.nadobro.trading.engine_persistence import DbInventoryRepository
+    from src.nadobro.trading.order_intents import link_digest_intent
     from src.nadobro.strategy.engine_runtime import (
         RUNTIME,
         build_adapter,
@@ -237,7 +245,14 @@ async def _ensure_session(telegram_id: int, network: str) -> bool:
         return False
     meta = await run_blocking(build_product_meta_from_catalog, client)
     known = _KnownOrders(meta)
-    adapter = build_adapter(client, meta, registry=known)
+
+    def tag_order(digest: str) -> None:
+        # Before any fill: the venue sync gives an untagged one to the running strategy.
+        ref = adapter._orders.get(digest)  # noqa: SLF001
+        link_digest_intent(digest, network, source="desk", reduce_only=DESK_EXIT.get(),
+                           product_id=ref.product_id if ref else None)
+
+    adapter: Any = build_adapter(client, meta, on_place=tag_order, registry=known)
     await RUNTIME.start(
         int(telegram_id), network, "desk",
         _desk_configs(telegram_id, network, linked[0] if linked else "", known),
@@ -326,6 +341,11 @@ _EVENT_TEXT = {
     "exit_retry": (
         "⚠️ Desk: {reason} is hit on {product} but the close has not gone through yet "
         "({error}). Still trying. You can also close it yourself from Portfolio."
+    ),
+    "exit_netted": (
+        "⚠️ Desk: {reason} is hit on {product}, but a strategy or copy of yours holds the opposite side there, "
+        "so your account has no position left to reduce. The plan stays on and closes its part as soon as "
+        "there is one. Cancel it from the Desk if you do not want that."
     ),
     "entry_cut": (
         "⚠️ Desk: {summary} stops buying or selling early: {error}. "

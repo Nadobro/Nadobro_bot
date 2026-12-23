@@ -428,6 +428,32 @@ def foreign_base_before(
     ])[0]
 
 
+def others_base(telegram_id: int, network: str, product_id: int) -> float:
+    """Signed base that the user's running strategies and copies hold on a perp: the part
+    of the one netted position that a Desk plan must not take for its own, nor read a flat
+    net without. RAISES when unreadable."""
+    from src.nadobro.db import query_all, query_one
+
+    pid = int(product_id)
+    base = _f((query_one(
+        """
+        SELECT COALESCE(SUM(CASE WHEN LOWER(p.side) IN ('long', 'buy') THEN p.size ELSE -p.size END), 0) AS base
+          FROM copy_positions p JOIN copy_mirrors m ON m.id = p.mirror_id
+         WHERE p.user_id = %s AND m.network = %s AND p.product_id = %s AND p.status = 'open'
+        """,
+        (int(telegram_id), str(network), pid),
+    ) or {}).get("base"))
+    for run in query_all(
+        "SELECT id, started_at FROM strategy_sessions "
+        "WHERE user_id = %s AND network = %s AND product_id = %s AND status = 'running'",
+        (int(telegram_id), str(network), pid),
+    ) or []:
+        sid = int(run["id"])
+        taken = _replay_foreign_fills(_load_foreign_fills(sid, telegram_id, network, pid, run["started_at"]))[2]
+        base += _load_own_base(sid, telegram_id, network, pid) + taken
+    return base
+
+
 def foreign_part(net: float, ledger: tuple[float, float, float]) -> float:
     """The signed part of the product's ``net`` venue position that is provably NOT
     this run's (sameproductcontention-1); 0 when none is.

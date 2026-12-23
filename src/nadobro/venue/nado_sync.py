@@ -1803,7 +1803,8 @@ def _write_matches(
                 quote_x18,
                 digest or None,
                 session_id,
-                source,
+                # A Desk trade is the user's own: History lists it with theirs.
+                "manual" if source == "desk" else source,
                 # Analytics attribution: this fill came from an order Nadobro
                 # placed iff its digest is registered in order_intents.
                 # `source` cannot carry this — unlinked venue fills default to

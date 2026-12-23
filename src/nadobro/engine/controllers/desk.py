@@ -29,7 +29,13 @@ Venue contract (nothing is assumed that the venue did not confirm):
   whatever the price does meanwhile;
 - a close whose reply was lost is not sent again before the position shows what
   it did (``_exit_outcome``);
-- an exit sells at most what the plan filled AND the venue still holds.
+- an exit sells at most what the plan filled AND the venue still holds;
+- the account has ONE net position per market, shared with the user's strategies
+  and copies (``others_base``). What is left of a plan is the net without theirs, so
+  a flat net is no proof that a plan's lot is gone, and a net that is there none that
+  it is the plan's. While they hold the other side, a triggered exit waits: a
+  reduce-only order has nothing to reduce, and any other would open a position. The
+  account loses nothing on the netted size meanwhile.
 
 Spot market hours (tokenized stocks): when ``spot_open`` reports the market
 closed, waiting triggers hold their fire and a running TWAP is suspended
@@ -40,6 +46,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field as dc_field
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -95,6 +102,11 @@ ENTRY_WAIT_S = 300.0
 # is a venue read, and the exit itself always checks again.
 HELD_POLL_S = 120.0
 HELD_CONFIRM_S = 5.0
+# Beside a strategy or a copy, the plan's part is worked out from recorded fills,
+# which can trail the venue: a part that looks gone must stay so for this long.
+SHARED_CONFIRM_S = 120.0
+# How often a triggered exit looks whether the other side has let go.
+NETTED_POLL_S = 10.0
 # A position read this soon after the entry may not show it yet.
 HELD_LAG_S = 30.0
 # Tell the user once when an order's end has been unconfirmed this long.
@@ -111,6 +123,11 @@ SEND_CUT = ("sending the order was interrupted and its outcome is unknown. "
             "Check Portfolio before running it again")
 
 ENDED_ELSEWHERE = "the position was closed outside the Desk"
+
+
+# True while an order that closes a plan is being placed or polled: who tags it (the
+# runner's placement hook, the fill recorder) is only told its digest.
+DESK_EXIT: ContextVar[bool] = ContextVar("desk_exit", default=False)
 
 
 @dataclass
@@ -156,6 +173,9 @@ class _PlanRun:
     next_held_ts: float = 0.0
     seen_held: bool = False
     flat_reads: int = 0
+    flat_since: float = 0.0
+    shared: bool = False                 # a strategy or a copy holds the market too
+    told_netted: bool = False
     final: Optional[tuple[str, Optional[str]]] = None  # (status, error) to write
     hwm: Optional[Decimal] = None        # trailing high-water (long)
     lwm: Optional[Decimal] = None        # trailing low-water (short)
@@ -262,6 +282,8 @@ class DeskController(Controller):
     - ``finish``:         async (plan_id, status, error|None) -> None
     - ``checkpoint``:     async (plan_id, dict) -> None
     - ``spot_open``:      async (product) -> bool (market-hours; perps always True)
+    - ``others_base``:    async (trading_pair) -> signed base the user's strategies and
+      copies hold on a perp; raises when unknown (optional: nobody else trades)
     - ``wallet``:         main address the session trades on (recorded with each plan)
     """
 
@@ -276,6 +298,7 @@ class DeskController(Controller):
         self._finish = self.cfg("finish")
         self._checkpoint = self.cfg("checkpoint")
         self._spot_open = self.cfg("spot_open")
+        self._others_base = self.cfg("others_base")
         self._wallet = str(self.cfg("wallet") or "").lower()
         if not all(callable(c) for c in (
             self._plans_provider, self._claim_trigger, self._finish, self._checkpoint,
@@ -403,7 +426,12 @@ class DeskController(Controller):
 
         # Drive every owned executor first (slices, closes), then read states.
         for ex in self.my_executors(active_only=True):
-            await self.orchestrator.tick(ex.id)
+            action = getattr(getattr(ex, "config", None), "position_action", None)
+            token = DESK_EXIT.set(action is PositionAction.CLOSE)
+            try:
+                await self.orchestrator.tick(ex.id)
+            finally:
+                DESK_EXIT.reset(token)
 
         for run in list(self._runs.values()):
             if run.cancelled:
@@ -985,8 +1013,26 @@ class DeskController(Controller):
             return None
         return held if run.plan.side == "buy" else -held
 
+    async def _part(self, run: _PlanRun, net: Optional[Decimal]) -> Optional[Decimal]:
+        """What is left of the plan's lot while the account holds ``net`` on its side.
+        ``None`` = cannot be told."""
+        if net is None or run.plan.market != "perp" or not callable(self._others_base):
+            return net
+        pair = run.plan.venue_pair()
+        try:
+            others = await self._others_base(pair)
+        except Exception:  # noqa: BLE001 - unknown
+            logger.warning("desk[%s]: owners of %s unreadable", self.user_id, pair, exc_info=True)
+            return None
+        lot = self.adapter.lot_size(pair)
+        run.shared = abs(others) > lot / 2
+        if not run.shared:
+            return net
+        part = net - (others if run.plan.side == "buy" else -others)
+        return (part / lot).to_integral_value() * lot if lot > 0 else part
+
     def _note_held(self, run: _PlanRun, held: Optional[Decimal]) -> Optional[bool]:
-        """True = the position is gone (two flat reads in a row), False = it is
+        """True = the plan's position is gone (two flat reads in a row), False = it is
         there, None = cannot tell yet."""
         if held is None:
             return None
@@ -995,8 +1041,11 @@ class DeskController(Controller):
             return False
         if not run.seen_held and time.time() - run.watch_since < HELD_LAG_S:
             return None                  # the read may trail our own entry
+        now = time.time()
         run.flat_reads += 1
-        return True if run.flat_reads >= 2 else None
+        run.flat_since = now if run.flat_reads == 1 else run.flat_since
+        sure = run.flat_reads >= 2 and now - run.flat_since >= (SHARED_CONFIRM_S if run.shared else 0)
+        return True if sure else None
 
     async def _closed_elsewhere(self, run: _PlanRun) -> bool:
         """End a perp plan whose position somebody else closed. Left armed, its
@@ -1005,7 +1054,7 @@ class DeskController(Controller):
         if run.plan.market != "perp" or now < run.next_held_ts:
             return False
         run.next_held_ts = now + HELD_POLL_S
-        if not self._note_held(run, await self._held(run)):
+        if not self._note_held(run, await self._part(run, await self._held(run))):
             if run.flat_reads:
                 run.next_held_ts = now + HELD_CONFIRM_S
             return False
@@ -1060,18 +1109,22 @@ class DeskController(Controller):
         # needed here only once something was closed or refused.
         before: Optional[Decimal] = None
         if plan.market == "perp" or run.exit_tries or run.closed_base > 0:
-            held = await self._held(run)
-            gone = self._note_held(run, held)
+            net = await self._held(run)
+            part = await self._part(run, net)
+            gone = self._note_held(run, part)
             if gone:
                 if run.closed_base > 0:
                     await self._complete(run)
                 else:
                     await self._end(run, "cancelled", ENDED_ELSEWHERE, "position_closed")
                 return
-            if held is not None and run.flat_reads:
-                return                   # flat once: the next tick confirms it
-            if gone is False and held is not None:
-                amount, before = min(amount, held), held
+            if run.flat_reads and (part is not None or (net is not None and run.shared)):
+                return                   # flat once: the next ticks confirm it
+            if net is not None and (gone is False or part is None):
+                if net < self.adapter.lot_size(product) or net <= 0:
+                    self._exit_netted(run, known=part is not None)
+                    return
+                amount, before = min(amount, net, net if part is None else part), net
         close_side = TradeType.SELL if plan.side == "buy" else TradeType.BUY
         cfg = OrderExecutorConfig(
             product, close_side, amount, ExecutionStrategy.MARKET,
@@ -1087,7 +1140,11 @@ class DeskController(Controller):
         run.exit_sent, run.exit_amount, run.exit_held = True, amount, before
         run.exit_ts = time.time()
         await self._save(run)            # best effort: a stop never waits for the DB
-        ok = await self.spawn_executor(ex, ExecutorRequest(order_amount_quote=notional))
+        token = DESK_EXIT.set(True)
+        try:
+            ok = await self.spawn_executor(ex, ExecutorRequest(order_amount_quote=notional))
+        finally:
+            DESK_EXIT.reset(token)
         if not ok:
             await self._exit_refused(run, ex)
             return
@@ -1096,6 +1153,17 @@ class DeskController(Controller):
         run.exit_exec_id = ex.id
         run.phase = PH_EXITING
         await self._save(run)
+
+    def _exit_netted(self, run: _PlanRun, *, known: bool) -> None:
+        """The account holds nothing on the plan's side to reduce. Unless it is known
+        that others net it out, that is only a read to repeat."""
+        if not known:
+            self._exit_wait(run, "whose position is open there could not be read")
+            return
+        run.next_exit_ts = time.time() + NETTED_POLL_S
+        if not run.told_netted:
+            run.told_netted = True
+            self._emit("exit_netted", run.plan, reason=run.exit_reason)
 
     async def _exit_refused(self, run: _PlanRun, ex) -> None:
         kind, text = self._refusal(ex)

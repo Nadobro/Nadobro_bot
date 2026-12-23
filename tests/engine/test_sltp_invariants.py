@@ -2563,10 +2563,11 @@ def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
     assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)
 
 
-def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
+def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0, others=None):
     """Fill a 1 ETH Desk buy at 100 with a 5% stop, then trade at 94 for one tick
     and at 99 after it. ``refuse``: what the next closes meet, an exception (an
-    unknown outcome lands first) or "empty" for a book with no bids. Returns (sells as (size, reduce_only), statuses written)."""
+    unknown outcome lands first) or "empty" for a book with no bids. ``others``: what the
+    user's strategies hold of the net. Returns (sells as (size, reduce_only), statuses written)."""
     import asyncio
 
     from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, NadoOrder, OrderState
@@ -2617,12 +2618,17 @@ def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
             for row in rows:
                 row["state"] = dict(state)
 
-        venue = Venue(mid=MID, venue_held={plan.venue_pair(): 0} if held is not None else None)
+        venue = Venue(mid=MID, venue_held={plan.venue_pair(): others or 0} if held is not None else None)
         orch = ExecutorOrchestrator()
         desk = DeskController(
             user_id=1, orchestrator=orch, adapter=venue, inventory=InventoryRepository(), controller_id="DESK",
             configs={"trading_pair": "DESK", "plans_provider": provider, "claim_trigger": claim,
                      "finish": finish, "checkpoint": checkpoint})
+        if others is not None:
+            async def others_base(_pair):
+                return others
+
+            desk._others_base = others_base
         await orch.spawn_controller(desk)
         for _ in range(3):
             await orch.tick_controller(desk.id)
@@ -2679,6 +2685,20 @@ def test_a_desk_stop_does_not_close_a_position_it_does_not_own():
     closed it, or is short by now."""
     assert _desk_stop(held=Decimal(0)) == ([], ["cancelled"])
     assert _desk_stop(held=Decimal("0.4"))[0] == [(Decimal("0.4"), True)]
+
+
+def test_a_desk_stop_survives_a_strategy_that_nets_the_market_to_zero():
+    """ownership-P3: the flat net passed for "closed outside the Desk" and the stop was
+    dropped. Behaviour: tests/engine/controllers/test_desk_shared_market.py."""
+    assert _desk_stop(held=Decimal(0), others=Decimal(-1)) == ([], [])
+    assert _desk_stop(held=Decimal("0.6"), others=Decimal("-0.4")) == ([(Decimal("0.6"), True)], [])
+
+
+def test_a_desk_stop_never_sells_a_strategys_position():
+    """ownership-P4: the user had closed the Desk's 1 by hand; the 1 left is the
+    strategy's. The fills behind it: tests/trading/test_desk_ownership_db.py."""
+    assert _desk_stop(held=Decimal(1), others=Decimal(1))[0] == []
+    assert _desk_stop(held=Decimal("1.3"), others=Decimal(1))[0] == [(Decimal("0.3"), True)]
 
 
 # --------------------------------------------------------------------------- #

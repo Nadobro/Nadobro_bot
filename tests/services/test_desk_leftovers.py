@@ -333,7 +333,8 @@ def test_a_new_signer_of_the_same_wallet_takes_over_without_touching_the_plan(de
 
 # -- sameproductcontention-7 ----------------------------------------------------
 
-def test_a_manual_close_ends_the_plans_that_guarded_the_position(desk):
+def test_a_manual_close_ends_the_plans_that_guarded_the_position(desk, monkeypatch):
+    monkeypatch.setattr("src.nadobro.trading.live_session.others_base", lambda *_a: 0.0)
     done = {"entry_started": True, "entry_done": True, "filled_base": "1", "filled_quote": "95"}
     guarded = desk.add(limit(), "running", done)
     entering = desk.add(limit(), "running", {"entry_started": True})
@@ -344,7 +345,9 @@ def test_a_manual_close_ends_the_plans_that_guarded_the_position(desk):
     assert {r["status"] for r in (entering, other, spot)} == {"running"}
 
 
-def test_the_user_reads_that_the_position_was_closed_not_that_the_plan_was_cancelled(desk):
+def test_the_user_reads_that_the_position_was_closed_not_that_the_plan_was_cancelled(desk, monkeypatch):
+    monkeypatch.setattr("src.nadobro.trading.live_session.others_base", lambda *_a: 0.0)
+
     async def body():
         row = desk.add(ExecutionPlan(algo="market", market="perp", product="ETH", side="buy", size_base=1.0,
                                      leverage=2, exits=ExitPlan(sl_pct=5.0)))
