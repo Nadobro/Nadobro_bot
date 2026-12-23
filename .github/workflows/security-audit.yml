@@ -17,7 +17,19 @@ jobs:
           python-version: "3.11"
       - name: Install pip-audit
         run: python -m pip install --upgrade pip pip-audit
+      # TEMPORARY IGNORES (added 2026-12-23): these five advisories had NO fixed
+      # release when they were published, so the audit could not pass on any
+      # branch. Every other advisory still fails the job. Remove each line as
+      # soon as its package ships a fix (then bump the package instead):
+      #   orjson  3.13.0 — PYSEC-2026-4403 / 4404 / 4405 / 4406 (indirect dependency)
+      #   pillow 13.0.0 — CVE-2026-137940
       - name: Audit application requirements
-        run: pip-audit -r requirements.txt
+        run: >-
+          pip-audit -r requirements.txt
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln CVE-2026-137940
       - name: Audit relay requirements
         run: pip-audit -r relay/requirements.txt
