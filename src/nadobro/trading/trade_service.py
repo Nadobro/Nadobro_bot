@@ -116,11 +116,13 @@ def _recent_unknown_submit(
     order_type: str = OrderTypeEnum.MARKET.value,
     price: float | None = None,
     window_s: float | None = None,
+    signed_window_s: float | None = None,
     or_smaller: bool = False,
 ) -> dict | None:
     """Find a recent matching submit whose venue result is still ambiguous. ``or_smaller``
     also matches a smaller one: a close is recorded at the size that was sent, rounded down
-    to the size step or what was left after a partial fill."""
+    to the size step or what was left after a partial fill. ``signed_window_s`` is the
+    window for a submit whose digest is known: its expiry is running since it was signed."""
     try:
         trades = get_trades_by_user(telegram_id, limit=25, network=network) or []
     except Exception:
@@ -145,7 +147,8 @@ def _recent_unknown_submit(
             if abs(smaller_by) > 1e-10 and not (or_smaller and smaller_by > 0):
                 continue
             created_ts = _parse_trade_timestamp(trade.get("created_at"))
-            if created_ts is None or now_ts - created_ts > window_s:
+            limit_s = signed_window_s if signed_window_s is not None and trade.get("order_digest") else window_s
+            if created_ts is None or now_ts - created_ts > limit_s:
                 continue
             return trade
         except Exception:  # policy: degrade-ok(dup-scan row malformed; skipped)
@@ -188,6 +191,7 @@ def _unknown_submit_payload(result: dict, trade_id: int | None, **fields) -> dic
         "trade_id": trade_id,
         "digest": result.get("digest"),
         "error": _loc(str(result.get("error") or _submit_unknown_message("no reply"))),
+        **({"accepts_until": result["accepts_until"]} if result.get("accepts_until") else {}),
         **fields,
     }
 
@@ -1035,6 +1039,8 @@ def execute_market_order(
         product_id=product_id,
         side=side_value,
         size=size,
+        # Waiting longer than the order can live only keeps the position open.
+        signed_window_s=_LOST_CLOSE_WINDOW_SECONDS if reduce_only else None,
     )
     if unknown_submit:
         return {

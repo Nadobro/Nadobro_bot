@@ -40,7 +40,7 @@ from src.nadobro.handlers.home_card import (
 from src.nadobro.handlers.commands import build_status_dashboard_parts
 from src.nadobro.handlers.state_reset import (
     clear_pending_user_state, clear_state_after_network_switch, leave_strategy_prompt,
-    leave_typed_prompts,
+    leave_typed_confirms, leave_typed_prompts,
 )
 from src.nadobro.handlers.network_guard import active_network, network_of, refuse_query, same_network, unbind_cb
 from src.nadobro.users.user_service import (
@@ -237,6 +237,7 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
         fire_and_forget(_send_typing(query))
         leave_typed_prompts(context, data)
         await leave_strategy_prompt(context, telegram_id)
+        await leave_typed_confirms(context, telegram_id, data)
 
         if data.startswith("onb:"):
             await _handle_onb_new(query, data, telegram_id, context)

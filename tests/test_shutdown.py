@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1 if Path(__file__).parent.name == "test
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.setattr(eq, "_workers", [])
+    monkeypatch.setattr(eq, "_closed", False)
     monkeypatch.setattr(br, "_stop_tasks", set())
     monkeypatch.setattr(br, "_active_stops", {})
 
@@ -104,3 +105,72 @@ def test_the_budget_fits_the_platforms_kill_timeout():
     assert shutdown.SHUTDOWN_BUDGET_SECONDS + 10 <= kill
     main = (ROOT / "main.py").read_text()
     assert "await finish_open_work()" in main and "drain_session_stops(" not in main
+
+
+# -- nothing starts again once the process is ending ---------------------------
+def test_a_fill_during_the_shutdown_does_not_start_the_workers_again(monkeypatch):
+    async def body():
+        ran = []
+
+        async def _cycle(payload):
+            ran.append(payload)
+
+        monkeypatch.setattr(eq, "_strategy_handler", _cycle)
+        monkeypatch.setattr(eq, "_alert_handler", _cycle)
+
+        async def _stop():
+            await asyncio.sleep(0.2)
+            closed.append(True)
+
+        closed = []
+        br._spawn_stop_task(1, "mainnet", _stop())
+        ending = asyncio.create_task(shutdown.finish_open_work(5.0))
+        await asyncio.sleep(0.05)
+        taken = [await eq.enqueue_strategy({"telegram_id": 2, "network": "mainnet", "strategy": "grid"}, "nudge"),
+                 await eq.enqueue_alert({}, "scan")]
+        await ending
+        await asyncio.sleep(0.05)
+        assert closed and taken == [False, False] and ran == []
+        assert not [t for t in eq._workers if not t.done()]
+    asyncio.run(body())
+
+
+def test_no_strategy_starts_once_the_process_is_ending(monkeypatch):
+    monkeypatch.setattr(br, "get_user", lambda *_a: pytest.fail("the start went on"))
+    monkeypatch.setattr(br, "_user_text", lambda text, *_a, **_k: text)
+    eq.close_queues()
+    ok, text = br.start_user_bot(1, "grid", "BTC")
+    assert not ok and "restarting" in text
+
+
+def test_a_stop_loss_at_work_is_waited_for_and_its_user_told(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.nadobro.notify import alert_service as al
+    from src.nadobro.runtime import scheduler as sch
+
+    async def body():
+        sent = []
+
+        async def _send(chat_id, text):
+            sent.append((chat_id, text))
+
+        def _close(_prices):
+            time.sleep(0.3)
+            return [{"user_id": 7, "text": "Stop-loss executed"}]
+
+        monkeypatch.setattr(sch, "_bot_app", SimpleNamespace(bot=SimpleNamespace(send_message=_send)))
+        monkeypatch.setattr(sch, "_check_client", object())
+        monkeypatch.setattr(sch, "process_stop_losses", _close)
+        monkeypatch.setattr(sch, "_stop_loss_scans", set())
+        monkeypatch.setattr(al, "_outbox", {})
+        eq._workers.append(asyncio.create_task(sch.handle_alert_job({})))
+        await asyncio.sleep(0.05)
+        await shutdown.finish_open_work(5.0)
+        assert sent == [(7, "Stop-loss executed")]
+    asyncio.run(body())
+
+
+def test_copying_stops_before_the_wait_for_open_work():
+    main = (ROOT / "main.py").read_text()
+    assert main.index("await stop_copy_polling()") < main.index("await finish_open_work()")

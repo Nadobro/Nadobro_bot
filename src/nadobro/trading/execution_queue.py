@@ -66,6 +66,10 @@ class _FairStrategyQueue:
 _strategy_queue: _FairStrategyQueue = _FairStrategyQueue(maxsize=500)
 _alert_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
 _workers: list[asyncio.Task] = []
+# Set once, when the process is ending. An order that filled during the shutdown woke its
+# strategy, which started the whole worker pool again; the process then ended in the middle
+# of a placement and left an armed order that no session knew of.
+_closed = False
 _strategy_worker_target: int = 1
 _alert_worker_target: int = 1
 _dedupe_seen: dict[str, float] = {}
@@ -125,9 +129,21 @@ def _dedupe_ok(dedupe_key: str) -> bool:
     return True
 
 
+def close_queues() -> None:
+    """The process is ending: from here on no strategy cycle, scan or start is taken."""
+    global _closed
+    _closed = True
+
+
+def is_closed() -> bool:
+    return _closed
+
+
 async def enqueue_strategy(payload: dict[str, Any], dedupe_key: str) -> bool:
     strategy = str((payload or {}).get("strategy") or "").lower().strip()
     is_vol = strategy == "vol"
+    if _closed:
+        return False
     if not any((not t.done()) and (t.get_name() or "").startswith("strategy-") for t in _workers):
         logger.warning("No active strategy queue workers detected; restarting workers")
         start_workers(_strategy_worker_target, _alert_worker_target)
@@ -168,6 +184,8 @@ async def enqueue_strategy(payload: dict[str, Any], dedupe_key: str) -> bool:
 
 
 async def enqueue_alert(payload: dict[str, Any], dedupe_key: str) -> bool:
+    if _closed:
+        return False
     dedupe_marker = f"alert:{dedupe_key}"
     if not _dedupe_ok(dedupe_marker):
         _stats["alert_deduped"] += 1

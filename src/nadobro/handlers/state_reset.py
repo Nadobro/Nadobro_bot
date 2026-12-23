@@ -116,13 +116,56 @@ def pause_trade_card_input(context: CallbackContext | None, paused: bool = True)
         session.pop("text_input_paused", None)
 
 
+# Prompts that take the next message, whatever it is. An alert price became the Alpha
+# Agent's budget, and a typed trade became a wallet address.
+_TYPED_PROMPT_KEYS = (
+    "pending_alert", "pending_question", "pending_bro_input", "pending_copy_wallet",
+    "pending_admin_copy_wallet", "vault_pending_amount",
+)
+
+
+# A network switch clears the previews itself, once it has happened. A refused one
+# leaves them valid (see clear_state_after_network_switch).
+_NETWORK_SWITCH_BUTTONS = ("mode:", "wallet:network:")
+
+
 def leave_typed_prompts(context: CallbackContext | None, callback_data: str = "") -> None:
-    """A button or slash command was used: end the alert prompt, and pause the trade card's input
-    unless the button is the card's own. ``alert:*`` arms its prompt after this."""
+    """A button or slash command was used: end the prompts waiting for text, and pause the
+    trade card's input unless the button is the card's own. A button that asks for text
+    arms its own prompt after this."""
     if context is None:
         return
-    context.user_data.pop("pending_alert", None)
+    switching = callback_data.startswith(_NETWORK_SWITCH_BUTTONS)
+    for key in _TYPED_PROMPT_KEYS[:1] if switching else _TYPED_PROMPT_KEYS:
+        context.user_data.pop(key, None)
     pause_trade_card_input(context, paused=not callback_data.startswith("card:trade:"))
+
+
+_TYPED_CONFIRMS_SYNCED = "_typed_confirms_synced"
+
+
+async def leave_typed_confirms(
+    context: CallbackContext | None, telegram_user_id: int, callback_data: str = "",
+) -> None:
+    """Forget the typed trade and the typed close-all that wait for "confirm".
+
+    They outlived the screen they were shown on: "confirm" typed under a newer trade
+    preview closed every position. Called for every button and slash command, and when
+    the trade card takes a number. Both are also kept in bot_state (see
+    ``_STRATEGY_PROMPT_SYNCED``)."""
+    if context is None or callback_data.startswith(_NETWORK_SWITCH_BUTTONS):
+        return
+    armed = [key for key in ("pending_text_trade", "pending_text_close_all")
+             if context.user_data.pop(key, None)]
+    if not armed and context.user_data.get(_TYPED_CONFIRMS_SYNCED):
+        return
+
+    def _clear() -> bool:
+        trade = clear_text_trade_pending(int(telegram_user_id))
+        close_all = clear_text_close_all_pending(int(telegram_user_id))
+        return bool(trade and close_all)
+
+    context.user_data[_TYPED_CONFIRMS_SYNCED] = await run_blocking_db(_clear)
 
 
 def clear_pending_user_state(context: CallbackContext | None, telegram_user_id: int | None = None) -> None:

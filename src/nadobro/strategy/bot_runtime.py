@@ -81,6 +81,7 @@ from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_bloc
 from src.nadobro.core.perf import timed_metric, record_metric
 from src.nadobro.utils.env import env_bool, env_float, env_tristate
 from src.nadobro.core.cadence import FAST_CADENCE_STRATEGIES, effective_interval_seconds
+from src.nadobro.trading import execution_queue
 from src.nadobro.trading.execution_queue import enqueue_strategy
 from src.nadobro.core.feature_flags import legacy_bro_autoloop_enabled
 from src.nadobro.strategy.strategy_registry import (
@@ -1906,6 +1907,8 @@ def start_user_bot(
     strategy = _normalize_strategy_id(strategy)
     if strategy not in SUPPORTED_STRATEGIES:
         return False, "Unknown strategy."
+    if execution_queue.is_closed():
+        return False, _user_text("The bot is restarting. Nothing was started - please try again in a minute.")
     try:
         user = get_user(telegram_id)
         network = user.network_mode.value if user else "mainnet"
@@ -5598,26 +5601,20 @@ async def _run_cycle(
             # translate the known action names into plain language.
             _diag1 = result.get("engine_diag") if isinstance(result, dict) else None
             if isinstance(_diag1, dict) and _diag1.get("gate_paused"):
-                from src.nadobro.engine.routines.regime_gate import (
-                    GATE_REASON_HUMAN, REVGRID_GATE_REASONS,
-                )
+                from src.nadobro.engine.routines.regime_gate import GATE_REASON_HUMAN, gate_resume_text
+                from src.nadobro.i18n import get_user_language, localize_text
+
                 _reason_key = str(_diag1.get("gate_reason") or "")
-                _why = GATE_REASON_HUMAN.get(_reason_key, "unfavourable regime")
-                # Reverse Grid stands down in chop and arms on a trend — the mirror
-                # of the ranging grid, so its resume condition is the opposite.
-                _resume = (
-                    "it arms when a trend forms"
-                    if _reason_key in REVGRID_GATE_REASONS
-                    else "it resumes when the market ranges again"
-                )
-                reason = f"standing down ({_why}); {_resume}"
+                _lang = get_user_language(telegram_id)
+                _why = localize_text(GATE_REASON_HUMAN.get(_reason_key, "unfavourable regime"), _lang)
+                reason = f"{_why}. {localize_text(gate_resume_text(_reason_key), _lang)}"
             elif reason in ("engine_ticked", "engine_completed"):
                 reason = "no quoting opportunity this cycle; the engine keeps watching"
             await _notify(
                 telegram_id,
                 "{strategy} cycle #1 on {market} ({network}): no orders placed — {reason}",
                 strategy=_strategy_display_name(strategy), market=market_label,
-                network=network, reason=str(reason)[:150],
+                network=network, reason=str(reason)[:300],
             )
 
     # Surface persistent order-placement failures (cycles 2-5)

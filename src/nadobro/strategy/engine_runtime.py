@@ -40,6 +40,7 @@ from src.nadobro.engine.risk import RiskEngine
 from src.nadobro.engine.routines.regime_gate import GATE_REASON_HUMAN as GATE_REASON_HUMAN  # noqa: F401
 from src.nadobro.engine.routines.regime_gate import REVGRID_GATE_REASONS as REVGRID_GATE_REASONS  # noqa: F401
 from src.nadobro.engine.routines.regime_gate import VENUE_GATE_REASONS as VENUE_GATE_REASONS  # noqa: F401
+from src.nadobro.engine.routines.regime_gate import gate_resume_text as gate_resume_text  # noqa: F401
 from src.nadobro.engine.types import (
     RiskLimits,
     RiskState,
@@ -862,6 +863,34 @@ def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
     agreed_sl = _f(state, "vol_run_sl_pct", 5.0)
     stops = [s for s in (agreed_sl, _f(state, "sl_pct", agreed_sl)) if s > 0]
     state["sl_pct"] = min(stops) if stops else 0.0
+
+
+def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dict[str, Any]]:
+    """What a live Volume / Delta Neutral run is held to, or None when none is live."""
+    if strategy not in ("vol", "dn"):
+        return None
+    from src.nadobro.strategy.bot_runtime import _load_state
+
+    state = _load_state(telegram_id, network)
+    if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
+        return None
+    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd"),
+            "sl_pct": state.get("vol_run_sl_pct")}
+
+
+def edit_waits_for_next_start(field: str, value: object, running: Optional[Dict[str, Any]]) -> bool:
+    """Does the live run ignore this edit? The size is fixed at Start, and
+    ``_hold_vol_run_terms`` lets a Volume run's target and stop only tighten."""
+    if not running:
+        return False
+    if field in ("session_margin_usd", "fixed_margin_usd"):
+        return True
+    if running["strategy"] != "vol" or field not in ("target_volume_usd", "sl_pct") or running.get(field) is None:
+        return False            # None: the run has not had its first cycle and takes the edit
+    held, new = float(running[field]), float(value or 0)  # type: ignore[arg-type]
+    if field == "sl_pct":       # 0 = no stop, the loosest
+        return held > 0 and (new <= 0 or new > held)
+    return new > held
 
 
 def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:

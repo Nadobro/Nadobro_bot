@@ -330,11 +330,11 @@ def test_when_grok_search_fails_the_backup_model_is_told_so(monkeypatch, llm, an
 
 # ── aiqa-16: managed-agent start / stop run off the loop ────────────────
 
-def test_managed_agent_stop_and_start_run_off_the_loop(monkeypatch):
+def test_managed_agent_stop_and_start_card_run_off_the_loop(monkeypatch):
     pytest.importorskip("psycopg2")
     from src.nadobro.llm import managed_agent_service as mas
 
-    seen, started = {}, {}
+    seen = {}
     monkeypatch.setattr(mas, "stop_all_automation_for_user", _slow(seen, "stop", (True, "stopped")))
     out = asyncio.run(mas.handle_managed_agent_turn(1, "stop all"))
     assert out["route"] == "strategy_stop" and "stopped" in out["response"]
@@ -345,17 +345,8 @@ def test_managed_agent_stop_and_start_run_off_the_loop(monkeypatch):
     monkeypatch.setattr(mas, "get_user", _slow(seen, "user", user))
     monkeypatch.setattr(mas, "get_perp_products", _slow(seen, "products", ["BTC", "ETH"]))
 
-    def _start(telegram_id, **kwargs):
-        seen["start"] = threading.current_thread() is threading.main_thread()
-        started.update(kwargs, telegram_id=telegram_id)
-        return True, "live"
-
-    monkeypatch.setattr(mas, "start_user_bot", _start)
     out = asyncio.run(mas.handle_managed_agent_turn(1, "start grid ETH 4x short"))
-    assert out["route"] == "strategy_start_ok"
-    assert started == {
-        "telegram_id": 1, "strategy": "grid", "product": "ETH",
-        "leverage": 4.0, "slippage_pct": 1.0, "direction": "short",
-    }
-    assert set(seen) == {"stop", "ready", "user", "products", "start"}
+    assert (out["route"], out["strategy"], out["product"]) == ("strategy_start_card", "grid", "ETH")
+    assert "Nothing is running yet" in out["response"] and "4x" in out["response"]
+    assert set(seen) == {"stop", "ready", "user", "products"}
     assert not any(seen.values())

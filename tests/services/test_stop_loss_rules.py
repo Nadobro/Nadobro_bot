@@ -444,3 +444,11 @@ def test_a_rule_moved_while_the_scan_works_is_not_brought_back(w, monkeypatch):
 @pytest.mark.parametrize("price", [float("nan"), float("inf"), 0, "x"])
 def test_an_unusable_stop_price_is_refused(w, price):
     assert sl.register_stop_loss_rule(UID, NET, "BTC-PERP", "LONG", price, 0.1)["success"] is False
+
+
+def test_a_stop_message_shows_the_price_of_a_cheap_market(w):
+    w.v.pos = 0.1
+    w.arm(stop=0.003712)
+    w.mark(0.0037)
+    text = w.scan()[0]["text"]
+    assert "$0.003712" in text and "$0.0037" in text and "$0.00 " not in text

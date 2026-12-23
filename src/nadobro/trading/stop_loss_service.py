@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable
 
+from src.nadobro.utils.visual import price_text
 from src.nadobro.db import execute_returning, query_all, query_one
 from src.nadobro.models.database import set_bot_state
 
@@ -261,7 +262,7 @@ def _process_rule(key: str, rule: dict, price_source: Callable[[str], dict], now
     if not (triggered or closing) or now < float(rule.get("retry_at") or 0):
         return []
 
-    fmt = {"product": f"{product}-PERP", "price": f"{target:,.2f}", "network": network}
+    fmt = {"product": f"{product}-PERP", "price": price_text(target, exact=True), "network": network}
     if str(rule.get("wallet_address") or "") != _linked_wallet(user_id):
         return [_notice(rule, STOP_REMOVED_WALLET, **fmt)] if _retire(key, rule, "other_wallet") else []
 
@@ -337,7 +338,7 @@ def _keep_and_report(key: str, rule: dict, fmt: dict, mark: float, error: str, n
     if not _save_if_active(key, rule) or not due:
         return []
     return [{"user_id": rule["user_id"], "text": (
-        f"{_user_loc(rule, '⚠️ Stop-loss trigger failed for')} {fmt['product']} ${mark:,.2f}.\n"
+        f"{_user_loc(rule, '⚠️ Stop-loss trigger failed for')} {fmt['product']} ${price_text(mark)}.\n"
         f"{_user_loc(rule, 'Reason')}: {error}"
     )}]
 
@@ -355,7 +356,7 @@ def _finish(key: str, rule: dict, fmt: dict, mark: float, closed: float, left: f
     _retire(key, rule, "triggered")
     lines = [
         f"{_user_loc(rule, '🛑 Stop-loss executed for')} {fmt['product']}.",
-        f"{_user_loc(rule, 'Trigger')}: ${fmt['price']} | {_user_loc(rule, 'Mark')}: ${mark:,.2f}",
+        f"{_user_loc(rule, 'Trigger')}: ${fmt['price']} | {_user_loc(rule, 'Mark')}: ${price_text(mark)}",
     ]
     if closed > asked + _SIZE_EPS:
         lines.append(_notice(rule, STOP_GREW, closed=f"{closed:g}", size=f"{asked:g}",

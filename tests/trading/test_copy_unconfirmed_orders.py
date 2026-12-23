@@ -596,3 +596,31 @@ def test_a_similar_resting_order_is_never_taken_for_nothing(rig):
     cs._PENDING_MAKER_OPENS[(5, 1)]["created_ts"] -= 2 * cs.MAKER_PENDING_GIVE_UP_SECONDS
     asyncio.run(cs._resolve_pending_maker_opens_for_mirror(dict(rig.mirror)))
     assert cs._PENDING_MAKER_OPENS == {} and "Check your open orders" in rig.notes[-1]
+
+
+# ── a close that never arrived is not held back by the order guards ───────────
+
+def test_every_copy_exit_carries_its_own_order_id(rig):
+    """Without one, the 120s double-submit guard took a retry for the same order."""
+    rig.row(1, 4.0)
+    rig.lose = "dropped"
+    rig.poll({})
+    rig.nothing_can_arrive_anymore()
+    rig.poll({})
+    ids = [k.get("order_nonce") for k in rig.market]
+    assert len(ids) == 2 and all(ids) and ids[0] != ids[1]
+
+
+def test_a_close_below_the_minimum_is_reported_once_and_stays_open(rig, monkeypatch):
+    from src.nadobro.notify import alert_service
+
+    said = []
+    monkeypatch.setattr(alert_service, "queue_notice", lambda uid, text, **_k: said.append((uid, text)))
+    monkeypatch.setattr(cs, "_TOO_SMALL_TOLD", set())
+    monkeypatch.setattr(cs, "execute_market_order", lambda **_k: {
+        "success": False, "min_notional_block": True, "error": "below the minimum"})
+    rig.row(1, 0.5)
+    for _ in range(3):
+        rig.poll({})
+    assert [uid for uid, _t in said] == [USER] and "P1-PERP" in said[0][1]
+    assert rig.rows[0]["status"] == "open"

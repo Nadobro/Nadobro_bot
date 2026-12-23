@@ -9,9 +9,11 @@ import json
 import logging
 import threading
 import time
+import uuid
 from datetime import datetime
 from typing import Optional
 
+from src.nadobro.utils.visual import price_text
 from src.nadobro.config import get_product_name, get_product_max_leverage
 from src.nadobro.models.database import (
     upsert_copy_trader,
@@ -2205,7 +2207,7 @@ async def _sync_mirror_positions(
                     f"📋 Copy Trade Opened\n"
                     f"Trader: {mirror.get('label') or wallet_snip}\n"
                     f"{side_emoji} {product_name}\n"
-                    f"Size: {open_size:.6f} @ ${fill_price:,.2f}\n"
+                    f"Size: {open_size:.6f} @ ${price_text(fill_price)}\n"
                     f"Leverage: {leverage}x"
                     + (
                         "\n" + await run_blocking(
@@ -2213,8 +2215,8 @@ async def _sync_mirror_positions(
                             budget=f"{total_allocated:,.0f}",
                         ) if copy_size < wanted else ""
                     )
-                    + (f"\nTP: ${leader_pos['tp_price']:,.2f}" if leader_pos.get("tp_price") else "")
-                    + (f"\nSL: ${leader_pos['sl_price']:,.2f}" if leader_pos.get("sl_price") else "")
+                    + (f"\nTP: ${price_text(leader_pos['tp_price'])}" if leader_pos.get("tp_price") else "")
+                    + (f"\nSL: ${price_text(leader_pos['sl_price'])}" if leader_pos.get("sl_price") else "")
                 )
                 continue
 
@@ -2762,7 +2764,7 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
         await _notify_user(
             user_id,
             f"📋 Copy Trade Opened (late fill)\n"
-            f"{pending.get('product_name') or pid}: {open_size:.6f} @ ${fill_price:,.2f}",
+            f"{pending.get('product_name') or pid}: {open_size:.6f} @ ${price_text(fill_price)}",
         )
     return all_resolved
 
@@ -3287,6 +3289,9 @@ def _trade_row(
             source="copy",
             network=network,
             strategy_session_id=session_id,
+            # This row's own record keeps an exit from being sent twice. Without a nonce the
+            # order guard took the next try for the same order and held it back for 120s.
+            **({} if kind == "add" else {"order_nonce": uuid.uuid4().hex}),
         ) or {}
         error = str(result.get("error") or "")
         # A plain "pending" says that an EARLIER identical order is unconfirmed: nothing
@@ -3297,6 +3302,8 @@ def _trade_row(
             ok, error = _close_result_ok(result)
             if not ok:
                 _forget_row_order(row_id, order["row_size"])
+                if kind == "close" and result.get("min_notional_block"):
+                    _tell_close_too_small(row_id, user_id, product_name)
                 return {"ok": False, "error": error}
         order.update(
             digest=str(result.get("digest") or ""),
@@ -3315,6 +3322,26 @@ def _trade_row(
         return booked
     finally:
         _ROW_ORDERS_IN_HAND.discard(row_id)
+
+
+# Rows whose user was told that the exchange will not take their close.
+_TOO_SMALL_TOLD: set = set()
+
+
+def _tell_close_too_small(row_id, user_id: int, product_name: str) -> None:
+    """Say once that this copy cannot be closed on its own. It is under the exchange minimum
+    while the account holds more of the same market, and a bigger order would sell that too."""
+    if row_id in _TOO_SMALL_TOLD:
+        return
+    _TOO_SMALL_TOLD.add(row_id)
+    from src.nadobro.notify.alert_service import queue_notice
+
+    queue_notice(user_id, _user_text(
+        user_id,
+        "Your copied {product} position is below the exchange's minimum order size, and you hold more {product} "
+        "outside this copy. It is still open. Close the whole {product} position to end it.",
+        product=product_name,
+    ))
 
 
 def _forget_row_order(row_id, left: float) -> None:

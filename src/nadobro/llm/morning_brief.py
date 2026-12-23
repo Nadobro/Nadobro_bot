@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+from src.nadobro.utils.visual import price_text
+
 logger = logging.getLogger(__name__)
 
 _BRIEF_CACHE: dict[tuple, tuple[float, "BriefRenderResult"]] = {}
@@ -299,7 +301,7 @@ def _fallback_render(snapshot, news_bundle) -> dict:
     snapshot_lines = []
     for r in snapshot.rows[:8]:
         change = _format_pct(r.change_24h_pct)
-        snapshot_lines.append(f"{r.symbol}: ${r.mid:,.2f} ({change} 24h)")
+        snapshot_lines.append(f"{r.symbol}: ${price_text(r.mid)} ({change} 24h)")
     if snapshot.fear_greed_value is not None:
         snapshot_lines.append(f"Fear & Greed: {snapshot.fear_greed_value} ({snapshot.fear_greed_label or '—'})")
 

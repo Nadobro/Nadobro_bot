@@ -51,7 +51,8 @@ from src.nadobro.handlers.home_card import (
 )
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.state_reset import (
-    TRADE_CARD_TEXT_STATES, clear_pending_user_state, leave_strategy_prompt, leave_typed_prompts,
+    TRADE_CARD_TEXT_STATES, clear_pending_user_state, leave_strategy_prompt, leave_typed_confirms,
+    leave_typed_prompts,
     pause_trade_card_input,
 )
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
@@ -602,6 +603,15 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_interaction_intent_message(update, context, telegram_id, text):
         return
 
+    if text.strip().lower() == "confirm":
+        # Any tap ends a typed preview. Never let the chat answer as if it had acted.
+        await _reply_loc(
+            update.message,
+            "ℹ️ Nothing is waiting for a confirm\\. Send the request again\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
+
     # Abuse / cost guard: the managed-agent path below makes LLM + market/DB
     # calls. Throttle it per-user so a single account can't spam expensive
     # inference. Quick paths above (buttons, trade flows) are intentionally not
@@ -641,6 +651,7 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     lang = get_active_language()
     leave_typed_prompts(context)
     await leave_strategy_prompt(context, telegram_id)
+    await leave_typed_confirms(context, telegram_id)
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
 
@@ -1611,7 +1622,10 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
         # SECURITY: the signer is now encrypted at rest and registered on Nado,
         # so leaving it readable in chat history is pure downside.
         await remove_key_messages(context.bot, telegram_id)
-        for key in ("wallet_flow", "wallet_linked_signer_pk", "wallet_main_address", "wallet_linked_signer_address"):
+        # Previews built on the previous wallet must not trade with this one.
+        await leave_typed_confirms(context, telegram_id)
+        for key in ("wallet_flow", "wallet_linked_signer_pk", "wallet_main_address", "wallet_linked_signer_address",
+                    "trade_card_session", "pending_trade", "vol_fee_quote", "vault_confirm"):
             context.user_data.pop(key, None)
         await run_blocking(clear_wallet_pending_flow, int(telegram_id))
         await _delete_user_message(update)
@@ -1699,6 +1713,8 @@ async def _handle_trade_card_text(update, context, telegram_id, text) -> bool:
     except ValueError:
         value = 0.0
     if math.isfinite(value) and value > 0:
+        # The card's own preview may come next: "confirm" must not mean an older one.
+        await leave_typed_confirms(context, telegram_id)
         return await handle_trade_card_text_input(update, context, telegram_id, text)
     if await run_blocking(_is_chat_command, text, session.get("network") or "mainnet"):
         pause_trade_card_input(context)
@@ -1982,6 +1998,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         except Exception:  # noqa: BLE001 - degrade to the global cap
             hi = 50
         lo = 1
+    from src.nadobro.strategy.engine_runtime import running_terms
     from src.nadobro.handlers.strategy_handler import (
         _align_session_size, _conf_for_card, _next_start_note, _zero_turns_it_off,
     )
@@ -2027,7 +2044,8 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     if section:
         continue_callback = f"strategy:config_section:{strategy}:{section}"
     await _reply_loc(update.message, 
-        fmt_strategy_update(strategy, network, conf, field) + _next_start_note(field),
+        fmt_strategy_update(strategy, network, conf, field)
+        + _next_start_note(field, value, await run_blocking(running_terms, telegram_id, network, strategy)),
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⚙️ Continue Editing", callback_data=continue_callback)],
@@ -2322,6 +2340,10 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
     route = str(result.get("route") or "unknown")
     increment_counter(f"managed_agent.route.{route}")
     reply_markup = persistent_menu_kb() if result.get("show_menu") else None
+    if route == "strategy_start_card":
+        context.user_data[f"strategy_pair:{result['strategy']}"] = result["product"]
+        reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "▶ Open start card", callback_data=f"strategy:preview:{result['strategy']}")]])
     raw = (result.get("response") or "").strip() or "Done."
     if route == "analysis":
         answer_mode = str(result.get("mode") or answer_mode_for_text(text))

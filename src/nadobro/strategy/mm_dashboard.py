@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from src.nadobro.utils.visual import price_text
 from src.nadobro.config import (
     NADO_BUILDER_FEE_RATE_1_BPS,
     get_product_max_leverage,
@@ -800,9 +801,9 @@ def render_status_lines(snapshot: dict) -> list[str]:
             value = snapshot.get("position_value") or 0.0
             lines.append(
                 f"Position: {snapshot['position_side'].upper()} {snapshot['position_size']:.4f} "
-                f"@ ${snapshot['entry_price']:,.2f}"
+                f"@ ${price_text(snapshot['entry_price'])}"
                 + (f" (${value:,.2f})" if value > 0 else "")
-                + (f" / liq ${snapshot['liq_price']:,.2f}" if snapshot.get("liq_price") else "")
+                + (f" / liq ${price_text(snapshot['liq_price'])}" if snapshot.get("liq_price") else "")
             )
         elif snapshot.get("position_known") is False:
             lines.append("Position: unavailable right now (Nado is busy); PnL above is realized only.")

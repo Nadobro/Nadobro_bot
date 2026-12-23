@@ -709,6 +709,9 @@ async def run_bot():
         stop_scheduler()
         if strategy_scheduler_enabled():
             await get_scheduler().stop()
+        # Before the wait below, or it keeps opening copies until the process ends. An order
+        # it is sending is on record and is looked up at the next boot.
+        await stop_copy_polling()
         # A stop-loss that already started must finish closing and tell the user, and
         # an order already sent must land, before the platform kills the process.
         from src.nadobro.runtime.shutdown import finish_open_work
@@ -720,7 +723,6 @@ async def run_bot():
             await hl_ws.stop()
         except Exception:  # noqa: BLE001 - shutdown must not raise
             logger.debug("Hyperliquid feed stop failed", exc_info=True)
-        await stop_copy_polling()
         stop_runtime()
         stop_runtime_supervisor()
         await bot_app.updater.stop()

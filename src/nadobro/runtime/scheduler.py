@@ -284,6 +284,27 @@ async def check_alerts():
         logger.error(f"Alert enqueue failed: {e}")
 
 
+# The stop-loss scan at work, so that a shutdown can wait for it.
+_stop_loss_scans: set[asyncio.Task] = set()
+
+
+async def _scan_stop_losses() -> None:
+    for note in await run_blocking(process_stop_losses, _scan_prices):
+        queue_notice(note["user_id"], note["text"])
+
+
+async def drain_stop_loss_scan(timeout: float) -> None:
+    """Let a scan that already started finish closing, and tell its user. The close runs in
+    a thread: cancelling the worker never stopped it, it only lost the message."""
+    if _stop_loss_scans:
+        await asyncio.wait(set(_stop_loss_scans), timeout=timeout)
+    if _bot_app:
+        try:
+            await asyncio.wait_for(deliver_notices(_bot_app.bot.send_message), timeout=max(1.0, min(timeout, 10.0)))
+        except Exception:  # noqa: BLE001 - shutdown must not raise
+            logger.warning("Shutdown: not every notice was sent", exc_info=True)
+
+
 async def handle_alert_job(payload: dict):
     global _bot_app, _check_client
     if not _bot_app or not _check_client:
@@ -291,8 +312,10 @@ async def handle_alert_job(payload: dict):
     with timed_metric("scheduler.check_alerts.total"):
         # Stops first: no alert, price feed or Telegram failure may hold one up.
         try:
-            for note in await run_blocking(process_stop_losses, _scan_prices):
-                queue_notice(note["user_id"], note["text"])
+            scan = asyncio.create_task(_scan_stop_losses())
+            _stop_loss_scans.add(scan)
+            scan.add_done_callback(_stop_loss_scans.discard)
+            await asyncio.shield(scan)
         except Exception as e:
             logger.error("Stop-loss scan failed: %s", e, exc_info=True)
         for network in _ALERT_NETWORKS:

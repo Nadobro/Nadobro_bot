@@ -9,6 +9,7 @@ from pathlib import Path
 from collections import defaultdict
 
 from openai import OpenAI
+from src.nadobro.utils.visual import price_text
 from src.nadobro.i18n import get_active_language, LANGUAGE_LABELS
 from src.nadobro.llm.provider_runtime import native_client_limits
 
@@ -1321,7 +1322,7 @@ def _execute_price_brief(
     if concise:
         concise_lines = [f"[MARKET STAT]", f"{symbol}-PERP on Nado"]
         if "price" in requested_fields:
-            concise_lines.append(f"Price: ${mid:,.2f} ({change_text} 24h)")
+            concise_lines.append(f"Price: ${price_text(mid)} ({change_text} 24h)")
         if "funding" in requested_fields:
             concise_lines.append(
                 f"Funding: {float(funding_rate) * 100:.4f}%"
@@ -1334,7 +1335,7 @@ def _execute_price_brief(
             concise_lines.append(f"Open Interest: {_format_usd_compact(open_interest)}")
         if "spread" in requested_fields:
             concise_lines.append(
-                f"Bid ${bid:,.2f} | Ask ${ask:,.2f} | Spread ${spread:,.2f} ({spread_bps:.1f} bps)"
+                f"Bid ${price_text(bid)} | Ask ${price_text(ask)} | Spread ${price_text(spread)} ({spread_bps:.1f} bps)"
             )
         if "change_24h" in requested_fields and "price" not in requested_fields:
             concise_lines.append(f"24h Change: {change_text}")
@@ -1344,8 +1345,8 @@ def _execute_price_brief(
     else:
         result = (
             f"[MARKET STATS]\n"
-            f"{symbol}-PERP on Nado: ${mid:,.2f} ({change_text} 24h)\n"
-            f"Bid ${bid:,.2f} | Ask ${ask:,.2f} | Spread ${spread:,.2f} ({spread_bps:.1f} bps)\n"
+            f"{symbol}-PERP on Nado: ${price_text(mid)} ({change_text} 24h)\n"
+            f"Bid ${price_text(bid)} | Ask ${price_text(ask)} | Spread ${price_text(spread)} ({spread_bps:.1f} bps)\n"
             f"{funding_line} | {volume_line} | {oi_line}\n"
             f"{range_line}\n"
             f"{fng_line}"
@@ -1448,7 +1449,7 @@ def _execute_live_price(product: str, network: str = "mainnet") -> tuple[str, li
                 lines = ["[LIVE PRICES FROM NADO DEX]"]
                 for name, p in sorted(prices.items()):
                     if p.get("mid", 0) > 0:
-                        lines.append(f"{name}-PERP: ${p['mid']:,.2f} (Bid: ${p['bid']:,.2f} / Ask: ${p['ask']:,.2f})")
+                        lines.append(f"{name}-PERP: ${price_text(p['mid'])} (Bid: ${price_text(p['bid'])} / Ask: ${price_text(p['ask'])})")
                 return "\n".join(lines), [OFFICIAL_SOURCES["website"]]
             except Exception as e:
                 logger.warning(f"All prices fetch failed: {e}")
@@ -1470,10 +1471,10 @@ def _execute_live_price(product: str, network: str = "mainnet") -> tuple[str, li
         result = (
             f"[LIVE PRICE FROM NADO DEX]\n"
             f"{symbol}-PERP:\n"
-            f"  Mid Price: ${mid:,.2f}\n"
-            f"  Bid: ${bid:,.2f}\n"
-            f"  Ask: ${ask:,.2f}\n"
-            f"  Spread: ${spread:,.2f} ({spread_bps:.1f} bps)"
+            f"  Mid Price: ${price_text(mid)}\n"
+            f"  Bid: ${price_text(bid)}\n"
+            f"  Ask: ${price_text(ask)}\n"
+            f"  Spread: ${price_text(spread)} ({spread_bps:.1f} bps)"
         )
         return result, [OFFICIAL_SOURCES["website"]]
     except Exception as e:

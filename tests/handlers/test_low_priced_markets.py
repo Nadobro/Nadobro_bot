@@ -114,3 +114,30 @@ def test_the_alert_confirmation_and_notification_name_the_same_level(h, monkeypa
     assert h.screen.texts()[-1].replace("\\", "").endswith(shown)
     if condition in ("above", "below"):
         assert _format_alert_metric_value(condition, target) == shown
+
+
+def test_what_the_ai_and_the_brief_are_told_keeps_the_real_price():
+    from src.nadobro.llm import bro_llm, morning_brief
+    from src.nadobro.market_data import market_scanner
+
+    held = {"product": "KPEPE", "side": "long", "notional_usd": 185, "entry_price": 0.003712, "unrealized_pnl": 1.0}
+    assert "entry=$0.003712" in bro_llm._format_positions([held])
+    snap = {"assets": [{"product": "KPEPE", "current_price": 0.003712, "ema_9": 0.003701,
+                        "bollinger": {"lower": 0.0036, "middle": 0.0037, "upper": 0.0038, "pct_b": 0.5}}]}
+    text = market_scanner.format_snapshot_for_llm(snap)
+    assert "KPEPE @ $0.003712" in text and "EMA_9: $0.003701" in text and "[0.0036 — 0.0037 — 0.0038]" in text
+    row = NS(symbol="KPEPE", mid=0.003712, change_24h_pct=1.0)
+    snapshot = NS(rows=[row], fear_greed_value=None, fear_greed_label=None)
+    assert "$0.003712" in str(morning_brief._fallback_render(snapshot, NS(by_category={})))
+
+
+def test_no_price_is_cut_to_cents_where_low_priced_markets_appear():
+    """A price field formatted with two decimals shows KPEPE at $0.00."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "src" / "nadobro"
+    cut = re.compile(r"\{[^{}]*(?:price|mid|bid|ask|entry|mark(?!out)|liq)[^{}]*:,?\.2f\}", re.I)
+    for name in ("llm/bro_llm.py", "llm/knowledge_service.py", "llm/morning_brief.py", "market_data/market_scanner.py",
+                 "strategy/mm_dashboard.py", "trading/stop_loss_service.py", "trading/copy_service.py"):
+        assert not cut.findall((root / name).read_text()), name

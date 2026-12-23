@@ -1240,12 +1240,15 @@ async def _handle_strategy(query, data, context, telegram_id):
                 cfg[field] = value
             _align_session_size(strategies, strategy_id, field)
 
+        from src.nadobro.strategy.engine_runtime import running_terms
+
         network, settings = update_user_settings(telegram_id, _mutate)
         conf = _conf_for_card(settings, strategy_id, context, network)
         section = context.user_data.get(f"strategy_config_section:{strategy_id}") or _strategy_section_for_field(strategy_id, field)
         context.user_data[f"strategy_config_section:{strategy_id}"] = section
         await _edit_loc(query, 
-            _strategy_config_section_text(strategy_id, conf, network, section) + _next_start_note(field),
+            _strategy_config_section_text(strategy_id, conf, network, section)
+            + _next_start_note(field, value, await run_blocking(running_terms, telegram_id, network, strategy_id)),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=_section_kb(strategy_id, section, context, telegram_id),
         )
@@ -1966,9 +1969,14 @@ def _mm_effective_leverage(conf: dict) -> float:
     return _effective_leverage(conf, 1.0)
 
 
-def _next_start_note(field: str) -> str:
-    """The run keeps the duration and POV pacing it started with; say so on a change."""
-    if field not in ("mm_duration_minutes", "participation_preset"):
+def _next_start_note(field: str, value: object = None, running: dict | None = None) -> str:
+    """Say so when the change just made is one the current run does not take.
+
+    ``running`` is ``engine_runtime.running_terms``: the terms of the live run, or None."""
+    from src.nadobro.strategy.engine_runtime import edit_waits_for_next_start
+
+    if field not in ("mm_duration_minutes", "participation_preset") and not edit_waits_for_next_start(
+            field, value, running):
         return ""
     return "\n\n" + _loc_fmt("ℹ️ This change applies from the next Start\\.")
 
@@ -2300,10 +2308,38 @@ def _band_cap_note(conf: dict, network: str, levels: int) -> str:
     except Exception:  # noqa: BLE001  # policy: degrade-ok(no catalog -> no cap preview)
         return ""
     fits = max_levels(_effective_margin_usd(conf) * _mm_effective_leverage(conf), floor)
-    return _level_cap_note(max(1, fits), levels, floor)
+    return _level_cap_note(max(1, fits), levels, floor) + _pov_size_note(conf)
 
 
-def _ladder_line(conf: dict) -> str:
+def _pov_size_note(conf: dict) -> str:
+    """POV sizes the ladder from market volume, which is only read at Start."""
+    if str(conf.get("participation_preset") or "").lower() not in ("aggressive", "normal", "passive"):
+        return ""
+    return "\n" + _loc_fmt("ℹ️ POV is on: the run may use less than this size, and fewer levels\\.")
+
+
+def _mid_spread_text(conf: dict, spread_bp: float) -> str:
+    """Mid's spread as set and, when Aggressive or Passive changes it, as it runs."""
+    from src.nadobro.quant.mid_market_making import resolve_mid_execution_profile
+
+    runs = spread_bp * resolve_mid_execution_profile(conf.get("mid_execution_mode")).spread_multiplier
+    if abs(runs - spread_bp) < 0.05:
+        return f"{spread_bp:+.1f} bp"
+    from src.nadobro.i18n import localize_text
+
+    return localize_text("{spread} bp (runs at {step} bp in this mode)").format(
+        spread=f"{spread_bp:+.1f}", step=f"{runs:+.1f}")
+
+
+def _mid_size_share(conf: dict) -> float:
+    """The part of the deployed size Mid quotes per side: Passive uses less, and
+    ``engine_runtime._cap_mid_order_to_deployment`` never lets a mode use more."""
+    from src.nadobro.quant.mid_market_making import resolve_mid_execution_profile
+
+    return min(1.0, resolve_mid_execution_profile(conf.get("mid_execution_mode")).size_multiplier)
+
+
+def _ladder_line(conf: dict, size_share: float = 1.0) -> str:
     """'Levels: N x $S each | Curve: FLAT' for the laddered quoters.
 
     Shows the PER-LEVEL size because that is the number the venue minimum acts
@@ -2321,7 +2357,7 @@ def _ladder_line(conf: dict) -> str:
     from src.nadobro.quant.ladder import plan_ladder
 
     levels = max(1, int(conf.get("levels", 2) or 2))
-    deployed = _effective_margin_usd(conf) * _mm_effective_leverage(conf)
+    deployed = _effective_margin_usd(conf) * _mm_effective_leverage(conf) * size_share
     curve = str(conf.get("size_curve") or "flat").lower()
     min_notional = 0.0
     product = str(conf.get("product") or "")
@@ -2747,8 +2783,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             "⚙️ *MID MODE · Core*\n\n"
             f"Margin: *{escape_md(f'${notional:,.0f}')}*\n"
             f"{_mm_sizing_line(conf)}\n"
-            f"Spread: *{escape_md(f'{spread_bp:+.1f} bp')}*\n"
-            f"{_ladder_line(conf)}\n"
+            f"Spread: *{escape_md(_mid_spread_text(conf, spread_bp))}*\n"
+            f"{_ladder_line(conf, _mid_size_share(conf))}\n"
             f"Execution: *{escape_md(execution_mode)}*\n"
             + _loc_fmt("Interval: *{interval}*", interval=_interval_text("mid", interval_seconds)) + "\n"
             f"Bias: *{escape_md(bias_str)}*\n"
@@ -3866,7 +3902,8 @@ def _build_strategy_preview_text(
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
             f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
             f"• Levels: *{escape_md(str(levels))}* \\| "
-            f"Starting spread: *{escape_md(_ladder_spread_text('dgrid', run_conf))}*\n"
+            f"Starting spread: *{escape_md(_ladder_spread_text('dgrid', run_conf))}*"
+            f"{_band_cap_note(run_conf, network, levels)}\n"
             f"• Phase: *{escape_md(phase)}* \\| Variance: *{escape_md(f'{variance:.2f}')}*\n"
             f"• Realized move: *{escape_md(f'{realized_move:.1f}bp')}* \\| Reset: *{escape_md(f'{reset_bp:.1f}bp')}*\n"
             f"• Hysteresis: *{escape_md(f'{range_on:.2f} / {trend_on:.2f}')}* \\| Spread: *{escape_md(_step_txt)}*\n"
@@ -3903,7 +3940,7 @@ def _build_strategy_preview_text(
             f"{size_note}"
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
             f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
-            f"• Levels: *{escape_md(str(levels))}*\n"
+            f"• Levels: *{escape_md(str(levels))}*{_band_cap_note(run_conf, network, levels)}\n"
             f"• Spread: *{escape_md(_ladder_spread_text('grid', run_conf))}*\n"
             f"• Timing: *{escape_md(_interval_text(strategy_id, interval_seconds))}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"
@@ -3997,7 +4034,7 @@ def _build_strategy_preview_text(
             f"{size_note}"
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
             f"*\\~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
-            f"• Spread: *{escape_md(f'{spread_bp:.0f}bp')}*\n"
+            f"• Spread: *{escape_md(_mid_spread_text(run_conf, spread_bp))}*\n"
             f"• Directional bias: *{escape_md(bias_label)}*\n"
             f"• Timing: *{escape_md(_interval_text(strategy_id, interval_seconds))}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"

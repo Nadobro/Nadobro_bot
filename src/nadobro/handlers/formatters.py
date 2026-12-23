@@ -1899,7 +1899,7 @@ def fmt_status_overview(status: dict, onboarding: dict):
         # Via the strategy layer: handlers must not import engine directly
         # (tests/lint/test_architecture_layers.py pins the edge set).
         from src.nadobro.strategy.engine_runtime import (
-            GATE_REASON_HUMAN, REVGRID_GATE_REASONS, VENUE_GATE_REASONS,
+            GATE_REASON_HUMAN, gate_resume_text,
         )
         _gate_reason_key = str(status.get("mm_gate_reason") or "").strip()
         gate_why = GATE_REASON_HUMAN.get(_gate_reason_key, "unfavourable regime")
@@ -1910,33 +1910,7 @@ def fmt_status_overview(status: dict, onboarding: dict):
         if gate_age != "—":
             gate_line += f" \\| {_loc('for')} *{escape_md(gate_age)}*"
         lines.append(gate_line)
-        # Resume condition is the MIRROR of the strategy: a ranging grid resumes
-        # when the market ranges again; a reverse grid pyramids WITH a trend, so it
-        # resumes when a trend forms. Word it per reason so the card never tells a
-        # reverse-grid user to wait for the opposite of what actually arms it.
-        if _gate_reason_key == "venue_foreign_position":
-            # The run will not trade on top of a position it did not open.
-            _resume_line = _loc("Close that position (or Stop and pick another market) to arm.")
-        elif _gate_reason_key == "venue_min_notional":
-            # Not a venue READ problem — the configured size is too small to place.
-            _resume_line = _loc("Add margin, raise leverage or use fewer rungs so each rung meets the venue minimum.")
-        elif _gate_reason_key == "stop_budget_too_tight":
-            # A sizing hold: the plan cannot trade inside the user's own PnL stop.
-            _resume_line = _loc("Raise the PnL stop, add margin or use fewer rungs to arm.")
-        elif _gate_reason_key == "venue_position_changed":
-            _resume_line = _loc("Only orders that reduce this run's own position are placed. Stop and start again to quote both sides.")
-        elif _gate_reason_key == "venue_rejected_triggers":
-            _resume_line = _loc("The bot keeps retrying. If it stays like this, Stop and pick another market.")
-        elif _gate_reason_key == "venue_cancel_pending":
-            _resume_line = _loc("Resumes automatically once the old orders are gone.")
-        elif _gate_reason_key in VENUE_GATE_REASONS:
-            # A venue hold (position unreadable / residual being cleared) is not a
-            # regime verdict — it resumes when the venue read recovers.
-            _resume_line = _loc("Resumes automatically once the venue read recovers.")
-        elif _gate_reason_key in REVGRID_GATE_REASONS:
-            _resume_line = _loc("New quotes resume automatically when a trend forms.")
-        else:
-            _resume_line = _loc("New quotes resume automatically when the market ranges again.")
+        _resume_line = _loc(gate_resume_text(_gate_reason_key))
         lines.append(f"{escape_md(_resume_line)}")
     elif gate_verdict == "QUOTE" and str(status.get("mm_gate_reason") or "") == "":
         # Quiet confirmation only — the pause state is the one that matters.
