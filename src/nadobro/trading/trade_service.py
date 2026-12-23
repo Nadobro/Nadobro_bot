@@ -2877,7 +2877,20 @@ def close_position(
         payload["cancelled_orders"] = cancelled_orders
     if order_errors:
         payload["order_errors"] = order_errors
+    if full_close_requested:
+        _end_desk_plans_on_closed(telegram_id, selected_network, [payload["product"]])
     return payload
+
+
+def _end_desk_plans_on_closed(telegram_id: int, network: str, products) -> None:
+    """A Desk plan must not keep a stop armed on a position that is gone."""
+    try:
+        from src.nadobro.trading.desk_store import end_plans_for_closed_position
+
+        end_plans_for_closed_position(telegram_id, network, products)
+    # policy: degrade-ok(the Desk runner also reads the position itself, only less often)
+    except Exception:  # noqa: BLE001
+        logger.warning("desk plans not ended after a close user=%s", telegram_id, exc_info=True)
 
 
 def _read_spot_balance(readonly, spot_product_id: int) -> float:
@@ -3399,6 +3412,8 @@ def close_all_positions(
             "Close-all verification failed: open positions remain on "
             + ", ".join(get_product_name(pid, network=selected_network) for pid in post_positions.keys())
         )
+    still_open = {get_product_name(pid, network=selected_network) for pid in post_positions}
+    _end_desk_plans_on_closed(telegram_id, selected_network, products_closed - still_open)
     still_resting, verify_errors = _resting_orders_by_sender(
         client, only_pid=only_pid, known_pids=known_pids, network=selected_network,
     )

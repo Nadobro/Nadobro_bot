@@ -770,8 +770,12 @@ class DeltaNeutralController(Controller):
         # Drift gate (safety): close both immediately if the hedge breaks, and
         # do NOT start further cycles — a broken hedge signals something wrong.
         if self.hedge_ratio > 0:
-            long_value = await self._leg_value(self.long_pair)
-            short_value = await self._leg_value(self.short_pair)
+            try:
+                long_value = await self._leg_value(self.long_pair)
+                short_value = await self._leg_value(self.short_pair)
+            except Exception as exc:  # noqa: BLE001 - unreadable price: the timer below must still run
+                logger.warning("delta_neutral: drift not checked this tick: %s", exc)
+                long_value = short_value = Decimal(0)
             if short_value > 0 and long_value > 0:
                 target_long = short_value / self.hedge_ratio
                 drift = abs(long_value - target_long) / max(long_value, target_long)

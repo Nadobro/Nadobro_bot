@@ -181,3 +181,64 @@ def test_stop_active_plan_reports_fills_kept():
                          store={"get_plan": draft_record(plan, status=ST_RUNNING),
                                 "cancel_plan": True})
     assert edits and "filled stays in your account" in edits[0][0]
+
+
+# ---------------------------------------------------------------------------
+# copydesk-01: slices under the venue minimum
+# ---------------------------------------------------------------------------
+
+def _send(text, mid=2500.0, venue_min=100.0, lot=0.001):
+    from types import SimpleNamespace
+
+    replies, drafts = [], []
+
+    async def reply(body, **_kw):
+        replies.append(str(body))
+
+    async def body():
+        with patch.object(desk_handler, "_network_of", lambda _t: "mainnet"), \
+             patch.object(desk_handler, "ParseMode", SimpleNamespace(HTML="HTML")), \
+             patch.object(desk_handler, "resolve_catalogs", lambda *_a: ({"ETH"}, {"ETH"})), \
+             patch.object(desk_handler, "get_resume_step", lambda _t: "complete"), \
+             patch.object(desk_handler, "ensure_active_wallet_ready", lambda _t: (True, "")), \
+             patch.object(desk_handler, "_mid_for_plan", lambda *_a: mid), \
+             patch.object(desk_handler, "_venue_size_rules", lambda *_a: (venue_min, lot)), \
+             patch.object(desk_handler, "_balance_note", lambda *_a: ""), \
+             patch.object(desk_handler.desk_store, "insert_draft",
+                          lambda _t, plan, _n: drafts.append(plan) or 1):
+            update = SimpleNamespace(message=SimpleNamespace(reply_text=reply))
+            assert await desk_handler.handle_desk_text(update, None, 42, text)
+
+    asyncio.run(body())
+    return replies[0], drafts
+
+
+def test_card_says_that_small_slices_became_fewer_larger_ones():
+    text, drafts = _send("long $500 of ETH over 1h")
+    assert "4 slices every 15 min" in text and "4 larger slices instead of 120" in text
+    assert "$500.00" in text and "total stays the same" in text
+    assert drafts[0].twap_slices() == 4 and drafts[0].size_quote == 500.0
+
+
+def test_card_says_when_only_one_order_is_left():
+    text, drafts = _send("long $103 of ETH over 1h")
+    assert "1 order" in text and "one order at the start" in text
+    assert drafts[0].twap_slices() == 1
+
+
+def test_a_twap_whose_total_is_under_the_minimum_is_refused():
+    text, drafts = _send("long $50 of ETH over 1h")
+    assert drafts == [] and "below the $100 minimum" in text
+
+
+def test_a_twap_with_large_enough_slices_is_left_alone():
+    text, drafts = _send("long $50000 of ETH over 1h")
+    assert "120 slices every 30s" in text and "minimum order" not in text
+
+
+def test_the_venue_minimum_is_read_for_perps_too(monkeypatch):
+    from src.nadobro.venue import product_catalog as pc
+
+    monkeypatch.setattr(pc, "get_product_min_quote_notional_usd", lambda *_a, **_k: 100.0)
+    monkeypatch.setattr(pc, "get_product_size_increment", lambda *_a, **_k: 0.001)
+    assert desk_handler._venue_size_rules(make_plan(market="perp", product="ETH"), "mainnet") == (100.0, 0.001)

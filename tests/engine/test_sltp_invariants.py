@@ -2546,3 +2546,260 @@ def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
         assert primary == pytest.approx(-200.0)
     own = {"side": "LONG", "amount": 10.0, "unrealized_pnl": -201.0}
     assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)
+
+
+# --------------------------------------------------------------------------- #
+# Desk plan exits. Behaviour in full: tests/engine/controllers/test_desk_exit_safety.py
+# --------------------------------------------------------------------------- #
+
+def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0):
+    """Fill a 1 ETH Desk buy at 100 with a 5% stop, then trade at 94 for one tick
+    and at 99 after it. ``refuse``: what the next closes meet, an exception (an
+    unknown outcome lands first) or "empty" for a book with no bids. Returns (sells as (size, reduce_only), statuses written)."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, NadoOrder, OrderState
+    from src.nadobro.engine.controllers.desk import DeskController
+    from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    sells, finished = [], []
+    refuse, left = list(refuse), {"n": finish_fails}
+
+    class Venue(MockNadoAdapter):
+        async def place_order(self, pair, side, order_type, amount, price=None, leverage=1, reduce_only=False):
+            if side is TradeType.SELL:
+                bad = refuse.pop(0) if refuse else None
+                if bad == "empty":
+                    return NadoOrder("e", pair, side, order_type, amount, state=OrderState.CANCELLED)
+                if bad is not None and not isinstance(bad, AdapterOutcomeUnknown):
+                    raise bad
+                sells.append((amount, reduce_only))
+                if bad is not None:
+                    await super().place_order(pair, side, order_type, amount, price, leverage, reduce_only)
+                    raise bad
+            return await super().place_order(pair, side, order_type, amount, price, leverage, reduce_only)
+
+    async def body():
+        plan = ExecutionPlan(algo="market", market=market, product="ETH", side="buy", size_base=1.0,
+                             leverage=2 if market == "perp" else None, exits=ExitPlan(sl_pct=5.0))
+        rows = [{"plan": plan, "plan_id": plan.plan_id, "status": "awaiting_trigger", "state": {}}]
+
+        async def provider():
+            return list(rows)
+
+        async def claim(_pid):
+            rows[0]["status"] = "running"
+            return True
+
+        async def finish(_pid, status, _error):
+            if left["n"]:
+                left["n"] -= 1
+                raise RuntimeError("db down")
+            finished.append(status)
+            rows.clear()
+
+        async def checkpoint(_pid, state):
+            for row in rows:
+                row["state"] = dict(state)
+
+        venue = Venue(mid=MID, venue_held={plan.venue_pair(): 0} if held is not None else None)
+        orch = ExecutorOrchestrator()
+        desk = DeskController(
+            user_id=1, orchestrator=orch, adapter=venue, inventory=InventoryRepository(), controller_id="DESK",
+            configs={"trading_pair": "DESK", "plans_provider": provider, "claim_trigger": claim,
+                     "finish": finish, "checkpoint": checkpoint})
+        await orch.spawn_controller(desk)
+        for _ in range(3):
+            await orch.tick_controller(desk.id)
+        if held is not None:
+            venue.venue_held[plan.venue_pair()] = held
+        venue.set_mid(94)
+        await orch.tick_controller(desk.id)
+        venue.set_mid(99)
+        for _ in range(4 + 2 * len(refuse)):
+            for run in desk._runs.values():
+                run.next_exit_ts = 0.0
+            await orch.tick_controller(desk.id)
+
+    asyncio.run(body())
+    return sells, finished
+
+
+def test_a_desk_stop_that_was_throttled_still_fires():
+    """copydesk-09-desk-exit-abandoned-on-throttle: one throttled close ended the plan
+    as failed, and the position stayed open with no stop."""
+    from src.nadobro.engine.adapter.base import AdapterThrottled
+
+    assert _desk_stop(refuse=[AdapterThrottled("budget")]) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_stop_outlasts_an_empty_book():
+    """copydesk-09-desk-exit-abandoned-on-throttle: closes that found nothing to trade
+    against were counted like refusals, and after 20 the stop was gone for good."""
+    assert _desk_stop(refuse=["empty"] * 60) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_close_whose_reply_was_lost_does_not_sell_the_users_own_position():
+    """copydesk-09-desk-exit-abandoned-on-throttle: the user holds 5, 1 of them from the
+    plan. The close landed without a reply and was sent again."""
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown
+
+    assert _desk_stop(refuse=[AdapterOutcomeUnknown("lost")], held=Decimal(5)) == (
+        [(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_spot_exit_reduces():
+    """copydesk-10-desk-spot-exit-grown: sent as an opening order, the venue minimum
+    could grow the sell into the user's own tokens."""
+    assert _desk_stop("spot") == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_exit_is_not_repeated_when_its_result_could_not_be_written():
+    """copydesk-20-desk-double-exit-on-finish-error: the plan was re-armed and sold again."""
+    assert _desk_stop("spot", finish_fails=2) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_stop_does_not_close_a_position_it_does_not_own():
+    """sameproductcontention-7-desk-exit-sells-someone-elses-position: the user had
+    closed it, or is short by now."""
+    assert _desk_stop(held=Decimal(0)) == ([], ["cancelled"])
+    assert _desk_stop(held=Decimal("0.4"))[0] == [(Decimal("0.4"), True)]
+
+
+# --------------------------------------------------------------------------- #
+# PositionExecutor exits. In full: tests/engine/executors/test_position_executor_exits.py
+# --------------------------------------------------------------------------- #
+
+def _held_long(venue, **barriers):
+    from src.nadobro.engine.executors.order_executor import OrderExecutorConfig
+    from src.nadobro.engine.executors.position_executor import PositionExecutor, PositionExecutorConfig
+    from src.nadobro.engine.types import ExecutionStrategy, TradeType, TripleBarrierConfig
+
+    return PositionExecutor(
+        PositionExecutorConfig(OrderExecutorConfig("L", TradeType.BUY, Decimal(1), ExecutionStrategy.MARKET),
+                               TripleBarrierConfig(**barriers)),
+        user_id=1, controller_id="c", adapter=venue)
+
+
+def test_exits_in_several_orders_never_sell_more_than_was_bought():
+    """mmengine-position-exit-double-count: the counters of one exit order were used
+    for the next, so the last order was too large. A spot sell is not reduce-only."""
+    import asyncio
+
+    from tests.engine._late_venue import LateVenue
+
+    async def body():
+        v = LateVenue(mid=100)
+        ex = _held_long(v)
+        await ex.on_create()
+        await ex.reduce_position(Decimal("0.1"))
+        v.fills = [Decimal("0.5"), Decimal("0.5")]
+        await ex.on_stop()
+        for _ in range(5):
+            await ex.on_tick()
+        assert v.sold() == Decimal(1) and ex.exit_base == Decimal(1)
+
+    asyncio.run(body())
+
+
+def test_a_price_outage_does_not_end_a_leg_and_its_stop_still_fires():
+    """unknownoutcomesiblings-12: three failed price reads ended the leg as FAILED."""
+    import asyncio
+
+    from src.nadobro.engine.types import CloseType
+    from tests.engine._late_venue import LateVenue
+
+    async def body():
+        v = LateVenue(mid=100)
+        ex = _held_long(v, stop_loss=Decimal("0.05"))
+        await ex.on_create()
+        v.price_down = True
+        for _ in range(3):
+            await ex.on_tick()
+        assert not ex.is_terminated
+        v.price_down = False
+        v.set_mid(94)
+        await ex.on_tick()
+        assert ex.close_type is CloseType.STOP_LOSS
+
+    asyncio.run(body())
+
+
+# --------------------------------------------------------------------------- #
+# Desk TWAPs and exit prices. In full: tests/engine/controllers/test_desk_slices.py
+# --------------------------------------------------------------------------- #
+
+def _run_twap(venue, quote, n, mode="TAKER", during=None):
+    """Work ``quote`` USD in ``n`` slices, calling ``during(slot)`` before each."""
+    import asyncio
+
+    from src.nadobro.engine.executors.twap_executor import TWAPExecutor, TWAPExecutorConfig
+    from src.nadobro.engine.types import TradeType
+
+    async def body():
+        ex = TWAPExecutor(
+            TWAPExecutorConfig("ETH-PERP", TradeType.BUY, Decimal(quote), n * 20, 20, mode=mode),
+            user_id=1, controller_id="c", adapter=venue)
+        await ex.on_create()
+        for slot in range(1, n + 2):
+            if during is not None:
+                during(slot)
+            ex.start_ts -= 20
+            await ex.on_tick()
+        return ex
+
+    return asyncio.run(body())
+
+
+def test_a_twap_is_never_grown_past_the_confirmed_size():
+    """copydesk-01-twap-slice-min-notional: $500 in 120 slices sent 120 x the $100
+    minimum. Every order must clear the minimum, and all of them add up to $500."""
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100, min_notional=100)
+    _run_twap(v, 500, 120)
+    sent = [o.amount_base * 100 for o in v.placed]
+    assert sum(sent) == 500 and min(sent) >= 100
+
+
+def test_a_twap_books_fills_that_are_listed_late():
+    """copydesk-11-twap-taker-fills-lost / mmengine-twap-taker-fills-lost: a taker slice
+    was read once, at its placement. The stop then covered less than was bought."""
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100)
+    v.hide_next = 4
+    ex = _run_twap(v, 500, 5, during=lambda slot: slot == 5 and v.unlisted.clear())
+    assert v.bought() == Decimal(5) and ex.filled_base == Decimal(5)
+
+
+def test_a_twap_places_no_maker_slice_over_one_that_may_rest(monkeypatch):
+    """mmengine-twap-places-after-failed-cancel."""
+    from unittest.mock import AsyncMock
+
+    from src.nadobro.engine.adapter.base import AdapterError
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100)
+    monkeypatch.setattr(v, "cancel_order", AsyncMock(side_effect=AdapterError("cancel down")))
+    _run_twap(v, 500, 5, mode="MAKER")
+    assert len(v.placed) == 1
+
+
+def test_a_desk_stop_on_the_wrong_side_of_the_entry_is_refused():
+    """copydesk-21-desk-tpsl-side-unchecked: it closed the position as soon as it opened."""
+    from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan, validate_plan
+
+    def problems(side, **exits):
+        return validate_plan(
+            ExecutionPlan(algo="market", market="perp", product="ETH", side=side, size_base=1.0,
+                          exits=ExitPlan(**exits)),
+            perp_symbols={"ETH"}, spot_symbols=set(), mid_price=100.0)
+
+    assert problems("buy", sl_price=110.0) and problems("sell", sl_price=90.0)
+    assert problems("buy", tp_price=90.0) and problems("sell", tp_price=110.0)
+    assert not problems("buy", sl_price=90.0, tp_price=110.0)

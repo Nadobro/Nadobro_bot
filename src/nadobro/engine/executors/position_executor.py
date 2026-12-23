@@ -20,12 +20,14 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-from src.nadobro.engine.adapter.base import Fill, NadoAdapterBase, NadoOrder, OrderState
-from src.nadobro.engine.executor_base import Executor
+from src.nadobro.engine.adapter.base import (
+    AdapterError, AdapterThrottled, Fill, NadoAdapterBase, NadoOrder, OrderState,
+)
+from src.nadobro.engine.executor_base import Executor, ExecutorFailed
 from src.nadobro.engine.executors.order_executor import OrderExecutorConfig
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.types import (
@@ -100,9 +102,13 @@ class PositionExecutor(Executor):
         self._e_base = Decimal(0)
         self._e_quote = Decimal(0)
         self._e_fee = Decimal(0)
-        self._x_base = Decimal(0)
-        self._x_quote = Decimal(0)
-        self._x_fee = Decimal(0)
+        # Exits can take several orders (trims, a close, its escalation): what was
+        # booked from each, by order id, as (base, quote, fee).
+        self._x_booked: Dict[str, Tuple[Decimal, Decimal, Decimal]] = {}
+        # A trim that is sent but whose fill is not known in full yet.
+        self.trim_order: Optional[NadoOrder] = None
+        # The last close was throttled: nothing is at the venue, send it again.
+        self._close_unsent = False
 
     @property
     def is_long(self) -> bool:
@@ -141,11 +147,13 @@ class PositionExecutor(Executor):
         self.entry_quote = order.filled_quote
 
     def _ingest_exit(self, order: NadoOrder) -> None:
-        delta_base = order.filled_base - self._x_base
+        zero = Decimal(0)
+        base, quote, fee = self._x_booked.get(order.id, (zero, zero, zero))
+        delta_base = order.filled_base - base
         if delta_base <= 0:
             return
-        delta_quote = order.filled_quote - self._x_quote
-        delta_fee = order.fee_quote - self._x_fee
+        delta_quote = order.filled_quote - quote
+        delta_fee = order.fee_quote - fee
         price = delta_quote / delta_base
         self._record_fill(
             Fill(
@@ -159,13 +167,38 @@ class PositionExecutor(Executor):
             ),
             order,
         )
-        self._x_base, self._x_quote, self._x_fee = (
-            order.filled_base,
-            order.filled_quote,
-            order.fee_quote,
-        )
-        self.exit_base = order.filled_base
-        self.exit_quote = order.filled_quote
+        self._x_booked[order.id] = (order.filled_base, order.filled_quote, order.fee_quote)
+        self.exit_base += delta_base
+        self.exit_quote += delta_quote
+
+    def _unsettled_trim(self) -> Decimal:
+        """Size of the trim that may still turn out to be filled."""
+        trim = self.trim_order
+        if trim is None or trim.state.is_terminal:
+            return Decimal(0)
+        return max(Decimal(0), trim.amount_base - trim.filled_base)
+
+    def _left(self) -> Decimal:
+        """What can be sold without risk of selling it twice."""
+        return self.entry_base - self.exit_base - self._unsettled_trim()
+
+    async def _read(self, order: NadoOrder, label: str) -> Optional[NadoOrder]:
+        """The order's status, or ``None`` when it cannot be read now. A failed
+        read says nothing about the order, so it never ends the executor."""
+        try:
+            return await self._guard(
+                lambda: self.adapter.order_status(order.id), label=label, fatal=False)
+        except (ExecutorFailed, AdapterError) as exc:
+            logger.warning("position %s: %s; trying again next tick", self.id, exc)
+            return None
+
+    async def _poll_trim(self) -> None:
+        if self.trim_order is None or self.trim_order.state.is_terminal:
+            return
+        order = await self._read(self.trim_order, "trim_status")
+        if order is not None:
+            self.trim_order = order
+            self._ingest_exit(order)
 
     # -- lifecycle --------------------------------------------------------
     async def on_create(self) -> None:
@@ -209,11 +242,9 @@ class PositionExecutor(Executor):
         if self.position_state is PositionExecState.OPENING:
             if self.entry_order is None:
                 return
-            entry_ref = self.entry_order
-            order = await self._guard(
-                lambda: self.adapter.order_status(entry_ref.id),
-                label="entry_status",
-            )
+            order = await self._read(self.entry_order, "entry_status")
+            if order is None:
+                return
             self.entry_order = order
             self._ingest_entry(order)
             if order.state is OrderState.FILLED:
@@ -230,9 +261,16 @@ class PositionExecutor(Executor):
                     self._terminate(CloseType.FAILED)
             return
         if self.position_state is PositionExecState.ACTIVE_POSITION:
-            price = await self._guard(
-                lambda: self.adapter.mid_price(self.trading_pair), label="mid_price"
-            )
+            await self._poll_trim()
+            price: Optional[Decimal] = None
+            try:
+                price = await self._guard(
+                    lambda: self.adapter.mid_price(self.trading_pair),
+                    label="mid_price", fatal=False,
+                )
+            except (ExecutorFailed, AdapterError) as exc:
+                # The position is as good as it was: only the price checks wait.
+                logger.warning("position %s: %s; price checks skipped this tick", self.id, exc)
             hit = self._evaluate_barriers(price)
             if hit is not None:
                 close_type, order_type, trigger_price = hit
@@ -244,12 +282,13 @@ class PositionExecutor(Executor):
 
     # -- barriers ---------------------------------------------------------
     def _evaluate_barriers(
-        self, price: Decimal
-    ) -> Optional[Tuple[CloseType, OrderType, Decimal]]:
+        self, price: Optional[Decimal]
+    ) -> Optional[Tuple[CloseType, OrderType, Optional[Decimal]]]:
         """Return (close_type, order_type, trigger_price) for the first
         barrier hit, or None. The trigger_price is the actual barrier level
         (not the current mid and not entry_price) so non-MARKET closes can
-        post a meaningful limit order — fixes BUG-PE-1.
+        post a meaningful limit order — fixes BUG-PE-1. With no ``price`` (it
+        could not be read) only the time limit is checked.
         """
         b = self.barriers
         e = self.entry_price
@@ -262,6 +301,8 @@ class PositionExecutor(Executor):
                 # Time limit fires at the prevailing mid — fall back to mid
                 # because there's no "target price" for a time-based exit.
                 return CloseType.TIME_LIMIT, b.time_limit_order_type, price
+        if price is None:
+            return None
         if b.stop_loss is not None:
             sl_long = e * (Decimal(1) - b.stop_loss)
             sl_short = e * (Decimal(1) + b.stop_loss)
@@ -321,30 +362,35 @@ class PositionExecutor(Executor):
         don't supply one (only ``on_stop`` does that, and it uses MARKET).
         """
         self.position_state = PositionExecState.CLOSING
-        remaining = self.entry_base - self.exit_base
+        await self._poll_trim()
+        remaining = self._left()
         if remaining <= 0:
-            self._finalize(self._pending_close_type or CloseType.COMPLETED)
+            self._close_done()
             return
         if order_type is OrderType.MARKET:
             limit_price: Optional[Decimal] = None
         else:
             limit_price = trigger_price if trigger_price is not None else self.entry_price
-        order = await self._guard(
-            lambda: self.adapter.place_order(
-                self.trading_pair,
-                self.exit_side,
-                order_type,
-                remaining,
-                limit_price,
-                self.config.order_config.leverage,
-                True,
-            ),
-            label="place_close",
-        )
+        try:
+            order = await self._guard(
+                lambda: self.adapter.place_order(
+                    self.trading_pair,
+                    self.exit_side,
+                    order_type,
+                    remaining,
+                    limit_price,
+                    self.config.order_config.leverage,
+                    True,
+                ),
+                label="place_close",
+            )
+        except AdapterThrottled:
+            self._close_unsent = True
+            raise
         self.close_order = order
         self._ingest_exit(order)
         if order.state is OrderState.FILLED:
-            self._finalize(self._pending_close_type or CloseType.COMPLETED)
+            self._close_done()
             return
         # BUG-PE-4 fix: a CANCELLED/REJECTED close order must not leave the
         # executor stuck in CLOSING. Re-attempt a MARKET close to flatten the
@@ -352,16 +398,25 @@ class PositionExecutor(Executor):
         if order.state in (OrderState.CANCELLED, OrderState.REJECTED):
             await self._escalate_close()
 
+    def _close_done(self) -> None:
+        """Nothing is left to send. With a trim still unsettled the leg stays
+        CLOSING: what that trim did not sell is still held."""
+        if self._unsettled_trim() <= 0:
+            self._finalize(self._pending_close_type or CloseType.COMPLETED)
+
     async def reduce_position(self, base_amount: Decimal) -> Decimal:
         """Partially reduce an open position by ``base_amount`` (base units) via
         a reduce-only MARKET order, staying in ACTIVE_POSITION. Used by the
         Delta Neutral controller to trim the over-hedged leg when the other leg
         underfills, so the hedge stays balanced instead of leaning on the drift
-        gate. Returns the base actually reduced (0 if not applicable)."""
+        gate. Returns the base actually reduced (0 if not applicable, or if the
+        fill is not listed yet: on_tick books it then). A trim that fails raises,
+        but never ends the leg."""
         if self.position_state is not PositionExecState.ACTIVE_POSITION:
             return Decimal(0)
-        remaining = self.entry_base - self.exit_base
-        amount = min(_dec(base_amount), remaining)
+        if self._unsettled_trim() > 0:
+            return Decimal(0)
+        amount = min(_dec(base_amount), self._left())
         if amount <= 0:
             return Decimal(0)
         order = await self._guard(
@@ -374,8 +429,9 @@ class PositionExecutor(Executor):
                 self.config.order_config.leverage,
                 True,
             ),
-            label="reduce_position",
+            label="reduce_position", fatal=False,
         )
+        self.trim_order = order
         before = self.exit_base
         self._ingest_exit(order)
         return self.exit_base - before
@@ -383,9 +439,10 @@ class PositionExecutor(Executor):
     async def _escalate_close(self) -> None:
         """Promote a stuck close to a MARKET order. Used when the venue
         rejects/cancels a limit close (BUG-PE-4)."""
-        remaining = self.entry_base - self.exit_base
-        if remaining <= 0:
-            self._finalize(self._pending_close_type or CloseType.COMPLETED)
+        await self._poll_trim()
+        remaining = self._left()
+        if remaining < self.adapter.lot_size(self.trading_pair):
+            self._close_done()           # nothing, or dust the venue would refuse
             return
         try:
             order = await self._guard(
@@ -400,30 +457,37 @@ class PositionExecutor(Executor):
                 ),
                 label="escalate_close_market",
             )
+        except AdapterThrottled:
+            self._close_unsent = True    # nothing was sent: again on the next tick
+            return
         except Exception:  # noqa: BLE001
             self._terminate(CloseType.FAILED)
             return
+        self._close_unsent = False
         self.close_order = order
         self._ingest_exit(order)
         if order.state is OrderState.FILLED:
-            self._finalize(self._pending_close_type or CloseType.COMPLETED)
+            self._close_done()
         else:
             # Leave in CLOSING; subsequent ticks will poll. on_stop will
             # re-confirm cancellation.
             self.position_state = PositionExecState.CLOSING
 
     async def _poll_close(self) -> None:
-        if self.close_order is None:
+        await self._poll_trim()
+        if self.close_order is None or self.close_order.state is OrderState.FILLED:
+            # Waiting for a trim: what it did not sell goes now. Or the close was
+            # throttled, so it never reached the venue.
+            if self._close_unsent or (self.trim_order is not None and self._unsettled_trim() <= 0):
+                await self._escalate_close()
             return
-        close_ref = self.close_order
-        order = await self._guard(
-            lambda: self.adapter.order_status(close_ref.id),
-            label="close_status",
-        )
+        order = await self._read(self.close_order, "close_status")
+        if order is None:
+            return
         self.close_order = order
         self._ingest_exit(order)
         if order.state is OrderState.FILLED:
-            self._finalize(self._pending_close_type or CloseType.COMPLETED)
+            self._close_done()
             return
         if order.state in (OrderState.CANCELLED, OrderState.REJECTED):
             # BUG-PE-4 fix

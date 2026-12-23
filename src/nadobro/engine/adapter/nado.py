@@ -680,7 +680,8 @@ class NadoAdapter(NadoAdapterBase):
                 resp = await _exec(
                     self._client.place_market_order, meta.product_id, amount, is_buy,
                     isolated_only=isolated_only, isolated_margin=isolated_margin,
-                    reduce_only=reduce_only, never_grow=never_grow, client_id=tag,
+                    reduce_only=reduce_only, never_grow=never_grow or not self.grow_openings,
+                    client_id=tag,
                 )
             else:
                 if price is None:
@@ -689,7 +690,7 @@ class NadoAdapter(NadoAdapterBase):
                     self._client.place_limit_order, meta.product_id, amount, float(price), is_buy,
                     isolated_only=isolated_only, isolated_margin=isolated_margin,
                     post_only=order_type is OrderType.LIMIT_MAKER, reduce_only=reduce_only,
-                    never_grow=never_grow, client_id=tag,
+                    never_grow=never_grow or not self.grow_openings, client_id=tag,
                 )
         except AdapterError:
             order_tags.forget(tag=tag)
