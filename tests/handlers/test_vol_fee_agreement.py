@@ -98,7 +98,9 @@ def test_managed_agent_cannot_start_vol_without_the_fee_card():
     import src.nadobro.llm.managed_agent_service as mas
 
     src = open(mas.__file__).read()
-    guard = src.split("ok, msg = start_user_bot(")[0]
+    marker = "ok, msg = await run_blocking(\n            start_user_bot,"
+    assert src.count(marker) == 1, "the start call moved: update this guard"
+    guard = src.split(marker)[0]
     assert 'if strategy == "vol":' in guard, (
         "the managed agent must refuse vol before reaching start_user_bot — "
         "otherwise 'start volume bot' runs a taker session with no charges shown"

@@ -124,10 +124,15 @@ async def handle_managed_agent_turn(
             "route": "casual",
         }
 
+    # Everything below reads the DB / product catalog or talks to the venue.
+    # Lazy import: llm/ has no module-level edge to core/
+    # (tests/lint/test_architecture_layers.py).
+    from src.nadobro.core.async_utils import run_blocking
+
     conversation_intent = classify_conversation_intent(prompt_text)
 
     if _is_strategy_stop_request(prompt_text):
-        ok, msg = stop_all_automation_for_user(telegram_id)
+        ok, msg = await run_blocking(stop_all_automation_for_user, telegram_id)
         prefix = "Done boss." if ok else "Quick heads-up."
         return {
             "handled": True,
@@ -137,7 +142,9 @@ async def handle_managed_agent_turn(
         }
 
     if _is_strategy_start_request(prompt_text):
-        readiness = check_trading_readiness(telegram_id, require_onboarding=False)
+        readiness = await run_blocking(
+            check_trading_readiness, telegram_id, require_onboarding=False,
+        )
         if not readiness.ok:
             route = "strategy_start_blocked_paused" if readiness.code == "trading_paused" else "strategy_start_blocked_wallet"
             response = (
@@ -164,9 +171,12 @@ async def handle_managed_agent_turn(
                 "route": "strategy_start_unmapped",
             }
 
-        product = "MULTI" if strategy == "bro" else _extract_product(prompt_text, telegram_id)
-        _user = get_user(telegram_id)
-        leverage = _start_leverage(
+        product = "MULTI" if strategy == "bro" else await run_blocking(
+            _extract_product, prompt_text, telegram_id,
+        )
+        _user = await run_blocking(get_user, telegram_id)
+        leverage = await run_blocking(
+            _start_leverage,
             telegram_id, strategy, product,
             _user.network_mode.value if _user else "mainnet",
             _extract_leverage(prompt_text),
@@ -192,7 +202,8 @@ async def handle_managed_agent_turn(
                 "route": "strategy_start_needs_fee_ack",
             }
 
-        ok, msg = start_user_bot(
+        ok, msg = await run_blocking(
+            start_user_bot,
             telegram_id,
             strategy=strategy,
             product=product,
