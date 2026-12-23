@@ -108,7 +108,9 @@ from src.nadobro.handlers.intent_handlers import (
     handle_pending_text_trade_confirmation,
     handle_position_management_intent,
     handle_trade_intent_message,
+    pending_expired,
 )
+from src.nadobro.trading.text_trade_pending import TEXT_CLOSE_ALL_PENDING_TTL_SECONDS
 from src.nadobro.handlers.intent_parser import parse_interaction_intent
 from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
@@ -2194,6 +2196,17 @@ async def _handle_pending_text_close_all_confirmation(update, context, telegram_
         return False
 
     normalized = (text or "").strip().lower()
+    confirm_words = ("confirm", "yes", "y", "execute", "close all")
+    if isinstance(pending, dict) and pending_expired(pending, TEXT_CLOSE_ALL_PENDING_TTL_SECONDS):
+        context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
+        if normalized not in confirm_words:
+            return False  # nothing is pending any more: let the message through
+        await _reply_loc(update.message,
+            "⌛ That close\\-all request expired\\. Nothing was sent\\. Send it again if you still want it\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+            reply_markup=persistent_menu_kb(),
+        )
+        return True
     if normalized in ("cancel", "no", "n", "abort"):
         context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
         await _reply_loc(update.message, 
@@ -2219,7 +2232,7 @@ async def _handle_pending_text_close_all_confirmation(update, context, telegram_
         )
         return True
 
-    if normalized not in ("confirm", "yes", "y", "execute", "close all"):
+    if normalized not in confirm_words:
         await _reply_loc(update.message, 
             "Type `confirm` to close all positions or `cancel` to discard\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -2257,7 +2270,7 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
 
     if action == "close_all":
         # Bound to the network this prompt was built on (PREVIEW-NETWORK-BIND).
-        context.user_data[PENDING_TEXT_CLOSE_ALL_KEY] = {"network": network}
+        context.user_data[PENDING_TEXT_CLOSE_ALL_KEY] = {"network": network, "_ts": time.time()}
         await _reply_loc(update.message, 
             fmt_close_all_confirm() + "\n\nType `confirm` to execute or `cancel` to discard\\.",
             parse_mode=ParseMode.MARKDOWN_V2,

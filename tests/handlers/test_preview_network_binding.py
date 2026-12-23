@@ -1308,6 +1308,52 @@ def test_text_trade_preview_is_bound_to_its_network(h, change):
         _assert_executed_on_testnet(h, "execute_market_order")
 
 
+# authz-text-confirm-no-expiry: the 10-minute limit only covered the bot_state
+# copy, which is read only when the in-memory one is gone.
+@pytest.mark.parametrize("later_text", ["confirm", "yes"])
+@pytest.mark.parametrize("build", [_build_text_trade, _build_text_close_all], ids=["trade", "close_all"])
+def test_a_typed_confirmation_hours_later_executes_nothing(h, monkeypatch, build, later_text):
+    async def scenario() -> int:
+        await build(h)
+        real_time = time.time
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
+        mark = h.screen.mark()
+        await h.say(later_text)
+        return mark
+
+    mark = asyncio.run(scenario())
+    _assert_nothing_executed(h)
+    _assert_expired_notice(h, mark, names=False)
+    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
+    assert messages.PENDING_TEXT_CLOSE_ALL_KEY not in h.ctx.user_data
+    assert f"text_trade_pending:{UID}" not in h.bot_state
+
+
+@pytest.mark.parametrize("build", [_build_text_trade, _build_text_close_all], ids=["trade", "close_all"])
+def test_an_expired_typed_preview_stops_answering_ordinary_messages(h, monkeypatch, build):
+    async def scenario() -> list[bool]:
+        await build(h)
+        real_time = time.time
+        monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
+        text = "what moved the market today"
+        update = _text_trade_update(h, text)
+        return [
+            await intent_handlers.handle_pending_text_trade_confirmation(update, h.ctx, UID, text),
+            await messages._handle_pending_text_close_all_confirmation(update, h.ctx, UID, text),
+        ]
+
+    assert asyncio.run(scenario()) == [False, False]
+
+
+def test_a_preview_reloaded_after_a_restart_keeps_its_original_age(h, monkeypatch):
+    """bot_state enforces the limit on every read; caching the reloaded copy
+    would start a new one."""
+    asyncio.run(_build_text_trade(h))
+    h.ctx.user_data.clear()
+    asyncio.run(h.say("what?"))  # reloads it, does not answer it
+    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
+
+
 class _FlakyUserReads:
     """``intent_handlers.get_user`` while ``armed``: the read the intent is
     parsed on succeeds, and every later read raises, as a DB blip would.

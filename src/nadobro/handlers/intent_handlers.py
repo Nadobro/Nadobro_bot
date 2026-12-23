@@ -1,5 +1,6 @@
 import re
 import logging
+import time
 
 from telegram.constants import ParseMode
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -43,6 +44,7 @@ from src.nadobro.config import get_product_id, get_product_max_leverage
 from src.nadobro.venue.nado_tooling_service import tooling_enabled
 from src.nadobro.core.async_utils import run_blocking
 from src.nadobro.trading.text_trade_pending import (
+    TEXT_TRADE_PENDING_TTL_SECONDS,
     clear_text_trade_pending,
     load_text_trade_pending,
     persist_text_close_all_pending,
@@ -177,24 +179,46 @@ def _execute_trade_payload(telegram_id: int, payload: dict, **kwargs) -> dict:
     )
 
 
+_CONFIRM_WORDS = ("confirm", "yes", "y", "execute", "place")
+_CANCEL_WORDS = ("cancel", "no", "n", "abort")
+
+
+def pending_expired(pending: dict, ttl_seconds: float) -> bool:
+    """True when an in-memory prompt is too old to act on (or carries no time)."""
+    return time.time() - float(pending.get("_ts") or 0) > ttl_seconds
+
+
 async def handle_pending_text_trade_confirmation(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
     pending = context.user_data.get(PENDING_TEXT_TRADE_KEY)
+    lang = get_active_language()
+    normalized = text.strip().lower()
+    if pending and pending_expired(pending, TEXT_TRADE_PENDING_TTL_SECONDS):
+        context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
+        await run_blocking(clear_text_trade_pending, int(telegram_id))
+        if normalized not in _CONFIRM_WORDS:
+            return False  # nothing is pending any more: let the message through
+        await _reply_md_safe(
+            update.message,
+            localize_text(
+                "⌛ That trade preview expired\\. Nothing was sent\\. Send the trade again if you still want it\\.",
+                lang,
+            ),
+        )
+        return True
     if not pending:
+        # Not cached in user_data: the loader enforces the age limit, and a
+        # cached copy would start a new one.
         pending = await run_blocking(load_text_trade_pending, int(telegram_id))
-        if pending:
-            context.user_data[PENDING_TEXT_TRADE_KEY] = pending
     if not pending:
         return False
 
-    lang = get_active_language()
-    normalized = text.strip().lower()
-    if normalized in ("cancel", "no", "n", "abort"):
+    if normalized in _CANCEL_WORDS:
         context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
         await run_blocking(clear_text_trade_pending, int(telegram_id))
         await _reply_md_safe(update.message, localize_text("❌ Trade cancelled\\.", lang))
         return True
 
-    if normalized not in ("confirm", "yes", "y", "execute", "place"):
+    if normalized not in _CONFIRM_WORDS:
         await _reply_md_safe(
             update.message,
             localize_text("Type `confirm` to execute this trade or `cancel` to discard it\\.", lang),
@@ -232,7 +256,8 @@ async def handle_pending_text_trade_confirmation(update, context: CallbackContex
     context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
     await run_blocking(clear_text_trade_pending, int(telegram_id))
     from src.nadobro.handlers.messages import execute_action_directly
-    await execute_action_directly(update, context, telegram_id, {"type": "execute_trade", "payload": pending})
+    payload = {k: v for k, v in pending.items() if k != "_ts"}
+    await execute_action_directly(update, context, telegram_id, {"type": "execute_trade", "payload": payload})
     return True
 
 
@@ -249,16 +274,16 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
         total_volume = float(perf.get("total_volume") or 0.0)
         pnl_str = f"+${total_pnl:,.2f}" if total_pnl >= 0 else f"-${abs(total_pnl):,.2f}"
         msg = (
-            "📈 *Account & Performance Snapshot*\\n\\n"
-            f"• Account source: *{escape_md(account_src)}*\\n"
-            f"• Account status: *{escape_md('OK' if account_ok else 'UNAVAILABLE')}*\\n"
-            f"• Total trades: *{escape_md(str(total_trades))}*\\n"
-            f"• Win rate: *{escape_md(f'{win_rate:.1f}%')}*\\n"
-            f"• Total PnL: *{escape_md(pnl_str)}*\\n"
+            "📈 *Account & Performance Snapshot*\n\n"
+            f"• Account source: *{escape_md(account_src)}*\n"
+            f"• Account status: *{escape_md('OK' if account_ok else 'UNAVAILABLE')}*\n"
+            f"• Total trades: *{escape_md(str(total_trades))}*\n"
+            f"• Win rate: *{escape_md(f'{win_rate:.1f}%')}*\n"
+            f"• Total PnL: *{escape_md(pnl_str)}*\n"
             f"• Total volume: *{escape_md(f'${total_volume:,.2f}')}*"
         )
         if not account_ok and snap.get("account_error"):
-            msg += f"\\n\\n⚠️ {escape_md(str(snap.get('account_error')))}"
+            msg += f"\n\n⚠️ {escape_md(str(snap.get('account_error')))}"
         await _reply_md_safe(update.message, msg)
         return True
 
@@ -318,7 +343,7 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
 
     # Every text trade is previewed and confirmed. "now" / "place" / "execute" in
     # the message used to skip the confirmation ("should I long 2 ETH now?").
-    context.user_data[PENDING_TEXT_TRADE_KEY] = payload
+    context.user_data[PENDING_TEXT_TRADE_KEY] = {**payload, "_ts": time.time()}
     try:
         await run_blocking(persist_text_trade_pending, int(telegram_id), payload)
     except Exception:
@@ -366,7 +391,7 @@ async def handle_position_management_intent(update, context: CallbackContext, te
             return True
         # Bound to the network this prompt was built on (PREVIEW-NETWORK-BIND):
         # both the typed "confirm" and the button check it before closing.
-        context.user_data["pending_text_close_all"] = {"network": network}
+        context.user_data["pending_text_close_all"] = {"network": network, "_ts": time.time()}
         try:
             await run_blocking(persist_text_close_all_pending, int(telegram_id))
         except Exception:
