@@ -64,7 +64,7 @@ phase change; in the trend phase it pauses at once (see `reverse_grid_strategy.m
 | Setting | Key |
 |---|---|
 | Margin, leverage, levels (1–20 for the ladder; the trend phase caps at 12/side) | `notional_usd`, `mm_leverage_override`, `levels` |
-| Starting spread, spread band | `dgrid_spread_bp`, `dgrid_min_spread_bp`, `dgrid_max_spread_bp` |
+| Starting spread, min spread (floors the ladder's step, as do round-trip fees) | `dgrid_spread_bp`, `dgrid_min_spread_bp` |
 | Auto-switch / Grid only | `dgrid_trend_follow` |
 | Variance thresholds | `dgrid_trend_on_variance_ratio`, `dgrid_range_on_variance_ratio` |
 | Windows | `dgrid_short_window_points`, `dgrid_long_window_points` |

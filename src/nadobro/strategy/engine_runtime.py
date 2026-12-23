@@ -1322,6 +1322,18 @@ def _effective_leverage(settings: Dict[str, Any], fallback: float = 1.0) -> floa
     return max(1.0, raw)
 
 
+def grid_level_step(strategy: str, settings: Dict[str, Any], spread_frac: Decimal) -> tuple[Decimal, Decimal]:
+    """``(step, floor)`` of the maker ladder (classic Grid, D-Grid's ranging phase): the
+    user's spread, floored at a round trip's cost and at the user's own Min Spread. The
+    card shows this step too. The saved Max Spread is not applied: it bounded an auto
+    spread that never runs, and cutting to it would shrink a spread the user chose."""
+    from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
+
+    key = "dgrid_min_spread_bp" if strategy == "dgrid" else "min_spread_bp"
+    floor = max(MIXED_ROUND_TRIP_RATE, Decimal(str(max(0.0, _f(settings, key, 0.0)))) / Decimal(10000))
+    return max(spread_frac, floor), floor
+
+
 # The trigger Reverse Grid's rung SPACING floor (15bp) and the per-side rung cap
 # (12: Nado allows 25 PENDING trigger orders per product per subaccount, and a flat
 # ladder arms 2 x levels). Both live in quant/rgrid_sizing so the pre-start card and
@@ -2279,12 +2291,7 @@ def map_strategy_config(
     # because grid exits escalate to a bounded crossing order on the risk path.
     # Measured net at 5bp: -0.0001 / -0.0004 / -0.0003 (trend/range/chop);
     # at ~7bp and above: positive in all three. See tests/engine/backtester/.
-    from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
-
-    _user_floor = Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 0.0)))) / Decimal(10000)
-    _step_floor = max(MIXED_ROUND_TRIP_RATE, _user_floor)
-    if spread_frac < _step_floor:
-        spread_frac = _step_floor
+    spread_frac, _step_floor = grid_level_step(strategy, settings, spread_frac)
     span = spread_frac * Decimal(max(levels - 1, 1))
 
     # GRID-DUAL-UNIT fix: do NOT derive a hard ``limit_price`` stop from the
@@ -2324,7 +2331,7 @@ def map_strategy_config(
         # scales min_spread_between_orders by up to 0.75x and used to clamp it only
         # against a stale 1.5bp PER-SIDE constant, so a 6.8bp floored step became
         # 5.1bp — below the worst-case round trip the floor exists to clear. The
-        # overlay cannot re-derive this (it depends on dgrid_min_spread_bp), so the
+        # overlay cannot re-derive this (it depends on the user's Min Spread), so the
         # value has to travel with the config.
         "step_floor_pct": _step_floor,
         "max_open_orders": levels,

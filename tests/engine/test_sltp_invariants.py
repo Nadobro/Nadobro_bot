@@ -2618,3 +2618,22 @@ def test_the_orphan_sweep_reads_the_venues_real_rows():
          mock.patch.object(venue_stop, "_load_rail_stops", lambda _net, ds: {"0xleft"} & set(ds)):
         assert asyncio.run(venue_stop.reconcile_venue_stops(client, 2)) == 1
     client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xleft"])
+
+
+def test_grid_min_spread_raises_the_step_like_dgrids_does():
+    """config-grid-spread-band-dead: Grid's Min Spread button moved nothing, the ladder
+    ran at the fee floor. The overlay may not go under it either. A spread above the
+    saved Max is the user's own number and is never cut."""
+    from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
+    from src.nadobro.strategy.overlay_actuator import apply_overrides_to_configs
+
+    base = {"notional_usd": 100, "leverage": 5, "levels": 4, "fill_anchored": 0}
+    cfg = map_strategy_config("grid", {**base, "spread_bp": 5.0, "min_spread_bp": 10.0}, MID, product=PRODUCT)
+    assert cfg["step_pct"] == cfg["min_spread_between_orders"] == cfg["step_floor_pct"] == Decimal("0.001")
+    apply_overrides_to_configs("grid", cfg, {"spread_factor": 0.75})
+    assert Decimal(str(cfg["min_spread_between_orders"])) >= Decimal("0.001")
+    # The shipped default (2bp) is under the fee floor: nobody else's step moves.
+    default = map_strategy_config("grid", {**base, "spread_bp": 5.0, "min_spread_bp": 2.0}, MID, product=PRODUCT)
+    assert default["step_pct"] == MIXED_ROUND_TRIP_RATE
+    wide = map_strategy_config("grid", {**base, "spread_bp": 50.0, "max_spread_bp": 10.0}, MID, product=PRODUCT)
+    assert wide["step_pct"] == Decimal("0.005")

@@ -907,6 +907,11 @@ async def _handle_strategy(query, data, context, telegram_id):
             return
         if strategy_id == "vol" and field not in {"tp_pct", "sl_pct", "session_margin_usd", "target_volume_usd"}:
             return
+        if (strategy_id, field) in _REMOVED_FIELDS:
+            await _handle_strategy(
+                query, f"strategy:config_section:{strategy_id}:{_REMOVED_FIELDS[strategy_id, field]}",
+                context, telegram_id)
+            return
         allowed_numeric_fields = {
             "notional_usd", "spread_bp", "interval_seconds", "tp_pct", "sl_pct",
             "levels", "min_range_pct", "max_range_pct", "threshold_bp", "close_offset_bp",
@@ -1179,11 +1184,12 @@ async def _handle_strategy(query, data, context, telegram_id):
         )
         if strategy_id == "vol" and field not in {"tp_pct", "sl_pct", "session_margin_usd", "target_volume_usd"}:
             return
-        if field == "session_notional_cap_usd":
+        if field == "session_notional_cap_usd" or (strategy_id, field) in _REMOVED_FIELDS:
             # config-grid-session-cap-inert: a card sent before the button went away.
             # Nothing enforced the number, so redraw the card without the button.
+            _tab = _REMOVED_FIELDS.get((strategy_id, field), "risk")
             await _handle_strategy(
-                query, f"strategy:config_section:{strategy_id}:risk", context, telegram_id)
+                query, f"strategy:config_section:{strategy_id}:{_tab}", context, telegram_id)
             return
         if field not in allowed_inputs:
             return
@@ -1644,15 +1650,13 @@ def _fmt_strategy_config_text(strategy: str, conf: dict, network: str) -> str:
         inv_soft = float(conf.get("inventory_soft_limit_usd", notional * 0.6))
         quote_ttl = int(conf.get("quote_ttl_seconds", 90))
         min_spread = float(conf.get("min_spread_bp", 2.0))
-        max_spread = float(conf.get("max_spread_bp", 20.0))
         vol_sensitivity = float(conf.get("vol_sensitivity", 0.02))
-        spread_band = f"{min_spread:.1f} - {max_spread:.1f} bp"
         extra = (
             f"Move to quote: *{escape_md(threshold)}* · Close offset: *{escape_md(close_offset)}*\n"
             f"Ref: *{escape_md(ref_mode)}* · Bias: *{escape_md(bias)}*\n"
             f"Per\\-cycle budget: *{escape_md(f'${cycle_notional:,.0f}')}*\n"
             f"Inventory limit: *{escape_md(f'${inv_soft:,.0f}')}* · Quote TTL: *{escape_md(f'{quote_ttl}s')}*\n"
-            f"Spread band: *{escape_md(spread_band)}* · Vol: *{escape_md(f'{vol_sensitivity:.3f}')}*\n\n"
+            f"Min spread: *{escape_md(f'{min_spread:.1f} bp')}* · Vol: *{escape_md(f'{vol_sensitivity:.3f}')}*\n\n"
         )
     elif strategy == "dn":
         auto_close = "ON" if float(conf.get("auto_close_on_maintenance", 1) or 0) >= 0.5 else "OFF"
@@ -1672,6 +1676,34 @@ def _fmt_strategy_config_text(strategy: str, conf: dict, network: str) -> str:
 
 def _strategy_config_default_section(strategy: str) -> str:
     return "risk" if strategy == "vol" else "setup"
+
+
+# Buttons an old card may still carry -> the tab to redraw. The Max Spread bounded an
+# auto-spread no Grid or D-Grid run can reach (config-grid-spread-band-dead).
+_REMOVED_FIELDS = {("grid", "max_spread_bp"): "execution", ("dgrid", "dgrid_max_spread_bp"): "regime"}
+
+
+def _ladder_step_bp(strategy: str, conf: dict) -> float:
+    """The spacing the run uses, from the engine's own rule."""
+    from decimal import Decimal as _D
+
+    from src.nadobro.strategy.engine_runtime import grid_level_step
+
+    if strategy == "dgrid":
+        spread = float(conf.get("dgrid_spread_bp", conf.get("spread_bp", 8.0)))
+    else:
+        spread = float(conf.get("spread_bp", 5.0))
+        if float(conf.get("fill_anchored", 0) or 0):
+            return max(spread, float(conf.get("min_spread_bp", 2.0)))
+    return float(grid_level_step(strategy, conf, _D(str(spread)) / 10000)[0]) * 10000.0
+
+
+def _floored_note(strategy: str, conf: dict, spread_bp: float) -> str:
+    """Says so when the ladder is spaced wider than the spread the user picked."""
+    step = _ladder_step_bp(strategy, conf)
+    if step <= spread_bp + 1e-9:
+        return ""
+    return f" \\(runs at *{escape_md(f'{step:.1f} bp')}*, the minimum\\)"
 
 
 def _strategy_config_sections(strategy: str) -> list[tuple[str, str]]:
@@ -2276,13 +2308,19 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         )
         if section == "execution":
             min_spread = float(conf.get("min_spread_bp", 2.0))
-            max_spread = float(conf.get("max_spread_bp", 20.0))
+            _step_txt = f"{_ladder_step_bp('grid', conf):.1f} bp"
+            _floor_txt = (
+                "Quotes stay at least the min spread away from the anchor\\."
+                if float(conf.get("fill_anchored", 0) or 0) else
+                "Levels are never closer than the min spread or the fees of a round trip\\."
+            )
             reset_pct = float(conf.get("grid_reset_threshold_pct", 0.2) or 0.2)
             return (
                 "⚙️ *GRID · Spread*\n\n"
-                f"Spread band: *{escape_md(f'{min_spread:.1f} – {max_spread:.1f} bp')}*\n"
+                f"Min spread: *{escape_md(f'{min_spread:.1f} bp')}* \\| "
+                f"Runs at: *{escape_md(_step_txt)}*\n"
                 f"Soft reset: *{escape_md(f'{reset_pct:.2f}%')}* drift from the anchor\n\n"
-                "The band floors and caps the auto\\-spread\\. Soft reset re\\-anchors both "
+                f"{_floor_txt} Soft reset re\\-anchors both "
                 "legs to mid when price runs away from the last fill\\."
             )
         if section == "risk":
@@ -2321,7 +2359,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         return (
             "⚙️ *GRID · Core*\n\n"
             f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
-            f"Spread: *{escape_md(f'{spread_bp:.1f} bp')}* \\| Bias: *{escape_md(g_bias_str)}*\n"
+            f"Spread: *{escape_md(f'{spread_bp:.1f} bp')}*{_floored_note('grid', conf, spread_bp)} "
+            f"\\| Bias: *{escape_md(g_bias_str)}*\n"
             f"{_mode_line}"
             f"POV: *{escape_md(pov_label)}* \\(per\\-cycle pacing from Nado 24h volume\\)\n"
             f"{_mm_sizing_line(conf)}\n"
@@ -2430,7 +2469,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             trend_on = float(conf.get("dgrid_trend_on_variance_ratio", 1.25))
             range_on = float(conf.get("dgrid_range_on_variance_ratio", 1.15))
             min_spread = float(conf.get("dgrid_min_spread_bp", 2.0))
-            max_spread = float(conf.get("dgrid_max_spread_bp", 50.0))
+            _step_txt = f"{_ladder_step_bp('dgrid', conf):.1f} bp"
             drift = float(conf.get("dgrid_trend_drift_pct", 0.30) or 0.0)
             confirm = int(float(conf.get("dgrid_flip_confirm_ticks", 2) or 2))
             _inverted = (
@@ -2445,7 +2484,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
                 f"Switch to GRID: *{escape_md(f'{range_on:.2f}')}* variance ratio{_inverted}\n"
                 f"Trend drift: *{escape_md(_drift_lbl)}* over the long window \\| "
                 f"Confirm: *{escape_md(str(confirm))}* ticks\n"
-                f"Spread band: *{escape_md(f'{min_spread:.1f} - {max_spread:.1f} bp')}*\n"
+                f"Min spread: *{escape_md(f'{min_spread:.1f} bp')}* \\| "
+                f"Ranging ladder runs at: *{escape_md(_step_txt)}*\n"
                 f"Trend phase: *{escape_md(f'{_trend_plan.levels} rungs/side x {_trend_step_bp:.0f} bp')}* "
                 f"trigger ladder\n\n"
                 "The variance ratio compares long\\- vs short\\-horizon moves: above the "
@@ -2472,10 +2512,12 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         levels = str(int(conf.get("levels", 4)))
         pov_label = str(conf.get("participation_preset") or "OFF").upper()
         _mode = "Auto-switch" if _auto_switch else "Grid only"
+        _dg_spread = float(conf.get("dgrid_spread_bp", conf.get("spread_bp", 8.0)))
         return (
             "⚡ *Dynamic GRID · Core*\n\n"
             f"Margin: *{escape_md(f'${notional:,.0f}')}* \\| Interval: *{escape_md(f'{interval_seconds}s')}*\n"
-            f"Levels: *{escape_md(levels)}* \\| Starting spread: *{escape_md(f'{spread_bp:.1f} bp')}*"
+            f"Levels: *{escape_md(levels)}* \\| Starting spread: *{escape_md(f'{_dg_spread:.1f} bp')}*"
+            f"{_floored_note('dgrid', conf, _dg_spread)}"
             f"{_band_cap_note(conf, network, int(levels))}\n"
             f"Mode: *{escape_md(_mode)}* \\| POV: *{escape_md(pov_label)}*\n"
             f"{_mm_sizing_line(conf)}\n"
@@ -2750,19 +2792,13 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                 ],
             ]
         elif section == "execution":
-            # Spread bounds: the floor/cap the ATR auto-spread clamps to (and the
-            # manual-spread floor). Replaces the previous dead controls
+            # The floor under the ladder's spacing. Replaces the previous dead controls
             # (threshold/close-offset/reference-mode/bias/POV — none were wired).
             rows = [
                 [
                     InlineKeyboardButton("Min Spread 2bp", callback_data="strategy:set:grid:min_spread_bp:2"),
                     InlineKeyboardButton("5bp", callback_data="strategy:set:grid:min_spread_bp:5"),
                     InlineKeyboardButton("10bp", callback_data="strategy:set:grid:min_spread_bp:10"),
-                ],
-                [
-                    InlineKeyboardButton("Max Spread 30bp", callback_data="strategy:set:grid:max_spread_bp:30"),
-                    InlineKeyboardButton("50bp", callback_data="strategy:set:grid:max_spread_bp:50"),
-                    InlineKeyboardButton("100bp", callback_data="strategy:set:grid:max_spread_bp:100"),
                 ],
                 # Soft-reset threshold: fully validated and prompt-ready in the
                 # backend since it shipped, but no button existed anywhere, so
@@ -2775,7 +2811,6 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                 ],
                 [
                     InlineKeyboardButton("Custom Min Spread", callback_data="strategy:input:grid:min_spread_bp"),
-                    InlineKeyboardButton("Custom Max Spread", callback_data="strategy:input:grid:max_spread_bp"),
                 ],
             ]
         else:
@@ -2878,8 +2913,8 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                 ],
                 [
                     InlineKeyboardButton("Min Spread 2bp", callback_data="strategy:set:dgrid:dgrid_min_spread_bp:2"),
-                    InlineKeyboardButton("Max 30bp", callback_data="strategy:set:dgrid:dgrid_max_spread_bp:30"),
-                    InlineKeyboardButton("Max 50bp", callback_data="strategy:set:dgrid:dgrid_max_spread_bp:50"),
+                    InlineKeyboardButton("5bp", callback_data="strategy:set:dgrid:dgrid_min_spread_bp:5"),
+                    InlineKeyboardButton("10bp", callback_data="strategy:set:dgrid:dgrid_min_spread_bp:10"),
                 ],
                 [
                     InlineKeyboardButton("Custom Trend", callback_data="strategy:input:dgrid:dgrid_trend_on_variance_ratio"),
@@ -2903,13 +2938,8 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                 [
                     InlineKeyboardButton("✍️ Custom Spread", callback_data="strategy:input:dgrid:dgrid_spread_bp"),
                 ],
-                # The min/max spread band had FIXED presets only (Min 2bp / Max
-                # 30bp / 50bp), so there was no way to set a custom DGRID minimum
-                # spread even though the prompt and the (0-50 / 1-200) validation
-                # already existed — the prompt was unreachable dead code.
                 [
                     InlineKeyboardButton("✍️ Custom Min Spread", callback_data="strategy:input:dgrid:dgrid_min_spread_bp"),
-                    InlineKeyboardButton("✍️ Custom Max Spread", callback_data="strategy:input:dgrid:dgrid_max_spread_bp"),
                 ],
             ]
         else:
@@ -3596,8 +3626,7 @@ def _build_strategy_preview_text(
         levels = int(conf.get("levels", 4) or 4)
         trend_on = float(conf.get("dgrid_trend_on_variance_ratio", 1.25))
         range_on = float(conf.get("dgrid_range_on_variance_ratio", 1.15))
-        min_spread = float(conf.get("dgrid_min_spread_bp", 2.0))
-        max_spread = float(conf.get("dgrid_max_spread_bp", 50.0))
+        _step_txt = f"{_ladder_step_bp('dgrid', conf):.1f}bp"
         _dg_sl = float(conf.get("rgrid_stop_loss_pct", conf.get("sl_pct", _default_sl_pct("dgrid"))) or 0.0)
         _dg_spread_key = "rgrid_spread_bp" if float(conf.get("rgrid_spread_bp", 0) or 0) > 0 else "dgrid_spread_bp"
         _dg_plan = rgrid_trigger_plan(conf, _dg_sl, spread_key=_dg_spread_key)
@@ -3641,7 +3670,7 @@ def _build_strategy_preview_text(
             f"• Levels: *{escape_md(str(levels))}*\n"
             f"• Phase: *{escape_md(phase)}* \\| Variance: *{escape_md(f'{variance:.2f}')}*\n"
             f"• Realized move: *{escape_md(f'{realized_move:.1f}bp')}* \\| Reset: *{escape_md(f'{reset_bp:.1f}bp')}*\n"
-            f"• Hysteresis: *{escape_md(f'{range_on:.2f} / {trend_on:.2f}')}* \\| Spread: *{escape_md(f'{min_spread:.0f}-{max_spread:.0f}bp')}*\n"
+            f"• Hysteresis: *{escape_md(f'{range_on:.2f} / {trend_on:.2f}')}* \\| Spread: *{escape_md(_step_txt)}*\n"
             f"• Trend phase: *{escape_md(_dg_trend_lbl)}*\n\n"
             "📊 *Statistics*\n"
             f"• Total Volume: *{escape_md(_fmt_usd(session_volume))}*\n"
@@ -3657,8 +3686,7 @@ def _build_strategy_preview_text(
 
     if strategy_id == "grid":
         levels = int(conf.get("levels", 2) or 2)
-        min_spread = float(conf.get("min_spread_bp", 2.0))
-        max_spread = float(conf.get("max_spread_bp", 20.0))
+        _step_txt = f"{_ladder_step_bp('grid', conf):.1f}bp"
         reset_threshold = float(conf.get("grid_reset_threshold_pct", 0.8))
         reset_timeout = int(conf.get("grid_reset_timeout_seconds", 120))
         if _stats_owner and not _snapshot_applied:
@@ -3690,7 +3718,7 @@ def _build_strategy_preview_text(
             f"• Est\\. max resting quotes: *{escape_md(str(mm_max_quotes_est))}* \\| "
             f"*~{escape_md(_fmt_usd(mm_margin_per_quote_est))}* margin/quote \\(est\\.\\)\n"
             f"• Levels: *{escape_md(str(levels))}*\n"
-            f"• Spread: *{escape_md(f'{min_spread:.0f}bp - {max_spread:.0f}bp')}*\n"
+            f"• Spread: *{escape_md(_step_txt)}*\n"
             f"• Timing: *{escape_md(f'{interval_seconds}s')}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"
             f"• Reset: *{escape_md(f'{reset_threshold:.2f}% / {reset_timeout}s')}*\n"
