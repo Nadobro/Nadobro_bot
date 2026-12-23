@@ -2497,3 +2497,43 @@ def test_an_unconfirmed_copy_close_is_not_sent_twice(monkeypatch):
     sent, _row, close = _row_order(monkeypatch, cs, [{"success": False, "error": "rejected"}] * 2)
     close(), close()
     assert len(sent) == 2
+
+
+def test_an_unconfirmed_copy_add_does_not_block_the_exit(monkeypatch):
+    """unknownoutcomesiblings-09: the copy stop-loss, take-profit and leader close waited for
+    an add whose reply was lost, without limit while the account was unreadable. Behaviour:
+    tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    monkeypatch.setattr(cs, "_PENDING_MAKER_OPENS", {})
+    monkeypatch.setattr(cs, "update_mirror_accounting", lambda *_a, **_k: None)
+    monkeypatch.setattr(cs, "close_copy_position", lambda *_a, **_k: None)
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "size": 2.0, "error": "timeout"}
+    done = {"success": True, "digest": "0xioc", "price": 50.0, "fee": 0.01, "fill_size": 1.0}
+    sent, row, add = _row_order(monkeypatch, cs, [lost, done], kind="add", size=2.0, price=100.0, target=3.0)
+    assert not add()["ok"]
+    res = cs._trade_row(5, row, user_id=42, network="mainnet", session_id=None, kind="close",
+                        reason="auto_stop_loss", size=1.0, held=None)
+    assert res["ok"] and res["rest"] == 0
+    assert (sent[1]["size"], sent[1]["reduce_only"]) == (1.0, True)
+    assert cs._PENDING_MAKER_OPENS[(5, 2)]["digest"] == "0xlost", "it may still fill: followed until known"
+
+
+def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
+    """sameproductcontention-6: the account's net short of a strategy lent its profit to a copied
+    long, so the copy stop slept through a loss and fired on a gain."""
+    pytest.importorskip("psycopg2")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.trading import copy_service as cs
+
+    row = {"id": 1, "product_id": 2, "side": "long", "size": 10.0, "entry_price": 100.0}
+    client = SimpleNamespace(get_market_price=lambda _p: {"mid": 80.0})
+    for net in ({"side": "SHORT", "amount": 10.0, "unrealized_pnl": 200.0},
+                {"side": "LONG", "amount": 4.0, "unrealized_pnl": -20.0}):
+        primary, _ = asyncio.run(cs._compute_open_upnl({2: row}, {2: net}, client))
+        assert primary == pytest.approx(-200.0)
+    own = {"side": "LONG", "amount": 10.0, "unrealized_pnl": -201.0}
+    assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)

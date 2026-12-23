@@ -327,7 +327,7 @@ def test_stop_landing_during_the_open_unwinds_the_just_opened_position():
 
         def _capture_market(**kwargs):
             closes.update(kwargs)
-            return {"success": True, "digest": "0xclose", "price": 101.0, "fee": 0.01}
+            return {"success": True, "digest": "0xclose", "price": 101.0, "fee": 0.01, "fill_size": 1.0}
 
         # Trustworthy venue read (empty, present) so the F-4 suspect-read guard
         # permits the open whose stop-race unwind this test exercises. Mid at

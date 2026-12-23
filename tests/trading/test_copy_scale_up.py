@@ -94,7 +94,7 @@ def _run_add(existing, leader, *, margin=100.0, max_lev=20.0, leader_max_notiona
         outcome = _drive(cs._mirror_leader_add_if_needed(
             existing, leader, 7, 1, "mainnet",
             margin_per_trade=margin, max_leverage=max_lev,
-            leader_max_notional=leader_max_notional,
+            leader_max_notional=leader_max_notional, held=existing["size"],
         ))
     return outcome, recorder.orders, grown, notes
 

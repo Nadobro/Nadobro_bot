@@ -402,6 +402,48 @@ def test_unreadable_exits_open_nothing(rig):
     assert rig.maker == []
 
 
+def test_a_leader_add_does_not_reopen_a_position_just_closed_by_hand(rig):
+    rig.mirror.update(margin_per_trade=5000.0, total_allocated_usd=5000.0)
+    rig.row(1, 4.0)
+    rig.row(2, 4.0)
+    rig.venue.pos[1] = 0.0                       # closed by hand, and the leader adds
+    for _ in range(4):
+        rig.poll({1: 15.0, 2: 10.0})
+    assert rig.market == [] and rig.maker == []
+    assert [r["product_id"] for r in rig.open_rows] == [2] and rig.blocks == {(1, "long")}
+
+
+# ── small copies (copydesk-18) ────────────────────────────────────────────────
+
+def test_a_small_copy_follows_a_leader_who_nearly_leaves(rig):
+    rig.row(1, 1.05)                             # $105: no trim of it reaches the minimum
+    rig.poll({1: 7.0})
+    assert rig.market == [], "a small cut waits"
+    rig.poll({1: 0.6})
+    assert rig.open_rows == [] and rig.venue.pos[1] == pytest.approx(0.0, abs=1e-9)
+    assert any("not be copied again" in n for n in rig.notes)
+    rig.poll({1: 0.6})
+    assert rig.maker == [], "not opened again for the small rest"
+    rig.poll({2: 1.0})
+    rig.poll({1: 10.0, 2: 1.0})
+    assert 1 in {r["product_id"] for r in rig.open_rows}, "a new position of the leader is"
+
+
+def test_a_trim_just_below_the_minimum_is_sent_at_the_minimum(rig):
+    rig.row(1, 2.0)
+    rig.poll({1: 5.0})                           # half: $100, the market takes a little more
+    assert rig.rows[0]["size"] == pytest.approx(0.98) == pytest.approx(rig.venue.pos[1])
+    rig.poll({1: 5.0})
+    assert len(rig.market) == 1
+
+
+def test_a_copy_closed_with_a_leader_who_kept_dust_is_not_opened_again(rig):
+    rig.row(1, 4.0)
+    for _ in range(3):
+        rig.poll({1: 0.4})
+    assert len(rig.market) == 1 and rig.maker == [] and rig.open_rows == []
+
+
 # ── sameproductcontention-6: a strategy on the same market ────────────────────
 
 def test_nothing_is_opened_where_a_strategy_runs(rig):
@@ -447,3 +489,46 @@ def test_a_leader_add_waits_for_the_strategy(rig):
     rig.strategy["running"] = False
     rig.poll({1: 20.0})
     assert rig.rows[0]["size"] == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("net", [-10.0, 0.0, 4.0])
+@pytest.mark.parametrize("mid, stopped", [(80.0, True), (120.0, False)])
+def test_the_stop_judges_the_copy_not_the_net_position(rig, net, mid, stopped):
+    rig.mirror["cumulative_stop_loss_pct"] = 20.0        # $100
+    rig.row(1, 10.0)
+    rig.strategy = {"running": True, "product": "P1"}
+    rig.venue.pos[1], rig.venue.entry, rig.venue.mid[1] = net, 100.0, mid
+    rig.poll({1: 10.0})
+    assert any("Auto-Stopped" in n for n in rig.notes) is stopped
+    assert bool(rig.market) is stopped
+
+
+def test_copied_products_are_known_to_a_strategy_start(rig):
+    assert cs.copied_products(USER, "mainnet") == set()
+    rig.row(1, 1.0)
+    cs._PENDING_MAKER_OPENS[(5, 2)] = {"digest": "0xm"}
+    cs._PENDING_MAKER_OPENS[(6, 3)] = {"digest": "0xother mirror"}
+    assert cs.copied_products(USER, "mainnet") == {1, 2}
+    rig.mp.setattr(cs, "_restore_saved_orders", lambda: False)
+    with pytest.raises(RuntimeError):
+        cs.copied_products(USER, "mainnet")
+
+
+@pytest.mark.parametrize("copied, says", [({2}, "copied trade is open on BTC-PERP"), (None, "Could not check"), (set(), "no wallet")])
+def test_delta_neutral_does_not_start_on_a_copied_market(monkeypatch, copied, says):
+    from src.nadobro.strategy import bot_runtime as br
+
+    def products(_u, _n):
+        if copied is None:
+            raise RuntimeError("db down")
+        return copied
+
+    monkeypatch.setattr(cs, "copied_products", products)
+    monkeypatch.setattr(br, "get_user", lambda _u: None)
+    monkeypatch.setattr(br, "get_dn_pair", lambda *_a, **_k: {"perp_product_id": 2, "spot_product_id": 1})
+    monkeypatch.setattr(br, "get_strategy_settings", lambda *_a: ({}, {}))
+    monkeypatch.setattr(br, "get_user_readonly_client", lambda *_a, **_k: None)
+    monkeypatch.setattr(br, "get_product_max_leverage", lambda *_a, **_k: 5)
+    monkeypatch.setattr(br, "run_strategy_start_preflight", lambda *_a, **_k: (False, "no wallet"))
+    ok, msg = br.start_user_bot(USER, "dn", "BTC", leverage=1)
+    assert not ok and says in msg

@@ -29,6 +29,7 @@ class Venue:
         self.resting: list[dict] = []
         self.cancels: list[str] = []
         self.cancel_result: dict = {"success": True}
+        self.entry = None               # the account's entry price, for its unrealized PnL
 
     def get_market_price(self, pid, **_k):
         m = self.mid[int(pid)]
@@ -37,7 +38,8 @@ class Venue:
     def get_all_positions(self, **_k):
         return [
             {"product_id": p, "amount": abs(s), "signed_amount": s, "price": self.mid[p],
-             "side": "LONG" if s > 0 else "SHORT", "unrealized_pnl": 0.0}
+             "side": "LONG" if s > 0 else "SHORT",
+             "unrealized_pnl": (self.mid[p] - self.entry) * s if self.entry else 0.0}
             for p, s in self.pos.items() if s
         ]
 
@@ -77,6 +79,7 @@ class Rig:
         self.fill_ratio = 1.0           # share of a market order that fills
         self.maker_reply = None         # overrides the maker order's answer
         self.lose = None                # market orders without a reply: "filled" or "dropped"
+        self.archive_silent = False     # market orders are answered without what they filled
         self.killed = False             # the process dies before a market order's reply
         self.reject_flat = False        # the venue refuses a reduce-only order on a flat account
         self.strategy = {"running": False}
@@ -114,6 +117,8 @@ class Rig:
         p("update_mirror_accounting", lambda *_a, **_k: None)
         p("set_mirror_unrealized", lambda *_a: None)
         p("_finalize_mirror_session", lambda *_a: None)
+        p("auto_stop_mirror", lambda _m, _why: self.mirror.update(active=False, stop_requested=False))
+        p("get_user_active_mirrors_v2", lambda _u, network=None: [dict(self.mirror)] if self.mirror["active"] else [])
         p("stop_copy_mirror", lambda _m: self.mirror.update(active=False, stop_requested=False))
         p("request_copy_mirror_stop", lambda _m: self.mirror.update(
             active=True, stop_requested=True, paused=False))
@@ -180,7 +185,7 @@ class Rig:
             return {"success": False, "outcome_unknown": True, "digest": "0xlostioc", "size": sent,
                     "accepts_until": time.time() + 60, "error": "timed out"}
         return {"success": True, "price": price, "fee": 0.01, "digest": "0xioc",
-                "size": k["size"], "sent_size": sent, "fill_size": fill}
+                "size": k["size"], "sent_size": sent, **({} if self.archive_silent else {"fill_size": fill})}
 
     def _limit_order(self, **k):
         self.maker.append(k)
@@ -216,8 +221,13 @@ class Rig:
         assert cs._restore_saved_orders()
 
     def nothing_can_arrive_anymore(self):
-        for order in cs._ROW_ORDERS.values():
+        for order in [*cs._ROW_ORDERS.values(), *cs._PENDING_MAKER_OPENS.values()]:
             order["accepts_until"] = time.time() - 1
+
+    @property
+    def sent(self):
+        """The market orders sent so far, as (size, reduce_only)."""
+        return [(k["size"], k["reduce_only"]) for k in self.market]
 
     @property
     def open_rows(self):

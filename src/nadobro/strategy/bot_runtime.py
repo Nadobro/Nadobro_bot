@@ -1921,6 +1921,21 @@ def start_user_bot(
     if strategy == "dn" and not bool(dn_pair.get("entry_allowed", True)):
         return False, str(dn_pair.get("entry_block_reason") or f"{product.upper()} is not currently tradable for Delta Neutral.")
     if strategy == "dn":
+        # The other perp strategies refuse any open position (_run_mm_start_guard).
+        try:
+            from src.nadobro.trading.copy_service import copied_products
+
+            copied = product_id in copied_products(telegram_id, network)
+        except Exception:  # noqa: BLE001 - "could not read" is never "nothing there"
+            logger.warning("dn start: copied positions of user %s unreadable", telegram_id, exc_info=True)
+            return False, _user_text("Could not check your copied positions. Nothing was started - please retry in a moment.")
+        if copied:
+            return False, _user_text(
+                "A copied trade is open on {product}. Stop that copy first, or start Delta Neutral on another "
+                "market: both would trade the same position.",
+                product=f"{product.upper().removesuffix('-PERP')}-PERP",
+            )
+    if strategy == "dn":
         # Reject an undersized leg up front instead of letting the venue silently
         # bump it to the spot/perp min-notional ("$50 set but $97 executed").
         try:
