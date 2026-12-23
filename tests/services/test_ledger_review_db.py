@@ -551,3 +551,77 @@ def test_the_same_product_open_on_both_wallets_is_two_positions():
     rows = _all("SELECT status, size, subaccount FROM positions WHERE user_id = %s ORDER BY id", U1)
     assert [(r["status"], float(r["size"]), r["subaccount"]) for r in rows] == [
         ("closed", 1.0, SUB_A), ("open", 2.0, SUB_B)]
+
+
+# --- sameproductcontention-8-manual-close-hides-session-loss -----------------
+
+def _live_run(size=0.01, price=60000):
+    """A running session that bought ``size`` ten minutes ago."""
+    sid = _one("INSERT INTO strategy_sessions (user_id, strategy, product_id, product_name, network, started_at, "
+               "status) VALUES (%s,'mid',2,'BTC-PERP','testnet', now() - interval '1 hour','running') RETURNING id",
+               U1)["id"]
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+          "fill_price, status, order_digest, source, strategy_session_id, filled_at) VALUES "
+          "(%s,2,'BTC-PERP','LIMIT_MAKER','long',%s,%s,%s,%s,'filled','0xledgeropen','strategy',%s,"
+          "now() - interval '10 minutes')", U1, size, size, price, price, sid)
+    return sid
+
+
+def _close_row(size, price, *, session=None, source="manual"):
+    """What close_position / close_all_positions leave behind before the venue match syncs."""
+    from src.nadobro.trading.order_intents import link_digest_intent
+
+    _exec("INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, price, close_price, "
+          "status, order_digest, source, strategy_session_id, filled_at) VALUES (%s,2,'BTC-PERP','MARKET_CLOSE',"
+          "'short',%s,%s,%s,'closed','0xledgerclose','manual',%s, now() - interval '5 minutes')",
+          U1, size, price, price, session)
+    assert link_digest_intent("0xledgerclose", "testnet", source=source, strategy_session_id=session, product_id=2)
+
+
+def _close_match(idx, size, price):
+    return _match(idx, base=-size, price=price, digest="0xledgerclose", ts=time.time() - 300)
+
+
+def _metrics(sid):
+    from src.nadobro.models.database import get_session_live_metrics
+
+    return get_session_live_metrics(sid, "testnet", user_id=U1)
+
+
+def test_a_loss_the_user_closes_by_hand_stays_in_the_session():
+    sid = _live_run()
+    _close_row(0.01, 59600)
+    _write(U1, [_close_match(9001, 0.01, 59600)])
+    m = _metrics(sid)
+    assert m["realized_pnl"] == pytest.approx(-4.0) and m["net_base"] == pytest.approx(0.0)
+    assert _count("trades_testnet") == 2
+
+
+def test_a_hand_close_filled_in_parts_is_counted_once_in_full():
+    sid = _live_run()
+    _close_row(0.01, 59600)
+    _write(U1, [_close_match(9002, 0.004, 59600)])      # the rest syncs a round later
+    _write(U1, [_close_match(9003, 0.006, 59600)])
+    m = _metrics(sid)
+    assert m["realized_pnl"] == pytest.approx(-4.0)
+    assert m["volume"] == pytest.approx(600 + 596)
+    assert float(_one("SELECT SUM(fill_size) AS s FROM trades_testnet WHERE order_digest = '0xledgerclose'")["s"]
+                 ) == pytest.approx(0.01)
+
+
+def test_a_hand_close_larger_than_the_sessions_own_position_is_not_booked_to_it():
+    sid = _live_run(size=0.0032)
+    _close_row(0.02785, 59600)
+    _write(U1, [_close_match(9004, 0.02785, 59600)])
+    m = _metrics(sid)
+    assert m["realized_pnl"] == 0.0 and m["net_base"] == pytest.approx(0.0032)
+
+
+def test_a_strategy_stops_own_close_is_counted_in_its_session():
+    sid = _live_run()
+    _close_row(0.01, 59600, session=sid, source="strategy")
+    _write(U1, [_close_match(9005, 0.01, 59600)])
+    m = _metrics(sid)
+    assert m["realized_pnl"] == pytest.approx(-4.0) and m["net_base"] == pytest.approx(0.0)
+    assert float(_one("SELECT total_volume_usd AS v FROM strategy_sessions WHERE id = %s", sid)["v"]
+                 ) == pytest.approx(1196)

@@ -1507,6 +1507,29 @@ def _session_match_where(session_id: int, user_id: Optional[int] = None) -> tupl
     )
 
 
+def get_session_net_base_at(
+    session_id: int, user_id: int, network: str, product_id: int, *, at=None,
+) -> Decimal:
+    """Signed base the run held on one product, from its own counted fills, up to
+    ``at`` (``None`` = all of them). Raises when it cannot be read."""
+    where, params = _session_match_where(session_id, user_id)
+    if at is not None:
+        where += " AND COALESCE(filled_at, created_at) <= %s"
+        params.append(at)
+    row = query_one(
+        f"""
+        SELECT COALESCE(SUM(
+                 CASE WHEN side = 'long' THEN 1 WHEN side = 'short' THEN -1 ELSE 0 END
+                 * ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))
+               ), 0) AS held
+          FROM {_trades_table(network)}
+         WHERE {where} AND product_id = %s AND status IN ('filled', 'closed', 'partially_filled')
+        """,
+        (*params, int(product_id)),
+    )
+    return Decimal(str((row or {}).get("held") or 0))
+
+
 def _session_realized_pnl(
     session_id: int, table: str, user_id: Optional[int] = None
 ) -> float:

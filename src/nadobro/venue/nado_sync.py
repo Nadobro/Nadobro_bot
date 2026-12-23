@@ -1691,22 +1691,41 @@ def _write_matches(
         # partially-filled close reconciles its first match and inserts the rest.
         if digest:
             _placeholder = query_one(
-                f"SELECT id FROM {table} WHERE user_id = %s "
+                f"SELECT id, size FROM {table} WHERE user_id = %s "
                 f"AND order_digest = %s AND submission_idx IS NULL ORDER BY id DESC LIMIT 1",
                 (int(user_id), digest),
             )
             if _placeholder:
+                # The placeholder says source='manual' whoever closed, and the
+                # session rollup skips 'manual': absorbing the venue fill into it
+                # hid the close from its own session.
+                booked_session = _session_of_close(
+                    user_id, network, insert_pid, digest,
+                    close_base=(1 if base_amount >= 0 else -1) * abs(Decimal(str(_placeholder.get("size") or 0))),
+                    tagged_session=session_id, source=source, intent_found=intent_found,
+                    ts=_timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
+                )
+                booked_source = None
+                if booked_session is not None:
+                    session_id = booked_session
+                    booked_source = source = source if source != "manual" else "strategy"
                 execute(
                     f"""
                     UPDATE {table}
                     SET submission_idx = %s, fill_fee = %s, fee_x18 = %s,
                         base_filled_x18 = %s, quote_filled_x18 = %s,
+                        -- The placeholder holds the REQUESTED size; the other
+                        -- parts of the same close arrive as rows of their own.
+                        fill_size = CASE WHEN %s > 0 THEN %s ELSE fill_size END,
+                        fill_price = CASE WHEN %s > 0 THEN %s ELSE fill_price END,
+                        source = COALESCE(%s, source),
                         product_id = COALESCE(NULLIF(product_id, 0), %s),
                         product_name = COALESCE(NULLIF(product_name, ''), %s),
                         strategy_session_id = COALESCE(strategy_session_id, %s)
                     WHERE id = %s
                     """,
                     (submission_idx, f"{fee_h:f}", fee_x18, base_x18, quote_x18,
+                     float(base_h), float(base_h), float(price_h), float(price_h), booked_source,
                      insert_pid, insert_pname, session_id, _placeholder["id"]),
                 )
                 _stamp_venue_fields_on_row(network, int(_placeholder["id"]), match, insert_pid)
@@ -1794,6 +1813,58 @@ def _write_matches(
         except Exception:  # noqa: BLE001 - re-rollup is best-effort, never break sync
             logger.debug("post-sync session re-rollup failed sid=%s", _sid, exc_info=True)
     return inserted
+
+
+def _session_of_close(
+    user_id: int, network: str, product_id: int, digest: str, *, close_base: Decimal,
+    tagged_session: int | None, source: str, intent_found: bool, ts: Any, subaccount: str | None,
+) -> int | None:
+    """The session a market close must be booked to, or ``None`` to leave it manual.
+
+    Either the run's own flatten (its digest is tagged with the session), or the
+    user tapping Close on a position a live run holds: that loss is the run's, and
+    without it the SL rail hands the run its whole loss budget back and prices
+    every later fill against inventory that is gone.
+
+    Only a close no larger than the run's own net position, and for a tapped one
+    only a close of exactly that position, is booked. A whole-account flatten
+    must never land on a run that held a fraction of it.
+    """
+    from src.nadobro.models.database import get_session_net_base_at
+
+    tapped = tagged_session is None and source == "manual" and intent_found
+    if tapped:
+        session_id = _resolve_session_by_window(user_id, network, product_id, ts, subaccount=subaccount)
+    else:
+        session_id = tagged_session if source != "manual" else None
+    if session_id is None:
+        return None
+    try:
+        held = get_session_net_base_at(
+            int(session_id), int(user_id), network, int(product_id), at=ts if tapped else None,
+        )
+    except Exception:  # policy: degrade-ok(unknown holding: the close stays manual, as recorded)
+        logger.warning("session holding unreadable sid=%s: close %s left as manual", session_id, digest, exc_info=True)
+        return None
+    if not _close_matches_holding(held, close_base, exact=tapped):
+        return None
+    if tapped:
+        # Later parts of the same order must follow the first one.
+        import json
+
+        execute(
+            "UPDATE order_intents SET value = COALESCE(value, '{}'::jsonb) || %s::jsonb WHERE order_digest = %s",
+            (json.dumps({"source": "strategy", "strategy_session_id": int(session_id)}), digest),
+        )
+    return int(session_id)
+
+
+def _close_matches_holding(held: Decimal, close_base: Decimal, *, exact: bool) -> bool:
+    """Whether a signed close takes a holding down (``exact``: to flat), within 1%."""
+    if held == 0 or close_base == 0 or (held > 0) == (close_base > 0):
+        return False
+    ratio = abs(close_base) / abs(held)
+    return ratio <= Decimal("1.01") and (not exact or ratio >= Decimal("0.99"))
 
 
 def _stamp_fill_wallet(user_id: int, network: str, matches: list[dict[str, Any]], subaccount: str) -> None:

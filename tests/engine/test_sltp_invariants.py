@@ -1800,3 +1800,34 @@ def test_a_take_profit_never_fires_on_an_estimated_position(monkeypatch):
     snap = _snapshot_with_denied_positions(monkeypatch, rows=[_stale_row()], mark=63000.0)
     assert snap["session_pnl_net"] == pytest.approx(60.0)
     assert _run_rail_once(snap, sl=10.0, tp=20.0) == (None, None)
+
+
+def test_a_loss_closed_by_hand_is_booked_to_the_run_that_held_it(monkeypatch):
+    """sameproductcontention-8: the user taps Close on a live run's position. That
+    close was tagged 'manual' and left out of the session, so the SL rail gave the
+    run its whole loss budget back. It is the run's when it closes exactly what the
+    run held, and never when it is a larger, whole-account close."""
+    pytest.importorskip("psycopg2")
+    from decimal import Decimal as D
+
+    from src.nadobro.models import database as dbm
+    from src.nadobro.venue import nado_sync as ns
+
+    held = {"base": D("0.01")}
+    monkeypatch.setattr(ns, "_resolve_session_by_window", lambda *_a, **_k: 77)
+    monkeypatch.setattr(ns, "execute", lambda *_a, **_k: None)
+    monkeypatch.setattr(dbm, "get_session_net_base_at", lambda *_a, **_k: held["base"])
+
+    def booked(close, *, tagged=None, source="manual", intent=True):
+        return ns._session_of_close(1, "mainnet", 2, "0xd", close_base=D(close), tagged_session=tagged,
+                                    source=source, intent_found=intent, ts=None, subaccount=None)
+
+    assert booked("-0.01") == 77                                   # exactly the run's long
+    assert booked("0.01") is None                                  # not a close of a long
+    assert booked("-0.004") is None                                # the user's own partial trade
+    held["base"] = D("0.0032")
+    assert booked("-0.02785") is None                              # whole-account flatten
+    assert booked("-0.02785", tagged=5, source="strategy") is None
+    assert booked("-0.0032", tagged=5, source="strategy") == 5     # the run's own stop
+    held["base"] = D("0")
+    assert booked("-0.01") is None
