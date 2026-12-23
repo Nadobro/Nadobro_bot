@@ -3318,6 +3318,13 @@ _TEXTS = {
         "ru": "Всего",
         "ko": "합계",
     },
+    "ℹ️ {count} resting {product} order(s) on {network} were not placed by {strategy}, so they were left in place. Check Orders if you want to cancel them.": {
+        "zh": "ℹ️ {network} 上有 {count} 个 {product} 挂单不是由 {strategy} 下的，因此已保留。如需取消，请查看订单。",
+        "fr": "ℹ️ {count} ordre(s) {product} en attente sur {network} n'ont pas été placés par {strategy} et ont donc été laissés en place. Consultez Ordres si vous souhaitez les annuler.",
+        "ar": "ℹ️ {count} من أوامر {product} المعلقة على {network} لم يضعها {strategy}، لذلك تُركت كما هي. راجع الأوامر إذا أردت إلغاءها.",
+        "ru": "ℹ️ Ордеров {product} в сети {network}, размещённых не {strategy}: {count}. Они оставлены на месте. Проверьте раздел ордеров, если хотите их отменить.",
+        "ko": "ℹ️ {network}의 {product} 미체결 주문 {count}건은 {strategy}가 넣은 주문이 아니므로 그대로 두었습니다. 취소하려면 주문을 확인하세요.",
+    },
     "Order not confirmed": {
         "zh": "订单未确认",
         "fr": "Ordre non confirmé",

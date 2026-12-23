@@ -199,7 +199,8 @@ def _cancel_resting_for_stop(user_id: int, network: str, strategy: str) -> dict:
     pids = product_ids_for(strategy, str(row.get("product_name") or ""), network)
     if not pids and row.get("product_id") is not None:
         pids = [int(row["product_id"])]
-    return bot_runtime.cancel_orders_on_products(int(user_id), network, pids)
+    return bot_runtime.cancel_orders_on_products(
+        int(user_id), network, pids, session_id=bot_runtime._own_orders_session(strategy, sid))
 
 
 async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) -> dict:

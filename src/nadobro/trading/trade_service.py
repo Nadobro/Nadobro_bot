@@ -23,6 +23,7 @@ from src.nadobro.config import (
     MIN_TRADE_SIZE_USD,
     get_nado_builder_routing_config,
 )
+from src.nadobro.trading.order_intents import session_linked_digests
 from src.nadobro.users.user_service import get_user, get_user_nado_client, get_user_readonly_client, update_trade_stats, ensure_active_wallet_ready
 from src.nadobro.venue.nado_archive import query_order_by_digest
 from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd, is_product_id_isolated_only
@@ -839,6 +840,47 @@ def _cancel_open_orders_for_product(
         except Exception as e:
             errors.append(f"{get_product_name(product_id)}: cancel exception ({e})")
     return cancelled, errors
+
+
+def _cancel_session_orders(
+    client, product_id: int, strategy_session_id: int | None, network: str
+) -> tuple[int, list[str], int]:
+    """Cancel the resting orders ONE session placed on a product; everything else on that
+    book is the user's own (sameproductcontention-10). ``(cancelled, errors, left)``. When
+    ownership cannot be told, nothing is cancelled and that is an error, never "clear"."""
+    name = get_product_name(product_id, network=network)
+    try:
+        open_orders = client.get_open_orders(product_id, refresh=True)
+    except Exception as e:  # noqa: BLE001 - reported: an unread book is not an empty one
+        return 0, [f"{name}: open-orders lookup failed ({e})"], 0
+    if open_orders is None:                      # DENIED-vs-EMPTY: unknown, not empty
+        return 0, [f"{_UNKNOWN_BOOK} for {name}"], 0
+    digests = [str(o["digest"]) for o in open_orders if o.get("digest")]
+    if not digests:
+        return 0, [], 0
+    try:
+        if not strategy_session_id:
+            raise RuntimeError("the run has no session id")
+        ours = session_linked_digests(network, digests, int(strategy_session_id))
+    except Exception as e:  # noqa: BLE001 - reported: never cancel an order we cannot call ours
+        logger.warning("cannot tell whose %s orders these are session=%s: %s", name, strategy_session_id, e)
+        return 0, [
+            f"Could not tell which of the {len(digests)} resting {name} orders this run placed, so none "
+            "was cancelled. Check Orders and cancel what you do not want."
+        ], len(digests)
+    cancelled, errors = 0, []
+    for digest in digests:
+        if digest.lower() not in ours:
+            continue
+        try:
+            r = client.cancel_order(product_id, digest)
+            if r.get("success"):
+                cancelled += 1
+            else:
+                errors.append(f"{name}: cancel failed ({r.get('error', 'unknown')})")
+        except Exception as e:  # noqa: BLE001 - reported to the caller as not cancelled
+            errors.append(f"{name}: cancel exception ({e})")
+    return cancelled, errors, sum(1 for d in digests if d.lower() not in ours)
 
 
 def check_rate_limit(telegram_id: int, network: str = "mainnet") -> tuple[bool, str]:
@@ -1808,13 +1850,15 @@ def stop_volume_spot_cleanup(
     strategy_session_id: int | None = None,
     max_base_size: float | None = None,
 ) -> dict:
-    """Cancel resting spot orders for one product and market-sell remaining base (Volume spot stop)."""
+    """Cancel the run's own resting spot orders on one product and market-sell the base it
+    still holds (Volume spot stop). ``orders_left`` counts the resting orders it did not place."""
     user = get_user(telegram_id)
     selected_network = str(network or (user.network_mode.value if user else "mainnet"))
     client = get_user_nado_client(telegram_id, network=selected_network)
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
-    cancelled, order_errors = _cancel_open_orders_for_product(client, int(spot_product_id))
+    cancelled, order_errors, orders_left = _cancel_session_orders(
+        client, int(spot_product_id), strategy_session_id, selected_network)
     cap: float | None = None
     if max_base_size is not None:
         try:
@@ -1863,6 +1907,7 @@ def stop_volume_spot_cleanup(
     return {
         "success": len(hard_errors) == 0,
         "cancelled_orders": cancelled,
+        "orders_left": orders_left,
         "order_errors": order_errors or None,
         "spot_flatten": spot_res,
         "spot_base_detected": base,
@@ -3612,9 +3657,11 @@ def close_delta_neutral_legs(
 
 
 def cancel_resting_orders_for_user(
-    telegram_id: int, network: str | None = None, *, only_pid: int | None = None
+    telegram_id: int, network: str | None = None, *, only_pid: int | None = None,
+    only_session_id: int | None = None,
 ) -> dict:
-    """Cancel every resting order for the user (optionally one product) WITHOUT
+    """Cancel every resting order for the user (optionally one product, and there
+    only the orders ``only_session_id`` placed) WITHOUT
     flattening positions — the venue half of an engine stop that has no local
     controller to do it (a redeploy stand-down, a cross-process stop). Same
     DENIED-vs-EMPTY discipline as ``close_all_positions``: an unreadable book is
@@ -3625,6 +3672,13 @@ def cancel_resting_orders_for_user(
     client = get_user_nado_client(telegram_id, network=selected_network)
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
+    if only_session_id is not None:
+        if only_pid is None:
+            return {"success": False, "error": "cannot resolve the product to scope the cancel"}
+        cancelled, errors, left = _cancel_session_orders(
+            client, int(only_pid), only_session_id, selected_network)
+        return {"success": not errors, "cancelled_orders": cancelled, "orders_left": left,
+                "order_errors": errors, "error": "; ".join(errors[:4]) or None}
     known_pids: list[int] = []
     try:
         from src.nadobro.models.database import get_open_order_product_ids, get_open_position_product_ids

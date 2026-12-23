@@ -70,6 +70,7 @@ def wire(monkeypatch):
         p(ts, "get_trades_by_user", lambda *a, **k: [])
         p(ts, "_enqueue_fill_sync", lambda *a, **k: None)
         p(ts, "_cancel_open_orders_for_product", lambda *a, **k: (0, []))
+        p(ts, "_cancel_session_orders", lambda *a, **k: (0, [], 0))
         p(ts, "_resolve_fill_data", lambda *a, **k: (
             {"fill_price": 100.0, "fill_size": venue.sells[-1] * venue.fill, "fee": 0}
             if fill_known else None))

@@ -45,10 +45,15 @@ def _boot(boot, strategy, product="BTC", **extra):
 @pytest.mark.parametrize("strategy,extra,left", [
     ("grid", {}, ["0xspot"]),
     ("dn", {}, []),
-    ("vol", {}, ["0xperp"]),
+    ("vol", {"vol_market": "spot"}, ["0xmy_spot_bid", "0xperp"]),
     ("vol", {"vol_market": "perp"}, []),          # a row from before the spot cutover
 ])
 def test_only_the_runs_own_markets_are_cancelled(boot, strategy, extra, left):
+    # A Volume run takes only the orders it placed: the user trades that spot pair too.
+    boot.mp.setattr("src.nadobro.trading.trade_service.session_linked_digests",
+                    lambda _net, digests, _sid: {d for d in digests if d == "0xspot"})
+    if "0xmy_spot_bid" in left:
+        boot.venue.orders.insert(1, {"product_id": 1, "digest": "0xmy_spot_bid"})
     assert _boot(boot, strategy, **extra) == [*left, "0xsol_take_profit", "0xeth_bid"]
     assert any("resting orders cancelled" in n for n in boot.notes)
     assert pending_cleanup.list_entries(UID, NET) == []
@@ -82,3 +87,15 @@ def test_an_engine_stop_without_a_controller_is_scoped_too(boot, known, wallet):
     assert res["success"] is known_run
     assert left == (["0xsol_take_profit", "0xeth_bid"] if known_run
                     else ["0xspot", "0xperp", "0xsol_take_profit", "0xeth_bid"])
+
+
+def test_an_engine_stop_without_a_controller_leaves_the_users_spot_orders(boot):
+    boot.run_state("vol", session_status="stopped", wallet_address=WALLET, vol_market="spot")
+    boot.venue.orders.insert(1, {"product_id": 1, "digest": "0xmy_spot_bid"})
+    p = boot.mp.setattr
+    p("src.nadobro.trading.engine_persistence.resolve_running_session_id", lambda *_a: None)
+    p("src.nadobro.trading.engine_persistence.resolve_stopping_session_id", lambda *_a: 1)
+    p("src.nadobro.trading.trade_service.session_linked_digests",
+      lambda _net, digests, sid: {d for d in digests if d == "0xspot" and sid == 1})
+    assert boot.er._cancel_resting_for_stop(UID, NET, "vol")["success"] is True
+    assert [o["digest"] for o in boot.venue.orders][0] == "0xmy_spot_bid"

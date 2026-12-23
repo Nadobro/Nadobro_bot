@@ -47,6 +47,7 @@ class _Env:
         self.engine = (True, None)
         self.cancel_result = {"success": True, "cancelled_orders": 2}
         self.cancels: list = []
+        self.sessions: list = []
         self.unregistered: list = []
         self.plans: list | Exception = []
         self.cancel_plan_ok = True
@@ -91,8 +92,9 @@ class _Env:
         mp.setattr(config, "get_product_id", resolve)
         mp.setattr(br, "_sweep_bot_trigger_orders_sync", lambda *a, **k: None)
 
-        def _cancel(uid, network=None, *, only_pid=None):
+        def _cancel(uid, network=None, *, only_pid=None, only_session_id=None):
             self.cancels.append((uid, network, only_pid))
+            self.sessions.append(only_session_id)
             return dict(self.cancel_result)
 
         mp.setattr("src.nadobro.trading.trade_service.cancel_resting_orders_for_user", _cancel)
@@ -254,6 +256,7 @@ def test_a_pending_vol_run_is_swept_on_its_spot_product(env, monkeypatch):
     env.record(strategy="vol", product="KBTC")
     assert env.switch().switched
     assert env.cancels == [(UID, "testnet", 5)]
+    assert env.sessions == [5], "only the run's own orders: the user may trade that pair too"
 
 
 def test_a_pending_dn_run_with_an_unresolvable_leg_blocks(env, monkeypatch):

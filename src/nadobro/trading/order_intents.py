@@ -307,3 +307,29 @@ def link_digest_intent(
             digest, network, source, strategy_session_id, exc_info=True,
         )
         return False
+
+
+def session_linked_digests(network: str, digests: list[str], strategy_session_id: int) -> set[str]:
+    """Which of ``digests`` (returned lower-case) this strategy session placed: tagged in
+    ``order_intents`` or recorded as one of its trades. RAISES when the database cannot be
+    read, because "could not tell" is not "not ours" (``get_bot_linked_digests`` returns an
+    empty set for both)."""
+    from src.nadobro.db import query_all
+
+    wanted = sorted({str(d).strip().lower() for d in digests if str(d or "").strip()})
+    if not wanted:
+        return set()
+    net = "testnet" if str(network).lower() == "testnet" else "mainnet"
+    rows = query_all(
+        f"""
+        SELECT lower(order_digest) AS digest FROM order_intents
+         WHERE lower(order_digest) = ANY(%s) AND (intent_id LIKE %s OR intent_id LIKE %s)
+           AND value->>'strategy_session_id' = %s
+        UNION
+        SELECT lower(order_digest) FROM trades_{net}
+         WHERE strategy_session_id = %s AND lower(order_digest) = ANY(%s)
+        """,
+        (wanted, f"engine:{net}:%", f"close:{net}:%", str(int(strategy_session_id)),
+         int(strategy_session_id), wanted),
+    )
+    return {str(r["digest"]) for r in rows or []}
