@@ -447,9 +447,19 @@ def _engine_stop_timeout_seconds() -> float:
         return 30.0
 
 
+# The wait for the first engine cycle ran out while that cycle was still running.
+_ENGINE_START_PENDING = "engine_start_still_running"
+
+
+def _error_text(exc: BaseException) -> str:
+    """str(TimeoutError()) is empty, which left users with "failed: "."""
+    return str(exc) or ("timed out waiting for the venue" if isinstance(exc, TimeoutError) else type(exc).__name__)
+
+
 def _run_engine_stop_sync(coro_factory, *, user_id: int, network: str, strategy: str) -> tuple[bool, str | None]:
     """Run engine teardown from sync stop paths without losing the async stop."""
     timeout_s = _engine_stop_timeout_seconds()
+    future = None
     try:
         current_loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -483,7 +493,9 @@ def _run_engine_stop_sync(coro_factory, *, user_id: int, network: str, strategy:
             exc,
             exc_info=True,
         )
-        return False, str(exc)
+        if future is not None and not future.done():
+            return False, f"timed out after {timeout_s:.0f}s and is still finishing in the background"
+        return False, _error_text(exc)
 
 
 def _run_engine_start_sync(
@@ -493,8 +505,13 @@ def _run_engine_start_sync(
     returns the coroutine's result dict so the caller can decide whether to
     surface a failure to the user. Eager engine starts from the sync
     ``start_user_bot`` path go through here.
+
+    A wait that runs out is NOT a failed start: the coroutine keeps running and
+    will place its orders. It is reported as ``_ENGINE_START_PENDING`` and never
+    cancelled - an order already sent to the venue cannot be taken back.
     """
     timeout_s = _engine_stop_timeout_seconds()  # reuse the same env knob
+    future = None
     try:
         current_loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -519,11 +536,17 @@ def _run_engine_start_sync(
             return bool(result.get("success", False)), result, result.get("error")
         return True, {"success": True}, None
     except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, TimeoutError) and future is not None and not future.done():
+            logger.warning(
+                "eager engine start still running after %.0fs user=%s network=%s strategy=%s",
+                timeout_s, user_id, network, strategy,
+            )
+            return False, None, _ENGINE_START_PENDING
         logger.error(
             "eager engine start failed user=%s network=%s strategy=%s: %s",
             user_id, network, strategy, exc, exc_info=True,
         )
-        return False, None, str(exc)
+        return False, None, _error_text(exc)
 
 
 def _stop_engine_runtime_for_state(telegram_id: int, network: str, state: dict) -> tuple[bool, str | None]:
@@ -1649,6 +1672,7 @@ def start_user_bot(
     # 0) is non-fatal — the scheduler tick will retry. A *hard* error
     # (e.g., engine_v2 disabled, controller construction failed) DOES bubble
     # up and we tear down the session so the user can retry cleanly.
+    start_pending = False
     try:
         from src.nadobro.strategy import engine_runtime as _er
 
@@ -1681,6 +1705,7 @@ def start_user_bot(
                     )
                     if not _mp_ok:
                         break
+                start_pending = _mp_err == _ENGINE_START_PENDING
                 logger.info(
                     "eager engine kickoff routed to worker pool user=%s strategy=%s "
                     "group=%s jobs=%s ok=%s err=%s",
@@ -1740,27 +1765,43 @@ def start_user_bot(
                             "eager engine first-tick user=%s strategy=%s ok=%s err=%s",
                             telegram_id, strategy, ok2, err2,
                         )
+                elif err == _ENGINE_START_PENDING:
+                    # Still starting, and it may already have orders on the venue.
+                    # The run stays live so the scheduler, the SL/TP rail and Stop
+                    # all own it (lifecycle-eager-start-timeout-orphans). The cycle
+                    # lock keeps the next cycle from building a second controller.
+                    start_pending = True
                 else:
                     logger.critical(
                         "eager engine kickoff FAILED user=%s strategy=%s on %s err=%s",
                         telegram_id, strategy, network, err,
                     )
-                    # Tear down: stop any partial engine state, mark session
-                    # stopped, clear running flag so the scheduler doesn't
-                    # keep retrying a broken config.
-                    try:
-                        _stop_engine_runtime_for_state(telegram_id, network, state)
-                    except Exception:
-                        logger.warning("eager start rollback: engine stop failed", exc_info=True)
-                    _finalize_session(state, stop_reason=f"eager_start_failed: {err}")
-                    state["running"] = False
+                    # Tear down with Stop's full semantics: a start that failed
+                    # half-way can have placed orders, so its venue half must be
+                    # confirmed or stay recorded for a retry.
                     state["last_error"] = f"Engine start failed: {err}"
-                    _save_state(telegram_id, network, state)
+                    stopped = _stop_running_strategy(
+                        telegram_id, network, state, stop_reason=f"eager_start_failed: {err}",
+                    )
+                    if not (stopped["engine_ok"] and stopped["cleanup_ok"] and stopped["triggers_ok"]):
+                        return False, (
+                            f"Engine failed to start: {err}\n" + _user_text(
+                                "Some orders may still be on Nado. Tap Stop to retry the cleanup, "
+                                "and check your positions."
+                            )
+                        )
                     return False, f"Engine failed to start: {err}"
     except Exception:
         # The eager kickoff is best-effort; don't block Start on it.
         logger.warning("eager engine kickoff threw — scheduler will retry", exc_info=True)
 
+    if start_pending:
+        return True, _user_text(
+            "{strategy} on {product} ({network}) is starting. The venue is slow, so its first "
+            "orders are still being placed. Check the strategy status in a minute.",
+            strategy=_strategy_display_name(strategy),
+            product=str(state.get("product") or product), network=network,
+        )
     if strategy == "dn":
         leg_size = float(state.get("fixed_margin_usd") or state.get("notional_usd") or 100.0)
         hold_s = int(state.get("dn_hold_seconds") or 3600)
