@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.nadobro.config import get_spot_metadata, get_spot_product_id, normalize_volume_spot_symbol
+from src.nadobro.config import (
+    get_product_id,
+    get_spot_metadata,
+    get_spot_product_id,
+    normalize_volume_spot_symbol,
+)
 from src.nadobro.strategy.strategy_registry import normalize_strategy_id
 from src.nadobro.trading.trade_service import close_all_positions, close_delta_neutral_legs, stop_volume_spot_cleanup
 
@@ -55,6 +60,21 @@ def _volume_spot_managed_size(state: dict[str, Any]) -> float:
     return managed
 
 
+def unresolved_close_product(network: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Failure result when the run's own product cannot be resolved, else None.
+
+    ``close_all_positions`` treats a name it cannot resolve as "every market", so
+    a strategy stop must never hand it one: that market-closes positions and
+    cancels orders the strategy never opened."""
+    product = str(state.get("product") or "").strip()
+    if product and get_product_id(product, network=network) is not None:
+        return None
+    return {
+        "success": False,
+        "error": f"could not identify the strategy's market ({product or 'none recorded'}) - nothing was closed",
+    }
+
+
 def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, Any]) -> dict[str, Any]:
     """Close or clean up positions according to the active strategy shape."""
     strategy = normalize_strategy_id(str(state.get("strategy") or ""))
@@ -89,11 +109,11 @@ def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, 
     # Grid / D-Grid / R-Grid / Mid are single-product strategies — scope the
     # flatten to the product they traded instead of sweeping every perp market
     # (the sweep is what made a stop take minutes under venue rate-limiting).
-    # Falls back to a full close inside close_all_positions if the product can't
-    # be resolved.
-    only_product = str(state.get("product") or "").strip() or None
+    unresolved = unresolved_close_product(network, state)
+    if unresolved is not None:
+        return unresolved
     return close_all_positions(
-        telegram_id, network=network, only_product=only_product,
+        telegram_id, network=network, only_product=str(state.get("product") or "").strip(),
         # Attribute the flatten's close fills to THIS session so its volume counts
         # the close turnover (opens + closes), not just the opens.
         strategy_session_id=session_id,

@@ -86,7 +86,7 @@ from src.nadobro.strategy.strategy_registry import (
     runtime_strategy_default,
     strategy_display_name,
 )
-from src.nadobro.strategy.strategy_lifecycle import cleanup_strategy_positions
+from src.nadobro.strategy.strategy_lifecycle import cleanup_strategy_positions, unresolved_close_product
 from src.nadobro.strategy import pending_cleanup
 
 logger = logging.getLogger(__name__)
@@ -661,6 +661,20 @@ def _migrate_legacy_bro_state(telegram_id: int, network: str, state: dict) -> di
     return cleanup_res
 
 
+async def _close_session_product(telegram_id: int, network: str, state: dict) -> dict:
+    """Cancel + flatten the run's OWN product for a session rail (lifecycle-rail-
+    flattens-whole-account). The rails used to call ``close_all_positions``
+    unscoped, which market-closed every other position on the account too."""
+    unresolved = unresolved_close_product(network, state)
+    if unresolved is not None:
+        return unresolved
+    return await run_blocking(
+        close_all_positions, telegram_id, network,
+        only_product=str(state.get("product") or "").strip(),
+        strategy_session_id=int(state.get("strategy_session_id") or 0) or None,
+    )
+
+
 def _is_legacy_vol_perp_state(state: dict) -> bool:
     """Return True for persisted Volume sessions from before the spot-only cutover."""
     strategy = _normalize_strategy_id(str(state.get("strategy") or ""))
@@ -679,7 +693,7 @@ async def _retire_legacy_vol_perp_state(telegram_id: int, network: str, state: d
     state["last_error"] = "Volume Perp was retired; legacy session stopped and perp cleanup requested."
     await _save_state_async(telegram_id, network, state)
 
-    close_res = await run_blocking(close_all_positions, telegram_id, network, strategy_session_id=int(state.get("strategy_session_id") or 0) or None)
+    close_res = await _close_session_product(telegram_id, network, state)
     if close_res.get("success"):
         await _notify(
             telegram_id,
@@ -3293,7 +3307,7 @@ async def _evaluate_mm_duration_rail(
             await _er_dur.RUNTIME.stop(telegram_id, network, strategy)
     except Exception:  # noqa: BLE001 - close_all_positions is the backstop
         logger.warning("engine stop before duration cap close failed user=%s", telegram_id, exc_info=True)
-    close_res = await run_blocking(close_all_positions, telegram_id, network, strategy_session_id=int(state.get("strategy_session_id") or 0) or None)
+    close_res = await _close_session_product(telegram_id, network, state)
     if isinstance(close_res, dict) and not close_res.get("success"):
         logger.warning(
             "mm duration close failed user=%s network=%s strategy=%s: %s",
@@ -3782,7 +3796,7 @@ async def _run_sltp_safety_rails(
     rail = await _evaluate_session_pnl_rail(
         telegram_id, network, state, strategy, product,
         client=client,
-        close_coro=lambda: run_blocking(close_all_positions, telegram_id, network, strategy_session_id=int(state.get("strategy_session_id") or 0) or None),
+        close_coro=lambda: _close_session_product(telegram_id, network, state),
     )
     return rail if rail is not None else (True, "safety_noop")
 
@@ -4102,7 +4116,7 @@ async def _run_cycle(
         rail = await _evaluate_session_pnl_rail(
             telegram_id, network, state, strategy, product,
             client=client,
-            close_coro=lambda: run_blocking(close_all_positions, telegram_id, network, strategy_session_id=int(state.get("strategy_session_id") or 0) or None),
+            close_coro=lambda: _close_session_product(telegram_id, network, state),
         )
         if rail is not None:
             return rail
@@ -4340,7 +4354,7 @@ async def _run_cycle(
         rail = await _evaluate_session_pnl_rail(
             telegram_id, network, state, strategy, product,
             client=client,
-            close_coro=lambda: run_blocking(close_all_positions, telegram_id, network, strategy_session_id=int(state.get("strategy_session_id") or 0) or None),
+            close_coro=lambda: _close_session_product(telegram_id, network, state),
         )
         if rail is not None:
             return rail

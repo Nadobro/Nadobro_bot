@@ -1726,3 +1726,33 @@ def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
     cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=5)
     assert cfg["max_base_quote"] == Decimal("100.0")
     assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")
+
+
+def _bot_runtime_tree():
+    import ast
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    return ast.parse((repo / "src" / "nadobro" / "strategy" / "bot_runtime.py").read_text())
+
+
+def test_session_rails_never_close_the_whole_account():
+    """lifecycle-rail-flattens-whole-account / orders-rail-closes-whole-account:
+    every close_all_positions the runtime makes for a strategy names the run's own
+    product. An unscoped call market-closes every position on the account.
+    Behaviour is proven in tests/strategy/test_rail_product_scope.py; this reads
+    the source so it runs in the pytest-only CI job."""
+    import ast
+
+    calls = [
+        node for node in ast.walk(_bot_runtime_tree()) if isinstance(node, ast.Call)
+        and any(
+            isinstance(ref, ast.Name) and ref.id == "close_all_positions"
+            for ref in (node.func, *node.args)
+        )
+    ]
+    assert calls, "the rails' close call moved - point this guardrail at it"
+    for call in calls:
+        assert "only_product" in {kw.arg for kw in call.keywords}, (
+            f"bot_runtime.py:{call.lineno} closes the whole account"
+        )
