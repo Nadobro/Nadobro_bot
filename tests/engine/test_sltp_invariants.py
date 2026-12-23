@@ -2455,3 +2455,50 @@ def test_reweighting_the_ladder_never_pulls_a_quote_or_adds_size():
 
     assert rung(0) == Decimal(250)
     assert rung(400) == 0
+
+
+def test_a_rebuilt_mid_run_keeps_the_position_it_holds():
+    """mmengine-mid-rebuild-resets-exposure: the rebuild after a venue outage cleared
+    the run's inventory and Mid quoted a fresh full deployment on top of it.
+    Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import inspect
+
+    from src.nadobro.strategy import engine_runtime as er
+
+    start = inspect.getsource(er.EngineRuntime.start)
+    assert "if callable(clear_inv) and not keep_inventory:" in start
+    cycle = inspect.getsource(er._run_engine_cycle_locked)
+    assert 'keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0' in cycle
+
+
+def test_mid_never_quotes_more_than_the_deployed_size_per_side():
+    """mmengine-mid-aggressive-over-cap: Aggressive maps 1.25x and only a live overlay
+    signal clamped it, so without one the risk engine refused every order."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    settings = {"notional_usd": 100.0, "cycle_notional_usd": 100.0, "mid_execution_mode": "aggressive"}
+    cfg = er.map_strategy_config("mid", settings, Decimal(100), product="BTC-PERP", leverage=5)
+    limits = er.map_risk_limits(settings, "mid", leverage=5)
+    er._cap_mid_order_to_deployment(cfg, limits)
+    assert cfg["order_amount_quote"] == limits.max_single_order_quote == Decimal("500.0")
+
+
+def test_a_live_edit_never_drops_mids_fee_floor():
+    """mmengine-mid-fee-floor-lost: re-applying the config put the half-spread floor
+    back to the unprofiled one, so a SPREAD session quoted inside its own fees."""
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.strategy import engine_runtime as er
+
+    cfg = er.map_strategy_config(
+        "mid", {"notional_usd": 100.0, "spread_bp": 1.0}, Decimal(100), product="BTC-PERP")
+    c = MarketMakingController(
+        user_id=1, orchestrator=ExecutorOrchestrator(), adapter=None,
+        inventory=InventoryRepository(), configs=dict(cfg))
+    c.profile = "spread"
+    c.apply_profile_floor()
+    floor = c.spread_floor_half_pct
+    er._apply_mid_controller_config(c, dict(cfg))
+    assert floor > Decimal(str(cfg["spread_floor_half_pct"]))
+    assert min(c.spread_floor_half_pct, c.spread_bid_pct, c.spread_ask_pct) >= floor

@@ -317,6 +317,7 @@ class EngineRuntime:
         *,
         limits: Optional[RiskLimits] = None,
         risk_state_provider: Optional[Any] = None,
+        keep_inventory: bool = False,
     ) -> Controller:
         # BUG-ER-1 fix: if a previous instance is still registered (e.g. the
         # controller failed mid-tick or the user restarted the strategy
@@ -337,9 +338,11 @@ class EngineRuntime:
         # new session must NOT inherit the prior run's engine_position_hold (it
         # would skew exposure caps / sizing). PnL is already session-scoped via
         # trades_<network>; this keeps the engine's own position view per-run.
+        # ``keep_inventory``: the SAME run being rebuilt. Its position is still open
+        # on the venue, so the hold is the one thing that must survive.
         cid = deterministic_controller_id(strategy, user_id, network)
         clear_inv = getattr(inventory, "clear_for_controller", None)
-        if callable(clear_inv):
+        if callable(clear_inv) and not keep_inventory:
             try:
                 clear_inv(cid)
             except Exception:  # noqa: BLE001 - best-effort; never block start
@@ -753,6 +756,21 @@ def _apply_mid_controller_config(controller: Controller, configs: Dict[str, obje
         controller.expected_budget_usd = _dec(  # type: ignore[attr-defined]
             configs.get("expected_budget_usd", "0") or "0"
         )
+    # The mapped floor knows nothing of the profile this session resolved, so every
+    # live edit (or overlay change) put a SPREAD session back inside its own fees.
+    controller.apply_profile_floor()  # type: ignore[attr-defined]
+
+
+def _cap_mid_order_to_deployment(configs: Dict[str, object], limits: RiskLimits) -> None:
+    """Never quote more per side than the size the user deployed.
+
+    The Aggressive profile asks for 1.25x, which the risk engine refuses outright at
+    one level ("LIVE but 0 orders") and which over-deploys on a ladder. Only the
+    overlay used to bring it back, and only when it had a signal. The user's size
+    is the budget, so the order comes down; the cap never goes up."""
+    cap = limits.max_single_order_quote
+    if cap is not None and _dec(configs.get("order_amount_quote", "0") or "0") > cap:
+        configs["order_amount_quote"] = cap
 
 
 def _apply_orchestrator_risk_limits(orch: ExecutorOrchestrator, limits: RiskLimits) -> None:
@@ -3195,6 +3213,8 @@ async def _run_engine_cycle_locked(
         telegram_id, network, strategy, product, product_id, configs, state,
         client=client, mid=mid, limits=limits,
     )
+    if strategy == "mid":
+        _cap_mid_order_to_deployment(configs, limits)
 
     # NO_ORDERS_AUDIT-FIX-R2: inject the dgrid candle_provider HERE, because
     # this is where ``client`` and ``product_id`` are available. The provider
@@ -3584,6 +3604,11 @@ async def _run_engine_cycle_locked(
         started_controller = await RUNTIME.start(
             telegram_id, network, strategy, configs, adapter, DbInventoryRepository(),
             limits=limits,
+            # mmengine-mid-rebuild-resets-exposure: Mid does nothing about a position
+            # it does not know of, so a rebuild that forgot it quoted a fresh full
+            # deployment on top. Runs > 0 = this run has already cycled (the guard the
+            # restores above use), so a new run still starts clean.
+            keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0,
         )
         # Fail loudly when the controller could not start. If on_start raised
         # (e.g. a leg rejected by the risk gate or the venue), spawn_controller

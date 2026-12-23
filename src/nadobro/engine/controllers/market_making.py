@@ -477,25 +477,34 @@ class MarketMakingController(Controller):
             spread_bp=spread_bp,
             fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
         )
-        if self.profile == _mp.SPREAD:
-            floor_bp = _mp.half_spread_floor_bp(
-                fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
-                min_edge_bp=float(self.min_edge_bp),
-            )
-            floor = _dec(str(floor_bp)) / Decimal(10000)
-            if floor > self.spread_floor_half_pct:
-                self.spread_floor_half_pct = floor
-                # Re-apply to the MANUAL spreads too: __init__ floored them at
-                # the old value, and a user spread under the fee is exactly what
-                # this profile exists to refuse.
-                self.spread_bid_pct = max(self.spread_bid_pct, floor)
-                self.spread_ask_pct = max(self.spread_ask_pct, floor)
+        self.apply_profile_floor()
         logger.info(
             "MM %s profile=%s (spread=%s bp, objective=%s, half-spread floor=%s bp)",
             self.trading_pair, self.profile,
             None if spread_bp is None else round(spread_bp, 2),
             self.mid_objective, float(self.spread_floor_half_pct) * 10_000.0,
         )
+
+    def apply_profile_floor(self) -> None:
+        """Raise the half-spread floor to the SPREAD profile's fee-clearing one.
+
+        A no-op for every other profile (and for Grid / R-Grid, which resolve
+        none). Also called by the live-config path, which rewrites the floor and
+        the spreads from the mapped settings."""
+        if self.profile != _mp.SPREAD:
+            return
+        floor_bp = _mp.half_spread_floor_bp(
+            fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
+            min_edge_bp=float(self.min_edge_bp),
+        )
+        floor = _dec(str(floor_bp)) / Decimal(10000)
+        if floor > self.spread_floor_half_pct:
+            self.spread_floor_half_pct = floor
+            # Re-apply to the MANUAL spreads too: they were floored at the old
+            # value, and a user spread under the fee is exactly what this profile
+            # exists to refuse.
+            self.spread_bid_pct = max(self.spread_bid_pct, floor)
+            self.spread_ask_pct = max(self.spread_ask_pct, floor)
 
     def _inventory_ratio(self, mid: Decimal) -> Decimal:
         """Signed inventory as a fraction of the ceiling. +1 = fully long."""
