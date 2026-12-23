@@ -9,6 +9,7 @@ Three properties, in order of how much they cost if wrong:
 * **no evidence, no change** — below the sample floor the factor is 1.0.
 """
 import asyncio
+import threading
 
 import pytest
 
@@ -30,8 +31,14 @@ def _sample(net_bp, horizon=60.0):
     )
 
 
-def _factor(**kw):
-    return asyncio.run(md.widen_factor(1, "mainnet", "BTC-PERP", **kw))
+def _factor(user_id=1, product="BTC-PERP", **kw):
+    """What a tick reads once the refresh behind the first read has run."""
+    async def _read():
+        await md.widen_factor(user_id, "mainnet", product, **kw)
+        while md._inflight:
+            await asyncio.sleep(0)
+        return await md.widen_factor(user_id, "mainnet", product, **kw)
+    return asyncio.run(_read())
 
 
 # --- the decision -----------------------------------------------------------
@@ -128,10 +135,8 @@ def test_products_are_cached_independently(monkeypatch):
     monkeypatch.setattr(md, "_load_samples",
                         lambda uid, net, prod, *a, **k:
                         [_sample(-5.0)] * (md.MIN_SAMPLES + 10) if prod == "BTC-PERP" else [])
-    assert asyncio.run(
-        md.widen_factor(1, "mainnet", "BTC-PERP", half_spread_bp=10.0)) > 1.0
-    assert asyncio.run(
-        md.widen_factor(1, "mainnet", "ETH-PERP", half_spread_bp=10.0)) == 1.0
+    assert _factor(product="BTC-PERP", half_spread_bp=10.0) > 1.0
+    assert _factor(product="ETH-PERP", half_spread_bp=10.0) == 1.0
 
 
 def test_the_cache_is_bounded_so_a_long_lived_process_does_not_leak(monkeypatch):
@@ -139,5 +144,77 @@ def test_the_cache_is_bounded_so_a_long_lived_process_does_not_leak(monkeypatch)
     monkeypatch.setattr(md, "_CACHE_MAX", 10)
     monkeypatch.setattr(md, "_load_samples", lambda *a, **k: [])
     for uid in range(40):
-        asyncio.run(md.widen_factor(uid, "mainnet", "BTC-PERP", half_spread_bp=10.0))
+        _factor(user_id=uid, half_spread_bp=10.0)
     assert len(md._cache) <= 10
+
+
+# --- a read never waits (midhlsignalpath-levels-fetch-blocks-tick) -----------
+
+def test_a_slow_query_never_holds_the_tick(monkeypatch):
+    go = threading.Event()
+
+    def _slow(*a, **k):
+        go.wait(5)
+        return [_sample(-5.0)] * (md.MIN_SAMPLES + 10)
+
+    monkeypatch.setattr(md, "_load_samples", _slow)
+
+    async def _tick():
+        first = await asyncio.wait_for(
+            md.widen_factor(1, "mainnet", "BTC-PERP", half_spread_bp=10.0), 1.0)
+        go.set()
+        while md._inflight:
+            await asyncio.sleep(0.01)
+        return first, await md.widen_factor(1, "mainnet", "BTC-PERP", half_spread_bp=10.0)
+
+    assert asyncio.run(_tick()) == (1.0, pytest.approx(1.5))
+
+
+# --- the rows it reads (midhlsignalpath-markout-defense-dead) ----------------
+
+def _rows(n, *, buys=0.5, venue_basis=0.0, half=5.0, drift=0.0, fee=2.0):
+    """Fills resting ``half`` bp from Nado's price, which sits ``venue_basis`` bp above
+    the reference; the reference then moves ``drift`` bp against every fill."""
+    out = []
+    for i in range(n):
+        buy = i < n * buys
+        basis = venue_basis + (-half if buy else half)
+        gross = (-basis if buy else basis) - drift
+        out.append({"horizon_nominal_s": 60.0, "horizon_actual_s": 60.0, "ref_price": 100.0,
+                    "side": "BUY" if buy else "SELL", "markout_bp": gross,
+                    "net_markout_bp": gross - fee, "ref_source": "x", "basis_bp": basis})
+    return out
+
+
+@pytest.fixture
+def ledger(monkeypatch):
+    seen = {}
+
+    def _use(rows):
+        def _query(sql, params):
+            seen["sql"], seen["product"] = " ".join(sql.split()), params[2]
+            return rows
+        monkeypatch.setattr("src.nadobro.db.query_all", _query, raising=False)
+        return seen
+    return _use
+
+
+@pytest.mark.parametrize("buys,venue_basis", [(0.6, 8.0), (0.4, -8.0), (0.2, 15.0)])
+def test_a_steady_venue_basis_is_not_toxicity(ledger, buys, venue_basis):
+    ledger(_rows(100, buys=buys, venue_basis=venue_basis))
+    assert _factor(half_spread_bp=5.0) == 1.0
+
+
+def test_adverse_drift_still_widens_under_a_venue_basis(ledger):
+    ledger(_rows(100, buys=0.6, venue_basis=8.0, drift=6.0))
+    # 5 earned - 6 lost - 2 fee = -3 bp on a 5 bp half-spread.
+    assert _factor(half_spread_bp=5.0) == pytest.approx(1.6)
+
+
+def test_only_mids_own_fills_are_read_under_the_name_they_are_stored(ledger, monkeypatch):
+    monkeypatch.setattr("src.nadobro.config.get_product_name",
+                        lambda pid, network=None, client=None: f"BTC-PERP@{pid}")
+    seen = ledger([])
+    _factor(product="BTC", product_id=2, half_spread_bp=5.0)
+    assert seen["product"] == "BTC-PERP@2"
+    assert "strategy = 'mid'" in seen["sql"]

@@ -3326,7 +3326,8 @@ async def _run_engine_cycle_locked(
                 from src.nadobro.trading import markout_defense
 
                 return await markout_defense.widen_factor(
-                    _uid, _net, _prod, half_spread_bp=float(half_spread_bp)
+                    _uid, _net, _prod, half_spread_bp=float(half_spread_bp),
+                    product_id=int(product_id),
                 )
             except Exception:  # noqa: BLE001 - a grading outage must not move quotes
                 logger.debug("markout_provider failed product=%s", _prod, exc_info=True)

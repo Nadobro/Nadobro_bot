@@ -2640,3 +2640,23 @@ def test_a_hedge_open_that_was_cut_short_is_always_served():
     leg = inspect.getsource(DN._spawn_leg)
     assert leg.index("self.long_id = ex.id") < leg.index("self.spawn_executor(")
     assert leg.index("finish_when_interrupted = True") < leg.index("self.spawn_executor(")
+
+
+def test_the_markout_defence_reads_the_rows_that_were_written(monkeypatch):
+    """midhlsignalpath-markout-defense-dead: a session knows "BTC", its fills are stored
+    as "BTC-PERP", so Mid's protection against toxic fills never saw one. It may only
+    widen. Behaviour: tests/services/test_markout_defense.py."""
+    import inspect
+
+    from src.nadobro.strategy import engine_runtime as er
+    from src.nadobro.trading import markout_defense as md
+    from src.nadobro.venue import product_catalog
+
+    catalog = {"by_id": {2: "BTC"}, "perps": {"BTC": {"symbol": "BTC-PERP"}}}
+    monkeypatch.setattr(product_catalog, "get_catalog", lambda *a, **k: catalog)
+    assert md._stored_name("BTC", 2, "mainnet") == "BTC-PERP"
+    cycle = inspect.getsource(er)
+    call = cycle[cycle.index("markout_defense.widen_factor("):][:300]
+    assert "product_id=int(product_id)" in call
+    assert "strategy = 'mid'" in inspect.getsource(md._load_samples)
+    assert "max(1.0, min(float(MAX_FACTOR)" in inspect.getsource(md._refresh)
