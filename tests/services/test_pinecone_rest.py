@@ -50,15 +50,37 @@ def test_creates_the_index_when_it_is_missing():
     }
 
 
+def test_a_new_index_is_polled_until_it_has_a_host_and_is_ready(monkeypatch):
+    naps = []
+    monkeypatch.setattr("time.sleep", naps.append)
+    s = _Session([_Resp(payload={"indexes": []}),
+                  _Resp(status=201, payload={"name": "nadobro", "status": {"ready": False}}),
+                  _Resp(payload={"name": "nadobro", "host": "new.example", "status": {"ready": False}}),
+                  _Resp(payload={"name": "nadobro", "host": "new.example", "status": {"ready": True}})])
+    idx = pr.connect_index("k", "nadobro", dimension=1536, session=s)
+    assert idx._base == "https://new.example"
+    assert s.calls[2]["url"] == "https://api.pinecone.io/indexes/nadobro"
+    assert len(naps) == 2
+
+
+def test_waiting_for_a_new_index_is_bounded(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    pending = [_Resp(payload={"name": "nadobro", "status": {"ready": False}}) for _ in range(100)]
+    s = _Session([_Resp(payload={"indexes": []}), *pending])
+    with pytest.raises(pr.PineconeError, match="no host yet"):
+        pr.connect_index("k", "nadobro", dimension=1536, session=s)
+    assert len(s.calls) == 2 + pr.CREATE_POLL_ATTEMPTS
+
+
 def test_query_and_upsert_send_the_documented_bodies():
     s = _Session([_Resp(payload={"matches": [{"id": "a", "score": 0.9, "metadata": {"text": "t"}}]}),
                   _Resp(payload={"upsertedCount": 1})])
     idx = pr.PineconeIndex("nb.svc.pinecone.io", "k", s)
-    out = idx.query(vector=[0.1, 0.2], top_k=3, namespace="qa_history", include_metadata=True)
+    out = idx.query(vector=[0.1, 0.2], top_k=3, namespace="x_findings", include_metadata=True)
     assert out["matches"][0]["id"] == "a"
     assert s.calls[0]["url"] == "https://nb.svc.pinecone.io/query"
     assert s.calls[0]["json"] == {
-        "vector": [0.1, 0.2], "topK": 3, "includeMetadata": True, "namespace": "qa_history",
+        "vector": [0.1, 0.2], "topK": 3, "includeMetadata": True, "namespace": "x_findings",
     }
     vectors = [{"id": "x", "values": [0.1], "metadata": {"title": "q"}}]
     idx.upsert(vectors=vectors, namespace="knowledge")

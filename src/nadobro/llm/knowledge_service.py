@@ -10,6 +10,7 @@ from collections import defaultdict
 
 from openai import OpenAI
 from src.nadobro.i18n import get_active_language, LANGUAGE_LABELS
+from src.nadobro.llm.provider_runtime import native_client_limits
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +30,19 @@ def _llm_thread(func, *args, **kwargs):
     return run_blocking_llm(func, *args, **kwargs)
 
 
+async def _user_network_async(telegram_id: int | None) -> str:
+    """The user's network without a DB read on the event loop."""
+    if not telegram_id:
+        return "mainnet"
+    from src.nadobro.core.async_utils import run_blocking_db
+
+    return await run_blocking_db(_get_user_network, telegram_id)
+
+
 _knowledge_base = None
 _knowledge_sections = None
 _xai_client = None
 _openai_client = None
-_answer_cache = {}
 
 _chat_history: dict[int, list[dict]] = defaultdict(list)
 CHAT_HISTORY_MAX_MESSAGES = 12
@@ -44,7 +53,6 @@ FNG_CACHE_TTL_SECONDS = 300
 _cmc_available: bool = None
 
 KNOWLEDGE_FILE = Path(__file__).parent.parent / "data" / "nado_knowledge.txt"
-ANSWER_CACHE_TTL_SECONDS = 300
 
 OFFICIAL_SOURCES = {
     "docs": "https://docs.nado.xyz/",
@@ -192,7 +200,9 @@ def _get_native_xai_client():
         api_key = os.environ.get("XAI_API_KEY")
         if not api_key:
             return None
-        _xai_client = OpenAI(base_url="https://api.x.ai/v1", api_key=api_key)
+        _xai_client = OpenAI(
+            base_url="https://api.x.ai/v1", api_key=api_key, **native_client_limits("xai"),
+        )
     return _xai_client
 
 
@@ -210,7 +220,7 @@ def _get_openai_client():
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             return None
-        _openai_client = OpenAI(api_key=api_key)
+        _openai_client = OpenAI(api_key=api_key, **native_client_limits("openai"))
     return _openai_client
 
 
@@ -365,6 +375,8 @@ def _expand_with_synonyms(tokens: set) -> set:
 
 
 def _search_knowledge_sections(query: str, top_k: int = 4) -> str:
+    # Search on the user's words, never on the Trading Bro prompt frame.
+    query = _question_for_routing(query)
     # Try Pinecone semantic search first
     try:
         from src.nadobro.llm.vector_store import is_available, search_similar, NS_KNOWLEDGE
@@ -973,6 +985,8 @@ def _pick_sources_for_question(question: str, context_text: str = "") -> list[st
 
 def _execute_x_search(query: str) -> tuple[str, list[str]]:
     """Search X/Twitter — prefers X API v2, with deterministic fallback text."""
+    # Search on the user's words, never on the Trading Bro prompt frame.
+    query = _question_for_routing(query)
     now = datetime.now(timezone.utc)
     is_points_q = _is_points_distribution_question(query)
     is_nado_q = _is_nado_x_question(query)
@@ -1203,6 +1217,7 @@ def _execute_price_brief(
 ) -> tuple[str, list[str]]:
     from src.nadobro.config import get_product_id
 
+    requested_fields = set(requested_fields or set())
     symbol = (product or "").strip().upper().replace("-PERP", "")
     product_id = get_product_id(symbol, network=network)
     if product_id is None:
@@ -1240,7 +1255,7 @@ def _execute_price_brief(
         logger.warning("Price brief live price fetch failed for %s: %s", symbol, e)
 
     if client is not None and any(
-        v is None for v in (volume_24h_usd, high_24h, low_24h, change_24h)
+        v is None for v in (high_24h, low_24h, change_24h)
     ):
         try:
             from src.nadobro.llm.market_intel import enrich_from_candles
@@ -1248,19 +1263,25 @@ def _execute_price_brief(
             candles = client.get_candlesticks(int(product_id), "1h", 24) or []
             filled = enrich_from_candles(
                 {
-                    "volume_24h_usd": volume_24h_usd,
                     "high_24h": high_24h,
                     "low_24h": low_24h,
                     "change_24h_pct": change_24h,
                 },
                 candles,
             )
-            volume_24h_usd = filled.get("volume_24h_usd")
             high_24h = filled.get("high_24h")
             low_24h = filled.get("low_24h")
             change_24h = filled.get("change_24h_pct")
         except Exception as e:
             logger.debug("Price brief candle enrich failed for %s: %s", symbol, e)
+
+    # A two-field answer prints only what was asked, so skip the volume read then.
+    # No CMC fallback: its figure is every venue's volume, not Nado's.
+    concise = 0 < len(requested_fields) <= 2
+    if volume_24h_usd is None and (not concise or "volume" in requested_fields):
+        from src.nadobro.llm.market_intel import nado_volume_24h_usd
+
+        volume_24h_usd = nado_volume_24h_usd(network, product_id)
 
     cmc_sources = []
     if _is_cmc_available():
@@ -1280,8 +1301,6 @@ def _execute_price_brief(
                 cmc_px = quote_usd.get("price")
             if (mid is None or mid <= 0) and cmc_px is not None:
                 mid = float(cmc_px)
-            if volume_24h_usd is None and row.get("volume_24h") is not None:
-                volume_24h_usd = float(row.get("volume_24h"))
             cmc_sources = ["https://coinmarketcap.com"]
         except Exception as e:
             logger.warning("Price brief CMC fetch failed for %s: %s", symbol, e)
@@ -1318,8 +1337,7 @@ def _execute_price_brief(
         range_parts.append(f"L ${float(low_24h):,.2f}")
     range_line = f"24h Range: {' | '.join(range_parts)}" if range_parts else "24h Range: N/A"
 
-    requested_fields = set(requested_fields or set())
-    if requested_fields and len(requested_fields) <= 2:
+    if concise:
         concise_lines = [f"[MARKET STAT]", f"{symbol}-PERP on Nado"]
         if "price" in requested_fields:
             concise_lines.append(f"Price: ${mid:,.2f} ({change_text} 24h)")
@@ -1354,6 +1372,20 @@ def _execute_price_brief(
     return result, [OFFICIAL_SOURCES["website"], *cmc_sources]
 
 
+def _direct_price_answer(question: str, network: str) -> str | None:
+    """Resolve and quote the asset in ``question``; None when no asset is named.
+
+    Venue, CMC and Fear & Greed reads all happen in here: worker thread only.
+    """
+    symbol = _resolve_quote_symbol(question, network)
+    if not symbol:
+        return None
+    answer, _ = _execute_price_brief(
+        symbol, network=network, requested_fields=_requested_market_fields(question),
+    )
+    return answer
+
+
 def _execute_offvenue_quote(symbol: str) -> tuple[str, list[str]]:
     """CMC / FMP quote for names that are not Nado perps. Never 'Supported: BTC…'."""
     sources: list[str] = []
@@ -1379,6 +1411,7 @@ def _execute_offvenue_quote(symbol: str) -> tuple[str, list[str]]:
             logger.debug("offvenue CMC quote failed %s: %s", symbol, e)
     if mid is None:
         try:
+            from src.nadobro.llm.market_intel import share_volume_usd
             from src.nadobro.market_data.fmp_client import get_quote, is_available
 
             if is_available():
@@ -1386,7 +1419,7 @@ def _execute_offvenue_quote(symbol: str) -> tuple[str, list[str]]:
                 if row.get("price"):
                     mid = float(row["price"])
                     change_24h = row.get("change_pct")
-                    volume_24h = row.get("volume")
+                    volume_24h = share_volume_usd(row)
                     name = str(row.get("name") or symbol)
                     sources.append("https://financialmodelingprep.com")
         except Exception as e:
@@ -1557,24 +1590,9 @@ def _execute_agent_tool(tool_name: str, args: dict, question: str, network: str 
         query = args.get("query", question)
         sections = _search_knowledge_sections(query, top_k=5)
 
-        # Supplement with relevant past Q&A from vector store
-        qa_supplement = ""
-        try:
-            from src.nadobro.llm.vector_store import search_qa_history, is_available as _vs_ok
-            if _vs_ok():
-                qa_hits = search_qa_history(query, top_k=2)
-                qa_parts = []
-                for h in qa_hits:
-                    if h.get("score", 0) > 0.8 and h.get("text"):
-                        qa_parts.append(f"Q: {h.get('title', '')}\nA: {h['text']}")
-                if qa_parts:
-                    qa_supplement = "\n\n[RELATED PAST ANSWERS]\n" + "\n\n".join(qa_parts)
-        except Exception:
-            pass
-
         if sections:
-            return f"[KNOWLEDGE BASE RESULTS]\n{sections}{qa_supplement}", _pick_sources_for_question(query, context_text=sections)
-        return "[KNOWLEDGE BASE] No matching sections found." + qa_supplement, [OFFICIAL_SOURCES["docs"]]
+            return f"[KNOWLEDGE BASE RESULTS]\n{sections}", _pick_sources_for_question(query, context_text=sections)
+        return "[KNOWLEDGE BASE] No matching sections found.", [OFFICIAL_SOURCES["docs"]]
 
     elif tool_name == "get_price_brief":
         product = args.get("product", "BTC")
@@ -1831,6 +1849,16 @@ def _stream_support_llm(provider: str, system: str, question: str, x_search: boo
             yield delta.content
 
 
+def _x_search_unavailable_text(question: str) -> str:
+    routed = _question_for_routing(question)
+    now = datetime.now(timezone.utc)
+    text, _ = _x_search_via_grok(
+        routed, _is_nado_x_question(routed), _is_points_distribution_question(routed),
+        now.strftime("%A"), now,
+    )
+    return text
+
+
 def _build_x_context_via_tool(question: str) -> tuple[str, list[str]]:
     """Fetch X context via the direct X tool path (X API first, Grok fallback)."""
     try:
@@ -2015,22 +2043,16 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
         yield _lt("X/Twitter search needs my xAI connection, and it's not set up right now. Hit me with a different question!", lang)
         return
 
-    user_network = _get_user_network(telegram_id) if telegram_id else "mainnet"
+    user_network = await _user_network_async(telegram_id)
     if _should_direct_price_brief(question):
-        symbol = _resolve_quote_symbol(question, user_network)
-        if symbol:
-            requested_fields = _requested_market_fields(question)
-            direct_answer, _ = _execute_price_brief(
-                symbol,
-                network=user_network,
-                requested_fields=requested_fields,
-            )
+        direct_answer = await _llm_thread(_direct_price_answer, question, user_network)
+        if direct_answer:
             if telegram_id:
                 _add_to_chat_history(telegram_id, "assistant", direct_answer)
             yield _append_freshness(direct_answer)
             return
 
-    _load_knowledge_base()
+    await _llm_thread(_load_knowledge_base)
 
     is_x_question = _is_x_twitter_question(question)
     # Prefer the direct X tool path (X API first, then Grok fallback) for real
@@ -2041,7 +2063,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
 
     gathered_context = ""
     if is_x_question and _x_api_ready:
-        gathered_context, used_sources = _build_x_context_via_tool(question)
+        gathered_context, used_sources = await _llm_thread(_build_x_context_via_tool, question)
         if not gathered_context.strip():
             gathered_context = "[X/TWITTER RESULTS]\nNo recent X results found."
         system = SYNTHESIZER_SYSTEM_PROMPT.format(
@@ -2054,7 +2076,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
         is_nado_x = _is_nado_x_question(question)
         if is_nado_x:
             system = X_TWITTER_NADO_PROMPT.format(
-                knowledge_base=_search_knowledge_sections(question, top_k=2),
+                knowledge_base=await _llm_thread(_search_knowledge_sections, question, top_k=2),
                 current_date=current_date,
                 current_year=str(now.year),
                 language_instruction=lang_instruction,
@@ -2068,10 +2090,18 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
             )
             used_sources = ["https://x.com"]
         gathered_context = "[X/TWITTER RESULTS]"
+        # Only Grok can search X. A backup provider gets this honest context
+        # instead of a prompt that claims live X access.
+        no_search_system = SYNTHESIZER_SYSTEM_PROMPT.format(
+            current_date=current_date,
+            user_name=display_name,
+            context=_x_search_unavailable_text(question),
+            language_instruction=lang_instruction,
+        )
     else:
         primary = _pick_primary_provider(question)
         if _should_skip_router(question):
-            gathered_context = _search_knowledge_sections(question, top_k=5)
+            gathered_context = await _llm_thread(_search_knowledge_sections, question, top_k=5)
             used_sources = _pick_sources_for_question(question, context_text=gathered_context)
         else:
             try:
@@ -2080,7 +2110,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
                 )
             except Exception as e:
                 logger.warning(f"Agent pipeline failed: {e}")
-                gathered_context = _search_knowledge_sections(question, top_k=5)
+                gathered_context = await _llm_thread(_search_knowledge_sections, question, top_k=5)
                 used_sources = _pick_sources_for_question(question, context_text=gathered_context)
 
         # Inject active edges/promotions into context when relevant
@@ -2122,8 +2152,11 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
     for provider in providers:
         try:
             chunk_queue = queue.Queue()
+            can_search_x = use_x_prompt and provider == "xai"
+            if use_x_prompt and not can_search_x:
+                system, provenance_line = no_search_system, ""
 
-            def _run_stream(p=provider, xs=use_x_prompt):
+            def _run_stream(p=provider, xs=can_search_x, system=system):
                 try:
                     for chunk_text in _stream_support_llm(p, system, question, x_search=xs, history=history_msgs):
                         chunk_queue.put(chunk_text)
@@ -2168,21 +2201,6 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
 
             if telegram_id:
                 _add_to_chat_history(telegram_id, "assistant", full_answer.strip())
-
-            _answer_cache[_normalize_question(question)] = {"ts": time.time(), "answer": full_answer}
-
-            # Index unique Q&A pairs into Pinecone for future retrieval
-            try:
-                from src.nadobro.llm.vector_store import index_qa_if_unique, is_available as _vs_available
-                if _vs_available() and not _is_casual_message(question):
-                    import threading
-                    threading.Thread(
-                        target=index_qa_if_unique,
-                        args=(question, full_answer),
-                        daemon=True,
-                    ).start()
-            except Exception:
-                pass
 
             logger.info("Streamed answer via %s in %.1fs", provider, time.time() - started_at)
             return
@@ -2260,31 +2278,25 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
         from src.nadobro.i18n import localize_text as _lt
         return _lt("X/Twitter search needs my xAI connection, and it's not set up right now. Hit me with a different question!", lang)
 
-    user_network = _get_user_network(telegram_id) if telegram_id else "mainnet"
+    user_network = await _user_network_async(telegram_id)
     if _should_direct_price_brief(question):
-        symbol = _resolve_quote_symbol(question, user_network)
-        if symbol:
-            requested_fields = _requested_market_fields(question)
-            direct_answer, _ = _execute_price_brief(
-                symbol,
-                network=user_network,
-                requested_fields=requested_fields,
-            )
+        direct_answer = await _llm_thread(_direct_price_answer, question, user_network)
+        if direct_answer:
             if telegram_id:
                 _add_to_chat_history(telegram_id, "assistant", direct_answer)
             return _append_freshness(direct_answer)
 
-    _load_knowledge_base()
+    await _llm_thread(_load_knowledge_base)
 
     is_x_question = _is_x_twitter_question(question)
-    # Prefer the direct X tool path (X API first, then Grok fallback) for
-    # real X questions. This avoids generic answers when xAI credentials exist
-    # but the selected support model is not permitted.
-    use_x_prompt = is_x_question and xai_client is not None and not _x_api_ready2
+    # Same gate as stream_nado_answer: live-X search needs a NATIVE Grok client.
+    # On the gateway client the X prompt has no search behind it, so the model
+    # would invent tweets.
+    use_x_prompt = is_x_question and _get_native_xai_client() is not None and not _x_api_ready2
 
     gathered_context = ""
     if is_x_question and _x_api_ready2:
-        gathered_context, used_sources = _build_x_context_via_tool(question)
+        gathered_context, used_sources = await _llm_thread(_build_x_context_via_tool, question)
         if not gathered_context.strip():
             gathered_context = "[X/TWITTER RESULTS]\nNo recent X results found."
         system = SYNTHESIZER_SYSTEM_PROMPT.format(
@@ -2297,7 +2309,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
         is_nado_x = _is_nado_x_question(question)
         if is_nado_x:
             system = X_TWITTER_NADO_PROMPT.format(
-                knowledge_base=_search_knowledge_sections(question, top_k=2),
+                knowledge_base=await _llm_thread(_search_knowledge_sections, question, top_k=2),
                 current_date=current_date,
                 current_year=str(now.year),
                 language_instruction=lang_instruction,
@@ -2311,10 +2323,18 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
             )
             used_sources = ["https://x.com"]
         gathered_context = "[X/TWITTER RESULTS]"
+        # Only Grok can search X. A backup provider gets this honest context
+        # instead of a prompt that claims live X access.
+        no_search_system = SYNTHESIZER_SYSTEM_PROMPT.format(
+            current_date=current_date,
+            user_name=display_name,
+            context=_x_search_unavailable_text(question),
+            language_instruction=lang_instruction,
+        )
     else:
         primary = _pick_primary_provider(question)
         if _should_skip_router(question):
-            gathered_context = _search_knowledge_sections(question, top_k=5)
+            gathered_context = await _llm_thread(_search_knowledge_sections, question, top_k=5)
             used_sources = _pick_sources_for_question(question, context_text=gathered_context)
         else:
             try:
@@ -2323,7 +2343,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
                 )
             except Exception as e:
                 logger.warning(f"Agent pipeline failed: {e}")
-                gathered_context = _search_knowledge_sections(question, top_k=5)
+                gathered_context = await _llm_thread(_search_knowledge_sections, question, top_k=5)
                 used_sources = _pick_sources_for_question(question, context_text=gathered_context)
 
         # Inject active edges/promotions into context when relevant
@@ -2367,7 +2387,10 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
         used_provider = None
         for provider in providers:
             try:
-                def _call(p=provider):
+                if use_x_prompt and provider != "xai":
+                    system, provenance_line = no_search_system, ""
+
+                def _call(p=provider, system=system):
                     # X-search (extra_body below) needs the NATIVE Grok client;
                     # all other reasoning uses the gateway-preferred client.
                     if use_x_prompt and p == "xai":
@@ -2417,7 +2440,6 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
         if telegram_id:
             _add_to_chat_history(telegram_id, "assistant", answer)
 
-        _answer_cache[_normalize_question(question)] = {"ts": time.time(), "answer": answer}
         return answer
     except Exception as e:
         logger.error(f"Knowledge Q&A failed: {e}", exc_info=True)

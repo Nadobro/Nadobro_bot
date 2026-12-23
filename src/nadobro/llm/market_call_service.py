@@ -287,13 +287,13 @@ async def stream_market_call(
     *,
     network: str = "mainnet",
 ) -> AsyncIterator[str]:
-    from src.nadobro.core.async_utils import run_blocking_llm, run_blocking_sdk
+    from src.nadobro.core.async_utils import run_blocking_db, run_blocking_llm, run_blocking_sdk
 
     if telegram_id is not None:
         try:
             from src.nadobro.llm.knowledge_service import _add_to_chat_history, _get_user_network
 
-            network = _get_user_network(telegram_id)
+            network = await run_blocking_db(_get_user_network, telegram_id)
             _add_to_chat_history(telegram_id, "user", text)
         except Exception:
             pass

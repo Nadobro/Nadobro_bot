@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://api.x.com/2"
 
+# Recent search rejects longer queries on standard access.
+_MAX_QUERY_CHARS = 512
+
 # ── Cache ────────────────────────────────────────────────────────────
 
 _tweet_cache: dict = {}
@@ -111,6 +114,15 @@ def _headers() -> dict:
     }
 
 
+def _clip(text: str, limit: int) -> str:
+    """``text`` cut at a word boundary to at most ``limit`` characters."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    head = text[: limit + 1].rpartition(" ")[0]
+    return (head or text[:limit]).strip()
+
+
 # ── Tweet search ─────────────────────────────────────────────────────
 
 def search_recent_tweets(
@@ -136,6 +148,7 @@ def search_recent_tweets(
         _record_x_source("X API credits depleted backoff", confidence=0.0)
         return []
 
+    query = _clip(query, _MAX_QUERY_CHARS)
     capped_hours_back = max(1, min(int(hours_back or 168), 168))
 
     # Check cache
@@ -238,8 +251,10 @@ def get_account_tweets(handles: list[str], max_results: int = 20, hours_back: in
 
 def search_topic_tweets(topic: str, max_results: int = 20, hours_back: int = 168) -> list[dict]:
     """Search recent tweets by topic/keyword."""
-    # Add -is:retweet to get original content only
-    query = f"{topic} -is:retweet"
+    # Add -is:retweet to get original content only. Clip the topic, not the
+    # query, so a long topic cannot cut the operator off.
+    suffix = " -is:retweet"
+    query = _clip(topic, _MAX_QUERY_CHARS - len(suffix)) + suffix
     return search_recent_tweets(query=query, max_results=max_results, hours_back=hours_back)
 
 
