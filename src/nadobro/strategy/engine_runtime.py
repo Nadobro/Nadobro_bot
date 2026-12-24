@@ -925,51 +925,40 @@ def _apply_mid_controller_config(controller: Controller, configs: Dict[str, obje
 
 
 def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
-    """Keep a Volume run inside the target and stop it was started with.
+    """Keep a Volume run inside the volume target it was started with.
 
-    config-vol-dn-midrun-edits-ignored: an edit during the run was shown but never
-    reached the controller. The start card is a consent (fees quoted for a margin, a
-    target and a stop), so an edit may tighten the run at once; a looser one waits for
-    the next run, across a rebuild too. ``state`` is re-merged from the saved settings
-    every cycle, so writing the running values back only makes /status truthful."""
+    config-vol-dn-midrun-edits-ignored: the start card is a consent to the fees of a
+    margin and a target, so a larger target waits for the next run, across a rebuild too.
+    The stop loss and take profit are the user's at any time, higher or lower."""
     if state.get("vol_run_target_usd") is None:
         state["vol_run_target_usd"] = _f(state, "target_volume_usd", 0.0)
-    if state.get("vol_run_sl_pct") is None:
-        state["vol_run_sl_pct"] = _f(state, "sl_pct", 5.0)
     target = _f(state, "vol_run_target_usd", 0.0)
     state["target_volume_usd"] = min(target, _f(state, "target_volume_usd", target))
-    # 0 = no stop at all, the loosest value there is.
-    agreed_sl = _f(state, "vol_run_sl_pct", 5.0)
-    stops = [s for s in (agreed_sl, _f(state, "sl_pct", agreed_sl)) if s > 0]
-    state["sl_pct"] = min(stops) if stops else 0.0
+
+
+_SIZE_FIELDS = ("notional_usd", "cycle_notional_usd", "session_margin_usd", "fixed_margin_usd")
 
 
 def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dict[str, Any]]:
-    """What a live Volume / Delta Neutral run is held to, or None when none is live."""
-    if strategy not in ("vol", "dn"):
-        return None
+    """What a live run of ``strategy`` is held to, or None when none is live."""
     from src.nadobro.strategy.bot_runtime import _load_state
 
     state = _load_state(telegram_id, network)
     if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
         return None
-    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd"),
-            "sl_pct": state.get("vol_run_sl_pct")}
+    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd")}
 
 
 def edit_waits_for_next_start(field: str, value: object, running: Optional[Dict[str, Any]]) -> bool:
-    """Does the live run ignore this edit? The size is fixed at Start, and
-    ``_hold_vol_run_terms`` lets a Volume run's target and stop only tighten."""
+    """Does the live run ignore this edit? Its size is fixed at Start, and a Volume
+    run's target may only come down."""
     if not running:
         return False
-    if field in ("session_margin_usd", "fixed_margin_usd"):
+    if field in _SIZE_FIELDS:
         return True
-    if running["strategy"] != "vol" or field not in ("target_volume_usd", "sl_pct") or running.get(field) is None:
+    if running["strategy"] != "vol" or field != "target_volume_usd" or running.get(field) is None:
         return False            # None: the run has not had its first cycle and takes the edit
-    held, new = float(running[field]), float(value or 0)  # type: ignore[arg-type]
-    if field == "sl_pct":       # 0 = no stop, the loosest
-        return held > 0 and (new <= 0 or new > held)
-    return new > held
+    return float(value or 0) > float(running[field])  # type: ignore[arg-type]
 
 
 def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:
@@ -3095,7 +3084,6 @@ async def _maybe_apply_overlay(
             apply_overrides_to_configs,
             compute_overrides,
             overlay_applies,
-            rail_barriers,
             stabilize_overrides,
         )
 
@@ -3261,25 +3249,6 @@ async def _maybe_apply_overlay(
                 if _now > Decimal(str(_step_cap)):
                     configs["order_amount_quote"] = Decimal(str(_step_cap))
                     changed["order_amount_quote"] = str(_step_cap)
-
-        # Surface the regime-adjusted barriers to the session SL/TP rail (which
-        # reads state, not configs). Persisted with state at end of cycle, so
-        # the rail uses them from the next cycle. Mid owns both of its session
-        # barriers: the overlay can steer its quotes, but must not alter the
-        # user's configured SL/TP or leave stale barrier values in state.
-        rail_sl, rail_tp = rail_barriers(base_sl, base_tp, signal)
-        if str(strategy or "").lower() == "mid":
-            state.pop("overlay_sl_pct", None)
-            state.pop("overlay_tp_pct", None)
-        else:
-            if rail_sl is not None:
-                state["overlay_sl_pct"] = float(rail_sl)
-            else:
-                state.pop("overlay_sl_pct", None)
-            if rail_tp is not None:
-                state["overlay_tp_pct"] = float(rail_tp)
-            else:
-                state.pop("overlay_tp_pct", None)
 
         # Persist the signal + applied action for audit (off loop).
         # Throttled: only when the APPLIED action changed, plus a heartbeat —

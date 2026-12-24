@@ -1789,7 +1789,10 @@ def get_session_live_metrics(
     per user AND per run — one user's fills can never leak into another's PnL/SL
     (see _session_match_where). ``user_id`` is auto-resolved from the session
     when not supplied; an unresolvable owner yields empty rather than an
-    account-wide query."""
+    account-wide query.
+
+    A row that holds figures nobody could work out carries ``unreadable: True``, and a
+    failed read is ``{}``: neither is a run without a loss."""
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     if user_id is None:
         user_id = _resolve_session_user_id(session_id)
@@ -1853,13 +1856,15 @@ def get_session_live_metrics(
     # Replay fills position-aware so partial closes count even while the run has
     # residual inventory; open-only buys/sells still realize 0. If the replay read
     # fails, keep the previous safe flat-only fallback rather than surfacing raw
-    # cash spent as realized PnL.
+    # cash spent as realized PnL; with a position open the figure is then unknown.
+    unreadable = False
     try:
         replayed = _derive_session_realized_pnl(table, where, params, int(session_id))
         realized = float(replayed or 0)
     except Exception:
-        realized = float(row.get("signed_cash") or 0) if is_flat else 0.0
+        realized, unreadable = (float(row.get("signed_cash") or 0) if is_flat else 0.0), not is_flat
     return {
+        "unreadable": unreadable,
         "fills": int(row.get("fills") or 0),
         "volume": float(row.get("volume") or 0),
         "fees": float(row.get("fees") or 0),
@@ -2628,7 +2633,7 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
 
     # 2) Funding: realized funding payments on the session's product within the
     #    session window (paid-positive, matching total_funding_paid convention).
-    funding = 0.0
+    funding: Optional[float] = 0.0
     if product_id is not None and started_at is not None:
         try:
             frow = query_one(
@@ -2642,10 +2647,13 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
                 (int(sess["user_id"]), int(product_id), started_at, stopped_at, stopped_at),
             )
             funding = float(frow.get("funding") or 0) if frow else 0.0
-        except Exception:
-            funding = 0.0
+        except Exception:  # a failed read must not erase the funding already paid
+            logger.warning("funding of session %s unreadable", session_id, exc_info=True)
+            funding = None
 
-    totals = {"realized_pnl": realized_pnl, "total_funding_paid": funding}
+    totals = {"realized_pnl": realized_pnl}
+    if funding is not None:
+        totals["total_funding_paid"] = funding
     try:
         update_strategy_session(int(session_id), totals)
     except Exception:

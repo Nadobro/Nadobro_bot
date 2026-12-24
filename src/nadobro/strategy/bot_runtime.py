@@ -9,8 +9,12 @@ import threading
 import time
 from datetime import datetime, timezone
 
+# The margin a run was started with. Its SL and TP are a percentage of this amount.
+RUN_MARGIN_KEY = "run_margin_usd"
+
 # Keys that must never be overwritten from persisted strategy *settings* into live runtime state.
 _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST = frozenset({
+    RUN_MARGIN_KEY,
     "running", "boot_id", "wallet_address", "strategy", "strategy_id_v2", "product", "last_run_ts", "runs", "started_at",
     "reference_price", "last_error", "error_streak", "last_action", "last_action_detail",
     "strategy_session_id", "bro_state", "mm_paused", "mm_pause_reason", "mm_last_metrics",
@@ -1181,7 +1185,7 @@ def _create_session(telegram_id: int, strategy: str, product: str, network: str,
         snapshot = {
             k: v for k, v in state.items()
             if k in (
-                    "notional_usd", "cycle_notional_usd", "spread_bp", "leverage",
+                    RUN_MARGIN_KEY, "notional_usd", "cycle_notional_usd", "spread_bp", "leverage",
                     "slippage_pct", "interval_seconds", "tp_pct", "sl_pct", "levels",
                     "budget_usd", "risk_level", "max_positions", "products",
                     # Grid / MM EXECUTION MODE + live knobs, so each session
@@ -2106,6 +2110,8 @@ def start_user_bot(
         # capped value into this session state so an old cross-asset setting
         # cannot bypass the safety ceiling after start.
         state["mm_leverage_override"] = float(leverage)
+    if strategy != "vol":       # Volume settles its size below
+        _fix_run_margin(strategy, state)
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
         mm_ok, mm_msg = _run_mm_start_guard(telegram_id, network, product.upper(), float(state.get("leverage") or leverage or 1.0), state, strategy)
         if not mm_ok:
@@ -2176,8 +2182,7 @@ def start_user_bot(
         from src.nadobro.quant.vol_fee_estimator import clamp_margin_usd as _clamp_vol
         _vol_margin = float(_clamp_vol(_vol_margin))
         state["session_margin_usd"] = _vol_margin
-        state["fixed_margin_usd"] = _vol_margin
-        state["notional_usd"] = _vol_margin
+        _fix_run_margin(strategy, state)
         state["vol_phase"] = "idle"
         state["session_realized_pnl_usd"] = 0.0
         state["volume_done_usd"] = 0.0
@@ -4401,15 +4406,6 @@ def _liq_proximity_tripped(strategy: str, snap: dict) -> bool:
         return False
 
 
-# Per-session last-observed mark for the SL overshoot buffer's VOLATILITY term.
-# Process-local (no per-poll DB write); the move between consecutive polls is the
-# live velocity the buffer projects through the flatten latency. Cleaned up when a
-# session stops (see _evaluate_session_pnl_rail); a stale entry from a crashed run
-# only ever makes the FIRST poll of a reused session id compute one wrong move,
-# which the buffer bounds anyway.
-_SLTP_MARK_CACHE: dict[int, float] = {}
-
-
 async def _evaluate_session_pnl_rail(
     telegram_id: int,
     network: str,
@@ -4439,56 +4435,11 @@ async def _evaluate_session_pnl_rail(
     # Honor the per-strategy SL/TP (rgrid/dgrid store them under rgrid_* keys);
     # previously this read sl_pct/tp_pct only, so a custom rgrid/dgrid SL was
     # ignored and the rail used the 0.8 default.
-    from src.nadobro.strategy.strategy_registry import (
-        effective_sl_tp_pct,
-        sltp_is_explicit,
-    )
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+
     sl_pct, tp_pct = effective_sl_tp_pct(strategy, state)
-    # Overlay-adaptive barriers: when the financial overlay steers this strategy
-    # and has written regime-adjusted SL/TP (widen in a trend, tighten in chop),
-    # the rail uses them instead of the user's static config. Mid Mode is the
-    # exception: its SL and TP are the user's explicit session PnL contract, so
-    # an overlay may steer quote competitiveness but must never move either
-    # barrier. The separate overlay drawdown cap below remains an independent
-    # backstop.
-    try:
-        from src.nadobro.strategy.overlay_actuator import overlay_applies
-        if overlay_applies(strategy):
-            ov_sl = state.get("overlay_sl_pct")
-            ov_tp = state.get("overlay_tp_pct")
-            # RE-CLAMP against the user's CURRENT setting, don't just adopt.
-            # overlay_actuator.rail_barriers already enforces tighten-only SL /
-            # widen-only TP — but only at WRITE time, and these keys survive in
-            # state across cycles where the overlay bailed early (candle fetch
-            # failed, product id missing, an exception). The user's settings are
-            # re-merged into state every cycle, so a mid-run SL tighten
-            # (2.0% -> 0.5%) would otherwise lose to a stale 1.6% overlay value.
-            # The user's number is the binding contract in both directions.
-            #
-            # OVERLAY-DISARMED-BARRIER-ARMS (audit 2026-08-12): the `else` half of
-            # each ternary used to ADOPT the overlay value outright when the user's
-            # own number was 0 — i.e. when they deliberately DISARMED that barrier.
-            # Reachable today: the Turbo Volume preset writes tp_pct: 0.0 for mid,
-            # mid is in OVERLAY_STRATEGIES, and overlay_tp_pct persists in bot_state
-            # across degraded overlay cycles and restarts. Reproduced closing a
-            # session at +0.96% with TP explicitly off. Same class as the documented
-            # DGRID-TP-DISARM-PHANTOM, so use the same discriminator: a key that is
-            # PRESENT-AND-ZERO is a choice, not an absence.
-            _sl_set, _tp_set = sltp_is_explicit(strategy, state)
-            if (
-                str(strategy or "").lower() != "mid"
-                and ov_sl is not None
-                and not (_sl_set and sl_pct <= 0)
-            ):
-                sl_pct = min(float(ov_sl), sl_pct) if sl_pct > 0 else float(ov_sl)
-            if (
-                str(strategy or "").lower() != "mid"
-                and ov_tp is not None
-                and not (_tp_set and tp_pct <= 0)
-            ):
-                tp_pct = max(float(ov_tp), tp_pct) if tp_pct > 0 else float(ov_tp)
-    except Exception:  # noqa: BLE001 - fall back to the user's config barriers
-        logger.debug("overlay barrier read failed", exc_info=True)
+    # Nothing but the user moves these two numbers (owner rule 2026-12-24). A market
+    # overlay may steer how a run quotes, never when it stops.
     # NOTE: the "both barriers disarmed -> return None" short-circuit used to sit
     # HERE, before the session/snapshot fetch — which made the live liquidation-
     # proximity guard below unreachable for exactly the disarmed high-leverage
@@ -4536,7 +4487,6 @@ async def _evaluate_session_pnl_rail(
             telegram_id, network, state, strategy, reason="stale_session", client=client,
             close=close_coro, report=_report_stale, finalize=False,
         )
-        _SLTP_MARK_CACHE.pop(int(sess.get("id") or 0), None)   # session over — drop its mark
         return True, None
 
     from src.nadobro.trading.live_session import get_live_session_snapshot
@@ -4564,15 +4514,9 @@ async def _evaluate_session_pnl_rail(
     # Gross figures kept ONLY as the price-vs-fees breakdown for the log/message.
     pnl_gross = float(snap.get("session_pnl") or 0.0)
     pct_gross = float(snap.get("session_pnl_pct") or 0.0)
-    # SLTP-EXACT (owner spec, 2026-08-28): the SL/TP is a TOTAL-LOSS contract on the
-    # user's OWN money. "SL 10% of a $100 margin" means REALIZE EXACTLY -$10 — no
-    # more, no less; not before, not after. What the user actually loses is the NET
-    # of everything (mark-to-market price PnL - trading fees - funding), so the rail
-    # judges the NET %-of-margin basis (``session_pnl_pct_net``), and the overshoot
-    # buffer below TARGETS the realized net loss to land AT ``sl_pct`` (it reserves
-    # only the move projected to occur during the flatten, so it centres the exit on
-    # the user's number rather than firing early or overshooting). The user-facing
-    # figures below are the NET loss too, so the message matches the SL they set.
+    # The rule (owner, 2026-08-28 and 2026-12-24): SL and TP are a percentage of the margin
+    # of THIS run, judged on realized + unrealized PnL - fees - funding. $200 with SL 5%
+    # ends at -$10, TP 50% at +$100. The message shows the same number.
     # Fees are counted EXACTLY ONCE (GRIDFAM-2026-09-27-RAIL-FEE-2X): the old note
     # here read prod #253 as "-3.56% gross = -10.90% net", but that -3.56% "price"
     # figure was replayed from fee-inclusive venue prices, so the rail subtracted
@@ -4583,68 +4527,13 @@ async def _evaluate_session_pnl_rail(
     pct_net = pct
     fees_pct = pct_gross - pct_net       # the fee/funding drag, for the log breakdown
 
-    # SLTP-EXACT overshoot buffer: to land the REALIZED net loss AT ``sl_pct`` (not
-    # before, not after), fire the trigger early by exactly the move projected to
-    # occur while the breach is detected + the flatten fills — no more. In a CALM
-    # market that projection is ~0, so the trigger sits at the user's exact number
-    # and the exit realizes ~ -sl_pct; only a genuinely fast move reserves room, and
-    # only as much as the current velocity implies (never a flat leverage haircut,
-    # which stopped #253 at half its budget). TP is never buffered. Fail-safe: any
-    # error falls back to the raw sl_pct.
-    # GRIDFAM-2026-09-27-SL-CLOSE-FEE: ``pct_net`` has the fees ALREADY paid taken
-    # out, but the flatten this rail fires is a TAKER order that pays one more fee
-    # on the whole open notional. Reserve that projected close fee (as %-of-margin)
-    # so the REALIZED net loss lands on the user's SL, and take profit only once
-    # the gain still clears the TP after paying it. 0 when flat / disabled.
-    close_cost = 0.0
-    try:
-        from src.nadobro.quant.sltp_overshoot import close_cost_pct
-        close_cost = close_cost_pct(snap.get("position_value"), snap.get("margin"))
-    except Exception:  # noqa: BLE001 - the reserve is advisory; the raw SL still governs
-        logger.debug("sltp close-fee reserve skipped", exc_info=True)
-        close_cost = 0.0
-    sl_trigger = sl_pct
-    try:
-        from src.nadobro.utils.env import env_bool
-        if sl_pct > 0 and not env_bool("NADO_SLTP_BUFFER_ENABLED", True):
-            # Velocity buffer disabled: still reserve the close fee.
-            from src.nadobro.quant.sltp_overshoot import effective_sl_trigger
-            sl_trigger = effective_sl_trigger(sl_pct, 0.0, 0.0, close_cost_pct=close_cost)
-        elif sl_pct > 0:
-            from src.nadobro.quant.sltp_overshoot import effective_sl_trigger, move_bp
-            # Effective leverage = the run's notional over the rail's OWN margin
-            # basis (both from this snapshot) — the quantity that actually drives
-            # uPnL as a %-of-margin, so the buffer is sized against the same basis
-            # the SL is measured in. Preferred over snap["leverage"] because the
-            # stale-DB -> fresh-venue position fallback hard-codes leverage 0
-            # (which no-ops the buffer exactly when the read is freshest), and the
-            # venue position leverage can diverge from the config margin basis.
-            _mg = float(snap.get("margin") or 0.0)
-            _pv = float(snap.get("position_value") or 0.0)
-            _eff_lev = (_pv / _mg) if (_mg > 0 and _pv > 0) else float(snap.get("leverage") or 0.0)
-            # Live per-poll velocity for the buffer — the mark move since THIS
-            # session's last poll. The buffer is now PURELY this: a calm session
-            # reserves ~0 (fires at the user's exact number), a fast move reserves
-            # the projected overshoot. 0 on the first poll (no prior mark) -> no
-            # reserve, so the very first poll can never fire EARLY of the number.
-            _sid = int(sess.get("id") or 0)
-            _mark = float(snap.get("mark") or 0.0)
-            _prev_mark = _SLTP_MARK_CACHE.get(_sid, 0.0)
-            if _mark > 0:
-                # Backstop against a slow leak: a session that ends OUTSIDE this rail
-                # (user stop / duration cap) never hits the pop paths, so hard-cap the
-                # cache far above any realistic concurrent-session count. Clearing only
-                # costs each live session one poll of zero buffer before its mark reseeds.
-                if len(_SLTP_MARK_CACHE) > 4096 and _sid not in _SLTP_MARK_CACHE:
-                    _SLTP_MARK_CACHE.clear()
-                _SLTP_MARK_CACHE[_sid] = _mark
-            _recent_move_bp = move_bp(_prev_mark, _mark) if (_prev_mark > 0 and _mark > 0) else 0.0
-            sl_trigger = effective_sl_trigger(
-                sl_pct, _eff_lev, _recent_move_bp, close_cost_pct=close_cost,
-            )
-    except Exception:  # noqa: BLE001 - never let the buffer math disarm the stop
-        logger.debug("sltp overshoot buffer skipped", exc_info=True)
-        sl_trigger = sl_pct
+    # The order that ends the run is a TAKER order and pays one more fee on everything
+    # still open (GRIDFAM-2026-09-27-SL-CLOSE-FEE), so SL and TP are both judged on what
+    # the user would be left with after it. 0 when flat.
+    from src.nadobro.quant.sltp_overshoot import close_cost_pct, sl_trigger_pct
+
+    close_cost = close_cost_pct(snap.get("position_value"), snap.get("margin"))
+    sl_trigger = sl_trigger_pct(sl_pct, close_cost)
 
     reason = ""
     # Live liquidation-proximity guard — HIGHEST priority, and evaluated even
@@ -4653,36 +4542,34 @@ async def _evaluate_session_pnl_rail(
     # reads the venue's own liq_price from THIS snapshot (no extra read).
     if _liq_proximity_tripped(strategy, snap):
         reason = "liq_guard"
+    if not reason and snap.get("result_unknown"):
+        # The run's own fills could not be read. That is not "no loss and no fees": it
+        # hid a $30 loss and took a profit that was not there. The next pass re-reads.
+        logger.warning(
+            "session SL/TP skipped this poll: the run's fills are unreadable user=%s network=%s strategy=%s session=%s",
+            telegram_id, network, strategy, sess.get("id"),
+        )
+        return None
     # Both barriers disarmed AND not near liquidation -> nothing to enforce.
     if not reason and sl_pct <= 0 and tp_pct <= 0:
         return None
     if not reason and sl_pct > 0 and pct_net <= -sl_trigger:
-        # SLTP-EXACT: fire on the NET total loss so the user realizes EXACTLY the
-        # -sl_pct they set (their real loss is price - fees - funding). The buffer
-        # above targets the realized net loss at -sl_pct.
         reason = "sl_hit"
     elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost >= tp_pct:
         # Never on an estimate: profit is only taken on a position actually read.
         # Symmetric: the TP also clears NET (profit is what the user actually nets)
         # — including the flatten's own fee (GRIDFAM-2026-09-27-SL-CLOSE-FEE).
         reason = "tp_hit"
-    # Overlay drawdown kill-switch: a SECOND, independent stop for the financial
-    # overlay (10% of margin by default), armed only when the overlay steers
-    # this strategy. Either the user's session SL OR this cap trips flatten +
-    # stand-down. It reuses THIS snapshot (no extra live-session read).
-    if not reason:
-        try:
-            from src.nadobro.strategy.overlay_actuator import (
-                OVERLAY_DRAWDOWN_CAP_PCT,
-                overlay_applies,
-                overlay_drawdown_breached,
-            )
-            if overlay_applies(strategy) and overlay_drawdown_breached(
-                pct_net, OVERLAY_DRAWDOWN_CAP_PCT
-            ):
-                reason = "overlay_drawdown"
-        except Exception:  # noqa: BLE001 - overlay cap is best-effort; user SL still governs
-            logger.debug("overlay drawdown check failed", exc_info=True)
+    # The built-in 10% stop protects a run whose user set no stop loss. It never cuts
+    # short a stop loss the user chose (owner rule 2026-12-24).
+    if not reason and sl_pct <= 0:
+        from src.nadobro.strategy.overlay_actuator import (
+            OVERLAY_DRAWDOWN_CAP_PCT,
+            overlay_applies,
+            overlay_drawdown_breached,
+        )
+        if overlay_applies(strategy) and overlay_drawdown_breached(pct_net, OVERLAY_DRAWDOWN_CAP_PCT):
+            reason = "overlay_drawdown"
     if not reason:
         # VENUE-STOP (gated OFF by NADO_VENUE_STOP_ENABLED): keep an exchange-
         # enforced reduce-only stop in sync with the live position so it protects
@@ -4705,12 +4592,14 @@ async def _evaluate_session_pnl_rail(
     # any over/undershoot vs the configured number are diagnosable from logs.
     logger.info(
         "session rail fired reason=%s strategy=%s user=%s: NET=%.2f%% "
-        "(target -%.2f%%, buffered trigger -%.2f%%) = price %.2f%% - fees/funding %.2f%% "
+        "(stop -%.2f%%, trigger before the closing fee -%.2f%%) = price %.2f%% - fees/funding %.2f%% "
         "| close-fee reserve %.2f%% | fees=$%.2f margin=$%.2f",
         reason, strategy, telegram_id, pct_net, sl_pct, sl_trigger, pct_gross, fees_pct,
         close_cost, float(snap.get("fees") or 0.0), float(snap.get("margin") or 0.0),
     )
-    _SLTP_MARK_CACHE.pop(int(sess.get("id") or 0), None)   # session over — drop its mark
+    # What the user is told is what they are left with: the closing fee included.
+    pct -= close_cost
+    pnl -= close_cost * float(snap.get("margin") or 0.0) / 100.0
     if reason == "tp_hit":
         state["last_error"] = None
     elif reason == "overlay_drawdown":
@@ -4818,29 +4707,51 @@ async def _run_sltp_safety_rails(
     return rail if rail is not None else (True, _SAFETY_NOOP)
 
 
-_VOL_MARGIN_KEYS = ("session_margin_usd", "fixed_margin_usd", "notional_usd")
+# The settings that hold the size of a run, per strategy.
+_MARGIN_KEYS = {
+    **dict.fromkeys(("grid", "rgrid", "dgrid", "mid"), ("notional_usd", "cycle_notional_usd")),
+    "vol": ("session_margin_usd", "fixed_margin_usd", "notional_usd"),
+    "dn": ("fixed_margin_usd",),
+}
 
 
-def _vol_run_margin(state: dict) -> float | None:
-    """The margin a Volume run was started with (None for other strategies)."""
+def _fix_run_margin(strategy: str, state: dict) -> None:
+    """Write the margin this run starts with, once. Its SL and TP are a percentage of this
+    amount for as long as it runs. Call it when every start rule has settled the size."""
+    keys = _MARGIN_KEYS.get(strategy)
+    if not keys:
+        return
+    # A maker run deploys ``cycle_notional_usd`` first; older settings can hold two sizes.
+    order = ("cycle_notional_usd", "notional_usd") if "cycle_notional_usd" in keys else (*keys, "notional_usd")
+    margin = next((m for m in (_as_amount(state.get(k)) for k in order) if m > 0), 0.0)
+    if margin > 0:
+        state.update({RUN_MARGIN_KEY: margin, **dict.fromkeys(keys, margin)})
+
+
+def _as_amount(value: object) -> float:
+    try:
+        return float(value or 0.0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _run_margin(state: dict) -> float | None:
+    """The margin a live run started with, or None when it is not recorded."""
+    if (margin := _as_amount(state.get(RUN_MARGIN_KEY))) > 0:
+        return margin
     if _normalize_strategy_id(str(state.get("strategy") or "")) != "vol":
         return None
+    # A Volume run saved before the margin had its own key.
     from src.nadobro.quant.vol_fee_estimator import clamp_margin_usd
 
-    for key in _VOL_MARGIN_KEYS:
-        try:
-            margin = float(state.get(key) or 0.0)
-        except (TypeError, ValueError):
-            continue
-        if margin > 0:
-            return float(clamp_margin_usd(margin))
-    return None
+    margin = next((m for m in (_as_amount(state.get(k)) for k in _MARGIN_KEYS["vol"]) if m > 0), 0.0)
+    return float(clamp_margin_usd(margin)) if margin > 0 else None
 
 
 def _merge_saved_settings(telegram_id: int, state: dict) -> None:
     """Apply the latest saved strategy parameters (spreads, SL/TP, etc.) every
     cycle, so edits in the UI take effect without restarting the loop."""
-    vol_margin = _vol_run_margin(state)
+    run_margin = _run_margin(state)
     try:
         strategy_key = str(state.get("strategy") or "").lower()
         if strategy_key:
@@ -4857,12 +4768,12 @@ def _merge_saved_settings(telegram_id: int, state: dict) -> None:
                     state[k] = v
     except Exception:
         logger.warning("Failed to merge strategy settings into runtime state for user %s", telegram_id, exc_info=True)
-    if vol_margin is not None:
-        # A Volume run keeps the size it started with, so its SL/TP basis stays
-        # with it. The merge above puts the settings DEFAULT ($100) back into the
-        # keys live_session._resolve_margin reads first, which stopped a $500 run
-        # at a fifth of its configured loss (config-vol-rail-margin-100).
-        state.update(dict.fromkeys(_VOL_MARGIN_KEYS, vol_margin))
+    if run_margin is not None:
+        # A run keeps the size it started with, so what its SL and TP are a percentage of
+        # stays with it. An edited margin is for the next Start
+        # (config-vol-rail-margin-100; owner rule 2026-12-24).
+        keys = _MARGIN_KEYS.get(_normalize_strategy_id(str(state.get("strategy") or "")), ())
+        state.update({RUN_MARGIN_KEY: run_margin, **dict.fromkeys(keys, run_margin)})
 
 
 async def _stop_run_of_other_wallet(telegram_id: int, network: str, state: dict) -> None:

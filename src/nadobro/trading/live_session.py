@@ -82,7 +82,7 @@ def _resolve_margin(state: Optional[dict], session: Optional[dict]) -> float:
     """Allocated margin the SL/TP percentage is measured against. The user sets
     SL/TP as a % of this (SL 1% of $100 margin => stop at -$1)."""
     state = state or {}
-    for key in ("notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd"):
+    for key in ("run_margin_usd", "notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd"):
         v = _f(state.get(key), 0.0)
         if v > 0:
             return v
@@ -773,6 +773,9 @@ def get_live_session_snapshot(
         # True: the figures come from an old stored row (brought up to date with
         # the run's own fills since), not a current read.
         "position_estimated": position_estimated,
+        # True: this run's own fills could not be read, so its realized PnL and fees
+        # above are placeholders. The position and its liquidation price are good.
+        "result_unknown": bool(session_id) and (not metrics or bool(metrics.get("unreadable"))),
         # True: the run's PnL cannot be judged this pass (unread, unpriced, or whose
         # position it is could not be read). Never act on the figures.
         "position_unknown": position_unknown,

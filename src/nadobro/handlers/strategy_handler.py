@@ -34,6 +34,7 @@ from src.nadobro.users.settings_service import (
     update_user_settings,
 )
 from src.nadobro.strategy.strategy_pending_input import persist_strategy_pending_input
+from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS, sl_tp_field
 from src.nadobro.users.user_service import get_user_readonly_client, get_user_wallet_info, get_user, ensure_active_wallet_ready
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
@@ -48,58 +49,23 @@ from src.nadobro.handlers.callbacks import (  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
-# Turbo Volume preset: one tap writes the COHERENT setting trio (leverage,
-# inventory allowance, session SL) plus fast cadence and tight/touch quoting.
-# These knobs interact — leverage scales uPnL as % of margin linearly, so the
-# session rail must scale with it, and the inventory/net-exposure caps must fit
-# at least one full-size fill or the book goes one-sided after every fill.
-# Values are written per strategy; the user can still tune any field after.
+# Turbo Volume preset: one tap writes the leverage and inventory allowance plus fast
+# cadence and tight/touch quoting. Written per strategy; the user can still tune any
+# field after.
 #
-# Turbo deploys at per-asset PAIR MAX (product-owner directive 2026-08). Because
-# the session stop is a % of MARGIN, it is scaled with leverage to hold a fixed
-# adverse-move tolerance (a flat 10%-of-margin stop at 50x = a 0.2% move, which
-# auto-stops on noise), and clamped to the liquidation-safe ceiling so a
-# max-leverage Turbo always passes the pre-start liquidation guard.
-_TURBO_ADVERSE_MOVE_PCT = 1.0   # target adverse price-move tolerance (% price move)
-_TURBO_MIN_SL_PCT = 2.0         # never below this % of margin (unless the safe ceiling is lower)
+# Turbo deploys at per-asset PAIR MAX (product-owner directive 2026-08).
 
 
-def _turbo_session_sl_pct(leverage: float, mmf: float | None) -> float:
-    """Turbo's session stop as a % of margin: a fixed adverse-move tolerance
-    (``_TURBO_ADVERSE_MOVE_PCT × leverage``) floored at ``_TURBO_MIN_SL_PCT`` and
-    then clamped to the liquidation-safe ceiling ``S*`` so it can never sit
-    inside the liquidation buffer. Truncated (never rounded up) so the written
-    value stays at or below ``S*`` and the pre-start guard admits it."""
-    import math
+def _turbo_preset_settings(strategy_id: str, product_max_leverage: float) -> dict:
+    """Settings the Turbo Volume preset writes for ``strategy_id``. Pure (unit-tested).
 
-    lev = max(1.0, float(leverage or 1.0))
-    sl = max(_TURBO_MIN_SL_PCT, _TURBO_ADVERSE_MOVE_PCT * lev)
-    if mmf is not None and float(mmf) > 0:
-        from src.nadobro.quant.liquidation import safe_max_sl_pct
-        s_star = safe_max_sl_pct(lev, float(mmf))
-        if s_star > 0:
-            sl = min(sl, s_star)
-    return max(0.1, math.floor(sl * 10.0) / 10.0)
-
-
-def _turbo_preset_settings(
-    strategy_id: str, product_max_leverage: float, mmf: float | None = None,
-) -> dict:
-    """Settings the Turbo Volume preset writes for ``strategy_id``.
-
-    Pure (unit-tested): leverage = per-asset PAIR MAX; the session stop scales
-    with leverage and is clamped to the liquidation-safe ceiling (pass the pair's
-    ``mmf`` so the clamp is real — without it the stop is uncapped but still
-    scaled). Only ``mid`` gets touch quoting, the auto inventory cap (0 =
-    deployed), a 100% net-exposure allowance (one full-size fill), and tp_pct=0
-    (no session profit-stop — mid's exits are purely rail-driven). grid ALSO gets
-    the validated VOLUME levers (a deeper ladder + aggressive recenter); its TP and
-    the %-of-margin SL rail stay untouched. rgrid/dgrid keep their TP and level
-    mechanics untouched (their position exits flow through barriers this preset must
-    not disturb).
+    Leverage = per-asset PAIR MAX. Only ``mid`` gets touch quoting, the auto inventory
+    cap (0 = deployed) and a 100% net-exposure allowance (one full-size fill). grid gets
+    the validated VOLUME levers (a deeper ladder + aggressive recenter). No strategy gets
+    a stop loss or a take profit: those are the user's own numbers (owner rule
+    2026-12-24), and the start check refuses a stop the leverage makes unsafe.
     """
     lev = max(1.0, float(product_max_leverage or 1.0))
-    sl = _turbo_session_sl_pct(lev, mmf)
     base = {
         "mm_leverage_override": int(lev),
         "interval_seconds": 5,
@@ -112,12 +78,10 @@ def _turbo_preset_settings(
             "mm_quote_mode": "touch",
             "inventory_soft_limit_usd": 0.0,   # 0 = auto (deployed size)
             "max_net_exposure_pct": 100.0,     # allow one full-size fill
-            "sl_pct": sl,
-            "tp_pct": 0.0,
         })
     elif sid == "grid":
         base.update({
-            "spread_bp": 3.0, "sl_pct": sl,
+            "spread_bp": 3.0,
             # VOLUME ENGINE (2026-08-24, validated on real Aug BTC+ETH). The old
             # Turbo grid barely raised volume: it left ``levels`` at the sparse
             # default (2) and the recenter at the band-width auto-follow, which for
@@ -126,8 +90,7 @@ def _turbo_preset_settings(
             # ladder plus an AGGRESSIVE recenter (0.15% of price) tracks price and
             # harvested ~3x more fills at LOWER drawdown on both pairs, still net
             # profitable. The recenter is the load-bearing lever — without it more
-            # levels only widen the stale band and cut fills. TP and the
-            # %-of-margin SL rail (``sl``) stay untouched.
+            # levels only widen the stale band and cut fills.
             "levels": 8,
             "grid_reset_threshold_pct": 0.15,
         })
@@ -137,12 +100,10 @@ def _turbo_preset_settings(
         # engine silently replaced. Write the value that actually runs.
         base.update({
             "spread_bp": 15.0, "rgrid_spread_bp": 15.0,
-            "rgrid_stop_loss_pct": sl,
         })
     elif sid == "dgrid":
         base.update({
             "spread_bp": 3.0, "dgrid_spread_bp": 3.0,
-            "rgrid_stop_loss_pct": sl,
         })
     return base
 
@@ -177,7 +138,8 @@ def _replace_mm_preset(
     wrote, before = undo.get("wrote") or {}, undo.get("before") or {}
     # A Tiny saved before the ``mm_preset`` marker is known by the keys only it writes.
     if current == "turbo":
-        owned = set(_turbo_preset_settings(strategy_id, 1.0)) - {"mm_preset"}
+        # ``wrote``: a Turbo saved before 2026-12-24 also set the stop and take profit.
+        owned = (set(_turbo_preset_settings(strategy_id, 1.0)) | set(wrote)) - {"mm_preset"}
     elif current == "tiny" or (not current and cfg.keys() & (_TINY_PRESET_KEYS - {"mm_leverage_override"})):
         owned = set(_TINY_PRESET_KEYS)
     else:
@@ -254,6 +216,15 @@ def _stop_money_line(strategy_id: str, conf: dict) -> str:
         "Stops at a net loss of *{loss}* \\({pct} of {margin} margin\\)",
         loss=f"${margin * sl / 100.0:,.2f}", pct=f"{sl:.2f}%", margin=f"${margin:,.0f}",
     ) + "\n" + _size_mismatch_note(conf)
+
+
+def _turbo_exits_note(strategy_id: str, conf: dict) -> str:
+    """Turbo leaves the user's stop loss and take profit alone. Say what they are."""
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct, session_margin_usd
+
+    margin = session_margin_usd(conf)
+    sl, tp = (f"{p:g}% (${margin * p / 100.0:,.2f})" if p > 0 else "off" for p in effective_sl_tp_pct(strategy_id, conf))
+    return "\n" + _loc_fmt("Your exits stay as they are: stop loss *{sl}*, take profit *{tp}*\\.", sl=sl, tp=tp)
 
 
 def _running_step_bp(strategy_id: str, conf: dict) -> float:
@@ -891,12 +862,7 @@ async def _handle_strategy(query, data, context, telegram_id):
                 lev_cap_t = float(get_product_max_leverage(selected_product, network=network))
             except Exception:  # noqa: BLE001 - unknown pair -> conservative 1x cap
                 lev_cap_t = 1.0
-            try:
-                from src.nadobro.config import get_product_maintenance_margin_fraction as _gpmmf
-                mmf_t = _gpmmf(selected_product, network=network)
-            except Exception:  # noqa: BLE001 - stop stays scaled but uncapped
-                mmf_t = None
-            turbo_cfg = _turbo_preset_settings(strategy_id, lev_cap_t, mmf_t)
+            turbo_cfg = _turbo_preset_settings(strategy_id, lev_cap_t)
 
             def _mutate_turbo(s):
                 strategies = s.setdefault("strategies", {})
@@ -910,12 +876,6 @@ async def _handle_strategy(query, data, context, telegram_id):
             margin_t = _effective_margin_usd(conf)
             lev_t = int(turbo_cfg["mm_leverage_override"])
             deployed_t = margin_t * lev_t
-            # The stop key differs by strategy (mid/grid: sl_pct; rgrid/dgrid:
-            # rgrid_stop_loss_pct) — surface whichever Turbo actually wrote.
-            sl_t = float(
-                turbo_cfg.get("sl_pct", turbo_cfg.get("rgrid_stop_loss_pct", 0.0)) or 0.0
-            )
-            move_t = sl_t / max(lev_t, 1)
             if strategy_id == "mid":
                 mode_note = "touch\\-joined quotes \\(fills at organic flow\\)"
             else:
@@ -927,12 +887,9 @@ async def _handle_strategy(query, data, context, telegram_id):
                 f"*🚀 Turbo Volume preset applied for {escape_md(selected_product)}*\n"
                 f"⚡ {lev_t}x leverage \\(pair max\\): \\${escape_md(f'{margin_t:,.0f}')} margin quotes "
                 f"*\\${escape_md(f'{deployed_t:,.0f}')}* per side, {mode_note}, 5s cycles\\.\n"
-                f"🛡 Session stop\\-loss set to *{escape_md(f'{sl_t:.1f}%')} of margin* "
-                f"\\(at {lev_t}x that is a \\~{escape_md(f'{move_t:.2f}%')} "
-                f"adverse price move; liquidation\\-safe\\)\\.\n"
                 f"⚠️ Volume mode trades per\\-fill edge for turnover — expect fees "
                 f"\\(\\~\\$180\\+ per \\$1M net of maker rebates\\) and watch Cost/\\$1M in Performance\\."
-            )
+            ) + _turbo_exits_note(strategy_id, conf)
             body_t = _strategy_config_section_text(strategy_id, conf, network, section)
             await _edit_loc(
                 query,
@@ -1051,7 +1008,7 @@ async def _handle_strategy(query, data, context, telegram_id):
         return
     elif action == "set" and len(parts) >= 5:
         strategy_id = parts[2]
-        field = parts[3]
+        field = sl_tp_field(strategy_id, parts[3])
         raw_value = parts[4]
         if strategy_id not in supported:
             return
@@ -1141,8 +1098,8 @@ async def _handle_strategy(query, data, context, telegram_id):
             # Floor 5 so Turbo's 5s cadence can be re-entered manually
             # (effective_interval_seconds hard-floors everything at 3s anyway).
             "interval_seconds": (5, 3600),
-            "tp_pct": (0.05, 100),
-            "sl_pct": (0.05, 100),
+            "tp_pct": TP_LIMITS,
+            "sl_pct": SL_LIMITS,
             # Volume Bot per-cycle size band (docs/volume_bot_taker_v4.md).
             "session_margin_usd": (100, 500),
             "target_volume_usd": (100, 100000000),
@@ -1166,8 +1123,8 @@ async def _handle_strategy(query, data, context, telegram_id):
             "grid_reset_threshold_pct": (0.05, 1.0),
             "grid_reset_timeout_seconds": (15, 86400),
             "rgrid_spread_bp": (0.1, 200),
-            "rgrid_stop_loss_pct": (0.05, 100),
-            "rgrid_take_profit_pct": (0.05, 200),
+            "rgrid_stop_loss_pct": SL_LIMITS,
+            "rgrid_take_profit_pct": TP_LIMITS,
             "rgrid_reset_threshold_pct": (0.1, 10.0),
             "rgrid_reset_timeout_seconds": (15, 86400),
             "rgrid_discretion": (0.01, 0.5),

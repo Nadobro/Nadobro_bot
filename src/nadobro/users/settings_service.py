@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime
 
 from src.nadobro.models.database import get_bot_state_raw, set_bot_state
@@ -9,6 +10,8 @@ from src.nadobro.strategy.strategy_registry import (
     settings_strategy_defaults,
 )
 from src.nadobro.users.user_service import get_user
+
+logger = logging.getLogger(__name__)
 
 SETTINGS_PREFIX = "user_settings:"
 
@@ -189,7 +192,7 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                     loaded_migrations.append(MID_LIMITS_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
-            pass
+            logger.warning("saved settings of user %s are unreadable, using the defaults", telegram_id, exc_info=True)
     return network, settings
 
 

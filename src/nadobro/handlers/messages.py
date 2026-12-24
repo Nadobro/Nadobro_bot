@@ -73,6 +73,7 @@ from src.nadobro.strategy.strategy_pending_input import (
     clear_strategy_pending_input,
     load_strategy_pending_input,
 )
+from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS, sl_tp_field
 from src.nadobro.users.wallet_handover import detach_previous_accounts, read_signer_registration
 from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 from src.nadobro.users.referral_service import (
@@ -1832,7 +1833,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         return False
 
     strategy = pending.get("strategy")
-    field = pending.get("field")
+    field = sl_tp_field(strategy, pending.get("field"))
     section = pending.get("section")
     supported = ("grid", "rgrid", "dgrid", "mid", "dn", "vol")
     supported_fields = (
@@ -1881,7 +1882,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         return False
 
     try:
-        value = float(text.strip())
+        value = float(text.strip().removesuffix("%"))      # "5%" is 5
         if not math.isfinite(value):     # "nan" passes every range check below
             raise ValueError(text)
     except (TypeError, ValueError):
@@ -1912,8 +1913,8 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         # re-entered MANUALLY, which this dict was preventing. The engine
         # hard-floors everything at 3s (core/cadence.effective_interval_seconds).
         "interval_seconds": (5, 3600),
-        "tp_pct": (0.05, 100),
-        "sl_pct": (0.05, 100),
+        "tp_pct": TP_LIMITS,
+        "sl_pct": SL_LIMITS,
         "levels": (1, 20),
         "min_range_pct": (0.1, 20),
         "max_range_pct": (0.1, 40),
@@ -1937,8 +1938,8 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         "grid_reset_threshold_pct": (0.05, 1.0),
         "grid_reset_timeout_seconds": (15, 86400),
         "rgrid_spread_bp": (0.1, 200),
-        "rgrid_stop_loss_pct": (0.05, 100),
-        "rgrid_take_profit_pct": (0.05, 200),
+        "rgrid_stop_loss_pct": SL_LIMITS,
+        "rgrid_take_profit_pct": TP_LIMITS,
         "rgrid_reset_threshold_pct": (0.1, 10.0),
         "rgrid_reset_timeout_seconds": (15, 86400),
         "rgrid_discretion": (0.01, 0.5),

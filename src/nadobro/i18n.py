@@ -4062,6 +4062,13 @@ _TEXTS = {
         "ru": "▶ Открыть карточку запуска",
         "ko": "▶ 시작 카드 열기",
     },
+    "Your exits stay as they are: stop loss *{sl}*, take profit *{tp}*\\.": {
+        "zh": "你的退出设置保持不变：止损 *{sl}*，止盈 *{tp}*\\.",
+        "fr": "Vos sorties restent inchangées : stop loss *{sl}*, take profit *{tp}*\\.",
+        "ar": "إعدادات الخروج تبقى كما هي: وقف الخسارة *{sl}*، جني الأرباح *{tp}*\\.",
+        "ru": "Ваши уровни выхода не меняются: стоп-лосс *{sl}*, тейк-профит *{tp}*\\.",
+        "ko": "종료 설정은 그대로 유지됩니다: 손절 *{sl}*, 익절 *{tp}*\\.",
+    },
     "ℹ️ This change applies from the next Start\\.": {
         "zh": "ℹ️ 此更改从下次启动起生效。",
         "fr": "ℹ️ Ce changement s'applique au prochain démarrage\\.",

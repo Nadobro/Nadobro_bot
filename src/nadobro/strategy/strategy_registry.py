@@ -51,8 +51,10 @@ _RGRID_SLTP_STRATEGIES: tuple[str, ...] = (STRATEGY_RGRID, STRATEGY_DGRID)
 # much to deploy, which is the opposite order. Mixing the two let R-Grid's step
 # cap size itself against a budget 2.5x larger than the rail would ever honour
 # (audit 2026-08-06). ``tests/engine/test_sltp_invariants.py`` pins the agreement.
+#
+# ``run_margin_usd`` is written at Start and never changes: the margin of THAT run.
 _SESSION_MARGIN_KEYS: tuple[str, ...] = (
-    "notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd",
+    "run_margin_usd", "notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd",
 )
 
 
@@ -88,6 +90,19 @@ def effective_sl_tp_pct(strategy: str, conf: Mapping) -> tuple[float, float]:
         tp = conf.get("tp_pct") if tp is None else tp
         return _f(sl), _f(tp)
     return _f(conf.get("sl_pct")), _f(conf.get("tp_pct"))
+
+
+# What a user may set, as % of the run's margin, tapped or typed.
+SL_LIMITS = (0.05, 100)
+TP_LIMITS = (0.05, 200)
+
+
+def sl_tp_field(strategy: str, field: str) -> str:
+    """The saved name of a stop loss or take profit. Reverse Grid and D-Grid read their
+    own keys, so a plain ``sl_pct`` for them was saved and never used."""
+    if strategy in ("rgrid", "dgrid"):
+        return {"sl_pct": "rgrid_stop_loss_pct", "tp_pct": "rgrid_take_profit_pct"}.get(field, field)
+    return field
 
 
 def sltp_is_explicit(strategy: str, conf: Mapping) -> tuple[bool, bool]:
