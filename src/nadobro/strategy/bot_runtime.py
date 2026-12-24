@@ -4510,7 +4510,7 @@ async def _evaluate_session_pnl_rail(
             telegram_id, network, strategy, sess.get("id"),
         )
         return None
-    position_estimated = bool(snap.get("position_estimated"))
+    position_estimated = bool(snap.get("position_estimated") or snap.get("unrealized_estimated"))
     # Gross figures kept ONLY as the price-vs-fees breakdown for the log/message.
     pnl_gross = float(snap.get("session_pnl") or 0.0)
     pct_gross = float(snap.get("session_pnl_pct") or 0.0)

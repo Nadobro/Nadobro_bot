@@ -1621,13 +1621,36 @@ def _derive_session_realized_pnl(
     where: str,
     params: list,
     session_id: int,
-) -> float:
+) -> tuple[float, dict[int, tuple[float, float]]]:
     """Replay this session's fills to realize closed legs while residual inventory
-    remains (gross of fees, see ``_gross_realized``)."""
+    remains (gross of fees, see ``_gross_realized``): ``(realized, own lots)``, see
+    ``_own_lots``."""
     rows = _session_fill_rows(table, where, params, session_id)
     realized = _gross_realized(rows)
     _log_session_replay_diagnostics(session_id, rows, realized)
-    return realized
+    return realized, _own_lots(rows, realized)
+
+
+def _own_lots(rows: list[dict], realized: float) -> dict[int, tuple[float, float]]:
+    """What a run's own fills leave open: ``{product_id: (signed base, entry cost)}`` at
+    their match prices, so its PnL is ``base * mark - cost`` with no fee and no funding
+    in it. ``realized`` is what the same rows booked."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    paid: dict[int, list[Decimal]] = {}
+    for row in rows:
+        fill = _fill_signed_base_price_ts(row, gross_of_fees=True)
+        if fill:
+            lot = paid.setdefault(fill[0], [Decimal(0), Decimal(0)])
+            lot[0] += fill[1]
+            lot[1] += fill[1] * fill[2]
+    return {
+        # A closed part cost ``paid`` and booked ``realized``: together, what is still open.
+        pid: (float(base), float(cost) + (
+            realized if len(paid) == 1
+            else _gross_realized([r for r in rows if int(r.get("product_id") or 0) == pid])))
+        for pid, (base, cost) in paid.items()
+    }
 
 
 def _session_fill_rows(table: str, where: str, params: list, session_id: int) -> list[dict]:
@@ -1857,10 +1880,9 @@ def get_session_live_metrics(
     # residual inventory; open-only buys/sells still realize 0. If the replay read
     # fails, keep the previous safe flat-only fallback rather than surfacing raw
     # cash spent as realized PnL; with a position open the figure is then unknown.
-    unreadable = False
+    unreadable, own_lots = False, {}
     try:
-        replayed = _derive_session_realized_pnl(table, where, params, int(session_id))
-        realized = float(replayed or 0)
+        realized, own_lots = _derive_session_realized_pnl(table, where, params, int(session_id))
     except Exception:
         realized, unreadable = (float(row.get("signed_cash") or 0) if is_flat else 0.0), not is_flat
     return {
@@ -1872,6 +1894,7 @@ def get_session_live_metrics(
         "signed_cash": float(row.get("signed_cash") or 0),
         "realized_pnl": realized,
         "last_fill_ts": float(row.get("last_fill_ts") or 0),
+        "own_lots": own_lots,
     }
 
 
@@ -2508,7 +2531,7 @@ def get_open_position_rows_for_product(user_id: int, network: str, product_id: i
     try:
         return query_all(
             """
-            SELECT side, size, avg_entry_price, est_liq_price, est_pnl,
+            SELECT side, size, avg_entry_price, est_liq_price, est_pnl, notional_value,
                    margin_used, leverage, isolated,
                    EXTRACT(EPOCH FROM synced_at) AS synced_ts
             FROM positions

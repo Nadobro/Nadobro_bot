@@ -12,16 +12,24 @@ PnL convention
 --------------
 ``session_pnl = realized_pnl + unrealized_pnl - funding_paid``
 
-**Unrealized PnL is the LIVE VENUE POSITION uPnL** for the product (the exact
-number Nado/Portfolio shows), **baseline-adjusted**: we subtract the uPnL of any
-position that already existed when the run started, so the figure reflects only
-what THIS run did. This is the fix for the SL that failed to fire — reconstructing
-the position from recorded fills undercounted it badly (0.008 vs 0.08 on Nado), so
-the session PnL read ~0 while the real position was past the stop. Sourcing uPnL
-from the venue position makes the strategy SL agree with Portfolio.
+**The SIZE is always the LIVE VENUE POSITION** for the product, **baseline-adjusted**:
+we take out any position that already existed when the run started, so the figure
+reflects only what THIS run did. This is the fix for the SL that failed to fire —
+reconstructing the position from recorded fills undercounted it badly (0.008 vs 0.08
+on Nado), so the session PnL read ~0 while the real position was past the stop.
 
-* ``unrealized_pnl`` — ``venue_position_uPnL - baseline_uPnL`` (run-only). When no
-  position pre-existed (the common case), this is exactly the venue uPnL.
+**The unrealized PnL is price-only**, because fees and funding are subtracted once, here:
+
+* a stored cross row carries the indexer's ``est_pnl`` = size x oracle - entry cost;
+* ``v_quote_balance`` (every live read, ``unsettled``) is the account's whole running
+  balance on the market: entry cost, fees, settled funding, and PnL already realized
+  that the venue has not moved out of it yet, also from before the run. What part is
+  which cannot be read from the venue. So a position known only through it is priced
+  from the run's own fills, when they add up to exactly the size the venue shows;
+* when they do not (a fill not recorded yet), the lower of the two readings is used and
+  ``unrealized_estimated`` says so.
+
+* ``unrealized_pnl`` — the run's part of the position, price-only (see above).
 * ``realized_pnl`` — replayed from this run's fills at the real match price
   (gross of fees: the venue fee is stripped back out of the fee-inclusive
   ``quote_filled``); the recorder cash-flow fallback is used ONLY when the run is
@@ -29,7 +37,8 @@ from the venue position makes the strategy SL agree with Portfolio.
   PnL, and ``session_pnl_net`` subtracts them exactly once.
 * ``volume`` — real traded turnover on the product since the run started
   (``get_session_turnover``), to match Nado.
-* ``funding_paid`` — paid-positive; reduces PnL.
+* ``funding_paid`` — paid-positive; reduces PnL. The run's share of each payment
+  (``database._run_funding``).
 """
 
 from __future__ import annotations
@@ -111,6 +120,19 @@ def _session_baseline(session: Optional[dict]) -> tuple[float, float]:
     return _f(snap.get("baseline_size")), _f(snap.get("baseline_entry"))
 
 
+def _is_price_only(row: dict, signed: float, entry: float) -> bool:
+    """Whether a stored row's PnL is the indexer's price-only one. The sync replaces it
+    with the on-chain ``unsettled`` when the two are far apart or the indexer has none
+    (``reconcile_unrealized_pnl``); then it is not what the row's own entry gives."""
+    if entry <= 0:
+        return False
+    notional = _f(row.get("notional_value"))
+    if notional <= 0 or row.get("est_pnl") is None:
+        return True
+    at_oracle = (notional if signed > 0 else -notional) - signed * entry
+    return abs(_f(row.get("est_pnl")) - at_oracle) <= 0.01 + 1e-6 * notional
+
+
 def _aggregate_position_rows(rows: list) -> dict:
     """Net an open product's cross + isolated ``positions`` rows into a single
     venue view (signed size, blended entry from the dominant lot, summed uPnL)."""
@@ -126,6 +148,7 @@ def _aggregate_position_rows(rows: list) -> dict:
     entry_cost: Optional[float] = 0.0
     oldest_sync: Optional[float] = None
     unpriced = False
+    price_only = True
     for r in rows:
         size = abs(_f(r.get("size")))
         side = str(r.get("side") or "").lower()
@@ -141,6 +164,7 @@ def _aggregate_position_rows(rows: list) -> dict:
         row_upnl = derive_unrealized_pnl(r)
         unpriced = unpriced or (row_upnl is None and size > 0)
         upnl += float(row_upnl) if row_upnl is not None else 0.0
+        price_only = price_only and (size <= 0 or _is_price_only(r, signed, row_entry))
         margin_used += _f(r.get("margin_used"))
         synced = _f(r.get("synced_ts"))
         newest_sync = max(newest_sync, synced)
@@ -150,13 +174,15 @@ def _aggregate_position_rows(rows: list) -> dict:
             dominant = r
     return {
         "size_signed": net_signed,
-        "entry": _f(dominant.get("avg_entry_price")) if dominant else 0.0,
+        # An entry that does not explain the row's PnL says nothing about its cost or mark.
+        "entry": _f(dominant.get("avg_entry_price")) if dominant and price_only else 0.0,
         "liq": _f(dominant.get("est_liq_price")) if dominant else 0.0,
         "leverage": _f(dominant.get("leverage")) if dominant else 0.0,
         "margin_used": margin_used,
         "upnl": upnl,
         "synced_ts": newest_sync,
-        "entry_cost": entry_cost,
+        "entry_cost": entry_cost if price_only else None,
+        "price_only": price_only,
         "oldest_synced_ts": oldest_sync or 0.0,
         "unknown": unpriced,
     }
@@ -214,6 +240,8 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
         "upnl": upnl,
         "synced_ts": time.time(),
         "unknown": unknown,
+        # From ``v_quote_balance``: fees, funding and realized PnL are in it.
+        "price_only": False,
     }
 
 
@@ -691,6 +719,22 @@ def get_live_session_snapshot(
             logger.warning("foreign position cannot be valued session=%s", session_id, exc_info=True)
             position_unknown = True
 
+    unrealized_estimated = False
+    if not pos.get("price_only", True) and not position_unknown:
+        own_base, own_cost = (metrics.get("own_lots") or {}).get(int(product_id), (0.0, 0.0))
+        by_fills = own_base * mark_f - own_cost if mark_f > 0 else None
+        if by_fills is not None and _same_base(run_size, own_base):
+            unrealized = by_fills
+        else:
+            # The balance as it stands is the run's whole result: take out what is added
+            # and subtracted below. What the recorded fills say is the other reading;
+            # neither may hide a loss that the other one shows.
+            unrealized -= realized - fees - funding_paid
+            unrealized = unrealized if by_fills is None else min(unrealized, by_fills)
+            unrealized_estimated = True
+            logger.warning(
+                "unrealized PnL estimated session=%s: venue size %s, own fills %s", session_id, run_size, own_base)
+
     session_pnl = realized + unrealized - funding_paid
     margin = _resolve_margin(state, session)
     session_pnl_pct = (session_pnl / margin * 100.0) if margin > 0 else 0.0
@@ -702,8 +746,8 @@ def get_live_session_snapshot(
     # a net basis for the rail without changing the displayed gross PnL.
     # EXACTLY ONCE (GRIDFAM-2026-09-27-RAIL-FEE-2X): ``realized`` is replayed at
     # the real match price (the venue quote_filled is net of fee, so the replay
-    # strips fee_x18 back out — database._derive_session_realized_pnl) and the
-    # cross uPnL is the indexer's price-only est_pnl, so ``fees`` is subtracted
+    # strips fee_x18 back out — database._derive_session_realized_pnl) and
+    # ``unrealized`` is price-only on every path, so ``fees`` is subtracted
     # here and nowhere else. Before the fix the replay was fee-inclusive and a
     # zero-move round trip read -2 x fees on the rail.
     session_pnl_net = session_pnl - fees
@@ -773,6 +817,9 @@ def get_live_session_snapshot(
         # True: the figures come from an old stored row (brought up to date with
         # the run's own fills since), not a current read.
         "position_estimated": position_estimated,
+        # True: the size is a real read, but the PnL of it is the lower of two readings
+        # (see the module docstring). Good enough for a stop, never for a profit.
+        "unrealized_estimated": unrealized_estimated,
         # True: this run's own fills could not be read, so its realized PnL and fees
         # above are placeholders. The position and its liquidation price are good.
         "result_unknown": bool(session_id) and (not metrics or bool(metrics.get("unreadable"))),
