@@ -84,6 +84,12 @@ GATE_REASON_HUMAN: Dict[str, str] = {
     # pyramid round trip in taker fees alone meets the session stop budget: it
     # could only pay fees into a guaranteed session stop (GRIDFAM-2026-09-27).
     "stop_budget_too_tight": "stop too tight — fees alone would hit the PnL stop",
+    # Mid's fills no longer add up to the venue position (closed or changed by hand).
+    "venue_position_changed": "the position was changed outside this run",
+    # R-Grid placed a whole ladder and the venue accepted none of it (gridengine-9).
+    "venue_rejected_triggers": "the exchange is not accepting orders for this market",
+    # R-Grid cannot confirm that its previous ladder is off the venue (gridengine-7).
+    "venue_cancel_pending": "old orders on this market are not confirmed cancelled yet",
 }
 
 # Reasons whose resume condition is "a trend forms" (reverse grid), NOT "the
@@ -97,8 +103,34 @@ REVGRID_GATE_REASONS: frozenset = frozenset({"revgrid_chop"})
 # trend forms", and the gate never emits pause/resume events for them.
 VENUE_GATE_REASONS: frozenset = frozenset({
     "venue_unreadable", "venue_residual", "venue_foreign_position", "venue_min_notional",
-    "stop_budget_too_tight",
+    "stop_budget_too_tight", "venue_position_changed", "venue_rejected_triggers", "venue_cancel_pending",
 })
+
+# What ends each hold, in the words /status and the first-cycle message both use.
+GATE_RESUME_HUMAN: Dict[str, str] = {
+    # The run will not trade on top of a position it did not open.
+    "venue_foreign_position": "Close that position (or Stop and pick another market) to arm.",
+    # Not a venue READ problem — the configured size is too small to place.
+    "venue_min_notional": "Add margin, raise leverage or use fewer rungs so each rung meets the venue minimum.",
+    # A sizing hold: the plan cannot trade inside the user's own PnL stop.
+    "stop_budget_too_tight": "Raise the PnL stop, add margin or use fewer rungs to arm.",
+    "venue_position_changed": "Only orders that reduce this run's own position are placed. Stop and start again to quote both sides.",
+    "venue_rejected_triggers": "The bot keeps retrying. If it stays like this, Stop and pick another market.",
+    "venue_cancel_pending": "Resumes automatically once the old orders are gone.",
+}
+
+
+def gate_resume_text(reason: str) -> str:
+    """When quoting resumes after a pause for ``reason``. The MIRROR of the strategy: a
+    ranging grid waits for a range, a reverse grid (it pyramids WITH a trend) for a
+    trend, and a venue hold is no regime verdict at all."""
+    if reason in GATE_RESUME_HUMAN:
+        return GATE_RESUME_HUMAN[reason]
+    if reason in VENUE_GATE_REASONS:
+        return "Resumes automatically once the venue read recovers."
+    if reason in REVGRID_GATE_REASONS:
+        return "New quotes resume automatically when a trend forms."
+    return "New quotes resume automatically when the market ranges again."
 
 
 # CANDLE-ORDER guardrail (2026-07-31): shared with variance_regime — see

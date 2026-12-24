@@ -4,9 +4,9 @@ import time
 from datetime import datetime, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from src.nadobro.utils.env import env_float, env_int
-from src.nadobro.notify.alert_service import get_triggered_alerts
+from src.nadobro.notify.alert_service import deliver_notices, get_triggered_alerts, queue_notice
 from src.nadobro.trading.stop_loss_service import process_stop_losses
-from src.nadobro.venue.nado_client import NadoClient
+from src.nadobro.venue.nado_client import NadoClient, all_market_prices_age, get_or_create_readonly_client
 from src.nadobro.core.async_utils import run_blocking, run_blocking_bg
 from src.nadobro.core.perf import timed_metric
 from src.nadobro.trading.execution_queue import enqueue_alert
@@ -21,6 +21,16 @@ _ALERT_SCAN_SECONDS = env_int("ALERT_SCAN_SECONDS", 5)
 # Archive indexer can lag behind fills; allow longer polling than inline trade resolution.
 _FILL_SYNC_DIGEST_WAIT = env_float("NADO_FILL_SYNC_DIGEST_WAIT_SECONDS", 8.0)
 _FILL_SYNC_DIGEST_POLL = env_float("NADO_FILL_SYNC_DIGEST_POLL_SECONDS", 1.0)
+# Archive indexing allowance: how long after an order can no longer fill its
+# queue entry keeps being checked.
+_FILL_SYNC_ARCHIVE_LAG_SECONDS = 7200.0
+# From this attempt on an unfilled order is treated as resting: one archive look
+# per check instead of holding a worker for the whole digest wait.
+_FILL_SYNC_PATIENT_ATTEMPTS = 3
+# An order that left the book is judged over only once it has been seen gone for
+# this long: a fill leaves the book at once, the archive shows it a little later.
+_FILL_SYNC_OFF_BOOK_SECONDS = 60.0
+_off_book_since: dict[int, float] = {}
 _MARKET_SNAPSHOT_TTL_SECONDS = env_float("NADO_MARKET_SNAPSHOT_TTL_SECONDS", 3.0)
 _last_market_snapshot: dict = {"ts": 0.0, "prices": {}}
 # AUDIT-FIX-SCH-2: serialize cache fetches so two coroutines don't both miss
@@ -66,11 +76,78 @@ def _trade_has_recorded_fill(trade_row: dict | None) -> bool:
         return False
 
 
+def _fill_sync_max_age_seconds(trade_row: dict | None) -> float:
+    """How long a fill-queue entry may wait for its fill.
+
+    A resting order can fill until it expires on the venue (7 days by default),
+    so its entry lives that long plus the archive-lag allowance. A market order,
+    or a trade whose full fill is already recorded, only ever needed the
+    allowance."""
+    order_type = str((trade_row or {}).get("order_type") or "").upper()
+    status = str((trade_row or {}).get("status") or "").lower()
+    rests = bool(order_type) and "MARKET" not in order_type and order_type != "MATCH"
+    if not rests or (status != "partially_filled" and _trade_has_recorded_fill(trade_row)):
+        return _FILL_SYNC_ARCHIVE_LAG_SECONDS
+    from src.nadobro.venue.nado_client import _limit_order_expiration_seconds
+
+    return _limit_order_expiration_seconds() + _FILL_SYNC_ARCHIVE_LAG_SECONDS
+
+
+async def _order_on_book(entry: dict) -> bool | None:
+    """Whether a queued order still rests on the venue. ``None`` = unknown: a book
+    could not be read, or the linked wallet is not the one the order was placed
+    from (a relink), so its books say nothing about this order."""
+    from src.nadobro.trading.trade_service import _order_sender_params
+    from src.nadobro.users.user_service import get_user_nado_client
+
+    digest = str(entry["order_digest"]).lower()
+    network, product_id = entry["network"], entry["product_id"]
+    try:
+        client = await run_blocking(get_user_nado_client, int(entry["user_id"]), network=network)
+        if not client:
+            return None
+        placed_from = str(entry.get("subaccount_hex") or "").strip().lower()
+        linked = str(getattr(client, "subaccount_hex", None) or "").strip().lower()
+        if placed_from and linked and placed_from != linked:
+            return None
+
+        async def _rests(**sender) -> bool | None:
+            orders = await run_blocking(client.get_open_orders, product_id, refresh=True, **sender)
+            return None if orders is None else any(str(o.get("digest")).lower() == digest for o in orders)
+
+        found = await _rests()
+        if found is not False:
+            return found
+        # An isolated position's orders rest on its own child subaccount.
+        for child in await run_blocking(_order_sender_params, client, network):
+            if child:
+                found = await _rests(sender=child)
+                if found is not False:
+                    return found
+        return False
+    except Exception:  # policy: degrade-ok(a failed read is unknown; the entry is retried)
+        logger.debug("open-order check failed for fill-sync entry %s", entry.get("id"), exc_info=True)
+        return None
+
+
+async def _order_left_book(entry: dict) -> bool:
+    """True once the order has been seen off the book for the archive's lag."""
+    sync_id = int(entry["id"])
+    if await _order_on_book(entry) is not False:
+        _off_book_since.pop(sync_id, None)
+        return False
+    return time.time() - _off_book_since.setdefault(sync_id, time.time()) >= _FILL_SYNC_OFF_BOOK_SECONDS
+
+
 def _format_alert_metric_value(condition: str, value: float) -> str:
     condition = str(condition or "")
     if condition.startswith("funding_"):
         return f"{float(value):,.4f}%"
-    return f"${float(value):,.2f}"
+    if condition.startswith("pnl_"):
+        return f"${float(value):,.2f}"
+    from src.nadobro.utils.visual import price_text
+
+    return f"${price_text(value, exact=True)}"
 
 
 def _alert_condition_label(condition: str) -> str:
@@ -85,7 +162,28 @@ def _alert_condition_label(condition: str) -> str:
     return labels.get(str(condition or ""), str(condition or ""))
 
 
-async def _build_alert_context(network: str | None = None) -> tuple[dict, dict]:
+_ZERO_ADDRESS = "0x" + "0" * 40
+_ALERT_NETWORKS = ("mainnet", "testnet")
+# Older than this, a price snapshot is not judged against: the client serves its last good
+# one for as long as the venue throttles it.
+_SCAN_PRICE_MAX_AGE_SECONDS = 30.0
+
+
+def _market_client(network: str):
+    """Read-only client for one network's public market data."""
+    if _check_client is not None and getattr(_check_client, "network", None) == network:
+        return _check_client
+    return get_or_create_readonly_client(_ZERO_ADDRESS, network)
+
+
+def _scan_prices(network: str) -> dict:
+    """Blocking: that network's own prices, or {} when there are no recent ones."""
+    prices = _market_client(network).get_all_market_prices() or {}
+    age = all_market_prices_age(network)
+    return prices if age is None or age <= _SCAN_PRICE_MAX_AGE_SECONDS else {}
+
+
+async def _build_alert_context(network: str | None = None, active_alerts: list | None = None) -> tuple[dict, dict]:
     """Build optional context maps used by funding/pnl alerts.
 
     ``network`` scopes the scan to the evaluation network (the alert worker's
@@ -100,7 +198,8 @@ async def _build_alert_context(network: str | None = None) -> tuple[dict, dict]:
     funding_rates: dict = {}
     positions_by_user: dict = {}
 
-    active_alerts = await run_blocking(get_all_active_alerts, network)
+    if active_alerts is None:
+        active_alerts = await run_blocking(get_all_active_alerts, network)
     if not active_alerts:
         return funding_rates, positions_by_user
 
@@ -125,19 +224,19 @@ async def _build_alert_context(network: str | None = None) -> tuple[dict, dict]:
                 except Exception:
                     continue
 
-    if needs_funding and _check_client:
+    if needs_funding:
+        def _funding_rate(product: str):
+            client = _market_client(network or "mainnet")
+            pid = get_product_id(product, network=network or "mainnet", client=client)
+            return client.get_funding_rate(pid) if pid is not None else None
+
         for product in funding_products:
             try:
-                pid = get_product_id(
-                    product,
-                    network=getattr(_check_client, "network", "mainnet"),
-                    client=_check_client,
-                )
-                if pid is None:
-                    continue
-                fr = await run_blocking(_check_client.get_funding_rate, pid)
-                if isinstance(fr, dict):
-                    funding_rates[product] = float(fr.get("funding_rate", 0) or 0)
+                fr = await run_blocking(_funding_rate, product)
+                # The rate is a fraction; alert levels are set and shown in percent. An
+                # unknown rate is not 0.
+                if isinstance(fr, dict) and fr.get("funding_rate") is not None:
+                    funding_rates[product] = float(fr["funding_rate"]) * 100.0
             except Exception:
                 continue
 
@@ -185,59 +284,76 @@ async def check_alerts():
         logger.error(f"Alert enqueue failed: {e}")
 
 
+# The stop-loss scan at work, so that a shutdown can wait for it.
+_stop_loss_scans: set[asyncio.Task] = set()
+
+
+async def _scan_stop_losses() -> None:
+    for note in await run_blocking(process_stop_losses, _scan_prices):
+        queue_notice(note["user_id"], note["text"])
+
+
+async def drain_stop_loss_scan(timeout: float) -> None:
+    """Let a scan that already started finish closing, and tell its user. The close runs in
+    a thread: cancelling the worker never stopped it, it only lost the message."""
+    if _stop_loss_scans:
+        await asyncio.wait(set(_stop_loss_scans), timeout=timeout)
+    if _bot_app:
+        try:
+            await asyncio.wait_for(deliver_notices(_bot_app.bot.send_message), timeout=max(1.0, min(timeout, 10.0)))
+        except Exception:  # noqa: BLE001 - shutdown must not raise
+            logger.warning("Shutdown: not every notice was sent", exc_info=True)
+
+
 async def handle_alert_job(payload: dict):
     global _bot_app, _check_client
     if not _bot_app or not _check_client:
         return
-    try:
-        with timed_metric("scheduler.check_alerts.total"):
-            prices = await _get_market_snapshot()
-        if not prices:
-            return
-        # Scope evaluation to the alert worker's configured network so we
-        # don't fire mainnet alerts against testnet prices (or vice versa).
-        # Alerts in the OTHER network are paused until a second worker
-        # covers it. (Audit 2026-05.)
-        alert_network = getattr(_check_client, "network", "mainnet")
-        funding_rates, positions_by_user = await _build_alert_context(alert_network)
-        triggered = await run_blocking(
-            get_triggered_alerts,
-            prices,
-            funding_rates,
-            positions_by_user,
-            alert_network,
-        )
-        for alert in triggered:
+    with timed_metric("scheduler.check_alerts.total"):
+        # Stops first: no alert, price feed or Telegram failure may hold one up.
+        try:
+            scan = asyncio.create_task(_scan_stop_losses())
+            _stop_loss_scans.add(scan)
+            scan.add_done_callback(_stop_loss_scans.discard)
+            await asyncio.shield(scan)
+        except Exception as e:
+            logger.error("Stop-loss scan failed: %s", e, exc_info=True)
+        for network in _ALERT_NETWORKS:
             try:
-                from src.nadobro.i18n import language_context, get_user_language, localize_text, get_active_language
-                with language_context(get_user_language(alert["user_id"])):
-                    lang = get_active_language()
-                    condition_label = _alert_condition_label(alert.get("condition"))
-                    target_fmt = _format_alert_metric_value(alert.get("condition"), alert.get("target", 0))
-                    current_fmt = _format_alert_metric_value(
-                        alert.get("condition"),
-                        alert.get("current_value", alert.get("current_price", 0)),
-                    )
-                    msg = (
-                        f"{localize_text('Alert Triggered!', lang)}\n"
-                        f"{alert['product']} {localize_text('is', lang)} {condition_label}: {target_fmt}\n"
-                        f"{localize_text('Current value:', lang)} {current_fmt}"
-                    )
-                await _bot_app.bot.send_message(chat_id=alert["user_id"], text=msg)
-                logger.info(f"Alert sent to user {alert['user_id']}: {alert['product']} {alert['condition']}")
+                await _queue_triggered_alerts(network)
             except Exception as e:
-                logger.error(f"Failed to send alert to {alert['user_id']}: {e}")
-        sl_notifications = await run_blocking(process_stop_losses, prices)
-        for note in sl_notifications:
-            try:
-                from src.nadobro.i18n import language_context, get_user_language, localize_text, get_active_language
-                with language_context(get_user_language(note["user_id"])):
-                    lang = get_active_language()
-                    await _bot_app.bot.send_message(chat_id=note["user_id"], text=localize_text(note["text"], lang))
-            except Exception as e:
-                logger.error("Failed to send stop-loss notification to %s: %s", note.get("user_id"), e)
-    except Exception as e:
-        logger.error(f"Alert check failed: {e}")
+                logger.error("Alert check failed on %s: %s", network, e)
+        await deliver_notices(_bot_app.bot.send_message)
+
+
+async def _queue_triggered_alerts(network: str) -> None:
+    from src.nadobro.i18n import get_active_language, get_user_language, language_context, localize_text
+    from src.nadobro.models.database import get_all_active_alerts
+
+    active = await run_blocking(get_all_active_alerts, network)
+    if not active:
+        return
+    prices = await run_blocking(_scan_prices, network)
+    funding_rates, positions_by_user = await _build_alert_context(network, active)
+    triggered = await run_blocking(
+        get_triggered_alerts, prices, funding_rates, positions_by_user, network, active,
+    )
+    for alert in triggered:
+        with language_context(await run_blocking(get_user_language, alert["user_id"])):
+            lang = get_active_language()
+            condition_label = _alert_condition_label(alert.get("condition"))
+            target_fmt = _format_alert_metric_value(alert.get("condition"), alert.get("target", 0))
+            current_fmt = _format_alert_metric_value(
+                alert.get("condition"),
+                alert.get("current_value", alert.get("current_price", 0)),
+            )
+            msg = (
+                f"{localize_text('Alert Triggered!', lang)}\n"
+                f"{alert['product']} {localize_text('is', lang)} {condition_label}: {target_fmt}\n"
+                f"{localize_text('Current value:', lang)} {current_fmt}"
+            )
+        queue_notice(alert["user_id"], msg, alert=(network, alert["id"]))
+        logger.info("Alert triggered for user %s: %s %s", alert["user_id"], alert["product"], alert["condition"])
 
 
 async def tick_price_tracker():
@@ -575,13 +691,13 @@ async def sync_pending_fills():
             claim_pending_fill_syncs, update_trade, resolve_fill_sync,
             expire_fill_sync, release_fill_sync,
             increment_session_metrics,
-            get_trade_by_id,
+            get_trade_by_id, claim_fill_sync_credit,
         )
         from src.nadobro.venue.nado_archive import (
+            ArchiveReadUnavailable,
             is_archive_rate_limited,
             query_order_by_digest,
             query_orders_by_digests,
-            query_orders_by_subaccount,
         )
         from src.nadobro.trading.trade_service import reconcile_close_trade_fill
         from src.nadobro.users.user_service import update_trade_stats
@@ -622,7 +738,8 @@ async def sync_pending_fills():
                     attempts = int(entry.get("attempts", 0))
                     trade_row = await run_blocking(get_trade_by_id, trade_id, network)
 
-                    # Expire old entries
+                    # Past its lifetime an entry gets one last definitive look.
+                    too_old = False
                     created = entry.get("created_at")
                     if created and attempts >= 10:
                         from datetime import datetime as dt
@@ -637,9 +754,7 @@ async def sync_pending_fills():
                         if created_dt.tzinfo is None:
                             created_dt = created_dt.replace(tzinfo=timezone.utc)
                         age_seconds = (dt.now(timezone.utc) - created_dt.astimezone(timezone.utc)).total_seconds()
-                        if age_seconds > 7200:  # 2 hours
-                            await run_blocking(expire_fill_sync, sync_id)
-                            return False
+                        too_old = age_seconds > _fill_sync_max_age_seconds(trade_row)
 
                     fill_data = prefetched.get((network, str(digest)))
                     if not fill_data or not fill_data.get("is_filled"):
@@ -650,64 +765,44 @@ async def sync_pending_fills():
                             query_order_by_digest,
                             network,
                             digest,
-                            _FILL_SYNC_DIGEST_WAIT,
+                            _FILL_SYNC_DIGEST_WAIT if attempts <= _FILL_SYNC_PATIENT_ATTEMPTS and not too_old else 0,
                             _FILL_SYNC_DIGEST_POLL,
                         )
                     if not fill_data or not fill_data.get("is_filled"):
-                        if is_archive_rate_limited() or _trade_has_recorded_fill(trade_row):
+                        if is_archive_rate_limited():
                             await run_blocking(release_fill_sync, sync_id)
                             return False
-                        # Check if order was cancelled only after enough retries to avoid
-                        # misclassifying late archive indexing as cancellation.
-                        if attempts >= 8:
-                            try:
-                                from src.nadobro.users.user_service import get_user_nado_client
-                                user_id = entry["user_id"]
-                                product_id = entry["product_id"]
-                                client = await run_blocking(get_user_nado_client, int(user_id), network=network)
-                                if client:
-                                    open_orders = await run_blocking(client.get_open_orders, product_id, refresh=True) or []
-                                    digest_still_open = any(
-                                        str(o.get("digest")) == digest for o in open_orders
-                                    )
-                                    if not digest_still_open:
-                                        recent_orders = await run_blocking(
-                                            query_orders_by_subaccount,
-                                            network,
-                                            entry["subaccount_hex"],
-                                            [product_id],
-                                            100,
-                                            None,
-                                        )
-                                        archive_hit = next(
-                                            (o for o in (recent_orders or []) if str(o.get("digest") or "") == digest and o.get("is_filled")),
-                                            None,
-                                        )
-                                        if archive_hit:
-                                            fill_data = archive_hit
-                                            digest_still_open = True
-                                    if not digest_still_open:
-                                        if attempts < 20:
-                                            await run_blocking(release_fill_sync, sync_id)
-                                            return False
-                                        await run_blocking(
-                                            update_trade, trade_id,
-                                            {"status": "cancelled"}, network,
-                                        )
-                                        refreshed_trade = await run_blocking(get_trade_by_id, trade_id, network)
-                                        trade_for_notify = refreshed_trade or trade_row
-                                        await _notify_limit_order_cancelled_once(
-                                            trade_for_notify,
-                                            network,
-                                            cancel_source=_infer_cancel_source(trade_for_notify or {}),
-                                        )
-                                        await run_blocking(resolve_fill_sync, sync_id)
-                                        return True
-                            except Exception:
-                                pass
+                        # Judge the order over only after enough retries, and only
+                        # when it is really off the book.
+                        if not too_old and (
+                            attempts < 20
+                            or _trade_has_recorded_fill(trade_row)
+                            or not await _order_left_book(entry)
+                        ):
+                            await run_blocking(release_fill_sync, sync_id)
+                            return False
+                        # "No fill" must come from an archive that answered.
+                        try:
+                            answer = await run_blocking(query_orders_by_digests, network, [digest], strict=True)
+                        except ArchiveReadUnavailable:
+                            await run_blocking(release_fill_sync, sync_id)
+                            return False
+                        fill_data = (answer or {}).get(str(digest))
                         if not fill_data or not fill_data.get("is_filled"):
-                            await run_blocking(release_fill_sync, sync_id)
-                            return False
+                            _off_book_since.pop(int(sync_id), None)
+                            if too_old:
+                                await run_blocking(expire_fill_sync, sync_id)
+                                return False
+                            await run_blocking(update_trade, trade_id, {"status": "cancelled"}, network)
+                            refreshed_trade = await run_blocking(get_trade_by_id, trade_id, network)
+                            trade_for_notify = refreshed_trade or trade_row
+                            await _notify_limit_order_cancelled_once(
+                                trade_for_notify,
+                                network,
+                                cancel_source=_infer_cancel_source(trade_for_notify or {}),
+                            )
+                            await run_blocking(resolve_fill_sync, sync_id)
+                            return True
 
                     requested_size = abs(float((trade_row or {}).get("size") or 0))
                     filled_size = abs(float(fill_data.get("fill_size") or 0))
@@ -747,16 +842,29 @@ async def sync_pending_fills():
                     previous_fill_size = abs(float((trade_row or {}).get("fill_size") or 0.0))
                     current_fill_size = abs(float(fill_data.get("fill_size") or 0.0))
                     delta_fill_size = max(0.0, current_fill_size - previous_fill_size)
-                    if delta_fill_size > 0:
+                    # The only place a queued order's volume is credited (a limit
+                    # close included). An entry queued by the old code has no
+                    # credited size: only the fills it had itself recorded, the
+                    # partial ones, were credited.
+                    recorded_partial = str((trade_row or {}).get("status") or "") == "partially_filled"
+                    uncredited = await run_blocking(
+                        claim_fill_sync_credit, sync_id, current_fill_size,
+                        legacy_credited=previous_fill_size if recorded_partial else 0.0,
+                    )
+                    if uncredited > 1e-12:
                         try:
                             await run_blocking(
                                 update_trade_stats,
                                 int(entry["user_id"]),
-                                delta_fill_size * float(fill_data.get("fill_price") or 0.0),
-                                False,
+                                uncredited * float(fill_data.get("fill_price") or 0.0),
+                                is_close_trade and not is_partial,
+                                network=network,
                             )
                         except Exception:
-                            pass
+                            logger.warning(
+                                "volume not credited for trade %s user=%s", trade_id, entry["user_id"], exc_info=True,
+                            )
+                    if delta_fill_size > 0:
                         session_id = int((trade_row or {}).get("strategy_session_id") or 0)
                         if session_id > 0:
                             try:
@@ -786,21 +894,11 @@ async def sync_pending_fills():
                         except Exception:
                             logger.warning("Close-trade reconciliation failed for trade %s", trade_id)
                     if is_partial:
-                        digest_still_open = True
-                        try:
-                            from src.nadobro.users.user_service import get_user_nado_client
-                            user_id = entry["user_id"]
-                            product_id = entry["product_id"]
-                            client = await run_blocking(get_user_nado_client, int(user_id), network=network)
-                            if client:
-                                open_orders = await run_blocking(client.get_open_orders, product_id, refresh=True) or []
-                                digest_still_open = any(str(o.get("digest")) == digest for o in open_orders)
-                        except Exception:
-                            digest_still_open = True
-                        resolved_partial = False
-                        if not digest_still_open:
+                        # Too old = the order has expired on the venue: no more to come.
+                        resolved_partial = too_old or await _order_left_book(entry)
+                        if resolved_partial:
+                            _off_book_since.pop(int(sync_id), None)
                             await run_blocking(resolve_fill_sync, sync_id)
-                            resolved_partial = True
                         else:
                             await run_blocking(release_fill_sync, sync_id)
                         logger.info(
@@ -812,6 +910,7 @@ async def sync_pending_fills():
                         )
                         return resolved_partial
 
+                    _off_book_since.pop(int(sync_id), None)
                     await run_blocking(resolve_fill_sync, sync_id)
                     refreshed_trade = await run_blocking(get_trade_by_id, trade_id, network)
                     await _notify_limit_order_filled_once(refreshed_trade or trade_row, network)

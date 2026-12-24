@@ -203,6 +203,20 @@ def _invalidate_user_caches(address: Optional[str], telegram_id: int) -> None:
         logger.debug("nado_sync cache clear failed user=%s", telegram_id, exc_info=True)
 
 
+def _forget_signer_clients(signer_address: Optional[str], telegram_id: int) -> None:
+    """Drop the cached signing clients of a signer that was just revoked or replaced:
+    each one holds its decrypted key. They are cached under the SIGNER's address, so
+    clearing by the wallet's address never found them (secrets-revoked-signer-cached)."""
+    signer = str(signer_address or "").strip()
+    if not signer:
+        return
+    for net in ("testnet", "mainnet"):
+        try:
+            clear_client_cache(address=signer, network=net)
+        except Exception:  # noqa: BLE001 - the key is gone from the database either way
+            logger.warning("old signing client not dropped user=%s net=%s", telegram_id, net, exc_info=True)
+
+
 def _is_wallet_fully_linked(user: Optional[UserRow]) -> bool:
     return bool(user and user.linked_signer_address and user.encrypted_linked_signer_pk)
 
@@ -271,6 +285,8 @@ def save_linked_signer(
     salt: bytes = None,
 ) -> None:
     import base64
+
+    prior_signer = getattr(get_user(telegram_id), "linked_signer_address", None)
     execute(
         "UPDATE users SET main_address = %s, linked_signer_address = %s, encrypted_linked_signer_pk = %s, salt = NULL WHERE telegram_id = %s",
         (
@@ -282,6 +298,14 @@ def save_linked_signer(
     )
     invalidate_user_cache(telegram_id)
     _invalidate_user_caches(main_address, telegram_id)
+    _forget_signer_clients(prior_signer, telegram_id)
+
+
+def wallet_change_refusal(telegram_id: int, new_address: str | None = None) -> str | None:
+    """Why the linked wallet cannot be removed or replaced now, or None (blocking)."""
+    from src.nadobro.strategy.bot_runtime import wallet_change_refusal as _refusal
+
+    return _refusal(telegram_id, new_address)
 
 
 def has_mode_private_key(telegram_id: int, network: str) -> bool:
@@ -459,23 +483,45 @@ def get_active_users_count() -> int:
 
 
 def remove_user_private_key(telegram_id: int, network: str = "testnet") -> tuple[bool, str]:
+    """Unlink the wallet. Refused while anything still runs on it (stop first). The
+    message's second line, if any, names what may still be live on the old wallet.
+    Blocking (DB, and the venue when an earlier stop is still unconfirmed)."""
+    refusal = wallet_change_refusal(telegram_id)
+    if refusal:
+        return False, refusal
+    from src.nadobro.strategy.bot_runtime import prepare_wallet_removal
+
+    try:
+        leftovers = prepare_wallet_removal(telegram_id)
+    except Exception:  # noqa: BLE001 - removing now would leave automation behind for the next wallet
+        logger.warning("wallet removal preparation failed user=%s", telegram_id, exc_info=True)
+        return False, _loc("Could not check what is running on this wallet. Try again in a moment.")
+    unlink_wallet(telegram_id, network)
+    msg = _loc("{network} wallet unlinked. You can link again via Wallet button.").format(network=network)
+    return True, f"{msg}\n{leftovers}" if leftovers else msg
+
+
+def unlink_wallet(telegram_id: int, network: str) -> None:
+    """Forget the wallet and its key, whatever still runs on it: the caller has ended
+    that (see ``remove_user_private_key``). Blocking (DB)."""
     # Resolve the address BEFORE wiping the row so we can target this user's
     # entries in the global caches instead of nuking every other user's.
     prior_user = get_user(telegram_id)
     prior_address = prior_user.main_address if prior_user else None
+    prior_signer = getattr(prior_user, "linked_signer_address", None)
     execute(
         "UPDATE users SET main_address = NULL, linked_signer_address = NULL, encrypted_linked_signer_pk = NULL, salt = NULL WHERE telegram_id = %s",
         (telegram_id,),
     )
     invalidate_user_cache(telegram_id)
     _invalidate_user_caches(prior_address, telegram_id)
+    _forget_signer_clients(prior_signer, telegram_id)
     try:
         from src.nadobro.users.audit_log import record_audit_event
 
         record_audit_event(telegram_id, "wallet_unlinked", f"network={network}")
     except Exception:
         pass
-    return True, _loc("{network} wallet unlinked. You can link again via Wallet button.").format(network=network)
 
 
 def update_user_language(telegram_id: int, lang: str, *, source: str = "settings"):

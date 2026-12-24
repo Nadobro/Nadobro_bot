@@ -78,9 +78,9 @@ import inspect
 import logging
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
-from src.nadobro.engine.adapter.base import AdapterError
+from src.nadobro.engine.adapter.base import AdapterError, AdapterOutcomeUnknown, AdapterThrottled
 from src.nadobro.engine.controllers.controller_base import Controller
 from src.nadobro.engine.routines import variance_regime
 from src.nadobro.engine.types import OrderType, TradeType, _as_bool, _dec
@@ -117,6 +117,17 @@ class _Rung:
     # Base attributed to this rung when it fired. A fired IOC is CONSUMED whether it
     # filled in full or in part, so ``filled_base`` may be below ``size_base``.
     filled_base: Decimal = Decimal(0)
+    # The venue's pending list no longer shows it: it fired, or was dropped.
+    gone: bool = False
+
+    def crossed(self, mid: Optional[Decimal]) -> bool:
+        if mid is None:
+            return False
+        return mid >= self.level if self.side is TradeType.BUY else mid <= self.level
+
+
+# How long (ticks) a rung that left the ladder may still explain a fill that lands.
+_LATE_FILL_TICKS = 3
 
 
 def _sign(value: Decimal) -> int:
@@ -148,13 +159,20 @@ class ReverseGridController(Controller):
         # the missing rungs) until the ladder is complete, so a capped arm finishes
         # over the next few ticks instead of resting a permanently-partial ladder.
         self._ladder_incomplete: bool = False
+        # gridengine-7: entry rungs whose cancel failed. They may still be armed, so
+        # they are retried and nothing new arms until they are known to be gone.
+        self._stale_rungs: List[_Rung] = []
+        # Rungs that left the ladder but may have filled as they did (tick, rung).
+        self._late_rungs: List[Tuple[int, _Rung]] = []
+        self._cancel_hold_ticks = 0
         self._pos_base: Decimal = Decimal(0)      # last observed signed net (run-only)
-        # The run's venue BASELINE: the position on the product when the run began,
+        # The run's venue BASELINE: the part of the position that is somebody else's,
         # subtracted from held_base so the controller reads ONLY its own exposure.
-        # None = not yet captured. It is captured on the first successful read and
-        # is only ever ZERO: a position this run did not open blocks arming (see
-        # _read_net — Nado's reduce-only exits act on the whole account position,
-        # so a run cannot safely manage its exposure on top of one). A REBUILD of
+        # None = not yet captured. The first successful read captures it, and only at
+        # ZERO: a position this run did not open blocks arming (see _read_net —
+        # Nado's reduce-only exits act on the whole account position, so a run cannot
+        # safely manage its exposure on top of one). A position somebody opens LATER
+        # is moved into it by _own_part, and holds the run the same way. A REBUILD of
         # the controller mid-session (worker handoff / FAILED-controller recovery)
         # restores the persisted baseline via ``venue_baseline`` in the config so
         # the run's own open position is still read as the run's, never as foreign.
@@ -165,6 +183,18 @@ class ReverseGridController(Controller):
                 self._baseline_net = _dec(_seed)
             except Exception:  # noqa: BLE001 - an unusable seed is no seed
                 self._baseline_net = None
+        # Rebuild: there is no ladder to compare with, so the first read takes
+        # everything beyond the restored baseline as the run's own.
+        self._tagged_foreign = Decimal(0)       # see ``_without_tagged``
+        self._adopt_first_read = self._baseline_net is not None
+        # Growth nobody can explain yet, seen once (see _own_part), and whether the
+        # last read left something undecided.
+        self._unexplained = Decimal(0)
+        self._unclear = False
+        # The close flatten_now sent, until its fill is settled: (digest, the run's net
+        # when it was sent). While set, a drop of the position is the run's exit. The
+        # digest is None when the reply was lost and the order cannot be looked up.
+        self._exit: Optional[Tuple[Optional[str], Decimal]] = None
         self._avg_entry: Optional[Decimal] = None
         self._peak: Optional[Decimal] = None      # favourable extreme mid since open
         # PRESENCE-FIRST: the ladder's FIRST arming (this run) is never gated — the
@@ -181,6 +211,9 @@ class ReverseGridController(Controller):
         # so a replaced stop is never silently orphaned (reduce-only, so harmless
         # to the position, but it holds a slot under the venue's 25-pending cap).
         self._stale_stops: List[str] = []
+        # Of those, the ones whose placement was never confirmed. The venue list does
+        # not vouch for them, so only a cancel settles them.
+        self._unconfirmed_stops: Set[str] = set()
         # Cost-basis accumulators for the open position (see _recompute_avg_entry).
         self._attr_num = Decimal(0)
         self._attr_base = Decimal(0)
@@ -205,6 +238,7 @@ class ReverseGridController(Controller):
         self._unreadable_ticks = 0
         self._foreign_ticks = 0
         self._min_notional_ticks = 0
+        self._rejected_ticks = 0
         self._stop_budget_hold_ticks = 0
         self._last_refusal = ""
         self._last_reconcile_tick = -1
@@ -320,6 +354,7 @@ class ReverseGridController(Controller):
         # Keep a restored baseline (rebuild); a fresh run captures it on the first read.
         if self.cfg("venue_baseline") is None:
             self._baseline_net = None
+        self._adopt_first_read = self._baseline_net is not None
         # A fresh run always does the presence-first initial entry (see _maintain_flat).
         self._has_opened = False
         self._reset_position_state()
@@ -336,11 +371,11 @@ class ReverseGridController(Controller):
         # the two reads then shows as "still pending + net grew" (the normal fill
         # path), never as "gone + net unchanged" (a hole). See _reconcile.
         pending = await self._pending_snapshot(mid)
-        net = await self._read_net()
+        net = await self._read_net(mid)
         if net is None:
             if self.loss_halt:
                 await self._withdraw_rungs()
-            if self.gate_reason == "venue_foreign_position":
+            if self._baseline_net is None and self.gate_reason == "venue_foreign_position":
                 return                    # holding on a foreign position (surfaced by _read_net)
             # Unreadable venue — hold. Never act (open, close, reset) on a bad read.
             # Say so: a silent hold reads as "LIVE, 0 orders" on the card.
@@ -356,15 +391,29 @@ class ReverseGridController(Controller):
         # Refresh the regime read every tick so the flat gate and the debounce stay
         # current (cheap; exits never consult it).
         await self._classify_regime()
+        if self._unclear and net == self._pos_base:
+            # Something changed on the account that the run cannot place yet. Move
+            # nothing until the next read decides whose it is; the stop stays armed.
+            if self.loss_halt:
+                await self._withdraw_rungs()
+            return
         # Ladder vs venue: drop rungs/stops the venue no longer holds so the
         # bookkeeping below never trusts a trigger that is gone (see _reconcile).
         if pending is not None:
             await self._reconcile(pending, mid, net)
 
         if net == 0:
-            if self._pos_base != 0:
+            if self._pos_base != 0 or self._stop_digest is not None:
                 await self._reset_after_close()
             self._pos_base = Decimal(0)
+            if self._baseline_net:
+                # Somebody else holds a position here: take the ladder off and wait.
+                if self._rungs:
+                    await self._cancel_all_rungs()
+                await self._settle_stale_rungs()
+                self._anchor = None
+                self._note_foreign_position(self._baseline_net)
+                return
             await self._maintain_flat(mid)
             return
 
@@ -382,6 +431,11 @@ class ReverseGridController(Controller):
         # part does not change the remaining position's cost basis; _maintain_position
         # re-sizes the stop to the smaller net on its own.
         self._pos_base = net
+        if self._baseline_net:
+            # The run keeps its stop for its OWN part, but adds nothing more.
+            if self._rungs_resting():
+                await self._cancel_all_rungs()
+            self._note_foreign_position(self._baseline_net)
         if self.loss_halt:
             await self._withdraw_rungs()      # the remaining same-side rungs are adds
         await self._maintain_position(net, mid)
@@ -393,6 +447,7 @@ class ReverseGridController(Controller):
         open position keeps its venue stop instead of sitting naked (audit
         2026-09-16). Once the session-end path has flattened, its trigger sweep
         (``strategy/venue_triggers``) cancels the now-stale stop by digest."""
+        await self._settle_stale_rungs()
         await self._cancel_all_rungs()
         await self._retry_stale_stops()
         if self._stop_digest is not None:
@@ -410,12 +465,14 @@ class ReverseGridController(Controller):
         to be flat before it is dropped.
 
         Crosses to close (reduce-only MARKET) when a position is open, then re-reads
-        the venue net. Returns ``True`` only once the venue confirms flat — otherwise
-        ``False`` so D-Grid retries next tick rather than dropping an open position.
+        the venue net. Returns ``True`` only once the venue confirms the RUN is flat
+        and nothing of it is left armed — otherwise ``False`` so D-Grid retries next
+        tick rather than dropping an open position. Somebody else's position on the
+        product is left alone (see _own_part).
         """
-        net = await self._read_net()
-        if net is None:
-            return False              # unreadable venue — never claim flat
+        net = await self._read_net(mid)
+        if net is None or self._unclear:
+            return False              # unreadable or undecided — never claim flat
         # Cancel the ENTRY rungs FIRST — they are still armed (pyramiding) and, unlike
         # the reduce-only stop (which can only SHRINK the position), an entry rung
         # firing between the close and the re-read would RE-OPEN the position, so
@@ -423,33 +480,72 @@ class ReverseGridController(Controller):
         # protective stop is deliberately LEFT until the book is confirmed flat, so
         # the position is never naked while the close is in flight.
         await self._cancel_all_rungs()
+        if net != 0 and not await self._settle_exit(net):
+            return False              # the last close may still fill: never a second one
         if net != 0:
             close_side = TradeType.SELL if net > 0 else TradeType.BUY
             try:
-                await self.adapter.place_order(
+                order = await self.adapter.place_order(
                     self.trading_pair, close_side, OrderType.MARKET, abs(net),
                     reduce_only=True,
                 )
                 self._n_filled += 1
+                self._exit = (order.id, net)
+            except AdapterOutcomeUnknown as exc:
+                self._exit = (exc.order.id if exc.order is not None else None, net)
+                logger.warning("revgrid flatten close UNCONFIRMED (%s) net=%s — settled before "
+                               "another is sent (user=%s pair=%s)",
+                               reason, net, self.user_id, self.trading_pair)
+                return False
             except AdapterError:
                 logger.warning(
                     "revgrid flatten close FAILED (%s) net=%s (user=%s pair=%s)",
                     reason, net, self.user_id, self.trading_pair, exc_info=True,
                 )
                 return False
-            net = await self._read_net()
+            net = await self._read_net(mid)
             if net is None or net != 0:
                 return False          # still open — D-Grid retries next tick
-        # Flat: now drop the protective stop too, and reset. Nothing is left armed.
-        if self._stop_digest is not None:
-            try:
-                await self.adapter.cancel_trigger_order(self._stop_digest)
-            except AdapterError:
-                logger.debug("revgrid flatten stop-cancel failed", exc_info=True)
+        # Flat: now drop the protective stop too, and reset.
+        if self._stop_digest is not None and not await self._cancel_trigger(self._stop_digest):
+            self._stale_stops.append(self._stop_digest)
         self._anchor = None
         self._pos_base = Decimal(0)
         self._reset_position_state()
-        return True
+        await self._retry_stale_stops()
+        # gridengine-7: a trigger whose cancel failed would fire into the next phase.
+        return await self._settle_stale_rungs() and not self._stale_stops
+
+    async def _settle_exit(self, net: Decimal) -> bool:
+        """True when another close for ``net`` may be sent.
+
+        The position read can trail a close that filled, and a lost reply may be a
+        live order. With somebody else's position on the product a second close would
+        come out of theirs, so the first is looked up and booked before anything
+        follows it."""
+        if self._exit is None:
+            return True
+        oid, before = self._exit
+        if oid is None:
+            # Nothing to look up. Safe to send again only where a reduce-only close
+            # can reach nothing but the run's own position; else its stop stays.
+            if net == before and self._baseline_net:
+                return False
+            left = net
+        else:
+            try:
+                order = await self.adapter.order_status(oid)
+            except AdapterError:
+                logger.debug("revgrid close %s not readable yet", oid, exc_info=True)
+                return False
+            if not order.state.is_terminal:
+                return False
+            left = before - order.filled_base * _sign(before)
+            if abs(left) <= self._lot() / 2 or _sign(left) != _sign(before):
+                left = Decimal(0)
+        self._exit = None
+        self._pos_base = left         # what the close left is what the run holds
+        return abs(left - net) <= self._lot() / 2
 
     # -- venue reads ---------------------------------------------------------
     async def _mid(self) -> Optional[Decimal]:
@@ -459,10 +555,9 @@ class ReverseGridController(Controller):
             logger.debug("revgrid mid read failed pair=%s", self.trading_pair, exc_info=True)
             return None
 
-    async def _read_net(self) -> Optional[Decimal]:
+    async def _read_net(self, mid: Optional[Decimal]) -> Optional[Decimal]:
         """Signed net position base for THIS RUN: the venue position (``held_base``)
-        minus the baseline captured at the run's start. The baseline excludes any
-        position that already existed on the product when the run began, so the
+        minus the baseline, i.e. minus what somebody else holds on the product. The
         controller reads, sizes stops against, and flattens ONLY its own exposure.
         None = the venue could not be read — the caller then holds and acts on
         nothing (fail safe), and the baseline is NOT captured off a bad read."""
@@ -487,7 +582,120 @@ class ReverseGridController(Controller):
                 logger.info("revgrid %s: foreign position cleared after %s tick(s) — arming (user=%s)",
                             self.trading_pair, self._foreign_ticks, self.user_id)
                 self._foreign_ticks = 0
-        return held - self._baseline_net
+        return await self._without_tagged(held, await self._own_part(held, self._baseline_net, mid))
+
+    async def _without_tagged(self, held: Decimal, own: Decimal) -> Decimal:
+        """ownership-P10: when the run's stop fires in the same cycle in which the user opens
+        a position, what is left looks like half of the run's own. The order tags say whose
+        it is; the same answer twice settles it, because a fill is recorded a moment late."""
+        try:
+            share = await self.adapter.own_share(self.trading_pair) if own != 0 else None
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(the ladder's own reading stands)
+            logger.debug("revgrid %s: the run's part is unreadable: %s", self.trading_pair, exc)
+            share = None
+        others = held - share[0] if share is not None else Decimal(0)
+        seen, self._tagged_foreign = self._tagged_foreign, others
+        extra = abs(others) - abs(self._baseline_net or Decimal(0))
+        if _sign(others) != _sign(held) or extra <= self._lot() or abs(seen - others) > self._lot():
+            return own
+        logger.info("revgrid %s: %s of %s was opened by somebody else", self.trading_pair, others, held)
+        self._baseline_net, self._unexplained = others, Decimal(0)
+        return held - others
+
+    async def _own_part(self, held: Decimal, foreign: Decimal, mid: Optional[Decimal]) -> Decimal:
+        """The run's own signed part of ``held``; the rest is the baseline.
+
+        sameproductcontention-2: the venue reports ONE position per product, so a
+        trade the user (or a copy, or the Desk) opens there while the run is armed
+        arrives in the same number. It is not the run's to stop out or to close.
+        Growth is the run's when its ladder explains it: rungs the mid has passed, or
+        that the venue no longer lists. With the list unreadable every same-side rung
+        may have filled, and what may be the run's is protected. Growth beyond that is
+        held back one tick (a list can trail a fill) and then moved to the baseline.
+        A drop is the run's exit when its stop fired or it is the only holder.
+        """
+        self._unclear = False
+        adopt, self._adopt_first_read = self._adopt_first_read, False
+        if held == 0:
+            self._baseline_net, self._unexplained = Decimal(0), Decimal(0)
+            return held
+        if adopt:
+            if _sign(foreign) != _sign(held):
+                foreign = Decimal(0)
+            elif abs(foreign) > abs(held):
+                foreign = held
+            self._baseline_net = foreign
+            return held - foreign
+        own = self._pos_base
+        delta = held - foreign - own
+        lot = self._lot()
+        if abs(delta) <= lot / 2:
+            self._unexplained = Decimal(0)
+            return held - foreign
+        sign = _sign(delta)
+        left = abs(delta)
+        pending: Optional[Set[str]] = None
+        if _sign(own) == -sign:
+            exited = foreign == 0 or self._exit is not None
+            if not exited and self._stop_digest is not None:
+                pending = await self._list_pending()
+                if pending is not None:
+                    exited = _norm_digest(self._stop_digest) not in pending
+                elif self._stop_reached(mid):
+                    exited = True
+                else:
+                    self._unclear = True
+                    return own
+            if exited:
+                part = min(left, abs(own))
+                own, left = own + part * sign, left - part
+        if left > 0 and _sign(foreign) == -sign:
+            part = min(left, abs(foreign))          # the other owner closed (some of) theirs
+            foreign, left = foreign + part * sign, left - part
+        if left > 0 and _sign(own) == -sign:
+            part = min(left, abs(own))
+            own, left = own + part * sign, left - part
+        excess = Decimal(0)
+        if left > 0:
+            rungs = self._open_rungs(TradeType.BUY if sign > 0 else TradeType.SELL)
+            # The client may round an order up by one lot.
+            by_mid = [r for r in rungs if r.gone or r.crossed(mid)]
+            if left > sum((r.size_base + lot for r in by_mid), Decimal(0)):
+                if pending is None:
+                    pending = await self._list_pending()
+                if pending is not None:
+                    for r in rungs:
+                        r.gone = _norm_digest(r.digest) not in pending
+                known = [r for r in rungs if pending is None or r.gone or r.crossed(mid)]
+                if left > sum((r.size_base + lot for r in known), Decimal(0)):
+                    excess = left - sum((r.size_base for r in known), Decimal(0))
+        if excess > 0 and _sign(self._unexplained) == sign:
+            foreign += excess * sign
+            self._unexplained = Decimal(0)
+        else:
+            self._unexplained = excess * sign
+            self._unclear = excess > 0
+        self._baseline_net = foreign
+        return held - foreign - self._unexplained
+
+    def _lot(self) -> Decimal:
+        try:
+            return _dec(self.adapter.lot_size(self.trading_pair) or 0)
+        except Exception:  # noqa: BLE001 - no metadata: compare exactly
+            return Decimal(0)
+
+    def _stop_reached(self, mid: Optional[Decimal]) -> bool:
+        if mid is None or self._stop_level is None:
+            return False
+        return mid <= self._stop_level if self._pos_base > 0 else mid >= self._stop_level
+
+    def _open_rungs(self, side: TradeType) -> List[_Rung]:
+        """Same-side rungs a new fill can come from: the ladder, those whose cancel is
+        not confirmed, and those that left it in the last few ticks."""
+        self._late_rungs = [(t, r) for t, r in self._late_rungs
+                            if self._tick_n - t <= _LATE_FILL_TICKS and not r.fired]
+        return [r for r in self._rungs + self._stale_rungs + [r for _, r in self._late_rungs]
+                if r.side is side and not r.fired]
 
     def _note_foreign_position(self, held: Decimal) -> None:
         """Hold (visibly) while the product carries a position this run did not
@@ -531,7 +739,7 @@ class ReverseGridController(Controller):
                 return True
         return False
 
-    async def _pending_snapshot(self, mid: Decimal) -> Optional[List[str]]:
+    async def _pending_snapshot(self, mid: Decimal) -> Optional[Set[str]]:
         """The venue's pending trigger digests for this product when a reconcile
         is due — every ``reconcile_every_ticks`` ticks, and at once when a rung
         SHOULD have fired (the mid is past its level; ``_fire_expected``). ``None``
@@ -548,6 +756,13 @@ class ReverseGridController(Controller):
         if not self._rungs and self._stop_digest is None:
             self._last_reconcile_tick = self._tick_n
             return None
+        pending = await self._list_pending()
+        if pending is not None:
+            self._last_reconcile_tick = self._tick_n
+        return pending
+
+    async def _list_pending(self) -> Optional[Set[str]]:
+        """The venue's pending trigger digests, normalised. ``None`` = unknown."""
         lister = getattr(self.adapter, "list_trigger_orders", None)
         if not callable(lister):
             return None
@@ -556,12 +771,9 @@ class ReverseGridController(Controller):
         except Exception:  # noqa: BLE001 - unreadable list = unknown, never "gone"
             logger.debug("revgrid trigger list failed pair=%s", self.trading_pair, exc_info=True)
             return None
-        if pending is None:
-            return None
-        self._last_reconcile_tick = self._tick_n
-        return [str(d).lower() for d in pending]
+        return None if pending is None else {_norm_digest(d) for d in pending}
 
-    async def _reconcile(self, pending: List[str], mid: Decimal, net: Decimal) -> None:
+    async def _reconcile(self, pending: Set[str], mid: Decimal, net: Decimal) -> None:
         """Compare the ladder + stop we THINK are armed with what the venue still
         holds pending (``pending``, read before the position), and drop what is gone.
 
@@ -577,10 +789,9 @@ class ReverseGridController(Controller):
           digest so ``_ensure_stop`` re-arms protection at once (reduce-only, so a
           re-arm over a close-in-flight is harmless).
         """
-        held = {_norm_digest(d) for d in pending}
-        missing = [r for r in self._rungs if not r.fired and _norm_digest(r.digest) not in held]
+        missing = [r for r in self._rungs if not r.fired and _norm_digest(r.digest) not in pending]
         stop_missing = (
-            self._stop_digest is not None and _norm_digest(self._stop_digest) not in held
+            self._stop_digest is not None and _norm_digest(self._stop_digest) not in pending
         )
         if not missing and not stop_missing:
             return
@@ -589,6 +800,8 @@ class ReverseGridController(Controller):
         # venue "not found"). Should the list ever be wrong (a digest shape the
         # venue changed under us), a still-live rung is cancelled rather than
         # duplicated by the fresh ladder below.
+        for r in missing:
+            r.gone = True
         if missing and net == 0 and self._pos_base == 0:
             logger.info(
                 "revgrid %s: %s armed rung(s) no longer pending on the venue while flat "
@@ -599,21 +812,15 @@ class ReverseGridController(Controller):
             await self._cancel_all_rungs()      # cancels every unfired rung, missing ones included
             self._anchor = None
         elif missing:
-            def _crossed(r: _Rung) -> bool:
-                return (mid >= r.level) if r.side is TradeType.BUY else (mid <= r.level)
-            dropped = [r for r in missing if not _crossed(r)]
+            dropped = [r for r in missing if not r.crossed(mid)]
             if dropped:
                 logger.info(
                     "revgrid %s: %s armed add rung(s) no longer pending on the venue — "
                     "dropped (position keeps its stop; the pyramid has fewer adds) (user=%s)",
                     self.trading_pair, len(dropped), self.user_id,
                 )
-                for r in dropped:
-                    try:
-                        await self.adapter.cancel_trigger_order(r.digest)
-                    except AdapterError:
-                        logger.debug("revgrid dropped-rung cancel failed digest=%s", r.digest, exc_info=True)
                 self._rungs = [r for r in self._rungs if r not in dropped]
+                await self._drop_rungs(dropped)
         if stop_missing:
             logger.warning(
                 "revgrid %s: protective stop %s is no longer pending on the venue — "
@@ -627,10 +834,8 @@ class ReverseGridController(Controller):
             if old is not None:
                 # Idempotent: if the list was wrong and the stop is live, this
                 # cancels it before the re-arm so two stops never stack.
-                try:
-                    await self.adapter.cancel_trigger_order(old)
-                except AdapterError:
-                    logger.debug("revgrid missing-stop cancel failed digest=%s", old, exc_info=True)
+                if not await self._cancel_trigger(old):
+                    self._stale_stops.append(old)
 
     # -- chop stand-down gate ------------------------------------------------
     async def _candles(self) -> List[dict]:
@@ -705,6 +910,7 @@ class ReverseGridController(Controller):
             self.gate_verdict, self.gate_reason = "PAUSE", "revgrid_chop"
             if self._rungs:
                 await self._cancel_all_rungs()
+            await self._settle_stale_rungs()
             self._anchor = None
             return
         if self.stop_budget_unfundable:
@@ -713,6 +919,7 @@ class ReverseGridController(Controller):
             self.gate_verdict, self.gate_reason = "PAUSE", "stop_budget_too_tight"
             if self._rungs:
                 await self._cancel_all_rungs()
+            await self._settle_stale_rungs()
             self._anchor = None
             self._stop_budget_hold_ticks += 1
             if self._stop_budget_hold_ticks == 1 or self._stop_budget_hold_ticks % 12 == 0:
@@ -733,6 +940,13 @@ class ReverseGridController(Controller):
         if drift > self.reanchor_bands * self.step_pct:
             await self._cancel_all_rungs()
             self._anchor = mid
+        if not await self._settle_stale_rungs():
+            # Rungs of the last ladder may still be armed. A second ladder over them
+            # would double the size the user set.
+            self._anchor = None
+            self._note_cancel_hold()
+            return
+        self._cancel_hold_ticks = 0
         # Re-arm when the ladder is empty OR was left partial by the per-cycle
         # opening cap. _place_ladder only places rungs that are not already resting,
         # so this completes a capped ladder over successive ticks without
@@ -757,6 +971,7 @@ class ReverseGridController(Controller):
         placed = 0
         refused = 0
         failed = False
+        rejected = 0
         for k in range(1, self.levels + 1):
             offset = self.step_pct * Decimal(k)
             for side, level in (
@@ -791,7 +1006,17 @@ class ReverseGridController(Controller):
                         # IOC: fill on fire or vanish — never rest as an untracked limit.
                         order_type="ioc",
                     )
-                except AdapterError:
+                except AdapterOutcomeUnknown as exc:
+                    # The rung may be live (its reply was lost): track it like a
+                    # placed one, or the re-lay below arms a second and Stop
+                    # misses the first.
+                    if exc.order is None:
+                        failed = True
+                        continue
+                    order = exc.order
+                except AdapterError as exc:
+                    if not isinstance(exc, AdapterThrottled):
+                        rejected += 1
                     logger.warning(
                         "revgrid rung place failed side=%s level=%s (user=%s pair=%s)",
                         side.name, level, self.user_id, self.trading_pair, exc_info=True,
@@ -808,6 +1033,10 @@ class ReverseGridController(Controller):
             self._note_min_notional_hold(refused)
         else:
             self._min_notional_ticks = 0
+        if rejected and not self._rungs_resting():
+            self._note_rejected_hold(rejected)
+        else:
+            self._rejected_ticks = 0
         logger.info(
             "revgrid armed %s trigger rungs around anchor %s (levels=%s step=%s "
             "user=%s pair=%s)",
@@ -892,51 +1121,93 @@ class ReverseGridController(Controller):
             )
 
     async def _withdraw_rungs(self) -> None:
-        """Cancel the armed rungs, keeping any whose cancel FAILED so the next tick
-        retries it (``_cancel_all_rungs`` forgets those, which is fine only because
-        its callers are followed by a venue sweep or a fresh ladder)."""
-        keep: List[_Rung] = []
-        for r in self._rungs:
-            if r.fired:
-                keep.append(r)
+        """Take every armed entry off the venue, retrying the cancels that failed."""
+        if self._rungs_resting():
+            await self._cancel_all_rungs()
+        await self._settle_stale_rungs()
+
+    def _note_rejected_hold(self, rejected: int) -> None:
+        """gridengine-9: the venue took no rung at all. Say so on the card instead of
+        "active" over an empty book; the ladder is tried again every tick."""
+        self._rejected_ticks += 1
+        self.gate_verdict, self.gate_reason = "PAUSE", "venue_rejected_triggers"
+        if self._rejected_ticks == 1 or self._rejected_ticks % 12 == 0:
+            logger.warning(
+                "revgrid %s: the venue accepted none of %s rung(s) — nothing armed "
+                "(%s tick(s), user=%s)",
+                self.trading_pair, rejected, self._rejected_ticks, self.user_id,
+            )
+
+    def _note_cancel_hold(self) -> None:
+        self._cancel_hold_ticks += 1
+        self.gate_verdict, self.gate_reason = "PAUSE", "venue_cancel_pending"
+        if self._cancel_hold_ticks == 1 or self._cancel_hold_ticks % 12 == 0:
+            logger.warning(
+                "revgrid %s: %s rung(s) of the last ladder may still be armed — nothing new "
+                "arms until they are gone (%s tick(s), user=%s)",
+                self.trading_pair, len(self._stale_rungs), self._cancel_hold_ticks, self.user_id,
+            )
+
+    async def _cancel_trigger(self, digest: str) -> bool:
+        """True when the venue took the cancel. A failed one MUST be kept and retried."""
+        try:
+            await self.adapter.cancel_trigger_order(digest)
+        except AdapterError:
+            logger.warning("revgrid trigger cancel failed digest=%s — will retry (user=%s pair=%s)",
+                           digest, self.user_id, self.trading_pair, exc_info=True)
+            return False
+        return True
+
+    async def _drop_rungs(self, rungs: List[_Rung]) -> None:
+        """Cancel ``rungs`` (already taken off the ladder), keeping the failed ones."""
+        for r in rungs:
+            self._n_cancelled += 1
+            if not await self._cancel_trigger(r.digest):
+                self._stale_rungs.append(r)
+            else:
+                self._note_late(r)
+
+    def _note_late(self, r: _Rung) -> None:
+        """A rung the price had passed, or the venue no longer listed, may have filled
+        in the moment it left: its fill is still the run's (see _own_part)."""
+        if not r.fired and (r.gone or r.crossed(self._last_mid)):
+            self._late_rungs.append((self._tick_n, r))
+
+    async def _settle_stale_rungs(self) -> bool:
+        """Retry the cancels that failed. True once none of those rungs can be armed:
+        its cancel went through, or a READABLE list no longer shows it (a rung that
+        fired refuses its cancel for ever)."""
+        if not self._stale_rungs:
+            return True
+        pending = await self._list_pending()
+        still: List[_Rung] = []
+        for r in self._stale_rungs:
+            if pending is not None and _norm_digest(r.digest) not in pending:
+                r.gone = True
+            elif not await self._cancel_trigger(r.digest):
+                still.append(r)
                 continue
-            try:
-                await self.adapter.cancel_trigger_order(r.digest)
-                self._n_cancelled += 1
-            except AdapterError:
-                logger.warning(
-                    "revgrid %s: loss-limit cancel of rung %s failed — retrying next tick",
-                    self.trading_pair, r.digest, exc_info=True,
-                )
-                keep.append(r)
-        self._rungs = keep
-        self._ladder_incomplete = False
+            self._note_late(r)
+        self._stale_rungs = still
+        return not still
 
     async def _cancel_all_rungs(self) -> None:
-        for r in self._rungs:
-            if r.fired:
-                continue              # consumed on the venue — nothing to cancel
-            self._n_cancelled += 1
-            try:
-                await self.adapter.cancel_trigger_order(r.digest)
-            except AdapterError:
-                logger.debug("revgrid rung cancel failed digest=%s", r.digest, exc_info=True)
-        self._rungs = []
+        rungs, self._rungs = self._rungs, []
         # No ladder on the book — the next flat arm starts a fresh, complete lay.
         self._ladder_incomplete = False
+        await self._drop_rungs([r for r in rungs if not r.fired])
+        # sameproductcontention-3: ``fired`` is inferred from the position, which
+        # somebody else can move. One that is still armed has to go as well.
+        fired = [r for r in rungs if r.fired and not r.gone]
+        if fired:
+            pending = await self._list_pending()
+            await self._drop_rungs(
+                [r for r in fired if pending is None or _norm_digest(r.digest) in pending])
 
     async def _cancel_side_rungs(self, side: TradeType) -> None:
-        keep: List[_Rung] = []
-        for r in self._rungs:
-            if r.side is side and not r.fired:
-                self._n_cancelled += 1
-                try:
-                    await self.adapter.cancel_trigger_order(r.digest)
-                except AdapterError:
-                    logger.debug("revgrid opp cancel failed digest=%s", r.digest, exc_info=True)
-            else:
-                keep.append(r)
-        self._rungs = keep
+        drop = [r for r in self._rungs if r.side is side and not r.fired]
+        self._rungs = [r for r in self._rungs if r not in drop]
+        await self._drop_rungs(drop)
 
     # -- position: open / grow / trail ---------------------------------------
     async def _open_position(self, net: Decimal, mid: Decimal) -> None:
@@ -972,7 +1243,7 @@ class ReverseGridController(Controller):
         base: a fired IOC is consumed whether it filled in full or in part, so a
         40% partial must not be credited at full size (it understated the entry
         and loosened the stop; audit 2026-09-16). Growth beyond what the ladder
-        explains (a manual add) is booked at the last mid. The basis is the
+        explains (a rebuild's position) is booked at the last mid. The basis is the
         running base-weighted average of everything attributed — a trigger fills
         at ~its level, so the level stands in for the print. This needs no fill
         feed and no digest match; the ladder geometry is the basis.
@@ -985,8 +1256,9 @@ class ReverseGridController(Controller):
                 self._avg_entry = self._anchor or self._last_mid
             return
         same = sorted(
-            [r for r in self._rungs if r.side is side and not r.fired],
-            key=lambda r: abs(r.level - (self._anchor or r.level)),
+            self._open_rungs(side),
+            # The ones known to have left the venue first, then nearest the anchor.
+            key=lambda r: (not r.gone, abs(r.level - (self._anchor or r.level))),
         )
         for r in same:
             if remaining <= 0:
@@ -1035,6 +1307,7 @@ class ReverseGridController(Controller):
             desired = max(desired, self._stop_level) if long else min(desired, self._stop_level)
         await self._ensure_stop(net, desired)
         await self._retry_stale_stops()
+        await self._settle_stale_rungs()
 
     async def _ensure_stop(self, net: Decimal, level: Decimal) -> None:
         """Arm / re-arm the single venue reduce-only stop. Place-then-cancel so the
@@ -1056,6 +1329,15 @@ class ReverseGridController(Controller):
             order = await self.adapter.place_stop_order(
                 self.trading_pair, size, level, long, slippage_pct=self.stop_slippage_pct,
             )
+        except AdapterOutcomeUnknown as exc:
+            # The new stop may or may not be live. Keep the old one armed, queue
+            # the uncertain one for cancel, and arm a fresh one next tick.
+            if exc.order is not None:
+                self._stale_stops.append(exc.order.id)
+                self._unconfirmed_stops.add(exc.order.id)
+            logger.warning("revgrid stop arm UNCONFIRMED size=%s level=%s — retrying next tick "
+                           "(user=%s pair=%s)", size, level, self.user_id, self.trading_pair)
+            return
         except AdapterError:
             logger.warning(
                 "revgrid stop arm FAILED size=%s level=%s long=%s — the session rail "
@@ -1070,23 +1352,23 @@ class ReverseGridController(Controller):
         self._stop_size = size
         if old is not None:
             self._n_cancelled += 1
-            try:
-                await self.adapter.cancel_trigger_order(old)
-            except AdapterError:
-                logger.debug("revgrid stale stop cancel failed digest=%s", old, exc_info=True)
+            if not await self._cancel_trigger(old):
                 self._stale_stops.append(old)     # retried on later ticks / at close
 
     async def _retry_stale_stops(self) -> None:
-        """Retry the cancel of superseded stops whose cancel failed earlier."""
+        """Retry the cancel of superseded stops whose cancel failed earlier. One the
+        venue no longer lists has fired or gone; one never confirmed is not dropped
+        on the list's word."""
         if not self._stale_stops:
             return
-        still: List[str] = []
-        for digest in self._stale_stops:
-            try:
-                await self.adapter.cancel_trigger_order(digest)
-            except AdapterError:
-                still.append(digest)
+        still = [d for d in self._stale_stops if not await self._cancel_trigger(d)]
+        if any(d not in self._unconfirmed_stops for d in still):
+            pending = await self._list_pending()
+            if pending is not None:
+                still = [d for d in still
+                         if d in self._unconfirmed_stops or _norm_digest(d) in pending]
         self._stale_stops = still
+        self._unconfirmed_stops &= set(still)
 
     # -- close / reset -------------------------------------------------------
     async def _reset_after_close(self) -> None:
@@ -1094,12 +1376,8 @@ class ReverseGridController(Controller):
         triggers — the stop and any still-resting rungs — and clear all position
         and ladder state so the next flat tick re-anchors to the current mid."""
         self._n_filled += 1       # the exit that flattened the position (stop / rail)
-        if self._stop_digest is not None:
-            try:
-                await self.adapter.cancel_trigger_order(self._stop_digest)
-            except AdapterError:
-                logger.debug("revgrid stop cancel-on-close failed", exc_info=True)
-                self._stale_stops.append(self._stop_digest)
+        if self._stop_digest is not None and not await self._cancel_trigger(self._stop_digest):
+            self._stale_stops.append(self._stop_digest)
         await self._retry_stale_stops()
         await self._cancel_all_rungs()
         self._anchor = None       # re-anchor to the current mid on the next flat tick
@@ -1113,6 +1391,7 @@ class ReverseGridController(Controller):
         self._stop_digest = None
         self._stop_level = None
         self._stop_size = None
+        self._exit = None
 
     # -- introspection (for /status and tests) -------------------------------
     def order_counts(self) -> dict:
@@ -1168,6 +1447,7 @@ class ReverseGridController(Controller):
             "grid_stop_digest": self._stop_digest,
             "grid_trigger_digests": (
                 [r.digest for r in self._rungs if not r.fired]
+                + [r.digest for r in self._stale_rungs]
                 + ([self._stop_digest] if self._stop_digest else [])
                 + list(self._stale_stops)
             ),

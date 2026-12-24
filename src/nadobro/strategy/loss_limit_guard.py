@@ -178,7 +178,9 @@ def _close_everything(telegram_id: int, network: str) -> list[str]:
     repeat."""
     from src.nadobro.models.database import get_user_active_mirrors_v2
     from src.nadobro.strategy import pending_cleanup
-    from src.nadobro.strategy.bot_runtime import _load_state, _stop_running_strategy, retry_pending_cleanups
+    from src.nadobro.strategy.bot_runtime import (
+        _is_other_wallet, _load_state, _stop_running_strategy, retry_pending_cleanups,
+    )
     from src.nadobro.strategy.strategy_lifecycle import cleanup_strategy_positions
     from src.nadobro.trading import desk_store
     from src.nadobro.trading.copy_service import stop_copy
@@ -207,7 +209,9 @@ def _close_everything(telegram_id: int, network: str) -> list[str]:
         # of vol / dn has to be sold here, as the flatten below only covers perps.
         unsold = [
             entry for _key, entry in pending_cleanup.list_entries(telegram_id, network)
-            if entry.get("flatten_unconfirmed") and entry.get("strategy") in ("vol", "dn")
+            if entry.get("strategy") in ("vol", "dn")
+            and (entry.get("flatten_unconfirmed") or entry.get("status") == pending_cleanup.IN_PROGRESS)
+            and not _is_other_wallet(telegram_id, entry.get("wallet_address"))
         ]
         if unsold and state.get("strategy") in ("vol", "dn"):
             sold = cleanup_strategy_positions(telegram_id, network, state)

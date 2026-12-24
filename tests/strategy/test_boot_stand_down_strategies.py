@@ -46,13 +46,18 @@ def _run(monkeypatch, *, cancel_success=True):
     async def _save(uid, network, state):
         calls["saved"].append((uid, network, dict(state)))
 
+    def _save_if_live(uid, network, state):
+        calls["saved"].append((uid, network, dict(state)))
+        return True
+
     def _finalize(state, reason="stopped"):
         calls["finalize"].append((dict(state), reason))
 
     with ExitStack() as es:
         p = es.enter_context
         p(mock.patch.object(br, "query_all", lambda *a, **k: _rows()))
-        p(mock.patch.object(br, "get_product_id", lambda product, network=None, **k: 2 if str(product).upper() == "BTC" else None))
+        p(mock.patch("src.nadobro.config.get_product_id", lambda product, network=None, **k: 2 if str(product).upper() == "BTC" else None))
+        p(mock.patch("src.nadobro.config.get_dn_pair", lambda *a, **k: {"spot_product_id": 1, "perp_product_id": 2}))
         p(mock.patch.object(br, "run_blocking_db", _pass_db))
         p(mock.patch.object(br, "run_blocking_sdk", _pass_sdk))
         p(mock.patch("src.nadobro.trading.trade_service.cancel_resting_orders_for_user", _cancel))
@@ -61,6 +66,7 @@ def _run(monkeypatch, *, cancel_success=True):
         p(mock.patch("src.nadobro.trading.engine_persistence.clear_controller_progress", lambda cid: None))
         p(mock.patch.object(br, "_finalize_session", _finalize))
         p(mock.patch.object(br, "_save_state_async", _save))
+        p(mock.patch.object(br, "_save_state_if_live", _save_if_live))
         p(mock.patch.object(br, "_notify", _notify))
         stood = asyncio.run(br.boot_stand_down_strategies())
     return stood, calls
@@ -114,15 +120,12 @@ def test_the_env_gate_disables_the_sweep(monkeypatch):
     assert stood == 0
 
 
-def test_cancel_is_scoped_for_perp_strategies_but_unscoped_for_vol_dn(monkeypatch):
-    """AUDIT-BOOT-2026-09-04-UNSCOPED-CANCEL: the single-perp maker strategies scope
-    the boot cancel to their product (only_pid) so a user's manual order on another
-    market survives a restart. vol (spot) and dn (two-leg) stay UNSCOPED — a perp-pid
-    scope would miss their spot / second-leg orders and orphan them."""
-    stood, calls = _run(monkeypatch)
-    pid_by_uid = dict(calls["cancel_pid"])
-    assert pid_by_uid[111] == 2, "the grid (single-perp) session must scope its boot cancel to only_pid"
-    assert pid_by_uid[444] is None, "the dn (two-leg) session must stay unscoped so no leg is orphaned"
+def test_every_boot_cancel_is_scoped_to_the_runs_own_products(monkeypatch):
+    """AUDIT-BOOT-2026-09-04-UNSCOPED-CANCEL, bootshutdownwindow-06: a redeploy
+    cancels only on the markets the run traded - one for the maker strategies, both
+    legs for Delta Neutral. Orders on other markets are not the run's."""
+    _stood, calls = _run(monkeypatch)
+    assert sorted(calls["cancel_pid"]) == [(111, 2), (444, 1), (444, 2)]
 
 
 # --------------------------------------------------------------------------- #

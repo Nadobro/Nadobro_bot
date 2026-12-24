@@ -713,8 +713,10 @@ def _parse_match(match: dict) -> dict:
 # Public API
 # ---------------------------------------------------------------------------
 
-def query_orders_by_digests(network: str, digests: list[str]) -> dict[str, dict]:
-    """Batch lookup of order fill data keyed by digest."""
+def query_orders_by_digests(network: str, digests: list[str], *, strict: bool = False) -> dict[str, dict]:
+    """Batch lookup of order fill data keyed by digest. ``strict`` raises
+    :class:`ArchiveReadUnavailable` when the archive could not be read, so "no
+    such fill" can be told apart from "no answer"."""
     unique: list[str] = []
     seen: set[str] = set()
     for digest in digests or []:
@@ -729,6 +731,8 @@ def query_orders_by_digests(network: str, digests: list[str]) -> dict[str, dict]
     url = archive_url_for_network(network)
     payload = {"orders": {"digests": unique}}
     result = _post(url, payload)
+    if result is None and strict:
+        raise ArchiveReadUnavailable("orders-by-digest read unavailable")
     if not result:
         return {}
 
@@ -1151,9 +1155,11 @@ def query_nlp_lp_events(
         },
     }
     result = _post(url, payload)
-    if not result or not isinstance(result, dict):
-        return {"events": [], "txs": []}
+    if not isinstance(result, dict) or "events" not in result:
+        # Rate-limited / failed: the empty lists do NOT mean "no history".
+        return {"ok": False, "events": [], "txs": []}
     return {
+        "ok": True,
         "events": [e for e in (result.get("events") or []) if isinstance(e, dict)],
         "txs": [t for t in (result.get("txs") or []) if isinstance(t, dict)],
     }

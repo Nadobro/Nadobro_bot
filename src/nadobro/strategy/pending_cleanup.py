@@ -27,12 +27,16 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 PREFIX = "strategy_cleanup:"
+# This process. A record still in progress under another id belongs to a stop
+# that a restart or crash interrupted.
+BOOT_ID = uuid.uuid4().hex
 IN_PROGRESS = "in_progress"
 FAILED = "failed"
 
@@ -138,7 +142,11 @@ def _new(
         "status": IN_PROGRESS,
         "at": time.time(),
         "error": None,
-        "flatten_unconfirmed": False,
+        # Until the stop reports back nobody knows whether the position is closed.
+        "flatten_unconfirmed": True,
+        "boot_id": BOOT_ID,
+        # The leftovers rest on THIS wallet; a retry must never sweep another one.
+        "wallet_address": state.get("wallet_address") or None,
         "trigger_state": {k: state.get(k) for k in _TRIGGER_STATE_KEYS if state.get(k) is not None},
     }
     return Pending(f"{_prefix(telegram_id, network)}{strategy}:{product}:{rid}", entry)
@@ -159,8 +167,13 @@ def begin(telegram_id: int, network: str, state: dict, reason: str, **kw: Any) -
     return pending
 
 
-def end(pending: Pending | None, *, ok: bool, error: str | None = None, flatten_unconfirmed: bool = False) -> None:
+def end(
+    pending: Pending | None, *, ok: bool, error: str | None = None, flatten_unconfirmed: bool = False,
+    stale_stop: dict | None = None,
+) -> None:
     """Confirmed -> delete the entry; otherwise keep it pending with the error.
+    ``stale_stop``: the rail's venue stop when the position is confirmed closed but
+    the stop is not confirmed cancelled, so the retry cancels that one too.
     Never raises (the caller already reports an unconfirmed stop)."""
     if pending is None:
         return
@@ -173,6 +186,7 @@ def end(pending: Pending | None, *, ok: bool, error: str | None = None, flatten_
             status=FAILED,
             error=str(error or "cleanup not confirmed")[:240],
             flatten_unconfirmed=bool(flatten_unconfirmed),
+            stale_stop=(stale_stop if not flatten_unconfirmed else None) or None,
             at=time.time(),
         )
         _STORE.put(pending.key, pending.entry)
@@ -183,11 +197,11 @@ def end(pending: Pending | None, *, ok: bool, error: str | None = None, flatten_
 
 def record_failed(
     telegram_id: int, network: str, state: dict, reason: str, error: str, *,
-    flatten_unconfirmed: bool = False, **kw: Any,
+    flatten_unconfirmed: bool = False, stale_stop: dict | None = None, **kw: Any,
 ) -> None:
     """Record a stop that learned its venue half failed after the fact."""
     end(_new(telegram_id, network, state, reason, **kw), ok=False, error=error,
-        flatten_unconfirmed=flatten_unconfirmed)
+        flatten_unconfirmed=flatten_unconfirmed, stale_stop=stale_stop)
 
 
 def list_entries(telegram_id: int, network: str) -> list[tuple[str, dict]]:
@@ -202,6 +216,28 @@ def list_entries(telegram_id: int, network: str) -> list[tuple[str, dict]]:
             entry = None
         out.append((key, entry if isinstance(entry, dict) else {}))
     return out
+
+
+def list_interrupted() -> list[tuple[int, str, str, dict]]:
+    """``(telegram_id, network, key, entry)`` of every stop, of any user, that an
+    earlier process began and never finished. RAISES when unreadable."""
+    out: list[tuple[int, str, str, dict]] = []
+    for key, raw in _STORE.scan(PREFIX):
+        try:
+            entry = json.loads(raw) if isinstance(raw, str) else raw
+            uid, network = key[len(PREFIX):].split(":", 2)[:2]
+            if entry.get("status") == IN_PROGRESS and entry.get("boot_id") != BOOT_ID:
+                out.append((int(uid), network, key, entry))
+        except Exception:  # noqa: BLE001 - one malformed row must not hide the others
+            logger.warning("pending cleanup: unreadable record %s", key, exc_info=True)
+    return out
+
+
+def mark_interrupted(key: str, entry: dict) -> None:
+    """The owner has been told: from now on an ordinary unconfirmed stop."""
+    _STORE.put(key, dict(
+        entry, status=FAILED, flatten_unconfirmed=True, error="interrupted by a restart", at=time.time(),
+    ))
 
 
 def delete(key: str) -> None:

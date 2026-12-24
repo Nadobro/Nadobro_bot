@@ -161,7 +161,7 @@ def test_maker_offset_rests_buy_below_and_sell_above_mid():
         await ex.on_create()
         buy_px = ex.current_order.price
         assert buy_px == Decimal("100") * Decimal("0.999")  # 10 bp below mid
-        assert ex.current_order.amount_base == Decimal(100) / buy_px
+        assert ex.current_order.amount_base == Decimal("1.001")  # 100 / 99.9, down to the lot
 
         adapter2 = MockNadoAdapter(mid=Decimal(100))
         cfg2 = TWAPExecutorConfig(

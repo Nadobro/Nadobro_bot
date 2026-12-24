@@ -64,6 +64,8 @@ def _non_negative_decimal(value: object, default: str = "0") -> Decimal:
 
 
 class VolumeBotController(Controller):
+    resumes_interrupted_start = True
+
     def __init__(self, **kwargs: object) -> None:
         super().__init__(name="volume_bot", **kwargs)  # type: ignore[arg-type]
         raw_pair = str(self.cfg("trading_pair") or "").strip().upper()
@@ -246,6 +248,22 @@ class VolumeBotController(Controller):
         self.sold_quote = Decimal(0)
         self.sold_fee_quote = Decimal(0)
         self._accounted_sells: set = set()
+        # The same for the buys of the cycle: ids booked, and what they add up to
+        # as (base, quote, fee). ``entry_*`` is this plus the live order's fill.
+        self._accounted_buys: set = set()
+        self._booked_buy = (Decimal(0), Decimal(0), Decimal(0))
+        # Why the current order was taken off: "requote" / "cross". Empty = it ended
+        # by itself. Kept until its successor is placed, so that a cycle which is cut
+        # short goes on where it was.
+        self._leg_next = ""
+        # An order being placed: (executor, kind, amount). Still set on the next tick
+        # when a cycle timeout cut the placement short; see _claim_unclaimed.
+        self._unclaimed: Optional[tuple[OrderExecutor, str, Decimal]] = None
+        # Refused placements since the last order that went out, and the time before
+        # which none is tried again. Throttles are not counted against the leg.
+        self._refusals = 0
+        self._throttles = 0
+        self._retry_at = 0.0
         # Leg timers. ``leg_started_ts`` is set once per leg per cycle (the
         # cross deadline measures total leg age across requotes);
         # ``leg_quoted_ts`` resets on every placement (the requote timer).
@@ -266,6 +284,11 @@ class VolumeBotController(Controller):
     _MAX_SELL_ATTEMPTS = 5
     _MAX_REQUOTES_PER_CYCLE = 120
     _BAG_CHECK_SECONDS = 5.0
+    # A refused placement is tried again at a fresh price. The delay is longer than
+    # the price cache lives, or the same stale price would be refused again.
+    _REFUSED_RETRY_SECONDS = 10.0
+    _THROTTLE_RETRY_SECONDS = 2.0
+    _THROTTLE_RETRY_MAX_SECONDS = 30.0
 
     def _maker_fee_rate(self) -> Decimal:
         """Return positive maker fee cost as a fraction; rebates count as 0 cost."""
@@ -522,33 +545,31 @@ class VolumeBotController(Controller):
         self,
         side: TradeType,
         amount_base: Decimal,
-        price: Optional[Decimal],
+        price: Decimal,
         *,
         kind: str,
-        execution: ExecutionStrategy = ExecutionStrategy.LIMIT_MAKER,
-        position_action: PositionAction = PositionAction.OPEN,
-        ref_price: Optional[Decimal] = None,
         crosses_book: bool = False,
-    ) -> tuple[bool, Optional[OrderExecutor]]:
-        # MARKET carries no price (the venue fills at the touch); ``ref_price``
-        # still sizes the risk request so a taker order is never submitted to
-        # the risk engine as a $0 notional.
-        sizing_price = price if price is not None and price > 0 else (ref_price or Decimal(0))
-        cfg = OrderExecutorConfig(
-            self.trading_pair,
-            side,
-            amount_base,
-            execution,
-            price=price if execution is not ExecutionStrategy.MARKET else None,
-            leverage=1,
-            position_action=position_action,
-            # The vol bot's crossing legs stay LIMIT orders priced through the
-            # book, so nothing about the order says "taker" — the caller has to.
-            # Reporting only (RG-TAKERFLAG-1); it changes no order parameter.
-            crosses_book=crosses_book,
-        )
+    ) -> bool:
+        """Place the leg's next order and make it the leg's current one. False when
+        it did not go out: then ``_refused`` has set when to try again, or has ended
+        the run."""
+        # Both legs are LIMIT orders, never a bare MARKET: that one is an IOC at the
+        # client's own 1% slippage, far through the loss floor (AUDIT-VOL-2026-07-31 F1).
+        position_action = PositionAction.OPEN if side is TradeType.BUY else PositionAction.CLOSE
         ex = OrderExecutor(
-            cfg,
+            OrderExecutorConfig(
+                self.trading_pair,
+                side,
+                amount_base,
+                ExecutionStrategy.LIMIT if crosses_book else ExecutionStrategy.LIMIT_MAKER,
+                price=price,
+                leverage=1,
+                position_action=position_action,
+                # The vol bot's crossing legs stay LIMIT orders priced through the
+                # book, so nothing about the order says "taker" — the caller has to.
+                # Reporting only (RG-TAKERFLAG-1); it changes no order parameter.
+                crosses_book=crosses_book,
+            ),
             user_id=self.user_id,
             controller_id=self.id,
             adapter=self.adapter,
@@ -563,69 +584,140 @@ class VolumeBotController(Controller):
         # Safe on spot even though the adapter STRIPS reduce_only there (the venue
         # rejects it, error_code 5000): the exit is still bounded, by never_grow
         # plus the adapter's clamp down to the wallet balance.
-        _closing = position_action is PositionAction.CLOSE
-        ok = await self.spawn_executor(
-            ex, ExecutorRequest(
-                order_amount_quote=amount_base * sizing_price,
-                reduce_only=_closing, position_action=position_action,
-            )
+        request = ExecutorRequest(
+            order_amount_quote=amount_base * price,
+            reduce_only=side is TradeType.SELL, position_action=position_action,
         )
-        if ok and ex.order is not None:
-            self.last_order_digest = ex.order.id
-            self.last_order_kind = kind
-        return ok, ex if ok else None
+        self._unclaimed = (ex, kind, amount_base)
+        try:
+            ok = await self.spawn_executor(ex, request)
+        except Exception:
+            self._unclaimed = None
+            self._refused(ex, "executor_failed:unexpected error")
+            raise
+        self._unclaimed = None
+        if ok:
+            self._placed(ex, kind, amount_base)
+        else:
+            self._refused(ex, self.orchestrator.last_spawn_reason(self.id) or "")
+        return ok
 
-    def _mark_quoted(self, *, new_leg: bool) -> None:
+    def _placed(self, ex: OrderExecutor, kind: str, amount: Decimal) -> None:
         now = time.time()
+        if ex.config.side is TradeType.BUY:
+            new_leg = self.phase != "pending_fill"
+            self.phase, self.buy_id = "pending_fill", ex.id
+        else:
+            new_leg = self.phase != "pending_close_fill"
+            self.phase, self.sell_id = "pending_close_fill", ex.id
+            self.close_base_remaining = amount
         if new_leg:
             self.leg_started_ts = now
-            self.leg_crossed = False
             self._floor_block_logged = False
         self.leg_quoted_ts = now
+        self._leg_next = ""
+        self._refusals = self._throttles = 0
+        if ex.order is not None:
+            self.last_order_digest = ex.order.id
+        self.last_order_kind = kind
 
-    @staticmethod
-    def _buy_may_still_rest(buy_ex: Executor) -> bool:
-        """A stop that ended FAILED can leave its order live on the venue."""
-        state = getattr(getattr(buy_ex, "order", None), "state", None)
-        return state is not None and not getattr(state, "is_terminal", True)
+    def _refused(self, ex: OrderExecutor, reason: str) -> None:
+        """A placement that did not go out. One refusal is not the end of the run
+        (a post-only price that crossed, a gateway error, an empty budget): the leg
+        stays where it is and is placed again later, at a fresh price."""
+        if reason.startswith("controller_stopped"):
+            return
+        buying = ex.config.side is TradeType.BUY
+        if reason.startswith("execute_throttled:"):
+            self._throttles += 1
+            delay = min(self._THROTTLE_RETRY_MAX_SECONDS,
+                        self._THROTTLE_RETRY_SECONDS * 2 ** min(self._throttles - 1, 10))
+            self._retry_at = time.time() + delay
+            return
+        if reason.startswith("executor_failed:") and not ex.lost_untracked:
+            self._refusals += 1
+            self._retry_at = time.time() + self._REFUSED_RETRY_SECONDS
+            bound = self._MAX_BUY_RETRIES if buying else self._MAX_SELL_ATTEMPTS
+            logger.warning(
+                "volume_bot: %s refused (%s in a row): %s pair=%s controller=%s",
+                "buy" if buying else "sell", self._refusals, reason,
+                self.trading_pair, self.id,
+            )
+            # The way out of a position does not end on a counter once the session's
+            # loss limit was reached: nobody else watches what is held.
+            if self._refusals < bound or (not buying and self._emergency_exit_reason):
+                return
+            if buying and self.entry_base > 0:
+                self._refusals = 0
+                self._leg_next = "requote"       # no more of it: sell what was bought
+                return
+        self._complete("buy_spawn_failed" if buying else "sell_spawn_failed")
+
+    def _claim_unclaimed(self) -> None:
+        """Take over the order of a placement that a cycle timeout cut short. The
+        orchestrator finished it meanwhile: what it filled is the leg's, and an order
+        that rested was cancelled."""
+        if self._unclaimed is None:
+            return
+        ex, kind, amount = self._unclaimed
+        self._unclaimed = None
+        if ex.order is not None:
+            self._placed(ex, kind, amount)
+            self._leg_next = "requote"       # its cancel was ours, not a venue reject
+        elif ex.lost_untracked:
+            self._refused(ex, "executor_failed:reply lost")
+
+    async def _ended_for_good(self, ex: Executor) -> bool:
+        """Take the order off, and say whether what it filled is known for good. Until
+        then nothing may be placed in its stead: a fill that beat the cancel can be
+        listed several seconds later, and the same amount would be traded twice."""
+        if not ex.is_terminated:
+            await self.orchestrator.stop(ex.id)
+        return ex.is_terminated and (
+            not isinstance(ex, OrderExecutor) or await ex.confirm_final())
+
+    # -- buy leg -------------------------------------------------------------
 
     async def _hold_buys_for_loss_limit(self) -> bool:
         """While a loss limit is hit: pull a working buy, sell what it bought, then
-        sit flat between cycles. True when this tick is fully handled here; the
-        sell side is never touched. ``cycle_gap`` restarts the loop by itself once
-        the limit clears."""
-        if not self.loss_halt:
-            return False
+        sit flat between cycles. True when this tick is fully handled here; the sell
+        side is never touched. ``cycle_gap`` restarts the loop by itself once the
+        limit clears."""
         if self.phase == "pending_fill" and self.buy_id is not None:
             buy_ex = self.orchestrator.get(self.buy_id)
-            if buy_ex is None:
-                return False
-            was_cross = self.last_order_kind == "buy_cross"
-            if not buy_ex.is_terminated or self._buy_may_still_rest(buy_ex):
-                await self.orchestrator.stop(buy_ex.id)  # type: ignore[attr-defined]
-                if not buy_ex.is_terminated or self._buy_may_still_rest(buy_ex):
-                    return True                          # cancel unconfirmed: retry
-            if was_cross:
-                self._merge_buy_fill(buy_ex)
-            else:
-                self._sync_buy_progress(buy_ex)
-            self.buy_id = None
-            if self.entry_base > 0:
-                self.session_volume_usd += self.entry_quote
-                self.phase = "filled_wait_close"
-                await self._start_sell_cycle()
-            else:
-                self.phase = "cycle_gap"
-            return True
-        if self.phase == "cycle_gap":
-            return True
-        if self.phase == "market_closed":
-            return self.entry_base - self.sold_base <= 0
-        return False
+            if buy_ex is not None:
+                self._leg_next = "requote"       # sells what is held; _place_buy buys nothing
+                await self._after_buy(buy_ex)
+                return True
+        return self.phase == "cycle_gap" or (
+            self.phase == "market_closed" and self.entry_base - self.sold_base <= 0)
 
     async def _start_buy_cycle(self) -> bool:
         if self.loss_halt:
             self.phase = "cycle_gap"
+            return False
+        self.sell_id = None
+        self.leg_crossed = False
+        self.entry_base = Decimal(0)
+        self.entry_quote = Decimal(0)
+        self.entry_fee_quote = Decimal(0)
+        self.entry_price = Decimal(0)
+        self.entry_fill_ts = 0.0
+        self.close_base_remaining = Decimal(0)
+        self.sold_base = Decimal(0)
+        self.sold_quote = Decimal(0)
+        self.sold_fee_quote = Decimal(0)
+        self._accounted_sells.clear()
+        self._accounted_buys.clear()
+        self._booked_buy = (Decimal(0), Decimal(0), Decimal(0))
+        if self.phase == "pending_fill":
+            self.phase = "cycle_gap"         # the last buy found no taker: a new leg
+        return await self._place_buy()
+
+    async def _place_buy(self) -> bool:
+        """Buy what the leg still lacks at the fresh touch."""
+        if self.loss_halt:
+            self.phase, self._leg_next = "cycle_gap", ""
             return False
         touch = await self._touch()
         if touch is None:
@@ -633,90 +725,78 @@ class VolumeBotController(Controller):
             return False
         self._exit_market_closed()
         bid, ask = touch
+        crosses = True
         if self.taker_mode:
-            # v4: take the ask. Executed as a MARKETABLE LIMIT priced through
-            # the ask — it crosses the book and fills immediately as taker, but
-            # a bare MARKET is an IOC at 1% slippage (F1) that could overspend
-            # the risk-approved cycle size. Size off the ask so the notional
-            # lands on the user's margin.
-            if ask <= 0:
-                self._complete("invalid_buy_price")
-                return False
-            slip = self.taker_slippage_bp / Decimal(10000)
-            buy_cap = self._snap(ask * (Decimal(1) + slip), self._tick(), up=True)
-            amount_base = self.total_amount_quote / ask
-            ok, ex = await self._spawn_order(
-                TradeType.BUY, amount_base, buy_cap, kind="buy_taker",
-                execution=ExecutionStrategy.LIMIT, ref_price=ask,
-                crosses_book=True,
-            )
+            # v4: take the ask. Executed as a MARKETABLE LIMIT priced through the
+            # ask. Size off the ask so the notional lands on the user's margin.
+            kind, sizing = "buy_taker", ask
+            price = self._snap(
+                ask * (Decimal(1) + self.taker_slippage_bp / Decimal(10000)),
+                self._tick(), up=True)
+        elif self.leg_crossed:
+            kind = "buy_cross"
+            price = sizing = self._snap(
+                ask * (Decimal(1) + self.cross_slippage_bp / Decimal(10000)),
+                self._tick(), up=True)
         else:
-            buy_price = self._buy_price(bid, ask)
-            if buy_price <= 0:
-                self._complete("invalid_buy_price")
-                return False
-            amount_base = self.total_amount_quote / buy_price
-            ok, ex = await self._spawn_order(
-                TradeType.BUY, amount_base, buy_price, kind="buy"
-            )
-        if ok and ex is not None:
-            self.buy_id = ex.id
-            self.sell_id = None
-            self.phase = "pending_fill"
-            self._mark_quoted(new_leg=True)
-            self.entry_base = Decimal(0)
-            self.entry_quote = Decimal(0)
-            self.entry_fee_quote = Decimal(0)
-            self.entry_price = Decimal(0)
-            self.entry_fill_ts = 0.0
-            self.close_base_remaining = Decimal(0)
-            self.sold_base = Decimal(0)
-            self.sold_quote = Decimal(0)
-            self.sold_fee_quote = Decimal(0)
-            self._accounted_sells.clear()
-            return True
-        self._complete("buy_spawn_failed")
-        return False
+            kind, crosses = "buy", False
+            price = sizing = self._buy_price(bid, ask)
+        if price <= 0 or sizing <= 0:
+            self._complete("invalid_buy_price")
+            return False
+        amount = (self.total_amount_quote - self.entry_quote) / sizing
+        return await self._spawn_order(
+            TradeType.BUY, amount, price, kind=kind, crosses_book=crosses)
 
     async def _requote_buy(self, buy_ex: Executor) -> bool:
         """Cancel the resting buy and re-place at the fresh touch. A partial
         fill flips the cycle to the sell leg for what we actually hold."""
         self.requotes += 1
-        await self.orchestrator.stop(buy_ex.id)  # type: ignore[attr-defined]
-        self._sync_buy_progress(buy_ex)
-        if self.entry_base > 0:
+        self._leg_next = "requote"
+        return await self._after_buy(buy_ex)
+
+    async def _after_buy(self, buy_ex: Executor) -> bool:
+        """The buy has ended, or is being taken off for ``_leg_next``: book it and
+        go on with the leg."""
+        if not await self._ended_for_good(buy_ex):
+            return False
+        self._book_buy_fill(buy_ex)
+        rest = self.total_amount_quote - self.entry_quote
+        if self.entry_base > 0 and not (
+            self._leg_next == "cross" and self._buy_rest_placeable(rest)
+        ):
+            # Fully or PARTIALLY filled: round-trip what we actually hold.
+            # Completing here without selling would strand the bought base in
+            # the user's wallet.
+            self._attribute_fill(crossed=self.taker_mode or self.leg_crossed)
             self.session_volume_usd += self.entry_quote
             self.phase = "filled_wait_close"
             await self._start_sell_cycle()
             return True
-        if self.taker_mode:
-            # Re-place with TAKER geometry (marketable through the ask), not
-            # the maker join below — otherwise a taker requote would silently
-            # post a passive maker bid. Nothing filled, so the per-cycle reset
-            # inside _start_buy_cycle is a no-op.
-            return await self._start_buy_cycle()
-        touch = await self._touch()
-        if touch is None:
-            self._enter_market_closed()
+        if self._leg_next:
+            return await self._place_buy()
+        # Ended by itself with zero fill (post-only reject / venue cancel):
+        # requote a bounded number of times before giving up.
+        if self.buy_retries >= self._MAX_BUY_RETRIES:
+            self._complete("no_fill")
             return False
-        buy_price = self._buy_price(*touch)
-        if buy_price <= 0:
-            self._complete("invalid_buy_price")
-            return False
-        amount_base = self.total_amount_quote / buy_price
-        ok, ex = await self._spawn_order(TradeType.BUY, amount_base, buy_price, kind="buy")
-        if ok and ex is not None:
-            self.buy_id = ex.id
-            self._mark_quoted(new_leg=False)
-            return True
-        self._complete("buy_spawn_failed")
-        return False
+        self.buy_retries += 1
+        logger.warning(
+            "volume_bot: buy terminated unfilled; requoting (%s/%s) "
+            "pair=%s controller=%s",
+            self.buy_retries, self._MAX_BUY_RETRIES, self.trading_pair, self.id,
+        )
+        return await self._start_buy_cycle()
+
+    # -- sell leg ------------------------------------------------------------
 
     async def _start_sell_cycle(self, amount_base: Optional[Decimal] = None) -> bool:
         amount = amount_base if amount_base is not None else (self.entry_base - self.sold_base)
         if amount <= 0:
             self._complete("sell_nothing_to_close")
             return False
+        if self.phase != "pending_close_fill":
+            self.leg_crossed = False         # a new leg starts by resting
         touch = await self._touch()
         if touch is None:
             # Holding inventory with a dead book: wait for the market to
@@ -725,89 +805,100 @@ class VolumeBotController(Controller):
             self.close_base_remaining = amount
             return False
         self._exit_market_closed()
-        if self.taker_mode:
-            # Every sell path (first close, requote remainder, cross remainder,
-            # market-closed resume) funnels through the patient gate here, so
-            # no caller has to know about it.
-            return await self._taker_sell_now(amount, touch)
-        sell_price = self._sell_price(*touch)
-        if sell_price <= 0:
+        bid, ask = touch
+        # Every sell path (first close, requote remainder, cross remainder,
+        # market-closed resume) funnels through here. Taker mode has no profit
+        # gate (v4.1, user directive 2026-07-31): a cycle is buy-then-sell back to
+        # back and the bot is FLAT between cycles.
+        kind, crosses, price = "sell", False, Decimal(0)
+        if self._emergency_exit_reason or self.leg_crossed:
+            # An emergency exit prices through the floor on purpose: the session
+            # limit is the larger budget and it has been reached.
+            if self._emergency_exit_reason or not self._cross_below_floor(bid):
+                kind, crosses = "sell_cross", True
+                price = bid * (Decimal(1) - self.cross_slippage_bp / Decimal(10000))
+            else:
+                self.leg_crossed = False
+        elif self.taker_mode:
+            kind, crosses = "sell_taker", True
+            price = bid * (Decimal(1) - self.taker_slippage_bp / Decimal(10000))
+        price = self._snap(price, self._tick(), up=False) if crosses else self._sell_price(bid, ask)
+        if price <= 0:
             self._complete("invalid_sell_price")
             return False
-        ok, ex = await self._spawn_order(
-            TradeType.SELL,
-            amount,
-            sell_price,
-            kind="sell",
-            position_action=PositionAction.CLOSE,
-        )
-        if ok and ex is not None:
-            self.sell_id = ex.id
-            self.close_base_remaining = amount
-            new_leg = self.phase != "pending_close_fill"
-            self.phase = "pending_close_fill"
-            self._mark_quoted(new_leg=new_leg)
-            return True
-        self._complete("sell_spawn_failed")
-        return False
-
-    async def _taker_sell_now(
-        self, amount: Decimal, touch: tuple[Decimal, Decimal]
-    ) -> bool:
-        """Sell the whole position immediately as taker. No profit gate.
-
-        v4.1 (user directive 2026-07-31): PnL is not the objective — volume
-        is. The v4 patient gate (wait for a price above entry that also clears
-        both legs' fees) is gone, so a cycle is buy-then-sell back to back and
-        the bot is FLAT between cycles. That is what makes the session loss
-        limit a sufficient bound: there is no held bag for it to miss.
-
-        Execution is still a MARKETABLE LIMIT rather than a naked MARKET —
-        that is an execution-safety bound, not a profit gate.
-        ``place_market_order`` is an IOC priced 1% through the touch by default
-        and the adapter never overrides it, so a bare MARKET could fill ~99bp
-        away from the book (AUDIT-VOL-2026-07-31 F1). A limit priced
-        ``vol_taker_slippage_bp`` through the bid crosses and fills at once,
-        with a hard worst-case price.
-        """
-        bid, _ask = touch
-        if bid <= 0:
-            self._enter_market_closed()
-            self.close_base_remaining = amount
-            return False
-        slip = self.taker_slippage_bp / Decimal(10000)
-        sell_cap = self._snap(bid * (Decimal(1) - slip), self._tick(), up=False)
-        if sell_cap <= 0:
-            self._complete("invalid_sell_price")
-            return False
-        ok, ex = await self._spawn_order(
-            TradeType.SELL, amount, sell_cap, kind="sell_taker",
-            execution=ExecutionStrategy.LIMIT,
-            position_action=PositionAction.CLOSE, ref_price=bid,
-            crosses_book=True,
-        )
-        if ok and ex is not None:
-            self.sell_id = ex.id
-            self.close_base_remaining = amount
-            new_leg = self.phase != "pending_close_fill"
-            self.phase = "pending_close_fill"
-            self._mark_quoted(new_leg=new_leg)
-            return True
-        self._complete("sell_spawn_failed")
-        return False
+        ok = await self._spawn_order(
+            TradeType.SELL, amount, price, kind=kind, crosses_book=crosses)
+        if not ok and self.phase not in ("pending_close_fill", "done"):
+            self.phase = "filled_wait_close"
+        return ok
 
     async def _requote_sell(self, sell_ex: Executor) -> bool:
         """Cancel the resting sell and re-place the remainder at the fresh
         touch. v2 had no sell requote at all — one resting sell above a
         falling market stalled the session forever (8.5 h in prod)."""
         self.requotes += 1
-        await self.orchestrator.stop(sell_ex.id)  # type: ignore[attr-defined]
-        self._book_sell_fill(sell_ex)
+        self._leg_next = "requote"
+        return await self._after_sell(sell_ex)
+
+    async def _after_sell(self, sell_ex: Executor) -> bool:
+        """The sell has ended, or is being taken off for ``_leg_next``: book it and
+        go on with the leg."""
+        if not await self._ended_for_good(sell_ex):
+            return False
+        if self._book_sell_fill(sell_ex) and not self._leg_next:
+            self._attribute_fill(crossed=self.taker_mode or self.leg_crossed)
         remaining = self.entry_base - self.sold_base
-        if remaining <= 0:
-            self._finish_cycle_and_continue_marker = True
-            return True
-        return await self._start_sell_cycle(remaining)
+        if remaining > 0 and self._sell_remainder_placeable(remaining):
+            if not self._leg_next and not self._emergency_exit_reason:
+                if self.sell_attempts >= self._MAX_SELL_ATTEMPTS:
+                    # AUDIT-VOL-2026-07-31 F4: attempts are exhausted but this
+                    # is a REAL, sellable position — not dust. Falling through
+                    # to _after_cycle() would zero entry_base in the next
+                    # _start_buy_cycle and buy AGAIN on top of it, accumulating
+                    # orphaned spot the controller can no longer see (and
+                    # booking a phantom full-notional realized loss). End the
+                    # session instead and leave the bag visible to the user.
+                    logger.error(
+                        "volume_bot: %s base still unsold after %s attempts — "
+                        "STOPPING the session rather than buying on top of it "
+                        "pair=%s controller=%s",
+                        remaining, self.sell_attempts, self.trading_pair, self.id,
+                    )
+                    # Book what this cycle DID trade before stopping —
+                    # returning straight to _complete skipped _finish_cycle,
+                    # losing the sold volume and the realized loss from the
+                    # session totals (and so from the loss limit).
+                    self._finish_cycle()
+                    self.close_base_remaining = remaining
+                    self._complete("unsold_inventory")
+                    return False
+                self.sell_attempts += 1
+                self._leg_next = "requote"   # counted once, however often it is refused
+            return await self._start_sell_cycle(remaining)
+        if remaining > 0:
+            # Never quietly strand inventory: only what the venue cannot take.
+            logger.warning(
+                "volume_bot: %s base unsold after %s sell attempts "
+                "(venue dust) — finishing cycle with the residue held "
+                "pair=%s controller=%s",
+                remaining, self.sell_attempts, self.trading_pair, self.id,
+            )
+        await self._after_cycle()
+        return True
+
+    def _cross_below_floor(self, bid: Decimal) -> bool:
+        floor = self._sell_floor()
+        px = bid * (Decimal(1) - self.cross_slippage_bp / Decimal(10000))
+        blocked = floor > 0 and px < floor
+        if blocked and not self._floor_block_logged:
+            self._floor_block_logged = True
+            logger.warning(
+                "volume_bot: cross held — cross price %s is below the loss "
+                "floor %s; sell keeps resting until the bid recovers or the "
+                "session loss limit is reached pair=%s controller=%s",
+                px, floor, self.trading_pair, self.id,
+            )
+        return blocked
 
     async def _cross_leg(
         self, ex: Executor, side: TradeType,
@@ -818,17 +909,13 @@ class VolumeBotController(Controller):
         if touch is None:
             touch = await self._touch()
         if touch is None:
-            if side is TradeType.SELL:
-                # VOL-CROSS-ORPHANS-SELL: the sell is still LIVE on the venue.
-                # Flipping to market_closed here made the next tick place a
-                # SECOND sell for the same base without cancelling this one —
-                # two fills against one buy, the extra out of the user's own
-                # coins. One unreadable book is not a closed market: leave the
-                # resting sell as it is and try again next tick.
-                return False
-            self._enter_market_closed()
+            # VOL-CROSS-ORPHANS-SELL: the order is still LIVE on the venue.
+            # Flipping to market_closed here made the next tick place a SECOND
+            # one for the same base without cancelling this one — for a sell the
+            # extra came out of the user's own coins, for a buy it was bought
+            # twice. One unreadable book is not a closed market: leave the
+            # resting order as it is and try again next tick.
             return False
-        bid, ask = touch
         self._cross_floor_blocked = False
         if side is TradeType.SELL and not self._emergency_exit_reason:
             # VOL-STUCK-BAG: decide BEFORE touching anything. This check used to
@@ -837,80 +924,29 @@ class VolumeBotController(Controller):
             # the leg and the bag rested at the floor indefinitely. A blocked
             # cross now leaves the leg exactly as it was and is retried; the
             # session loss limit (judged with the bag) is what ends the wait.
-            floor = self._sell_floor()
-            cross_px = bid * (Decimal(1) - self.cross_slippage_bp / Decimal(10000))
-            if floor > 0 and cross_px < floor:
+            if self._cross_below_floor(touch[0]):
                 self._cross_floor_blocked = True
-                if not self._floor_block_logged:
-                    self._floor_block_logged = True
-                    logger.warning(
-                        "volume_bot: cross held — cross price %s is below the loss "
-                        "floor %s; sell keeps resting until the bid recovers or the "
-                        "session loss limit is reached pair=%s controller=%s",
-                        cross_px, floor, self.trading_pair, self.id,
-                    )
                 return False
         self.crosses += 1
         self.leg_crossed = True
         # Track quote notional crossed so the per-leg taker budget
         # (vol_max_taker_frac) can actually bind — without this the "never
         # cross more than N% of the leg" brake has nothing to measure.
-        try:
-            _rem = self.entry_base - self.sold_base
-            _px = self.entry_price if self.entry_price > 0 else Decimal(0)
-            self.crossed_quote += (
-                (_rem * _px) if (side is TradeType.SELL and _rem > 0 and _px > 0)
-                else max(Decimal(0), self.total_amount_quote - self.entry_quote)
-            )
-        except Exception:  # noqa: BLE001  # policy: degrade-ok(telemetry only)
-            pass
-        await self.orchestrator.stop(ex.id)  # type: ignore[attr-defined]
-        slip = self.cross_slippage_bp / Decimal(10000)
-        tick = self._tick()
-        if side is TradeType.BUY:
-            self._sync_buy_progress(ex)
-            remaining_quote = self.total_amount_quote - self.entry_quote
-            if remaining_quote <= 0:
-                return True
-            px = self._snap(ask * (Decimal(1) + slip), tick, up=True)
-            amount = remaining_quote / px
-            ok, new_ex = await self._spawn_order(
-                TradeType.BUY, amount, px, kind="buy_cross",
-                execution=ExecutionStrategy.LIMIT, crosses_book=True,
-            )
-            if ok and new_ex is not None:
-                self.buy_id = new_ex.id
-                self.leg_quoted_ts = time.time()
-                return True
-            self._complete("buy_spawn_failed")
-            return False
-        self._book_sell_fill(ex)
-        remaining = self.entry_base - self.sold_base
-        if remaining <= 0:
-            self._finish_cycle_and_continue_marker = True
-            return True
-        # The floor was checked before anything was cancelled (above). An
-        # emergency exit prices through it on purpose: the session limit is the
-        # larger budget and it has been reached.
-        px = self._snap(bid * (Decimal(1) - slip), tick, up=False)
-        ok, new_ex = await self._spawn_order(
-            TradeType.SELL, remaining, px, kind="sell_cross",
-            execution=ExecutionStrategy.LIMIT, crosses_book=True,
-            position_action=PositionAction.CLOSE,
-        )
-        if ok and new_ex is not None:
-            self.sell_id = new_ex.id
-            self.close_base_remaining = remaining
-            self.leg_quoted_ts = time.time()
-            return True
-        self._complete("sell_spawn_failed")
-        return False
+        if side is TradeType.SELL:
+            self.crossed_quote += max(
+                Decimal(0), (self.entry_base - self.sold_base) * self.entry_price)
+        else:
+            self.crossed_quote += max(Decimal(0), self.total_amount_quote - self.entry_quote)
+        self._leg_next = "cross"
+        return await (self._after_buy(ex) if side is TradeType.BUY else self._after_sell(ex))
 
     # -- market-hours wait ----------------------------------------------------
 
     def _enter_market_closed(self) -> None:
         self.market_closed = True
-        if self.phase not in ("done",):
+        # A buy that is part filled goes on with its leg when the book is back: the
+        # resume from "market_closed" sells what is held without booking the buy.
+        if self.phase != "done" and not (self.phase == "pending_fill" and self.entry_base > 0):
             self.phase = "market_closed"
         if not self._market_closed_logged:
             self._market_closed_logged = True
@@ -944,46 +980,49 @@ class VolumeBotController(Controller):
             return False
         return True
 
+    def _buy_rest_placeable(self, rest_quote: Decimal) -> bool:
+        """A rest under the venue minimum is not bought: the client would grow the
+        order to the minimum, and the cycle would cost more than the user's size."""
+        try:
+            minimum = self.adapter.min_notional(self.trading_pair)
+        except Exception:  # noqa: BLE001 - unknown: the client applies its own minimum
+            minimum = Decimal(0)
+        return rest_quote > 0 and rest_quote >= minimum
+
     def _sync_buy_progress(self, buy_ex: object) -> None:
+        """``entry_*`` = the buys booked in this cycle plus this order's fill so far."""
+        base, quote, fee = self._booked_buy
         order = getattr(buy_ex, "order", None)
-        if order is None:
+        if order is not None and getattr(buy_ex, "id", None) not in self._accounted_buys:
+            base += _dec(getattr(order, "filled_base", 0) or 0)
+            quote += _dec(getattr(order, "filled_quote", 0) or 0)
+            fee += _dec(getattr(order, "fee_quote", 0) or 0)
+        if base <= 0:
             return
-        filled_base = _dec(getattr(order, "filled_base", 0) or 0)
-        if filled_base <= 0:
-            return
-        self.entry_base = filled_base
-        self.entry_quote = _dec(getattr(order, "filled_quote", 0) or 0)
-        self.entry_fee_quote = _dec(getattr(order, "fee_quote", 0) or 0)
-        self.entry_price = self.entry_quote / self.entry_base if self.entry_base > 0 else Decimal(0)
+        self.entry_base, self.entry_quote, self.entry_fee_quote = base, quote, fee
+        self.entry_price = quote / base
         if self.entry_fill_ts <= 0:
             self.entry_fill_ts = time.time()
 
-    def _merge_buy_fill(self, buy_ex: object) -> None:
-        """Accumulate a cross-order buy fill ON TOP of the maker portion (the
-        maker executor was already folded into entry_* before the cross)."""
-        order = getattr(buy_ex, "order", None)
-        if order is None:
-            return
-        filled_base = _dec(getattr(order, "filled_base", 0) or 0)
-        if filled_base <= 0:
-            return
-        self.entry_base += filled_base
-        self.entry_quote += _dec(getattr(order, "filled_quote", 0) or 0)
-        self.entry_fee_quote += _dec(getattr(order, "fee_quote", 0) or 0)
-        self.entry_price = self.entry_quote / self.entry_base if self.entry_base > 0 else Decimal(0)
-        if self.entry_fill_ts <= 0:
-            self.entry_fill_ts = time.time()
+    def _book_buy_fill(self, buy_ex: Executor) -> None:
+        """Book an ended buy exactly once."""
+        self._sync_buy_progress(buy_ex)
+        if buy_ex.id not in self._accounted_buys:
+            self._accounted_buys.add(buy_ex.id)
+            self._booked_buy = (self.entry_base, self.entry_quote, self.entry_fee_quote)
 
-    def _book_sell_fill(self, sell_ex: object) -> None:
-        """Book a sell executor's fill exactly once."""
+    def _book_sell_fill(self, sell_ex: object) -> bool:
+        """Book a sell executor's fill exactly once. True when this call did it."""
         order = getattr(sell_ex, "order", None)
         sid = str(getattr(sell_ex, "id", "") or "")
-        if order is not None and sid and sid not in self._accounted_sells:
+        new = order is not None and bool(sid) and sid not in self._accounted_sells
+        if new:
             self._accounted_sells.add(sid)
             self.sold_base += _dec(getattr(order, "filled_base", 0) or 0)
             self.sold_quote += _dec(getattr(order, "filled_quote", 0) or 0)
             self.sold_fee_quote += _dec(getattr(order, "fee_quote", 0) or 0)
         self.close_base_remaining = max(Decimal(0), self.entry_base - self.sold_base)
+        return new
 
     def _attribute_fill(self, *, crossed: bool) -> None:
         """Count a booked leg as maker or taker for the execution report."""
@@ -1007,10 +1046,6 @@ class VolumeBotController(Controller):
         # is bounded by it, so after 120 cumulative requotes the rescue would
         # stop firing and the stall would come back (self-review 2026-07-31).
         self.requotes = 0
-
-    # Set by requote/cross paths when the remainder went to zero mid-transition
-    # (the fill landed between our cancel and the re-place).
-    _finish_cycle_and_continue_marker = False
 
     async def _after_cycle(self) -> None:
         self._finish_cycle()
@@ -1043,18 +1078,21 @@ class VolumeBotController(Controller):
     # -- lifecycle --------------------------------------------------------------
 
     async def on_start(self) -> None:
+        self.phase = "cycle_gap"             # what a start that is refused goes on from
         await self._start_buy_cycle()
 
     async def on_tick(self) -> None:
         for ex in self.my_executors(active_only=True):
             await self.orchestrator.tick(ex.id)
 
-        if self._finish_cycle_and_continue_marker:
-            self._finish_cycle_and_continue_marker = False
-            await self._after_cycle()
+        if self.orchestrator.finishing(self.id):
+            return                           # what it placed is not known yet
+        self._claim_unclaimed()
+        if self.completed:
             return
-
-        if await self._hold_buys_for_loss_limit():
+        if self.loss_halt and await self._hold_buys_for_loss_limit():
+            return
+        if time.time() < self._retry_at:
             return
 
         if self.phase == "market_closed":
@@ -1084,14 +1122,10 @@ class VolumeBotController(Controller):
             buy_ex = self.orchestrator.get(self.buy_id)
             if buy_ex is None:
                 return
-            was_cross = self.last_order_kind == "buy_cross" and buy_ex.id == self.buy_id
-            if not buy_ex.is_terminated:
-                if not was_cross:
-                    # Live partial visibility (metrics + market-closed sell
-                    # sizing). Cross orders merge at termination instead —
-                    # syncing them here would overwrite the maker portion.
-                    self._sync_buy_progress(buy_ex)
-                leg_age = now - self.leg_started_ts if self.leg_started_ts else 0.0
+            if not buy_ex.is_terminated and not self._leg_next:
+                was_cross = self.last_order_kind == "buy_cross"
+                # Live partial visibility (metrics + market-closed sell sizing).
+                self._sync_buy_progress(buy_ex)
                 quote_age = now - self.leg_quoted_ts if self.leg_quoted_ts else 0.0
                 # Cross-on-deadline is a MAKER mechanic (we are already
                 # crossing in taker mode), so it stays off here.
@@ -1106,7 +1140,7 @@ class VolumeBotController(Controller):
                 # sweep RESTS. Without this the leg would sit forever holding
                 # a partial fill, with both maker rescues disabled.
                 if (
-                    self.taker_mode
+                    (self.taker_mode or was_cross)
                     and self.taker_fill_timeout_seconds > 0
                     and quote_age >= self.taker_fill_timeout_seconds
                     and self.requotes < self._MAX_REQUOTES_PER_CYCLE
@@ -1125,64 +1159,30 @@ class VolumeBotController(Controller):
                     self.chases += 1
                     await self._requote_buy(buy_ex)
                 return
-            if was_cross:
-                self._merge_buy_fill(buy_ex)
-            else:
-                self._sync_buy_progress(buy_ex)
-            if self.entry_base > 0:
-                # Fully or PARTIALLY filled then terminated: round-trip what we
-                # actually hold. Completing here without selling would strand
-                # the bought base in the user's wallet.
-                self._attribute_fill(crossed=self.taker_mode or self.leg_crossed)
-                self.session_volume_usd += self.entry_quote
-                self.phase = "filled_wait_close"
-                await self._start_sell_cycle()
-                return
-            # Terminated with zero fill (post-only reject / venue cancel):
-            # requote a bounded number of times before giving up.
-            if self.buy_retries < self._MAX_BUY_RETRIES:
-                self.buy_retries += 1
-                logger.warning(
-                    "volume_bot: buy terminated unfilled; requoting (%s/%s) "
-                    "pair=%s controller=%s",
-                    self.buy_retries, self._MAX_BUY_RETRIES, self.trading_pair, self.id,
-                )
-                await self._start_buy_cycle()
-                return
-            self._complete("no_fill")
+            await self._after_buy(buy_ex)
             return
 
         if self.phase == "filled_wait_close":
-            # A sell spawn raised mid-transition on a previous tick. Retry
-            # rather than strand the held base in a phase no branch serviced.
-            if self.sell_attempts < self._MAX_SELL_ATTEMPTS:
-                self.sell_attempts += 1
-                await self._start_sell_cycle()
-            else:
-                self._complete("sell_spawn_failed")
+            # The sell did not go out on a previous tick. Try again rather than
+            # strand the held base in a phase no branch serviced.
+            await self._start_sell_cycle()
             return
 
         if self.phase == "cycle_gap":
-            # The next cycle's buy spawn raised mid-transition. Retry bounded.
-            if self.buy_retries < self._MAX_BUY_RETRIES:
-                self.buy_retries += 1
-                await self._start_buy_cycle()
-            else:
-                self._complete("buy_respawn_failed")
+            await self._start_buy_cycle()
             return
 
         if self.phase == "pending_close_fill" and self.sell_id is not None:
             sell_ex = self.orchestrator.get(self.sell_id)
             if sell_ex is None:
                 return
-            if not sell_ex.is_terminated:
+            if not sell_ex.is_terminated and not self._leg_next:
                 order = getattr(sell_ex, "order", None)
                 if order is not None:
                     live_filled = _dec(getattr(order, "filled_base", 0) or 0)
                     self.close_base_remaining = max(
                         Decimal(0), self.entry_base - self.sold_base - live_filled
                     )
-                leg_age = now - self.leg_started_ts if self.leg_started_ts else 0.0
                 quote_age = now - self.leg_quoted_ts if self.leg_quoted_ts else 0.0
                 was_cross = self.last_order_kind == "sell_cross"
                 # VOL-STUCK-BAG: stop on the session limit while inventory is
@@ -1222,11 +1222,14 @@ class VolumeBotController(Controller):
                 # leaving the user holding the unsold remainder. Re-place it at
                 # the fresh bid — an exit must never be left to linger.
                 if (
-                    self.taker_mode
+                    (self.taker_mode or was_cross)
                     and self.taker_fill_timeout_seconds > 0
                     and quote_age >= self.taker_fill_timeout_seconds
                     and self.requotes < self._MAX_REQUOTES_PER_CYCLE
                 ):
+                    # What a cross left goes back to resting; it is crossed again
+                    # when the schedule and the loss floor say so.
+                    self.leg_crossed = False
                     await self._requote_sell(sell_ex)
                     return
                 if (
@@ -1240,48 +1243,7 @@ class VolumeBotController(Controller):
                     await self._requote_sell(sell_ex)
                     return
                 return
-            self._book_sell_fill(sell_ex)
-            self._attribute_fill(crossed=self.taker_mode or self.leg_crossed)
-            remaining = self.entry_base - self.sold_base
-            if remaining > 0:
-                # Partial close: re-place the remainder unless it is venue dust
-                # or we are out of attempts — never quietly strand inventory.
-                if (
-                    self.sell_attempts < self._MAX_SELL_ATTEMPTS
-                    and self._sell_remainder_placeable(remaining)
-                ):
-                    self.sell_attempts += 1
-                    await self._start_sell_cycle(remaining)
-                    return
-                if self._sell_remainder_placeable(remaining):
-                    # AUDIT-VOL-2026-07-31 F4: attempts are exhausted but this
-                    # is a REAL, sellable position — not dust. Falling through
-                    # to _after_cycle() would zero entry_base in the next
-                    # _start_buy_cycle and buy AGAIN on top of it, accumulating
-                    # orphaned spot the controller can no longer see (and
-                    # booking a phantom full-notional realized loss). End the
-                    # session instead and leave the bag visible to the user.
-                    logger.error(
-                        "volume_bot: %s base still unsold after %s attempts — "
-                        "STOPPING the session rather than buying on top of it "
-                        "pair=%s controller=%s",
-                        remaining, self.sell_attempts, self.trading_pair, self.id,
-                    )
-                    # Book what this cycle DID trade before stopping —
-                    # returning straight to _complete skipped _finish_cycle,
-                    # losing the sold volume and the realized loss from the
-                    # session totals (and so from the loss limit).
-                    self._finish_cycle()
-                    self.close_base_remaining = remaining
-                    self._complete("unsold_inventory")
-                    return
-                logger.warning(
-                    "volume_bot: %s base unsold after %s sell attempts "
-                    "(venue dust) — finishing cycle with the residue held "
-                    "pair=%s controller=%s",
-                    remaining, self.sell_attempts, self.trading_pair, self.id,
-                )
-            await self._after_cycle()
+            await self._after_sell(sell_ex)
 
     def volume_metrics(self) -> dict:
         volume_done = self.session_volume_usd

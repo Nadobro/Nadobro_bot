@@ -12,6 +12,7 @@ import json
 import logging
 import os
 
+from src.nadobro.llm.provider_runtime import native_client_limits
 from src.nadobro.utils.env import env_int
 import time
 from datetime import datetime, timezone
@@ -121,7 +122,9 @@ def _get_xai_client():
     if not api_key:
         return None
     from openai import OpenAI
-    _xai_client = OpenAI(base_url="https://api.x.ai/v1", api_key=api_key)
+    _xai_client = OpenAI(
+        base_url="https://api.x.ai/v1", api_key=api_key, **native_client_limits("xai"),
+    )
     return _xai_client
 
 
@@ -134,7 +137,7 @@ def _get_openai_client():
     if not api_key:
         return None
     from openai import OpenAI
-    _openai_client = OpenAI(api_key=api_key)
+    _openai_client = OpenAI(api_key=api_key, **native_client_limits("openai"))
     return _openai_client
 
 
@@ -373,20 +376,28 @@ def _bg_thread(func, *args, **kwargs):
     return run_blocking_bg(func, *args, **kwargs)
 
 
+def _index_knowledge_base_once() -> None:
+    """Index the knowledge base unless this process already managed to.
+
+    Blocking (connects to Pinecone): background pool only.
+    """
+    try:
+        from src.nadobro.llm.vector_store import (
+            index_knowledge_base, is_available, knowledge_base_indexed,
+        )
+        if not knowledge_base_indexed() and is_available():
+            index_knowledge_base()
+    except Exception:
+        logger.warning("KB indexing failed; the next edge scan retries it", exc_info=True)
+
+
 async def async_scan_edges():
     """Async wrapper for the scheduler."""
+    # Retries a failed startup index; a no-op once it has succeeded.
+    await _bg_thread(_index_knowledge_base_once)
     await _bg_thread(scan_edges)
 
 
 async def async_initial_scan():
     """Run initial scan + KB indexing on bot startup."""
-    # Index knowledge base into Pinecone
-    try:
-        from src.nadobro.llm.vector_store import index_knowledge_base, is_available
-        if is_available():
-            await _bg_thread(index_knowledge_base)
-    except Exception:
-        logger.debug("KB indexing skipped", exc_info=True)
-
-    # Run initial edge scan
-    await _bg_thread(scan_edges)
+    await async_scan_edges()

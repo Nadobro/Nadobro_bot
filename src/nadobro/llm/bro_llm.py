@@ -3,6 +3,8 @@ import json
 import logging
 from typing import Optional
 
+from src.nadobro.utils.visual import price_text
+
 try:
     from openai import OpenAI
 except Exception:  # optional in degraded/fallback environments
@@ -151,7 +153,7 @@ def _format_positions(positions: list[dict]) -> str:
         notional = p.get("notional_usd", 0)
         pnl = p.get("unrealized_pnl", 0)
         entry = p.get("entry_price", 0)
-        parts.append(f"{product} {side.upper()} ${notional:.0f} entry=${entry:,.2f} PnL=${pnl:+.2f}")
+        parts.append(f"{product} {side.upper()} ${notional:.0f} entry=${price_text(entry)} PnL=${pnl:+.2f}")
     return " | ".join(parts)
 
 
@@ -170,7 +172,7 @@ def explain_position(
 
     prompt = (
         f"Explain why the Alpha Agent is holding this position in plain language (2-3 sentences):\n\n"
-        f"Position: {product} {side.upper()} from ${entry_price:,.2f} (now ${current_price:,.2f}, PnL=${pnl:+.2f})\n"
+        f"Position: {product} {side.upper()} from ${price_text(entry_price)} (now ${price_text(current_price)}, PnL=${pnl:+.2f})\n"
         f"Entry reasoning: {entry_reasoning}\n"
         f"Entry signals: {', '.join(entry_signals)}\n\n"
         f"Explain the thesis, current status, and what would trigger an exit."

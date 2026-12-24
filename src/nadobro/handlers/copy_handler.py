@@ -7,6 +7,7 @@ module lazily inside its _handle_copy shim, so there is no cycle.
 from __future__ import annotations
 
 import logging
+import secrets
 
 from src.nadobro.handlers.formatters import escape_md
 from src.nadobro.handlers.keyboards import back_kb, copy_hub_kb, copy_trader_preview_kb, copy_budget_kb, copy_risk_kb, copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_admin_menu_kb, copy_leaderboard_kb, copy_lb_trader_kb, copy_clear_selections_kb
@@ -35,6 +36,12 @@ def _number(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _setup_has(setup: dict | None, *fields: str) -> bool:
+    """The open wizard already holds ``fields``. Step buttons of an older card
+    act on the current wizard, which may not have got that far yet."""
+    return bool(setup) and all(setup.get(field) is not None for field in fields)
 
 
 def _leader_snapshot_line(trader: dict) -> str | None:
@@ -378,7 +385,7 @@ async def _handle_copy(query, data, context, telegram_id):
 
     elif action == "risk" and len(parts) >= 3:
         setup = context.user_data.get("copy_setup")
-        if not setup:
+        if not _setup_has(setup, "budget_usd"):
             await _edit_loc(query, "⚠️ No setup in progress\\.", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb())
             return
         setup["risk_factor"] = float(parts[2])
@@ -392,7 +399,7 @@ async def _handle_copy(query, data, context, telegram_id):
 
     elif action == "lev" and len(parts) >= 3:
         setup = context.user_data.get("copy_setup")
-        if not setup:
+        if not _setup_has(setup, "budget_usd", "risk_factor"):
             await _edit_loc(query, "⚠️ No setup in progress\\.", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb())
             return
         setup["max_leverage"] = float(parts[2])
@@ -409,7 +416,7 @@ async def _handle_copy(query, data, context, telegram_id):
 
     elif action == "csl" and len(parts) >= 3:
         setup = context.user_data.get("copy_setup")
-        if not setup:
+        if not _setup_has(setup, "budget_usd", "risk_factor", "max_leverage"):
             await _edit_loc(query, "⚠️ No setup in progress\\.", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb())
             return
         csl_pct = float(parts[2])
@@ -427,7 +434,7 @@ async def _handle_copy(query, data, context, telegram_id):
 
     elif action == "ctp" and len(parts) >= 3:
         setup = context.user_data.get("copy_setup")
-        if not setup:
+        if not _setup_has(setup, "budget_usd", "risk_factor", "max_leverage"):
             await _edit_loc(query, "⚠️ No setup in progress\\.", parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb())
             return
         # The confirm card is bound to the wizard's network. A wizard with no
@@ -448,6 +455,8 @@ async def _handle_copy(query, data, context, telegram_id):
         ctp_pct = float(parts[2])
         setup["cumulative_take_profit_pct"] = ctp_pct if ctp_pct > 0 else None
         setup["step"] = "confirm"
+        # Names the settings on the card below. Any later change needs a new card.
+        setup["setup_id"] = secrets.token_hex(4)
 
         traders = await run_blocking(get_available_traders, telegram_id)
         trader = next((t for t in traders if t["id"] == setup["trader_id"]), None)
@@ -461,7 +470,7 @@ async def _handle_copy(query, data, context, telegram_id):
         await _edit_loc(query,
             "✅ *Confirm Copy Setup*\n\nTrader: *{trader}*\nBudget: *${budget}*\nRisk Factor: *{risk}x*\nMax Leverage: *{leverage}x*\nCumulative SL: *{sl}*\nCumulative TP: *{tp}*\n\nReady to start?",
             parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=copy_confirm_kb(network=setup_network),
+            reply_markup=copy_confirm_kb(network=setup_network, setup_id=setup["setup_id"]),
             trader=escape_md(trader_label),
             budget=f"{setup['budget_usd']:.0f}",
             risk=setup['risk_factor'],
@@ -480,7 +489,7 @@ async def _handle_copy(query, data, context, telegram_id):
         # current network: the slot's own stamp, and the tag on the tapped
         # card. The slot is single, so a stale card from the other network
         # could otherwise confirm a newer wizard it never showed.
-        _untagged, card_network = unbind_cb(data)
+        untagged, card_network = unbind_cb(data)
         setup_network = setup.get("network")
         current_network = await active_network(telegram_id)
         slot_ok = same_network(setup_network, current_network)
@@ -494,6 +503,15 @@ async def _handle_copy(query, data, context, telegram_id):
                 current=current_network,
                 telegram_id=telegram_id,
                 reply_markup=back_kb("copy:hub"),
+            )
+            return
+        # The card must show exactly what the slot holds now. A newer or edited
+        # setup stays in place: only this out-of-date card is refused.
+        card_id = untagged.removeprefix("copy:confirm").lstrip(":")
+        if not card_id or setup.get("step") != "confirm" or card_id != setup.get("setup_id"):
+            await refuse_query(
+                query, kind="copy_confirm", built=None, current=None,
+                telegram_id=telegram_id, reply_markup=back_kb("copy:hub"),
             )
             return
         if not is_new_onboarding_complete(telegram_id):

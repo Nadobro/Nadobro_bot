@@ -66,10 +66,16 @@ class _FairStrategyQueue:
 _strategy_queue: _FairStrategyQueue = _FairStrategyQueue(maxsize=500)
 _alert_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
 _workers: list[asyncio.Task] = []
+# Set once, when the process is ending. An order that filled during the shutdown woke its
+# strategy, which started the whole worker pool again; the process then ended in the middle
+# of a placement and left an armed order that no session knew of.
+_closed = False
 _strategy_worker_target: int = 1
 _alert_worker_target: int = 1
 _dedupe_seen: dict[str, float] = {}
 _DEDUP_TTL_SECONDS = 20.0
+# Longest wait of stop_workers when the caller gives no budget of its own.
+_PLACEMENT_DRAIN_S = 20.0
 _stats: dict[str, int] = {
     "strategy_enqueued": 0,
     "strategy_deduped": 0,
@@ -123,9 +129,21 @@ def _dedupe_ok(dedupe_key: str) -> bool:
     return True
 
 
+def close_queues() -> None:
+    """The process is ending: from here on no strategy cycle, scan or start is taken."""
+    global _closed
+    _closed = True
+
+
+def is_closed() -> bool:
+    return _closed
+
+
 async def enqueue_strategy(payload: dict[str, Any], dedupe_key: str) -> bool:
     strategy = str((payload or {}).get("strategy") or "").lower().strip()
     is_vol = strategy == "vol"
+    if _closed:
+        return False
     if not any((not t.done()) and (t.get_name() or "").startswith("strategy-") for t in _workers):
         logger.warning("No active strategy queue workers detected; restarting workers")
         start_workers(_strategy_worker_target, _alert_worker_target)
@@ -166,6 +184,8 @@ async def enqueue_strategy(payload: dict[str, Any], dedupe_key: str) -> bool:
 
 
 async def enqueue_alert(payload: dict[str, Any], dedupe_key: str) -> bool:
+    if _closed:
+        return False
     dedupe_marker = f"alert:{dedupe_key}"
     if not _dedupe_ok(dedupe_marker):
         _stats["alert_deduped"] += 1
@@ -249,14 +269,31 @@ def start_workers(strategy_workers: int | None = None, alert_workers: int = 1):
     )
 
 
-async def stop_workers():
-    if not _workers:
-        return
+async def stop_workers(timeout: float = _PLACEMENT_DRAIN_S):
+    """Cancel the workers and wait, ``timeout`` seconds at most, for them and for the
+    orders they already sent. The two waits run side by side: a cancelled worker can
+    hang on a last sweep of a venue that does not answer."""
+    from src.nadobro.engine.adapter.nado import drain_placements
+
+    deadline = time.monotonic() + timeout
     tasks = list(_workers)
     _workers.clear()
     for task in tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    # A cancelled worker does not recall an order already on its way: let it land
+    # and be linked to its session, or nothing can ever cancel it.
+    placements = asyncio.ensure_future(drain_placements(timeout))
+    if tasks:
+        done, hung = await asyncio.wait(tasks, timeout=timeout)
+        for task in done:
+            if not task.cancelled():
+                task.exception()             # read, or asyncio logs it as never retrieved
+        if hung:
+            logger.error("Shutdown: %d worker(s) did not end in %.0fs", len(hung), timeout)
+    await placements
+    left = await drain_placements(max(0.0, deadline - time.monotonic()))
+    if left:
+        logger.error("Shutdown: %d placement step(s) still unfinished after %.0fs", left, timeout)
     logger.info("Execution queues stopped")
 
 

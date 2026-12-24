@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
+import pytest
+
 from src.nadobro.handlers import strategy_handler as sh
 from src.nadobro.strategy import engine_runtime as er
 
@@ -343,3 +345,76 @@ def test_pov_line_admits_when_the_preset_is_inoperative():
     honest = _annotate_pov({**meta, "multiplier": 0.01, "cycle_notional_usd": raw},
                            10_000_000.0, 1.0, vol)
     assert honest["pacing_note"] == "", honest["pacing_note"]
+
+
+@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
+def test_core_card_says_how_many_levels_the_size_can_fund(monkeypatch, strategy):
+    """gridengine-6: the engine rests only the rungs the size can fund at the venue
+    minimum. The card named the requested count, so a capped ladder looked like a bug."""
+    from src.nadobro.venue import product_catalog
+
+    monkeypatch.setattr(product_catalog, "get_product_min_quote_notional_usd", lambda *_a, **_k: 100.0)
+    conf = {"notional_usd": 100.0, "cycle_notional_usd": 100.0, "levels": 10,
+            "mm_leverage_override": 5, "product": "BTC"}
+    text = sh._strategy_config_section_text(strategy, conf, "mainnet", "setup")
+    assert "Capped at *5* of 10 levels" in text, text
+    fits = sh._strategy_config_section_text(strategy, {**conf, "levels": 4}, "mainnet", "setup")
+    assert "Capped" not in fits, fits
+
+
+def test_grid_offers_no_session_cap():
+    """config-grid-session-cap-inert: the button accepted a limit nothing enforced."""
+    kb = sh._strategy_config_section_kb("grid", "risk")
+    data = [b.callback_data for row in kb.inline_keyboard for b in row]
+    assert data and not [d for d in data if "session_notional_cap" in str(d)]
+
+
+@pytest.mark.parametrize("strategy,section,key,spread_key", [
+    ("grid", "execution", "min_spread_bp", "spread_bp"),
+    ("dgrid", "regime", "dgrid_min_spread_bp", "dgrid_spread_bp"),
+])
+def test_the_spread_band_shows_what_runs(strategy, section, key, spread_key):
+    """config-grid-spread-band-dead: the card offered a Max nothing read and named a
+    spread the ladder did not run at."""
+    data = [str(b.callback_data) for row in sh._strategy_config_section_kb(strategy, section).inline_keyboard
+            for b in row]
+    assert [d for d in data if key in d] and not [d for d in data if "max_spread_bp" in d]
+    conf = {"notional_usd": 100.0, "levels": 4, spread_key: 5.0, "spread_bp": 5.0}
+    for low, want in ((2.0, "6.8"), (10.0, "10.0")):
+        cfg = er.map_strategy_config(strategy, {**conf, key: low}, Decimal("100"), product="BTC-PERP")
+        assert f"{float(cfg['step_pct']) * 1e4:.1f}" == want
+        for tab in (section, "setup"):
+            text = sh._strategy_config_section_text(strategy, {**conf, key: low}, "mainnet", tab)
+            assert f"{want} bp" in text.replace("\\", ""), (tab, text)
+            assert "caps the auto" not in text and "Spread band" not in text
+
+
+@pytest.mark.parametrize("data,title", [
+    ("strategy:input:grid:session_notional_cap_usd", "Risk"),
+    ("strategy:input:grid:max_spread_bp", "Spread"),
+    ("strategy:set:grid:max_spread_bp:30", "Spread"),
+    ("strategy:input:dgrid:dgrid_max_spread_bp", "Regime"),
+    ("strategy:set:dgrid:dgrid_max_spread_bp:30", "Regime"),
+])
+def test_a_removed_button_on_an_old_card_redraws_it_and_changes_nothing(monkeypatch, data, title):
+    import asyncio
+    from types import SimpleNamespace
+
+    drawn = []
+
+    async def edit(_query, text, **kw):
+        drawn.append((text, kw["reply_markup"]))
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+    monkeypatch.setattr(sh, "_edit_loc", edit)
+    monkeypatch.setattr(sh, "run_blocking", inline)
+    monkeypatch.setattr(sh, "persist_strategy_pending_input", lambda *_a: None)
+    monkeypatch.setattr(sh, "get_user", lambda *_a, **_k: None)
+    monkeypatch.setattr(sh, "_get_user_settings", lambda *_a, **_k: ("mainnet", {"strategies": {}}))
+    monkeypatch.setattr(sh, "get_user_settings", lambda *_a, **_k: ("mainnet", {"strategies": {}}), raising=False)
+    monkeypatch.setattr(sh, "update_user_settings", lambda *_a, **_k: pytest.fail("saved a value"))
+    ctx = SimpleNamespace(user_data={})
+    asyncio.run(sh._handle_strategy(SimpleNamespace(), data, ctx, 1))
+    assert "pending_strategy_input" not in ctx.user_data
+    assert len(drawn) == 1 and title in drawn[0][0]

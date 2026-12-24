@@ -8,7 +8,17 @@ background thread pool (`core.async_utils.run_blocking_bg`) for parallel fan-out
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Optional
+
+
+def parse_iso_timestamp(raw) -> Optional[float]:
+    """Epoch seconds of an ISO 8601 time, or None. No offset means UTC."""
+    try:
+        parsed = datetime.fromisoformat(str(raw or "").strip())
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
 
 
 @dataclass

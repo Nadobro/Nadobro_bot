@@ -31,6 +31,7 @@ from src.nadobro.handlers.network_guard import (
 from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk
 from src.nadobro.core.perf import timed_metric
 from src.nadobro.trading.trade_service import close_all_positions
+from src.nadobro.handlers.formatters import order_not_confirmed
 from src.nadobro.users.user_service import get_user_nado_client, get_user
 from src.nadobro.utils.env import env_float
 from telegram.constants import ParseMode
@@ -228,7 +229,8 @@ async def _handle_portfolio(query, data, telegram_id):
         if isinstance(result, dict) and not result.get("success", False):
             await _edit_loc(
                 query,
-                f"⚠ Close all failed: {str(result.get('error') or result.get('message') or 'unknown error')[:240]}",
+                ("⚠ Close all not confirmed: " if order_not_confirmed(result) else "⚠ Close all failed: ")
+                + str(result.get("error") or result.get("message") or "unknown error")[:240],
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("🔄 Refresh Portfolio", callback_data="portfolio:view")],
                 ]),

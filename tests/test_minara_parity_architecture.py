@@ -10,7 +10,7 @@ def test_source_registry_records_freshness():
 
     assert rec.provider == "coinmarketcap"
     assert not rec.is_stale
-    assert "quotes" in registry.freshness_footer()
+    assert "CoinMarketCap: fresh" in registry.freshness_footer()
 
 
 def test_provider_catalog_contains_minara_equivalent_tools(monkeypatch):

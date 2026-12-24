@@ -49,11 +49,13 @@ def load_text_trade_pending(telegram_user_id: int) -> dict | None:
     return payload or None
 
 
-def clear_text_trade_pending(telegram_user_id: int) -> None:
+def clear_text_trade_pending(telegram_user_id: int) -> bool:
     try:
         execute("DELETE FROM bot_state WHERE key = %s", (_trade_key(telegram_user_id),))
+        return True
     except Exception:
         logger.exception("Failed to clear text_trade_pending for uid=%s", telegram_user_id)
+        return False
 
 
 def persist_text_close_all_pending(telegram_user_id: int) -> None:
@@ -71,8 +73,10 @@ def load_text_close_all_pending(telegram_user_id: int) -> bool:
     return True
 
 
-def clear_text_close_all_pending(telegram_user_id: int) -> None:
+def clear_text_close_all_pending(telegram_user_id: int) -> bool:
     try:
         execute("DELETE FROM bot_state WHERE key = %s", (_close_all_key(telegram_user_id),))
+        return True
     except Exception:
         logger.exception("Failed to clear text_close_all_pending for uid=%s", telegram_user_id)
+        return False

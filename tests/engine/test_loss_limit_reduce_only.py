@@ -277,7 +277,7 @@ def test_a_rejected_close_leg_neither_strands_the_other_entries_nor_kills_the_gr
 
         r.adapter.place_order = reject
         r.hit()
-        await r.tick(2)
+        await r.tick()
         assert r.resting(TradeType.BUY) == [] and r.c.is_active
         assert len(r.orch.list(r.c.id, active_only=True)) == 1, "the executor that holds the stop lives on"
         r.adapter.place_order = real

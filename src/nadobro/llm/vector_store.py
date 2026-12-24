@@ -1,4 +1,9 @@
-"""Pinecone vector store for semantic search across knowledge base, X findings, and Q&A history.
+"""Pinecone vector store for semantic search across the knowledge base and X findings.
+
+Shared by every user, so it holds PUBLIC text only. Never index chat: an answer
+carries the asker's name, balance and wallet, and any other user's similar
+question would retrieve it (aiqa-07). The old ``qa_history`` namespace is neither
+written nor read any more.
 
 Uses OpenAI text-embedding-3-small for embeddings and Pinecone serverless for storage.
 Degrades gracefully to keyword search when Pinecone is not configured.
@@ -6,6 +11,7 @@ Degrades gracefully to keyword search when Pinecone is not configured.
 
 import hashlib
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -17,6 +23,9 @@ logger = logging.getLogger(__name__)
 _pinecone_index = None
 _openai_client = None
 _initialised = False
+_connect_lock = threading.Lock()
+_next_connect_at = 0.0
+CONNECT_RETRY_SECONDS = 60.0
 
 EMBEDDING_MODEL = "text-embedding-3-small"
 EMBEDDING_DIMENSION = 1536
@@ -26,11 +35,11 @@ KNOWLEDGE_FILE = Path(__file__).parent.parent / "data" / "nado_knowledge.txt"
 # Namespace constants
 NS_KNOWLEDGE = "knowledge"
 NS_X_FINDINGS = "x_findings"
-NS_QA_HISTORY = "qa_history"
 NS_NEWS_FINDINGS = "news_findings"
 
-# Dedup threshold — cosine similarity above this means "same question"
-QA_DEDUP_THRESHOLD = 0.92
+# One question vs the whole knowledge base (background, at startup).
+EMBED_TIMEOUT_SECONDS = 15.0
+EMBED_BATCH_TIMEOUT_SECONDS = 60.0
 
 
 def _read_attr_or_key(obj, key: str, default=None):
@@ -47,40 +56,57 @@ def _get_openai_client():
     if not OPENAI_API_KEY:
         return None
     from openai import OpenAI
-    _openai_client = OpenAI(api_key=OPENAI_API_KEY)
+    from src.nadobro.llm.provider_runtime import native_client_limits
+
+    _openai_client = OpenAI(
+        api_key=OPENAI_API_KEY, **native_client_limits("openai_embeddings", EMBED_TIMEOUT_SECONDS),
+    )
     return _openai_client
 
 
 def _get_pinecone_index():
-    global _pinecone_index, _initialised
+    """The connected index, or None (no key, or not reachable right now).
+
+    A failed connect is retried after ``CONNECT_RETRY_SECONDS``. Only one thread
+    connects at a time; the others get None and use the keyword fallback.
+    """
+    global _pinecone_index, _initialised, _next_connect_at
     if _initialised:
         return _pinecone_index
-    _initialised = True
-
-    from src.nadobro.config import PINECONE_API_KEY, PINECONE_INDEX_NAME
-    if not PINECONE_API_KEY:
-        logger.info("PINECONE_API_KEY not set — vector store disabled, using keyword fallback")
+    if not _connect_lock.acquire(blocking=False):
         return None
-
     try:
-        # Direct REST client, not the pinecone SDK: the SDK requires orjson,
-        # which has unpatched memory-safety advisories (see llm/pinecone_rest.py).
-        from src.nadobro.llm.pinecone_rest import connect_index
+        if _initialised:
+            return _pinecone_index
+        if time.monotonic() < _next_connect_at:
+            return None
 
-        index_name = PINECONE_INDEX_NAME or "nadobro"
-        _pinecone_index = connect_index(
-            PINECONE_API_KEY, index_name, dimension=EMBEDDING_DIMENSION,
-        )
+        from src.nadobro.config import PINECONE_API_KEY, PINECONE_INDEX_NAME
+        if not PINECONE_API_KEY:
+            logger.info("PINECONE_API_KEY not set — vector store disabled, using keyword fallback")
+            _initialised = True
+            return None
+
+        try:
+            # Direct REST client, not the pinecone SDK: the SDK requires orjson,
+            # which has unpatched memory-safety advisories (see llm/pinecone_rest.py).
+            from src.nadobro.llm.pinecone_rest import connect_index
+
+            index_name = PINECONE_INDEX_NAME or "nadobro"
+            _pinecone_index = connect_index(
+                PINECONE_API_KEY, index_name, dimension=EMBEDDING_DIMENSION,
+            )
+        except Exception as e:
+            _next_connect_at = time.monotonic() + CONNECT_RETRY_SECONDS
+            logger.warning(
+                "Pinecone connect failed, retrying in %.0fs: %s", CONNECT_RETRY_SECONDS, e,
+            )
+            return None
+        _initialised = True
         logger.info("Connected to Pinecone index: %s", index_name)
         return _pinecone_index
-    except ImportError as e:
-        logger.warning("Pinecone client unavailable — vector store disabled: %s", e)
-        _pinecone_index = None
-        return None
-    except Exception as e:
-        logger.warning("Pinecone init failed — vector store disabled: %s", e)
-        _pinecone_index = None
-        return None
+    finally:
+        _connect_lock.release()
 
 
 def is_available() -> bool:
@@ -117,7 +143,9 @@ def _resolve_embed_route() -> Optional[tuple]:
         if gw is not None:
             gw_model = model_for("embed")
             try:
-                probe = gw.embeddings.create(model=gw_model, input=["dimension probe"])
+                probe = gw.embeddings.create(
+                    model=gw_model, input=["dimension probe"], timeout=EMBED_TIMEOUT_SECONDS,
+                )
                 width = len(probe.data[0].embedding)
                 if width == EMBEDDING_DIMENSION:
                     logger.info(
@@ -157,7 +185,7 @@ def embed_text(text: str) -> Optional[list[float]]:
         return None
     client, model = route
     try:
-        resp = client.embeddings.create(model=model, input=[text])
+        resp = client.embeddings.create(model=model, input=[text], timeout=EMBED_TIMEOUT_SECONDS)
         return resp.data[0].embedding
     except Exception:
         logger.warning("Embedding failed", exc_info=True)
@@ -173,7 +201,7 @@ def embed_batch(texts: list[str]) -> Optional[list[list[float]]]:
         return None
     client, model = route
     try:
-        resp = client.embeddings.create(model=model, input=texts)
+        resp = client.embeddings.create(model=model, input=texts, timeout=EMBED_BATCH_TIMEOUT_SECONDS)
         return [d.embedding for d in sorted(resp.data, key=lambda d: d.index)]
     except Exception:
         logger.warning("Batch embedding failed", exc_info=True)
@@ -244,6 +272,11 @@ def _parse_knowledge_sections(text: str) -> list[dict]:
 def _section_id(title: str) -> str:
     """Deterministic ID for a KB section."""
     return f"kb_{hashlib.md5(title.encode()).hexdigest()[:12]}"
+
+
+def knowledge_base_indexed() -> bool:
+    """True once this process has indexed the knowledge base."""
+    return _kb_indexed_at > 0
 
 
 def index_knowledge_base(force: bool = False):
@@ -360,77 +393,3 @@ def index_x_findings_batch(findings: list[dict]):
         index.upsert(vectors=batch, namespace=NS_X_FINDINGS)
 
     logger.info("Indexed %d X findings into Pinecone", len(vectors))
-
-
-# ── Q&A dedup + indexing ─────────────────────────────────────────────
-
-def index_qa_if_unique(question: str, answer: str) -> bool:
-    """Index a Q&A pair if the question is unique (cosine < threshold).
-
-    Returns True if indexed, False if duplicate or error.
-    """
-    index = _get_pinecone_index()
-    if not index:
-        return False
-
-    vec = embed_text(question)
-    if not vec:
-        return False
-
-    # Check for duplicates
-    try:
-        results = index.query(
-            vector=vec,
-            top_k=1,
-            namespace=NS_QA_HISTORY,
-            include_metadata=True,
-        )
-        matches = _read_attr_or_key(results, "matches", []) or []
-        first = matches[0] if matches else None
-        first_score = float(_read_attr_or_key(first, "score", 0) or 0)
-        if first and first_score >= QA_DEDUP_THRESHOLD:
-            # Near-duplicate — increment query count on existing entry
-            existing_id = _read_attr_or_key(first, "id")
-            existing_meta = _read_attr_or_key(first, "metadata", {}) or {}
-            query_count = int(_read_attr_or_key(existing_meta, "query_count", 1) or 1) + 1
-            existing_meta["query_count"] = query_count
-            # Use the new question's embedding (close enough) since query
-            # doesn't return values by default.
-            index.upsert(
-                vectors=[{
-                    "id": existing_id,
-                    "values": vec,
-                    "metadata": existing_meta,
-                }],
-                namespace=NS_QA_HISTORY,
-            )
-            return False
-    except Exception:
-        logger.warning("QA dedup check failed", exc_info=True)
-
-    # Unique question — index it
-    qa_id = f"qa_{hashlib.md5(question.encode()).hexdigest()[:12]}"
-    try:
-        index.upsert(
-            vectors=[{
-                "id": qa_id,
-                "values": vec,
-                "metadata": {
-                    "title": question[:200],
-                    "text": answer[:4000],
-                    "source": "qa_history",
-                    "query_count": 1,
-                    "indexed_at": time.time(),
-                },
-            }],
-            namespace=NS_QA_HISTORY,
-        )
-        return True
-    except Exception:
-        logger.warning("QA indexing failed", exc_info=True)
-        return False
-
-
-def search_qa_history(query: str, top_k: int = 3) -> list[dict]:
-    """Search past Q&A pairs for similar questions."""
-    return search_similar(query, top_k=top_k, namespace=NS_QA_HISTORY)

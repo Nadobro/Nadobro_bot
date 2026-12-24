@@ -230,6 +230,8 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ), patch.object(
             bot_runtime, "_save_state", side_effect=lambda _uid, _network, state: saved_states.append(dict(state))
         ), patch.object(
+            bot_runtime, "_load_state", return_value={"running": False}
+        ), patch.object(
             bot_runtime, "_ensure_task"
         ):
             ok, msg = bot_runtime.start_user_bot(
@@ -469,7 +471,10 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         self.assertTrue(any(s.get("running") is False for s in saved_states))
         finalize_mock.assert_called_once()
         # The retirement close is attributed to the session so its close volume counts.
-        close_mock.assert_called_once_with(telegram_id, network, strategy_session_id=5)
+        # Scoped to the run's own product: never the rest of the account.
+        close_mock.assert_called_once_with(
+            telegram_id, network, only_product="BTC", strategy_session_id=5,
+        )
         dispatch_mock.assert_not_called()
 
     def test_run_cycle_retires_legacy_bro_and_cleans_exchange_state(self):
@@ -769,6 +774,14 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ), patch(
             "src.nadobro.strategy.strategy_lifecycle.stop_volume_spot_cleanup", return_value={"success": True}
         ) as spot_cleanup, patch(
+            # The run's records: every order accounted for, no fill on this market.
+            # Unpatched, this read whatever other tests left under session 77.
+            "src.nadobro.strategy.strategy_lifecycle.cancel_resting_orders_for_user", return_value={"success": True}
+        ), patch(
+            "src.nadobro.strategy.strategy_lifecycle._record_unseen_fills", return_value=True
+        ), patch(
+            "src.nadobro.models.database.get_session_net_base_by_product", return_value={}
+        ), patch(
             "src.nadobro.strategy.strategy_lifecycle.close_all_positions"
         ) as close_all:
             res = cleanup_strategy_positions(42, "mainnet", state)
@@ -859,7 +872,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ), patch.object(
             bot_runtime, "_finalize_session"
         ), patch.object(
-            bot_runtime, "_save_state"
+            bot_runtime, "_save_state_if_live", return_value=True
         ), patch.object(
             bot_runtime, "close_all_positions", return_value={"success": True}
         ) as close_mock, patch.object(
@@ -929,7 +942,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
             def get_all_positions(self):
                 return []
 
-            def get_open_orders(self, _product_id):
+            def get_open_orders(self, _product_id, refresh=False):
                 return []
 
             def get_balance(self):
@@ -943,7 +956,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
 
         with patch.object(bot_runtime, "get_user_readonly_client", return_value=FakeClient()), patch.object(
             bot_runtime, "get_product_id", return_value=2
-        ):
+        ), patch("src.nadobro.trading.desk_store.list_active_plans", return_value=[]):
             ok, msg = bot_runtime._run_mm_start_guard(1, "mainnet", "BTC", 3.0, state)
 
         self.assertTrue(ok, msg)

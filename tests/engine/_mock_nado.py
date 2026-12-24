@@ -46,6 +46,9 @@ class MockNadoAdapter(NadoAdapterBase):
         # venue (held_base -> None, fail safe); map a pair to 0 to model a flat,
         # readable venue for that pair.
         self.venue_held: dict = dict(venue_held or {})
+        # True = every position/balance read FAILS (denied or broken), as opposed to
+        # answering without listing the pair (balance_not_listed below).
+        self.venue_unreadable = False
         self._mid = _dec(mid)
         self._mids = [_dec(m) for m in mids] if mids else None
         self._mid_idx = 0
@@ -144,6 +147,8 @@ class MockNadoAdapter(NadoAdapterBase):
         leverage: int = 1,
         reduce_only: bool = False,
     ) -> NadoOrder:
+        if not reduce_only:
+            self._refuse_if_closed("place_order")
         self._maybe_fail("place_order")
         self.place_leverages.append(int(leverage))
         self._counter += 1
@@ -189,9 +194,14 @@ class MockNadoAdapter(NadoAdapterBase):
         triggered the DN sweep's sell/buy oscillator — the tests were structurally
         incapable of seeing a critical defect. Now every fill moves it."""
         self._maybe_fail("held_base")
+        if self.venue_unreadable:
+            return None
         if trading_pair not in self.venue_held:
             return None
         return _dec(self.venue_held.get(trading_pair) or 0)
+
+    def balance_not_listed(self, trading_pair: str) -> bool:
+        return not self.venue_unreadable and trading_pair not in self.venue_held
 
     async def cancel_order(self, order_id: str) -> bool:
         self._maybe_fail("cancel_order")
@@ -221,6 +231,7 @@ class MockNadoAdapter(NadoAdapterBase):
         dependency: Optional[str] = None,
         order_type: str = "ioc",
     ) -> NadoOrder:
+        self._refuse_if_closed("place_trigger_order")
         self._maybe_fail("place_trigger_order")
         if _dec(amount_base) <= 0:
             raise AdapterError("place_trigger_order requires a positive amount")
@@ -379,6 +390,7 @@ class MockNadoAdapter(NadoAdapterBase):
     ) -> NadoOrder:
         # ATOMIC like the venue: _maybe_fail raises BEFORE any state change, so a
         # failure leaves the OLD order resting and nothing new placed.
+        self._refuse_if_closed("cancel_and_place")
         self._maybe_fail("cancel_and_place")
         self.cap_leverages.append(int(leverage))
         old = self._orders.get(cancel_order_id)

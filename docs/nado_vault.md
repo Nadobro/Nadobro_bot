@@ -18,7 +18,7 @@ The Vault lives on the **Home card** (callback `vault:home`). Tapping it opens t
 
 **Deposit picker** offers presets (`$100`, `$500`, `$1,000`, `$5,000`), a `Max` button sized to whichever of (idle USDT0, remaining cap room) is smaller, and a `✍️ Custom amount` prompt that captures a free-text USDT0 amount.
 
-**Withdraw picker** is locked while the 4-day timer is active. Once unlocked, it offers `25% / 50% / 75% / 100%` of the user's NLP balance plus a custom NLP amount. The confirmation card shows the estimated USDT0 out, the gateway withdraw fees, and the approximate net USDT0 the user will receive.
+**Withdraw picker** offers `25% / 50% / 75% / 100%` of the user's *unlocked* NLP plus a custom NLP amount. The 4-day lock is per deposit, so a newer locked deposit never holds back older, unlocked NLP. With nothing unlocked, no amounts are offered. The confirmation card shows the estimated USDT0 out, the gateway withdraw fees, and the approximate net USDT0 the user will receive.
 
 ## Mechanics that matter
 
@@ -33,7 +33,7 @@ Source: [docs.nado.xyz/nlp](https://docs.nado.xyz/nlp).
 | Redemption price | NAV at burn time | Set by gateway; surfaced as "approximate" |
 | Borrow protection on mint | `spot_leverage=False` | `NadoClient.mint_nlp(...)` |
 
-If a user tries to burn within the lockup window, Nadobro fails fast with a friendly Telegram error before signing — we don't waste a gateway rejection on it.
+If a user tries to burn more than is unlocked, Nadobro fails fast with a friendly Telegram error before signing — we don't waste a gateway rejection on it.
 
 ## Under the hood
 
@@ -91,11 +91,11 @@ client.get_nlp_pool_info() # REST `nlp_pool_info` query — TVL / pool stats
 | `vault:deposit` | Show the deposit picker |
 | `vault:deposit:preset:<amount>` | Show the deposit confirmation card |
 | `vault:deposit:custom` | Prompt for a free-text USDT0 amount |
-| `vault:deposit:confirm:<amount>` | Sign + submit `mint_nlp` |
+| `vault:deposit:confirm:<nonce>:<network>` | Sign + submit `mint_nlp` |
 | `vault:withdraw` | Show the withdraw picker (or lockup notice) |
 | `vault:withdraw:pct:<pct>` | Show confirmation card for an N% burn |
 | `vault:withdraw:custom` | Prompt for a free-text NLP amount |
-| `vault:withdraw:confirm:<nlp_amount>` | Sign + submit `burn_nlp` |
+| `vault:withdraw:confirm:<nonce>:<network>` | Sign + submit `burn_nlp` |
 | `vault:watch:on` | Opt in to deposit-capacity alerts |
 | `vault:watch:off` | Opt out of deposit-capacity alerts |
 
@@ -108,7 +108,10 @@ Users below the $20k Private Alpha cap can opt in on the vault card. A scheduler
 ## Safety guardrails
 
 - `spot_leverage=False` on every deposit so a mint can never silently lever the user's trading account.
-- Local lockup gate (`lockup_remaining_seconds`) fails before signing if the user is still inside the 4-day window.
+- Local lockup gate fails before signing when the venue does not show enough unlocked NLP for the burn.
+- Every confirm card is single-use: its nonce is consumed by the first tap, so a double-tap cannot mint or burn twice.
+- A mint or burn whose venue reply was lost is recorded in `bot_state` (`vault_pending_op:*`). Further vault actions are refused until the NLP balance shows whether it landed.
+- A position the venue did not return is shown as "temporarily unavailable", never as 0 NLP.
 - USDT0 balance pre-check before signing the deposit, with a clear error if they need to fund the account first.
 - Private Alpha cap pre-check returns the exact USDT0 of headroom they have so they can size the rest of their deposit accordingly.
 

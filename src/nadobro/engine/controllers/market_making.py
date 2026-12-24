@@ -20,8 +20,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
-from src.nadobro.engine.adapter.base import AdapterThrottled
+from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, AdapterThrottled
 from src.nadobro.engine.controllers.controller_base import Controller
+from src.nadobro.engine.inventory import InventoryRepository, PositionHold
 from src.nadobro.engine.executors.order_executor import OrderExecutor, OrderExecutorConfig
 from src.nadobro.engine.risk import ExecutorRequest
 from src.nadobro.engine.types import ExecutionStrategy, OrderType, PositionAction, TradeType, _dec
@@ -58,6 +59,13 @@ logger = logging.getLogger(__name__)
 # a profile WITHOUT a TTL is bounded by this instead, so a held quote is always
 # refreshed within a known horizon even under sustained throttling.
 _THROTTLE_HOLD_MAX_S = env_float("NADO_THROTTLE_HOLD_MAX_SECONDS", 120.0)
+
+# Slots at and above this index hold an order we no longer want but could not
+# confirm gone (see _own_unknown_replacement). No plan reaches it, so the retire
+# pass retries their cancel every tick.
+_RETIRING_LEVEL_BASE = 1000
+# A venue position read this close to our newest fill may not include it.
+_VENUE_READ_MARGIN_S = 5.0
 
 
 def _safe_levels(value: object) -> int:
@@ -99,6 +107,14 @@ class MarketMakingController(Controller):
         self.spread_bid_pct = _dec(self.cfg("spread_bid_pct", "0.001"))
         self.spread_ask_pct = _dec(self.cfg("spread_ask_pct", "0.001"))
         self.order_amount_quote = _dec(self.cfg("order_amount_quote", "10"))
+        # The rail's reads of the run's venue position (see ``_check_venue_base``).
+        self._venue_read: Optional[tuple[Decimal, float]] = None
+        self._venue_judged_at = 0.0
+        self._filled = (Decimal(0), Decimal(0))
+        self._filled_at = 0.0
+        self._venue_before_run = Decimal(0)
+        self._venue_offset = Decimal(0)
+        self._venue_misses = 0
         self.price_distance_tolerance = _dec(self.cfg("price_distance_tolerance", "0.0005"))
         _mb = self.cfg("max_base_quote")
         self.max_base_quote = _dec(_mb) if _mb is not None else None
@@ -368,8 +384,88 @@ class MarketMakingController(Controller):
     def _base_value(self, mid: Decimal) -> Decimal:
         if self.inventory is None:
             return Decimal(0)
-        hold = self.inventory.get(self.user_id, self.trading_pair, self.id)
+        hold = self._read_hold(self.inventory)
         return hold.net_amount_base * mid
+
+    def _read_hold(self, inventory: InventoryRepository) -> PositionHold:
+        """This run's fills, noting when they last changed: the stored inventory of a
+        live run does not say."""
+        hold = inventory.get(self.user_id, self.trading_pair, self.id)
+        filled = (hold.buy_amount_base, hold.sell_amount_base)
+        if filled != self._filled:
+            self._filled, self._filled_at = filled, time.time()
+        return hold
+
+    def note_venue_base(self, base: object, read_at: float) -> None:
+        """The run's position as the venue reported it at ``read_at`` (epoch seconds),
+        read by the session SL/TP rail. Mid only; judged on the next tick, once the
+        fills up to then have been absorbed."""
+        if read_at > self._venue_judged_at:
+            self._venue_read = (_dec(base), float(read_at))
+
+    def _venue_tolerance(self, mid: Decimal) -> Decimal:
+        """The smallest difference that matters: a lot, or a tenth of one side."""
+        return max(self.adapter.lot_size(self.trading_pair),
+                   self.order_amount_quote / mid / Decimal(10))
+
+    def _check_venue_base(self, mid: Decimal) -> None:
+        """sameproductcontention-5: Mid only knows its own fills. After the user closed
+        the position by hand it went on resting ordinary asks against nothing, up to
+        twice its cap short. Two separate reads that disagree with the fills settle it;
+        ``_run_part_still_held`` says what may be traded then."""
+        if self._venue_read is None or self.inventory is None or mid <= 0:
+            return
+        (base, read_at), self._venue_read = self._venue_read, None
+        hold = self._read_hold(self.inventory)
+        if read_at <= self._filled_at + _VENUE_READ_MARGIN_S:
+            return                      # may be older than our newest fill: proves nothing
+        self._venue_judged_at = read_at
+        if hold.buy_amount_base == 0 and hold.sell_amount_base == 0:
+            # Nothing of this run's yet, so what is there was there before it.
+            self._venue_before_run, self._venue_offset, self._venue_misses = base, Decimal(0), 0
+            return
+        offset = base - self._venue_before_run - hold.net_amount_base
+        if abs(offset) <= self._venue_tolerance(mid):
+            self._venue_offset, self._venue_misses = Decimal(0), 0
+            return
+        self._venue_misses += 1
+        if self._venue_misses < 2:
+            return
+        if self._venue_offset == 0:
+            logger.warning(
+                "mid %s: the venue holds %s base, this run's fills say %s; quoting only what "
+                "reduces both", self.trading_pair,
+                hold.net_amount_base + offset, hold.net_amount_base,
+            )
+        self._venue_offset = offset
+
+    async def _check_shared_position(self, mid: Decimal) -> None:
+        """The same, at once, while somebody else's position is on the market too: the order
+        tags say whose is whose (ownership-P9). A position closed by hand and opened again
+        looks unchanged from the account's size, and Mid sold the user's new one."""
+        if self.inventory is None or mid <= 0:
+            return
+        try:
+            share = await self.adapter.own_share(self.trading_pair)
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(the rail's reads still judge it)
+            logger.debug("mid %s: the run's part is unreadable: %s", self.trading_pair, exc)
+            return
+        if share is None:
+            return
+        offset = share[0] - self._read_hold(self.inventory).net_amount_base
+        self._venue_read = None
+        shared = abs(offset) > self._venue_tolerance(mid)
+        self._venue_offset, self._venue_misses = (offset, 2) if shared else (Decimal(0), 0)
+
+    def _run_part_still_held(self, own: Decimal, mid: Decimal) -> Decimal:
+        """How much base Mid may still work off while the venue and its fills disagree:
+        what the run bought (sold) AND the account still holds. The rest is a position
+        the user opened, or one that is gone; neither is Mid's to trade."""
+        real = own + self._venue_offset
+        if own * real <= 0:
+            return Decimal(0)
+        held = min(abs(own), abs(real))
+        return held if held > self._venue_tolerance(mid) else Decimal(0)
 
     async def _touch_targets(self) -> Optional[tuple[Decimal, Decimal, Decimal]]:
         """(target_bid, target_ask, book_mid) glued to the touch, or None when
@@ -473,25 +569,34 @@ class MarketMakingController(Controller):
             spread_bp=spread_bp,
             fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
         )
-        if self.profile == _mp.SPREAD:
-            floor_bp = _mp.half_spread_floor_bp(
-                fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
-                min_edge_bp=float(self.min_edge_bp),
-            )
-            floor = _dec(str(floor_bp)) / Decimal(10000)
-            if floor > self.spread_floor_half_pct:
-                self.spread_floor_half_pct = floor
-                # Re-apply to the MANUAL spreads too: __init__ floored them at
-                # the old value, and a user spread under the fee is exactly what
-                # this profile exists to refuse.
-                self.spread_bid_pct = max(self.spread_bid_pct, floor)
-                self.spread_ask_pct = max(self.spread_ask_pct, floor)
+        self.apply_profile_floor()
         logger.info(
             "MM %s profile=%s (spread=%s bp, objective=%s, half-spread floor=%s bp)",
             self.trading_pair, self.profile,
             None if spread_bp is None else round(spread_bp, 2),
             self.mid_objective, float(self.spread_floor_half_pct) * 10_000.0,
         )
+
+    def apply_profile_floor(self) -> None:
+        """Raise the half-spread floor to the SPREAD profile's fee-clearing one.
+
+        A no-op for every other profile (and for Grid / R-Grid, which resolve
+        none). Also called by the live-config path, which rewrites the floor and
+        the spreads from the mapped settings."""
+        if self.profile != _mp.SPREAD:
+            return
+        floor_bp = _mp.half_spread_floor_bp(
+            fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
+            min_edge_bp=float(self.min_edge_bp),
+        )
+        floor = _dec(str(floor_bp)) / Decimal(10000)
+        if floor > self.spread_floor_half_pct:
+            self.spread_floor_half_pct = floor
+            # Re-apply to the MANUAL spreads too: they were floored at the old
+            # value, and a user spread under the fee is exactly what this profile
+            # exists to refuse.
+            self.spread_bid_pct = max(self.spread_bid_pct, floor)
+            self.spread_ask_pct = max(self.spread_ask_pct, floor)
 
     def _inventory_ratio(self, mid: Decimal) -> Decimal:
         """Signed inventory as a fraction of the ceiling. +1 = fully long."""
@@ -769,6 +874,8 @@ class MarketMakingController(Controller):
         await self._refresh_alpha(mid)
         await self._refresh_markout_widen()
         await self._refresh_levels()
+        self._check_venue_base(mid)
+        await self._check_shared_position(mid)
         base_value = self._base_value(mid)
         at_max = self.max_base_quote is not None and base_value >= self.max_base_quote
         at_min = self.min_base_quote is not None and base_value <= self.min_base_quote
@@ -800,6 +907,11 @@ class MarketMakingController(Controller):
             net = base_value
             allow_buy = allow_buy and net < 0    # buying only reduces a short
             allow_sell = allow_sell and net > 0  # selling only reduces a long
+        if self._venue_offset != 0:
+            # The fills are contradicted by the venue: see the end of this method.
+            if not self.gate_paused:
+                # A venue hold, never a gate verdict (see evaluate_quote_gate).
+                self.gate_verdict, self.gate_reason = "PAUSE", "venue_position_changed"
 
         # ATR auto-spread (Phase 3): scale the quoted spread with realized
         # volatility so captured edge stays ahead of fees as conditions move.
@@ -844,6 +956,14 @@ class MarketMakingController(Controller):
         # Observation only — must run AFTER targets are fixed so it cannot
         # influence them, and never raise into the quoting path.
         await self._record_microstructure(mid, target_bid, target_ask)
+        if self._venue_offset != 0:
+            # Until the venue and the fills agree again, or the user restarts the run.
+            held = self._run_part_still_held(base_value / mid, mid)
+            await self._quote_reducing_only(
+                TradeType.BUY, target_bid, held if allow_buy and base_value < 0 else Decimal(0))
+            await self._quote_reducing_only(
+                TradeType.SELL, target_ask, held if allow_sell and base_value > 0 else Decimal(0))
+            return
         # Opening vs reducing side, for the per-cycle placement cap. A BUY opens/adds
         # while flat or long (base_value >= 0) and REDUCES a short otherwise; a SELL
         # opens/adds while flat or short (base_value <= 0) and REDUCES a long. The
@@ -1043,6 +1163,37 @@ class MarketMakingController(Controller):
             )
         await self._retire_levels_beyond(is_bid, len(plan))
 
+    async def _quote_reducing_only(self, side: TradeType, target: Decimal, base: Decimal) -> None:
+        """Rest one order of at most ``base`` on this side, and nothing else. An order
+        that is taken off is replaced on the next tick, once its last fills are known."""
+        is_bid = side is TradeType.BUY
+        resting = False
+        for (slot_is_bid, level), slot in list(self._slots.items()):
+            if slot_is_bid is not is_bid or slot.ex_id is None:
+                continue
+            ex = self.orchestrator.get(slot.ex_id)
+            if not self._slot_order_live(slot):
+                self._set_quote(is_bid, None, None, level=level)
+                continue
+            resting = True
+            order = getattr(ex, "order", None)
+            if ex is not None and ex.is_terminated:      # its stop left the order there
+                if await self._retry_failed_stop(ex):
+                    self._set_quote(is_bid, None, None, level=level)
+            elif (level != 0 or order is None
+                    or order.amount_base - order.filled_base
+                    > base + self.adapter.lot_size(self.trading_pair)
+                    or base <= 0 or not self._should_hold(is_bid, target, slot)):
+                await self._stop_and_release(is_bid, level, slot.ex_id)
+        size_quote = min(self.order_amount_quote, base * target)
+        # Under the venue minimum the client would grow the order past ``base``.
+        if (resting or size_quote <= 0
+                or size_quote < self.adapter.min_notional(self.trading_pair)):
+            return
+        # Judged at its own price, so ``base`` never reads as more than the run holds.
+        await self._reconcile(
+            side, target, True, target, size_quote=size_quote, is_opening=False)
+
     def _resting_side_notional(self, is_bid: bool, exclude_level: int) -> Decimal:
         """Notional already resting on this side, EXCLUDING the level being
         reconciled (that one is about to be replaced, so counting it would
@@ -1056,41 +1207,34 @@ class MarketMakingController(Controller):
         for (slot_is_bid, level), slot in self._slots.items():
             if slot_is_bid is not is_bid or level == exclude_level or slot.ex_id is None:
                 continue
-            ex = self.orchestrator.get(slot.ex_id)
-            if ex is None or ex.is_terminated:
+            if not self._slot_order_live(slot):
                 continue
             total += slot.size_quote
         return total
 
-    def _projected_order_within_exposure(
-        self, side: TradeType, mid: Decimal,
-        order_quote: Optional[Decimal] = None, level: int = 0,
-    ) -> bool:
-        """Whether another full quote fits the margin-relative exposure cap.
+    def _slot_order_live(self, slot: _QuoteSlot) -> bool:
+        """May this slot's order still rest on the venue? A stop that ended FAILED
+        terminates the executor but leaves the order there, so it still counts."""
+        ex = self.orchestrator.get(slot.ex_id) if slot.ex_id is not None else None
+        if ex is None:
+            return False
+        return not ex.is_terminated or self._failed_stop_left_order_resting(ex)
 
-        The existing gate observes filled inventory only. Turbo Mid quotes one
-        full deployed notional per side, so inventory just below the cap after
-        an adverse mark could otherwise admit a second full-size order and jump
-        to almost 2x the promised limit. Reducing orders are always allowed,
-        even when they cannot bring an already-oversized position below the cap
-        in one fill.
-
-        With a ladder the projection is per LEVEL plus whatever is already
-        resting on that side, so N levels cannot each be waved through on the
-        strength of the same headroom.
-        """
+    def _quoting_cap_quote(self, mid: Decimal) -> Optional[Decimal]:
+        """The net-exposure cap that quoting is judged against (floored at one side
+        deployment), or None when no cap applies."""
         if self.inventory is None or mid <= 0:
-            return True
+            return None
         cap_pct = self.cfg("max_net_exposure_pct")
         margin = self.cfg("margin_quote")
         if cap_pct is None or margin is None:
-            return True
+            return None
         try:
             cap_quote = _dec(margin) * _dec(cap_pct) / Decimal(100)
         except Exception:  # noqa: BLE001 - malformed/unset cap keeps legacy behavior
-            return True
+            return None
         if cap_quote <= 0:
-            return True
+            return None
         # MID-FLAT-DEADLOCK (2026-07-30): plain Mid maps order_amount_quote ==
         # margin_quote (one full-size quote per side) while the default
         # net-exposure cap is 30% of margin — so a FLAT book projected one
@@ -1116,7 +1260,28 @@ class MarketMakingController(Controller):
         # the ladder sums to exactly), not one level. Flooring at a single level
         # would admit L0 and refuse the rest, silently quoting a fraction of the
         # size the user deployed.
-        cap_quote = max(cap_quote, self.order_amount_quote)
+        return max(cap_quote, self.order_amount_quote)
+
+    def _projected_order_within_exposure(
+        self, side: TradeType, mid: Decimal,
+        order_quote: Optional[Decimal] = None, level: int = 0,
+    ) -> bool:
+        """Whether another full quote fits the margin-relative exposure cap.
+
+        The existing gate observes filled inventory only. Turbo Mid quotes one
+        full deployed notional per side, so inventory just below the cap after
+        an adverse mark could otherwise admit a second full-size order and jump
+        to almost 2x the promised limit. Reducing orders are always allowed,
+        even when they cannot bring an already-oversized position below the cap
+        in one fill.
+
+        With a ladder the projection is per LEVEL plus whatever is already
+        resting on that side, so N levels cannot each be waved through on the
+        strength of the same headroom.
+        """
+        cap_quote = self._quoting_cap_quote(mid)
+        if cap_quote is None:
+            return True
         current_quote = self._base_value(mid)
         pending = (
             self.order_amount_quote if order_quote is None else order_quote
@@ -1128,6 +1293,37 @@ class MarketMakingController(Controller):
         # full-size quote exactly at the configured cap.
         worsens = abs(projected_quote) > abs(current_quote)
         return not (worsens and abs(projected_quote) > cap_quote)
+
+    def _clamped_rung_quote(
+        self, side: TradeType, mid: Decimal, planned: Decimal, slot: _QuoteSlot, level: int,
+    ) -> Decimal:
+        """Size for a rung whose PLANNED size does not fit the cap (0 = refuse it).
+
+        SR-SHAPING-CANCEL (midhlsignalpath-sr-shaping-cancels-quotes): a plan that
+        only moves size between rungs (level weights, a changed level count) is
+        checked against the other rungs' OLD sizes, so the rung that grew always
+        looked over the cap and a good resting quote was cancelled for it. The
+        rung takes what the cap leaves instead — never more than planned, and the
+        side never sums past the cap. Exposure that really is over the cap (filled
+        inventory) is still refused, which cancels the quote as before.
+        """
+        cap_quote = self._quoting_cap_quote(mid)
+        if cap_quote is None:
+            return planned
+        is_bid = side is TradeType.BUY
+        current = self._base_value(mid) if is_bid else -self._base_value(mid)
+        room = max(cap_quote, abs(current)) - current
+        headroom = room - self._resting_side_notional(is_bid, level)
+        if self._slot_order_live(slot) and 0 < slot.size_quote <= headroom:
+            return min(planned, headroom)          # what rests already fits
+        if room < self.order_amount_quote:
+            return Decimal(0)                      # inventory, not old rung sizes
+        try:
+            min_notional = self.adapter.min_notional(self.trading_pair)
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(no product meta -> refuse the rung, as before)
+            return Decimal(0)
+        size = min(planned, headroom)
+        return size if size >= max(min_notional, Decimal(0)) else Decimal(0)
 
     async def _reconcile(
         self, side: TradeType, target: Decimal, allowed: bool, mid: Decimal,
@@ -1161,9 +1357,9 @@ class MarketMakingController(Controller):
         # Include the next order in the exposure decision, not only inventory
         # that has already filled. This also cancels a partially filled resting
         # quote once its remaining direction would breach the cap.
-        allowed = allowed and self._projected_order_within_exposure(
-            side, mid, order_quote, level
-        )
+        if allowed and not self._projected_order_within_exposure(side, mid, order_quote, level):
+            order_quote = self._clamped_rung_quote(side, mid, order_quote, slot, level)
+            allowed = order_quote > 0
 
         # BUG-MM-2 fix: if the recorded quote already terminated (filled or
         # cancelled by the venue), forget it so we don't skip re-spawning a
@@ -1312,7 +1508,6 @@ class MarketMakingController(Controller):
         caller falls back, and the old order is cancelled and re-placed the
         classic way with no double-order risk.
         """
-        is_bid = side is TradeType.BUY
         amount_base = order_quote / target
         try:
             new_order = await self.adapter.cancel_and_place(
@@ -1329,6 +1524,10 @@ class MarketMakingController(Controller):
             # are already deferred by execute_budget_exhausted().
             logger.debug("cancel_and_place throttled %s; holding the resting quote", self.trading_pair)
             return True
+        except AdapterOutcomeUnknown as exc:
+            await self._own_unknown_replacement(
+                side, target, order_quote, old_ex_id, exc, level=level)
+            return True
         except Exception:  # noqa: BLE001 - atomic failure: OLD order untouched
             logger.debug(
                 "cancel_and_place failed %s; falling back to stop+spawn",
@@ -1344,19 +1543,7 @@ class MarketMakingController(Controller):
         # no risk gate) and always registers, so from here the new order is
         # owned and the controller's teardown/tick can see it. Only THEN settle
         # the old executor and point the slot at the new one.
-        new_ex = OrderExecutor(
-            OrderExecutorConfig(
-                self.trading_pair, side, amount_base,
-                ExecutionStrategy.LIMIT_MAKER, price=target,
-                leverage=int(self.leverage_hint),
-            ),
-            user_id=self.user_id, controller_id=self.id, adapter=self.adapter,
-            inventory=self.inventory,
-        )
-        await self.orchestrator.adopt(new_ex, new_order)
-        # Repoint the slot to the new executor immediately after it is tracked,
-        # so no later failure can leave the slot on the stale executor.
-        self._set_quote(is_bid, new_ex.id, target, level=level, size_quote=order_quote)
+        await self._adopt_quote(side, target, order_quote, new_order, level=level)
         self._replace_count += 1
         # Settle the OLD executor: capture any fill that raced the cancel, with
         # NO second venue cancel (the fused request already cancelled it), then
@@ -1372,6 +1559,54 @@ class MarketMakingController(Controller):
                 "its next tick", old_digest, exc_info=True,
             )
         return True
+
+    async def _adopt_quote(
+        self, side: TradeType, target: Decimal, order_quote: Decimal, order: object, *, level: int,
+    ) -> None:
+        """Track an order the venue already has (or may have) and point the slot at
+        it at once, so no later failure can leave the slot on the stale executor."""
+        new_ex = OrderExecutor(
+            OrderExecutorConfig(
+                self.trading_pair, side, order_quote / target,
+                ExecutionStrategy.LIMIT_MAKER, price=target,
+                leverage=int(self.leverage_hint),
+            ),
+            user_id=self.user_id, controller_id=self.id, adapter=self.adapter,
+            inventory=self.inventory,
+        )
+        await self.orchestrator.adopt(new_ex, order)
+        self._set_quote(
+            side is TradeType.BUY, new_ex.id, target, level=level, size_quote=order_quote)
+
+    async def _own_unknown_replacement(
+        self, side: TradeType, target: Decimal, order_quote: Decimal, old_ex_id: str,
+        exc: AdapterOutcomeUnknown, *, level: int,
+    ) -> None:
+        """A fused requote whose reply was lost (unknownoutcomesiblings-05): the
+        new quote may be live and the old one may be gone, or neither happened.
+
+        Falling back to stop-then-spawn here left the landed quote owned by nobody.
+        Own the new order instead (its status poll says whether it landed) and stop
+        the old one for real. An old order that cannot be confirmed gone moves to a
+        spare slot, where the retire pass retries its cancel every tick and the
+        exposure check keeps counting it.
+        """
+        is_bid = side is TradeType.BUY
+        if exc.order is None:
+            # Nothing to track it by. Hold the slot: placing again could double it.
+            logger.error("MM %s: lost reply to a requote that cannot be tracked (%s); "
+                         "holding the slot", self.trading_pair, exc)
+            return
+        logger.warning("MM %s: lost reply to a requote; tracking %s as the live quote",
+                       self.trading_pair, exc.digest)
+        old_slot = self._slot(is_bid, level)
+        old_price, old_size = old_slot.price, old_slot.size_quote
+        await self._adopt_quote(side, target, order_quote, exc.order, level=level)
+        spare = _RETIRING_LEVEL_BASE
+        while self._slot(is_bid, spare).ex_id is not None:
+            spare += 1
+        self._set_quote(is_bid, old_ex_id, old_price, level=spare, size_quote=old_size)
+        await self._stop_and_release(is_bid, spare, old_ex_id)
 
     # -- Phase 6: self-trade prevention ----------------------------------------
     def _would_self_trade(self, is_bid: bool, target: Decimal) -> bool:
@@ -1401,8 +1636,7 @@ class MarketMakingController(Controller):
         for (slot_is_bid, _lvl), slot in self._slots.items():
             if slot_is_bid is is_bid or slot.ex_id is None or slot.price is None:
                 continue
-            ex = self.orchestrator.get(slot.ex_id)
-            if ex is None or ex.is_terminated:
+            if not self._slot_order_live(slot):
                 continue
             crosses = target >= slot.price if is_bid else target <= slot.price
             if crosses:

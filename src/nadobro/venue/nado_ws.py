@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 # Debounce WS invalidations — coalesce bursts into one sync per window.
 _DEBOUNCE_SECONDS = env_float("NADO_WS_DEBOUNCE_SECONDS", 2.0)
 _pending_sync: dict[tuple[int, str], float] = {}
+# A connection must have lived this long before the reconnect backoff starts over.
+_STABLE_CONNECTION_SECONDS = 60.0
 
 # Subscriptions (streams) WebSocket streams we use for portfolio invalidation.
 # NOTE: this is the live-data SUBSCRIPTIONS socket (/v1/subscribe). It is NOT
@@ -109,17 +111,28 @@ class NadoPortfolioWs:
 
     def __init__(self) -> None:
         self._tasks: dict[tuple[int, str], asyncio.Task] = {}
+        # What each task is subscribed to, so a changed subaccount is noticed.
+        self._streams: dict[tuple[int, str], tuple[str, bool]] = {}
 
     def subscribe(self, sub: PortfolioWsSubscription) -> None:
         key = (int(sub.user_id), str(sub.network))
+        wanted = (str(sub.subaccount).lower(), bool(sub.sync_portfolio))
         existing = self._tasks.get(key)
         if existing and not existing.done():
-            return
+            if self._streams.get(key) == wanted:
+                return
+            # A different wallet was linked: the open socket streams the OLD
+            # subaccount and would never see the new one's fills (infra-15).
+            logger.info("portfolio ws resubscribing user=%s network=%s: subaccount changed",
+                        sub.user_id, sub.network)
+            existing.cancel()
+        self._streams[key] = wanted
         self._tasks[key] = asyncio.create_task(self._run(sub), name=f"portfolio-ws-{sub.user_id}-{sub.network}")
 
     async def unsubscribe(self, user_id: int, network: str) -> None:
         key = (int(user_id), str(network))
         mark_disconnected(user_id, network)
+        self._streams.pop(key, None)
         task = self._tasks.pop(key, None)
         if task:
             task.cancel()
@@ -131,30 +144,41 @@ class NadoPortfolioWs:
             mark_disconnected(uid, net)
         tasks = list(self._tasks.values())
         self._tasks.clear()
+        self._streams.clear()
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run(self, sub: PortfolioWsSubscription) -> None:
+        key = (int(sub.user_id), str(sub.network))
         backoff = 1.0
         while True:
+            started = time.monotonic()
             try:
                 await self._connect_once(sub)
-                backoff = 1.0
+                # A NORMAL close (code 1000) ends the read loop without raising.
+                # It is still a disconnect: reconnecting at once turned a gateway
+                # that accepts and closes into a tight connect loop (infra-13).
+                logger.info("portfolio ws closed by the gateway user=%s network=%s", sub.user_id, sub.network)
             except asyncio.CancelledError:
-                mark_disconnected(sub.user_id, sub.network)
+                # When a new subscription replaced this task, the health flag is
+                # the NEW connection's: leave it alone.
+                if self._tasks.get(key) in (None, asyncio.current_task()):
+                    mark_disconnected(sub.user_id, sub.network)
                 raise
             except Exception as exc:
-                if sub.sync_portfolio:
-                    mark_disconnected(sub.user_id, sub.network)
                 logger.warning("portfolio ws disconnected user=%s network=%s: %s", sub.user_id, sub.network, exc)
-                await asyncio.sleep(backoff + random.uniform(0, backoff * 0.2))
-                backoff = min(60.0, backoff * 2)
-                if sub.sync_portfolio:
-                    await self._schedule_sync(
-                        sub.user_id, sub.network, force=True, reason="ws_reconnect"
-                    )
+            if sub.sync_portfolio:
+                mark_disconnected(sub.user_id, sub.network)
+            if time.monotonic() - started >= _STABLE_CONNECTION_SECONDS:
+                backoff = 1.0
+            await asyncio.sleep(backoff + random.uniform(0, backoff * 0.2))
+            backoff = min(60.0, backoff * 2)
+            if sub.sync_portfolio:
+                await self._schedule_sync(
+                    sub.user_id, sub.network, force=True, reason="ws_reconnect"
+                )
 
     def _build_auth_message(self, sub: PortfolioWsSubscription) -> dict[str, Any] | None:
         """Sign the per-connection ``authenticate`` message using the user's

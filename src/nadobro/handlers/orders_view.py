@@ -5,7 +5,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from src.nadobro.utils.visual import b, divider, esc, money
+from src.nadobro.utils.visual import b, divider, esc, price_text
 from src.nadobro.handlers import ui
 from src.nadobro.handlers.network_guard import bind_cb, normalize_network
 
@@ -66,7 +66,7 @@ def render_orders_view(snapshot: dict[str, Any], page: int = 0, page_size: int =
         lines.extend([
             f"{idx}. {b(symbol)}  {side} · {esc(kind)}",
             f"    size {abs(_dec(order.get('amount') or order.get('size')))} @ "
-            f"{money(_dec(order.get('price') or order.get('limit_price')))}"
+            f"${price_text(_dec(order.get('price') or order.get('limit_price')))}"
             f" · {esc(str(order.get('created_at') or '—'))}",
             "",
         ])

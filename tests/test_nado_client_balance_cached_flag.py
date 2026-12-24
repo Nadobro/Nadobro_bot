@@ -24,11 +24,12 @@ def test_a_budget_denied_read_served_from_redis_is_flagged():
     assert out["balances"] == CACHED["balances"]
 
 
-def test_a_denied_read_with_no_cache_is_still_the_legacy_shape():
+def test_a_denied_read_with_no_cache_says_it_could_not_be_read():
     c = _client()
     with mock.patch.object(NadoClient, "_gateway_allowed", return_value=False), \
          mock.patch.object(NadoClient, "_read_balance_cache", return_value=None):
-        assert c.get_balance(force=True) == {"exists": False, "balances": {}}
+        assert c.get_balance(force=True) == {
+            "exists": False, "balances": {}, "unavailable": True}
 
 
 def test_a_ttl_read_through_hit_is_not_flagged():

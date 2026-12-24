@@ -22,7 +22,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional
 
-from src.nadobro.engine.adapter.base import Fill, NadoAdapterBase, NadoOrder, OrderState
+from src.nadobro.engine.adapter.base import (
+    AdapterError, Fill, NadoAdapterBase, NadoOrder, OrderState,
+)
 from src.nadobro.engine.executor_base import Executor
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.types import (
@@ -79,6 +81,8 @@ _STRATEGY_TO_ORDER_TYPE = {
 
 
 class OrderExecutor(Executor):
+    finish_when_interrupted = True
+
     def __init__(
         self,
         config: OrderExecutorConfig,
@@ -208,6 +212,11 @@ class OrderExecutor(Executor):
             await self._place(OrderType.LIMIT_MAKER, price)
         else:
             await self._place(_STRATEGY_TO_ORDER_TYPE[strat], self.config.price)
+        if self.is_terminated:
+            # Stopped while the placement was on the wire: that stop had no order to
+            # cancel yet. Cancel it now and record what it filled.
+            await self.on_stop(self.close_type or CloseType.EARLY_STOP)
+            return
         await self._check_complete()
 
     async def on_tick(self) -> None:
@@ -415,3 +424,34 @@ class OrderExecutor(Executor):
             return
 
         self._terminate(CloseType.FAILED)
+
+    async def confirm_final(self) -> bool:
+        """For an executor that has ended: is what its order filled known for good?
+
+        A stop can end before the venue has the last word: the cancel failed, or the
+        archive has not listed a fill that beat it. Whoever places the NEXT order in
+        its stead must ask this first, or it trades the same amount twice. Each call
+        asks once more (and cancels once more an order that may still rest)."""
+        if self._is_final():
+            return True
+        assert self.order is not None
+        oid = self.order.id
+        try:
+            self._refresh(await self.adapter.order_status(oid))
+            if not self.order.state.is_terminal:
+                await self.adapter.cancel_order(oid)
+                self._refresh(await self.adapter.order_status(oid))
+        except AdapterError as exc:
+            logger.info("order-executor %s: %s not confirmed yet: %s", self.id, oid, exc)
+        return self._is_final()
+
+    def _refresh(self, order: NadoOrder) -> None:
+        self.order = order
+        self._ingest(order)
+        self._count_terminal_order()
+
+    def _is_final(self) -> bool:
+        order = self.order
+        if order is None or order.state in (OrderState.FILLED, OrderState.REJECTED):
+            return True
+        return order.state is OrderState.CANCELLED and self.adapter.fill_is_final(order.id)

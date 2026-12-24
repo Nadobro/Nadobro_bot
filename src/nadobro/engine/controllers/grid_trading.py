@@ -18,7 +18,7 @@ from src.nadobro.engine.controllers.controller_base import (
 )
 from src.nadobro.engine.executors.grid_executor import GridExecutor, GridExecutorConfig
 from src.nadobro.engine.risk import ExecutorRequest
-from src.nadobro.engine.types import TradeType, TripleBarrierConfig, _dec
+from src.nadobro.engine.types import CloseType, TradeType, TripleBarrierConfig, _dec
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +215,12 @@ class GridController(Controller):
         pair = str(self.configs.get("trading_pair"))
         await self.evaluate_quote_gate(pair, adverse_trend=self.GATE_ADVERSE_TREND)
         active = self.my_executors()
+        last = self.orchestrator.get(self._executor_id) if self._executor_id else None
+        if (last is not None and last.close_type is CloseType.FAILED
+                and not getattr(last, "lost_order", False)):
+            # gridengine-4: a ladder only ends FAILED once it owns nothing (no order,
+            # no inventory), so this is a failed spawn and is retried like one.
+            self._executor_id = None
         if not active and self._executor_id is None and not self.loss_halt:
             # Presence-first: the ladder is spawned at on_start regardless of the
             # gate, so this only fires if that initial spawn FAILED (e.g. a transient

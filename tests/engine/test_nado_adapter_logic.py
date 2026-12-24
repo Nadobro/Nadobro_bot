@@ -272,6 +272,7 @@ def test_order_status_cancelled_with_fills_when_gone_and_partially_matched():
         o = await a.place_order(PAIR, TradeType.BUY, OrderType.LIMIT_MAKER, Decimal(1), Decimal(99))
         a._client.open_orders = []  # terminal: remainder is no longer resting
         a._client.matches = [{"digest": "d1", "amount": "0.4", "price": 99, "fee": "0.04"}]
+        a._off_book_since[o.id] = 0.0    # past the archive-lag window (gridengine-10)
         st = await a.order_status(o.id)
         assert st.id == o.id
         assert st.state is OrderState.CANCELLED
@@ -288,6 +289,7 @@ def test_order_status_cancelled_when_gone_and_no_fills():
         o = await a.place_order(PAIR, TradeType.BUY, OrderType.LIMIT_MAKER, Decimal(1), Decimal(99))
         a._client.open_orders = []
         a._client.matches = []
+        a._off_book_since[o.id] = 0.0    # past the archive-lag window (gridengine-10)
         st = await a.order_status(o.id)
         assert st.id == o.id
         assert st.state is OrderState.CANCELLED
@@ -438,6 +440,30 @@ def test_held_base_is_none_when_the_venue_cannot_be_read():
 
     async def body():
         assert await NadoAdapter(_Broken(), _SPOT).held_base("S") is None
+    asyncio.run(body())
+
+
+def test_only_a_fresh_answer_says_a_balance_is_not_listed():
+    """unknownoutcomesiblings-11: an account that never held the coin is not listed by
+    a successful read. A failed read, or a cached map served for one, says nothing."""
+    class _Cached(_CapturingClient):
+        def get_balance(self, *a, **k):
+            return {"exists": True, "balances": {0: 164.48}, "_cached": True}
+
+    class _Broken(_CapturingClient):
+        def get_balance(self, *a, **k):
+            return {"exists": False, "balances": {}}
+
+    async def body():
+        for client, not_listed in ((_BalanceClient({0: 164.48}), True), (_Cached(), False), (_Broken(), False)):
+            adapter = NadoAdapter(client, _SPOT)
+            assert await adapter.held_base("S") is None
+            assert adapter.balance_not_listed("S") is not_listed
+        adapter = NadoAdapter(_BalanceClient({0: 164.48}), _SPOT)
+        await adapter.held_base("S")
+        adapter._client = _Broken()
+        await adapter.held_base("S")
+        assert adapter.balance_not_listed("S") is False
     asyncio.run(body())
 
 
@@ -852,6 +878,7 @@ def test_denial_shared_within_cycle_then_retried_next_cycle():
         c.deny = False
         c.open_orders = []
         c.open_orders_calls = 0
+        a._off_book_since[ids[0]] = 0.0                 # past the archive-lag window
         st = await a.order_status(ids[0])
         assert c.open_orders_calls == 1                 # retried once
         assert st.state in (_OS.CANCELLED, _OS.FILLED)

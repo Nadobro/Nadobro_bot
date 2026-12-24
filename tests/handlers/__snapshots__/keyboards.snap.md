@@ -118,7 +118,7 @@ Each cell is `[label] → callback_data`.
 `copy_confirm_kb`
 
 ```
-[✅ Confirm & Start] → copy:confirm:mainnet
+[✅ Confirm & Start] → copy:confirm:0a1b2c3d:mainnet
 [❌ Cancel] → copy:hub
 ```
 

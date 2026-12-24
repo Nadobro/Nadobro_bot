@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -307,79 +307,177 @@ def _safe_idx(value: Any) -> Optional[int]:
         return None
 
 
+def _ledger_cursor_key(name: str, network: str, user_id: int, client: Any) -> str:
+    """bot_state key of one ledger walk. Per WALLET: with a per-user key, linking
+    another wallet inherited the first one's 'done' flag (or its cursor) and the
+    new wallet's older history was never imported."""
+    key = f"{name}:{network}:{int(user_id)}"
+    wallet = str(getattr(client, "subaccount_hex", None) or "").strip().lower()
+    return f"{key}:{wallet}" if wallet else key
+
+
+async def _read_ledger_state(name: str, network: str, user_id: int, client: Any) -> tuple[str, dict[str, Any], bool]:
+    """``(key, state, repairing)``. ``repairing``: this wallet has no walk yet but
+    the old per-user walk ran, so the walk is a repair re-read and goes one page
+    per pass: at a deploy every existing user starts one at the same time."""
+    from src.nadobro.models.database import get_bot_state
+
+    key = _ledger_cursor_key(name, network, user_id, client)
+    state = dict(await run_blocking_db(get_bot_state, key) or {})
+    legacy = f"{name}:{network}:{int(user_id)}"
+    if not state and key != legacy and await run_blocking_db(get_bot_state, legacy):
+        state["repairing"] = True
+    return key, state, bool(state.get("repairing"))
+
+
+async def _walk_ledger(
+    state: dict[str, Any], *, seed: int | None, pages: int, limit: int, idx_field: str,
+    read: Any, write: Any = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Page a venue ledger backwards (newest to oldest) within ``pages`` reads.
+
+    Two kinds of stretch are walked: the ``gaps`` between two newest-page reads
+    (see ``_note_ledger_page``), then the first full history from ``oldest_idx``
+    (or ``seed``) to the start. ``state`` is updated in place. A page counts only
+    once it has been read AND ``write`` stored it; a denied page (``None``) or a
+    failure leaves the cursor where it was for the next pass. Returns the rows
+    read and whether ``state`` changed.
+    """
+    stretches = [dict(g) for g in state.get("gaps") or []]
+    if not state.get("done"):
+        cursor = _safe_idx(state.get("oldest_idx"))
+        if cursor is None:
+            cursor = seed
+        if cursor is not None:
+            stretches.append({"hi": cursor, "lo": -1, "stalls": int(state.get("stalls") or 0), "history": True})
+    collected: list[dict[str, Any]] = []
+    changed = blocked = False
+    for part in stretches:
+        while not part.get("closed") and not blocked:
+            hi, lo = int(part["hi"]), int(part["lo"])
+            if hi - 1 <= lo:
+                part["closed"] = changed = True
+                break
+            if pages <= 0:
+                break
+            pages -= 1
+            try:
+                page = await read(hi - 1)
+                ids = [i for i in (_safe_idx(r.get(idx_field)) for r in (page or [])) if i is not None]
+                if ids and write is not None:
+                    await write(page)
+            except Exception:  # policy: degrade-ok(one page failure; the cursor stays put and the next pass retries)
+                logger.debug("ledger page idx=%s failed", hi - 1, exc_info=True)
+                blocked = True
+                break
+            if page is None:
+                # DENIED-vs-EMPTY: a throttle, not evidence of the true start.
+                blocked = True
+                break
+            changed = True
+            if not ids:
+                # Empty page: a feed hiccup OR the true start. Conclude only
+                # after a few in a row.
+                part["stalls"] = int(part.get("stalls") or 0) + 1
+                part["closed"] = part["stalls"] >= _BACKFILL_MAX_STALLS
+                blocked = not part["closed"]
+                break
+            part["stalls"] = 0
+            collected.extend(page)
+            part["hi"] = min(hi, min(ids))
+            part["closed"] = min(ids) >= hi or min(ids) <= lo or len(page) < limit
+    state["gaps"] = [
+        {k: v for k, v in p.items() if k != "closed"}
+        for p in stretches if not p.get("history") and not p.get("closed")
+    ]
+    for p in stretches:
+        if p.get("history"):
+            state.update(oldest_idx=int(p["hi"]), done=bool(p.get("closed")), stalls=int(p.get("stalls") or 0))
+    return collected, changed
+
+
+async def _note_ledger_page(
+    name: str, client: Any, user_id: int, network: str, rows: list[dict[str, Any]] | None, idx_field: str,
+) -> None:
+    """After the newest page was STORED: move this wallet's high-water mark, and
+    when the page does not reach down to the previous mark, record the stretch in
+    between. It fell out of the venue's newest page while the sync was not
+    looking (bot down, circuit open, user inactive, a very fast strategy) and
+    nothing would ever read it again."""
+    from src.nadobro.models.database import set_bot_state
+
+    ids = [i for i in (_safe_idx(r.get(idx_field)) for r in (rows or [])) if i is not None]
+    if not ids:
+        return
+    key, state, _ = await _read_ledger_state(name, network, user_id, client)
+    seen = _safe_idx(state.get("newest_idx"))
+    if seen is not None and max(ids) <= seen:
+        return
+    if seen is not None and min(ids) > seen:
+        state["gaps"] = [{"hi": min(ids), "lo": seen}, *(state.get("gaps") or [])]
+        logger.info("%s: gap (%s, %s) to fill user=%s network=%s", name, seen, min(ids), user_id, network)
+    state["newest_idx"] = max(ids)
+    await run_blocking_db(set_bot_state, key, state)
+
+
 async def _backfill_older_matches(
-    client: Any, user_id: int, network: str, newest_matches: list[dict[str, Any]] | None,
+    client: Any, user_id: int, network: str, newest_matches: list[dict[str, Any]] | None, *, write: Any = None,
 ) -> list[dict[str, Any]]:
     """Bounded backward catch-up of the match history so the account realized-PnL
-    replay has full basis. Returns the OLDER matches to persist (deduped by the
-    caller's ``_write_matches``); ``[]`` in steady state. Best-effort: never
-    raises — a hiccup must not break the sync.
+    replay has full basis. Returns the OLDER matches read (``write`` stores each
+    page before the cursor moves past it); ``[]`` in steady state. Best-effort:
+    never raises — a hiccup must not break the sync.
     """
     from src.nadobro.core.feature_flags import match_ledger_backfill_enabled
-    from src.nadobro.models.database import get_bot_state, set_bot_state
+    from src.nadobro.models.database import set_bot_state
 
     if not match_ledger_backfill_enabled():
         return []
-    key = f"match_backfill:{network}:{int(user_id)}"
     try:
-        state = await run_blocking_db(get_bot_state, key) or {}
-    except Exception:  # policy: degrade-ok(cursor read best-effort)
-        state = {}
-    if state.get("done"):
+        key, state, repairing = await _read_ledger_state("match_backfill", network, user_id, client)
+    except Exception:  # policy: degrade-ok(cursor unreadable; next heavy pass retries)
         return []
+    ids = [i for i in (_safe_idx(m.get("submission_idx")) for m in (newest_matches or [])) if i is not None]
 
-    cursor = _safe_idx(state.get("oldest_idx"))
-    stalls = int(state.get("stalls") or 0)
-    if cursor is None:
-        seed = [i for i in (_safe_idx(m.get("submission_idx")) for m in (newest_matches or [])) if i is not None]
-        if not seed:
-            return []                       # nothing to page from yet
-        cursor = min(seed)
+    async def _read(idx: int) -> list[dict[str, Any]] | None:
+        return await client.get_matches(limit=_BACKFILL_PAGE_LIMIT, idx=str(idx))
 
-    collected: list[dict[str, Any]] = []
-    done = False
-    for _ in range(_BACKFILL_PAGES_PER_SYNC):
-        next_idx = cursor - 1
-        if next_idx < 0:
-            done = True
-            break
+    collected, changed = await _walk_ledger(
+        state, seed=min(ids) if ids else None, pages=1 if repairing else _BACKFILL_PAGES_PER_SYNC,
+        limit=_BACKFILL_PAGE_LIMIT, idx_field="submission_idx", read=_read, write=write,
+    )
+    if changed:
+        if state.get("done"):
+            state.pop("repairing", None)
         try:
-            page = await client.get_matches(limit=_BACKFILL_PAGE_LIMIT, idx=str(next_idx))
-        except Exception:  # policy: degrade-ok(one page failure; retry next sync)
-            break
-        if page is None:
-            # DENIED-vs-EMPTY: the archive budget denied this page (or the feed
-            # failed). That is a KNOWN throttle, not evidence of the true start —
-            # retry next sync without counting a stall, so a denial storm can
-            # never persist done=True and truncate the ledger for good.
-            break
-        page_idxs = [i for i in (_safe_idx(m.get("submission_idx")) for m in (page or [])) if i is not None]
-        if not page_idxs:
-            # Empty page: a transient gateway throttle OR the true start. Count a
-            # stall so a throttle merely delays us; only conclude "done" after a
-            # few (or on a partial page below).
-            stalls += 1
-            if stalls >= _BACKFILL_MAX_STALLS:
-                done = True
-            break
-        stalls = 0
-        collected.extend(page)
-        new_cursor = min(page_idxs)
-        if new_cursor >= cursor:            # no progress (all deduped) → stop
-            done = True
-            break
-        cursor = new_cursor
-        if len(page) < _BACKFILL_PAGE_LIMIT:  # partial page → earliest fill reached
-            done = True
-            break
-
-    try:
-        await run_blocking_db(
-            set_bot_state, key, {"oldest_idx": cursor, "done": done, "stalls": stalls}
-        )
-    except Exception:  # policy: degrade-ok(cursor write best-effort)
-        pass
+            await run_blocking_db(set_bot_state, key, state)
+        except Exception:  # policy: degrade-ok(cursor write best-effort)
+            pass
     return collected
+
+
+def _store_older_matches(
+    user_id: int, network: str, page: list[dict[str, Any]], subaccount: str | None = None,
+) -> None:
+    """``_write_matches`` for a page of old history, minus the rows the ledger
+    already holds in full: a re-read page is mostly those, and one query settles
+    them instead of one per fill."""
+    idxs = [str(m.get("submission_idx")) for m in page if _safe_idx(m.get("submission_idx")) is not None]
+    rows = query_all(
+        f"SELECT submission_idx, lower(COALESCE(order_digest, '')) AS digest FROM trades_{_network_table_suffix(network)} "
+        f"WHERE user_id = %s AND submission_idx = ANY(%s::numeric[]) "
+        f"AND COALESCE(product_id, 0) <> 0 AND builder_id IS NOT NULL",
+        (int(user_id), idxs),
+    )
+    held = {(int(r["submission_idx"]), r["digest"]) for r in rows or []}
+    fresh = [
+        m for m in page
+        if (_safe_idx(m.get("submission_idx")), str(m.get("digest") or "").strip().lower()) not in held
+    ]
+    if subaccount:
+        _stamp_fill_wallet(int(user_id), network, page, subaccount)
+    if fresh:
+        _write_matches(int(user_id), network, fresh, subaccount=subaccount)
 
 
 async def sync_user(
@@ -555,7 +653,9 @@ async def sync_user(
             # error: keep the prior summary/positions and flag the round
             # "Cached · venue throttled" instead of failing the whole sync and
             # discarding the other three reads (review 2026-09-16). Any other
-            # failure still takes the error path below.
+            # failure still takes the error path below. The prior summary is for
+            # DISPLAY only: ``positions_unknown`` keeps the DB writer from closing
+            # or re-stamping position rows off it (see _write_snapshot).
             summary_throttled = False
             if isinstance(summary, BaseException):
                 if "venue throttled" in str(summary):
@@ -594,11 +694,13 @@ async def sync_user(
                 _fetch_venue_positions, client, network, bool(need_heavy),
             )
 
+            newest_matches: list[dict[str, Any]] | None = None
             if need_heavy:
                 matches, funding = await asyncio.gather(
                     client.get_matches(limit=200),
                     client.get_interest_and_funding_payments(limit=200),
                 )
+                newest_matches = matches
                 if matches is None:
                     # DENIED-vs-EMPTY: the fills feed could not be read this round
                     # (archive budget denied / feed down). Serve the LAST KNOWN
@@ -614,9 +716,12 @@ async def sync_user(
                 # straight to trades (not into the cached snapshot, which stays the
                 # newest-200 view). Bounded per sync + best-effort.
                 try:
-                    older = await _backfill_older_matches(client, int(user_id), network, matches)
-                    if older:
-                        await run_blocking_db(_write_matches, int(user_id), network, older)
+                    wallet = getattr(client, "subaccount_hex", None)
+
+                    async def _store(page: list[dict[str, Any]]) -> None:
+                        await run_blocking_db(_store_older_matches, int(user_id), network, page, wallet)
+
+                    await _backfill_older_matches(client, int(user_id), network, newest_matches, write=_store)
                 except Exception:  # a backfill hiccup must never break the sync
                     logger.debug("match ledger backfill skipped user=%s network=%s",
                                  user_id, network, exc_info=True)
@@ -628,7 +733,8 @@ async def sync_user(
                 except Exception:  # policy: degrade-ok(best-effort; resumes next heavy pass)
                     logger.debug("venue fill stamp pass skipped user=%s", user_id, exc_info=True)
                 try:
-                    await _backfill_venue_positions(client, int(user_id), network)
+                    await _backfill_venue_positions(client, int(user_id), network, venue_windows)
+                    await _refresh_open_windows(client, int(user_id), network, venue_windows)
                 except Exception:  # policy: degrade-ok(best-effort; resumes next heavy pass)
                     logger.debug("venue positions backfill skipped user=%s", user_id, exc_info=True)
             else:
@@ -651,8 +757,10 @@ async def sync_user(
             snapshot = {
                 "user_id": int(user_id),
                 "network": network,
+                "subaccount": getattr(client, "subaccount_hex", None),
                 "summary": summary or {},
                 "positions": positions,
+                "positions_unknown": summary_throttled,
                 "open_orders": all_orders,
                 "open_orders_unknown": open_orders_unknown,
                 "open_orders_scope": open_orders_scope,
@@ -674,6 +782,14 @@ async def sync_user(
                 "reason": reason,
             }
             await run_blocking_db(_write_snapshot, snapshot, int((time.perf_counter() - started) * 1000))
+            if need_heavy:
+                try:
+                    await _note_ledger_page(
+                        "match_backfill", client, int(user_id), network, newest_matches, "submission_idx")
+                    await _note_ledger_page(
+                        "venue_positions_backfill", client, int(user_id), network, venue_windows, "open_id")
+                except Exception:  # policy: degrade-ok(the mark stays behind; the next heavy pass moves it)
+                    logger.debug("ledger high-water mark not saved user=%s", user_id, exc_info=True)
             _snapshot_cache[key] = deepcopy(snapshot)
             return deepcopy(snapshot)
         except Exception as exc:
@@ -689,6 +805,7 @@ _VENUE_POSITIONS_LIGHT_LIMIT = 25
 _VENUE_POSITIONS_HEAVY_LIMIT = 200
 _VENUE_POSITIONS_BACKFILL_PAGE = 500
 _VENUE_POSITIONS_BACKFILL_PAGES = 2
+_VENUE_WINDOW_REREADS = 10      # still-open windows re-read per heavy pass (weight 3 each)
 _FILL_STAMP_PAGE = 500
 _FILL_STAMP_PAGES = 2
 
@@ -712,85 +829,111 @@ def _fetch_venue_positions(client: Any, network: str, heavy: bool) -> list[dict[
     except Exception:  # policy: degrade-ok(read failure = unknown this round)
         logger.debug("venue positions read failed", exc_info=True)
         return None
+    return _name_windows(rows, network, sub)
+
+
+def _name_windows(rows: list[dict[str, Any]], network: str, wallet: str) -> list[dict[str, Any]]:
+    """Add the product name, and make sure each window carries the owner of the
+    wallet it was read for: the ledger is filtered by it."""
+    from src.nadobro.config import get_product_name
+
     for r in rows:
+        if str(r.get("subaccount") or "").lower()[:42] != str(wallet).lower()[:42]:
+            r["subaccount"] = wallet
         try:
-            from src.nadobro.config import get_product_name
             r["product_name"] = get_product_name(int(r.get("product_id") or 0), network=network)
         except Exception:  # policy: degrade-ok(name is display-only)
             r["product_name"] = None
     return rows
 
 
-async def _backfill_venue_positions(client: Any, user_id: int, network: str) -> None:
-    """Page older venue position windows in once (newest -> oldest), a few pages
-    per heavy pass, with a persisted cursor. Idempotent upserts."""
+async def _backfill_venue_positions(
+    client: Any, user_id: int, network: str, newest: list[dict[str, Any]] | None = None,
+) -> None:
+    """Page older venue position windows in (newest -> oldest), a few pages per
+    heavy pass, with a persisted per-wallet cursor. Idempotent upserts."""
+    from src.nadobro.models.database import set_bot_state, upsert_venue_positions
+    from src.nadobro.venue.nado_archive import query_positions
+
+    wallet = getattr(client, "subaccount_hex", None)
+    if not wallet:
+        return
+    key, state, repairing = await _read_ledger_state("venue_positions_backfill", network, user_id, client)
+    ids = [i for i in (_safe_idx(r.get("open_id")) for r in (newest or [])) if i]
+
+    async def _read(idx: int) -> list[dict[str, Any]]:
+        # ArchiveReadUnavailable (denied) propagates: the walk stops, never 'done'.
+        return await run_blocking_sdk(
+            query_positions, network, wallet, limit=_VENUE_POSITIONS_BACKFILL_PAGE, idx=idx,
+        )
+
+    async def _write(page: list[dict[str, Any]]) -> None:
+        await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(page, network, wallet))
+
+    _, changed = await _walk_ledger(
+        state, seed=min(ids) if ids else None, pages=1 if repairing else _VENUE_POSITIONS_BACKFILL_PAGES,
+        limit=_VENUE_POSITIONS_BACKFILL_PAGE, idx_field="open_id", read=_read, write=_write,
+    )
+    if changed:
+        if state.get("done"):
+            state.pop("repairing", None)
+        await run_blocking_db(set_bot_state, key, state)
+
+
+async def _refresh_open_windows(
+    client: Any, user_id: int, network: str, newest: list[dict[str, Any]] | None,
+) -> None:
+    """Re-read the windows the ledger still holds as OPEN but the newest page no
+    longer returns. A position held while a strategy opened 200 newer windows was
+    never read again, so its close (and realized PnL) never arrived. A few per
+    heavy pass, least recently read first; an unreadable window is left as is."""
+    if newest is None or len(newest) < _VENUE_POSITIONS_HEAVY_LIMIT:
+        return                                  # unknown, or the page held every window
     from src.nadobro.models.database import (
-        get_bot_state,
-        get_venue_positions_oldest_open_id,
-        set_bot_state,
+        get_stale_open_venue_windows,
+        touch_venue_window,
         upsert_venue_positions,
     )
     from src.nadobro.venue.nado_archive import ArchiveReadUnavailable, query_positions
 
-    sub = getattr(client, "subaccount_hex", None)
-    if not sub:
+    wallet = getattr(client, "subaccount_hex", None)
+    if not wallet:
         return
-    key = f"venue_positions_backfill:{network}:{int(user_id)}"
-    state = await run_blocking_db(get_bot_state, key) or {}
-    if state.get("done"):
-        return
-    cursor = _safe_idx(state.get("oldest_idx"))
-    if cursor is None:
-        oldest = await run_blocking_db(get_venue_positions_oldest_open_id, int(user_id), network)
-        if oldest is None:
-            return                              # nothing synced yet; the round fetch seeds it
-        cursor = int(oldest)
-    done = False
-    for _ in range(_VENUE_POSITIONS_BACKFILL_PAGES):
-        next_idx = cursor - 1
-        if next_idx < 0:
-            done = True
-            break
+    returned = [int(r.get("open_id") or 0) for r in newest]
+    stale = await run_blocking_db(
+        get_stale_open_venue_windows, int(user_id), network, wallet, returned, _VENUE_WINDOW_REREADS,
+    )
+    for row in stale:
+        open_id = int(row["open_id"])
         try:
             page = await run_blocking_sdk(
-                query_positions, network, sub, limit=_VENUE_POSITIONS_BACKFILL_PAGE, idx=next_idx,
+                query_positions, network, wallet, limit=1, idx=open_id, product_id=int(row["product_id"]),
             )
         except ArchiveReadUnavailable:
-            break                               # denied: retry next pass, never 'done'
-        except Exception:  # policy: degrade-ok(one page failure; retry next pass)
-            break
-        if not page:
-            done = True
-            break
-        for r in page:
-            try:
-                from src.nadobro.config import get_product_name
-                r["product_name"] = get_product_name(int(r.get("product_id") or 0), network=network)
-            except Exception:  # policy: degrade-ok(name is display-only)
-                r["product_name"] = None
-        await run_blocking_db(upsert_venue_positions, int(user_id), network, page)
-        ids = [int(r.get("open_id") or 0) for r in page if r.get("open_id")]
-        new_cursor = min(ids) if ids else cursor
-        if new_cursor >= cursor:
-            done = True
-            break
-        cursor = new_cursor
-        if len(page) < _VENUE_POSITIONS_BACKFILL_PAGE:
-            done = True
-            break
-    await run_blocking_db(set_bot_state, key, {"oldest_idx": cursor, "done": done})
+            return                              # denied: unknown, retry next pass
+        found = [r for r in page if int(r.get("open_id") or 0) == open_id]
+        if found:
+            await run_blocking_db(upsert_venue_positions, int(user_id), network, _name_windows(found, network, wallet))
+        else:
+            await run_blocking_db(touch_venue_window, int(row["id"]))
 
 
 async def _stamp_older_fills(client: Any, user_id: int, network: str) -> None:
     """One-time walk over the venue match history (newest -> oldest) so every
     fill row carries the venue product / builder id / fill time — the columns
     the SDK match model dropped. Runs through ``_write_matches`` (existing rows
-    are stamped, missing ones inserted). A few pages per heavy pass."""
+    are stamped, missing ones inserted). A few pages per heavy pass.
+
+    An account that finished it under the old per-user key does not repeat it:
+    what is missing there is read by ``_backfill_older_matches``."""
     from src.nadobro.models.database import get_bot_state, set_bot_state
 
-    key = f"venue_fill_stamp:{network}:{int(user_id)}"
+    key = _ledger_cursor_key("venue_fill_stamp", network, user_id, client)
     state = await run_blocking_db(get_bot_state, key) or {}
     if state.get("done"):
+        return
+    legacy = await run_blocking_db(get_bot_state, f"venue_fill_stamp:{network}:{int(user_id)}") or {}
+    if legacy.get("done"):
         return
     cursor = _safe_idx(state.get("oldest_idx"))
     done = False
@@ -807,7 +950,8 @@ async def _stamp_older_fills(client: Any, user_id: int, network: str) -> None:
         if not page:
             done = True
             break
-        await run_blocking_db(_write_matches, int(user_id), network, page)
+        await run_blocking_db(
+            _write_matches, int(user_id), network, page, subaccount=getattr(client, "subaccount_hex", None))
         ids = [i for i in (_safe_idx(m.get("submission_idx")) for m in page) if i is not None]
         if not ids:
             done = True
@@ -891,8 +1035,20 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     orders = list(snapshot.get("open_orders") or [])
     matches = list(snapshot.get("matches") or [])
     funding = list(snapshot.get("funding_payments") or [])
+    wallet = str(snapshot.get("subaccount") or "").strip().lower() or None
 
-    _write_positions(user_id, network, positions)
+    # DENIED-vs-EMPTY for positions: on a throttled account summary ``positions``
+    # is the last known list (or empty when nothing is cached), NOT this round's
+    # venue state. Writing it closed every open row, or stamped old PnL
+    # ``synced_at = now()`` so the session SL/TP rail never re-read the venue.
+    positions_unknown = bool(snapshot.get("positions_unknown"))
+    if positions_unknown:
+        logger.warning(
+            "portfolio sync: account summary throttled this round — position rows left as they are "
+            "user=%s network=%s", user_id, network,
+        )
+    else:
+        _write_positions(user_id, network, positions, subaccount=wallet)
     if snapshot.get("open_orders_unknown"):
         # The venue book could not be read this round (see sync_user): ``orders``
         # is the last KNOWN list, so neither sweep nor re-upsert against it.
@@ -902,7 +1058,7 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
         )
     else:
         _write_open_orders(user_id, network, orders, product_scope=snapshot.get("open_orders_scope"))
-    fills_inserted = _write_matches(user_id, network, matches)
+    fills_inserted = _write_matches(user_id, network, matches, subaccount=wallet)
     funding_inserted = _write_funding(user_id, network, funding)
 
     # Settle just-closed manual positions NOW, while their close fills are still in
@@ -913,7 +1069,8 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     # fill stream (the phantom-trade / 1x-leverage fix, 2026-08-29). Best-effort.
     try:
         from src.nadobro.models.database import settle_closed_manual_positions
-        settle_closed_manual_positions(user_id, network)
+        if not positions_unknown:
+            settle_closed_manual_positions(user_id, network)
     except Exception:  # policy: degrade-ok(settlement is best-effort; a miss retries next sync)
         logger.warning("settle_closed_manual_positions failed user=%s", user_id, exc_info=True)
 
@@ -923,8 +1080,14 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     # on 2026-09-16 it showed -$161.36 for a day the venue booked +$10.50.
     venue_windows = snapshot.pop("venue_positions", None)
     try:
-        from src.nadobro.models.database import attribute_venue_positions, upsert_venue_positions
+        from src.nadobro.models.database import (
+            attribute_venue_positions,
+            stamp_session_wallets,
+            upsert_venue_positions,
+        )
 
+        if wallet and snapshot.get("heavy_pass"):
+            stamp_session_wallets(user_id, network)
         if venue_windows:
             upsert_venue_positions(user_id, network, venue_windows)
         attribute_venue_positions(user_id, network)
@@ -996,7 +1159,21 @@ def _write_snapshot(snapshot: dict[str, Any], duration_ms: int) -> None:
     )
 
 
-def _write_positions(user_id: int, network: str, positions: list[dict[str, Any]]) -> None:
+def _write_positions(
+    user_id: int, network: str, positions: list[dict[str, Any]], *, subaccount: str | None = None,
+) -> None:
+    if subaccount:
+        # The user linked another wallet: the old one's open row is not this
+        # wallet's position, even when both hold the same product.
+        execute(
+            """
+            UPDATE positions SET closed_at = now(), synced_at = now(), status = 'closed',
+                metadata = metadata || '{"closed_by": "wallet_switch"}'::jsonb
+            WHERE user_id = %s AND network = %s AND closed_at IS NULL
+              AND subaccount IS NOT NULL AND left(lower(subaccount), 42) <> left(lower(%s), 42)
+            """,
+            (user_id, network, subaccount),
+        )
     live_keys = [(int(p.get("product_id") or 0), bool(p.get("isolated"))) for p in positions]
     if live_keys:
         clauses = " OR ".join(["(product_id = %s AND isolated = %s)" for _ in live_keys])
@@ -1090,6 +1267,12 @@ def _write_positions(user_id: int, network: str, positions: list[dict[str, Any]]
                 isolated,
             ),
         )
+    if subaccount and positions:
+        execute(
+            "UPDATE positions SET subaccount = %s "
+            "WHERE user_id = %s AND network = %s AND closed_at IS NULL AND subaccount IS NULL",
+            (subaccount, user_id, network),
+        )
 
 
 def _write_open_orders(
@@ -1174,7 +1357,9 @@ def _write_open_orders(
         )
 
 
-def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) -> int:
+def _write_matches(
+    user_id: int, network: str, matches: list[dict[str, Any]], *, subaccount: str | None = None,
+) -> int:
     inserted = 0
     table = f"trades_{_network_table_suffix(network)}"
     # Sessions that received a (late-syncing) fill this pass. The stored session
@@ -1182,15 +1367,30 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
     # the finalize rollup at STOP — but a session's CLOSE fills sync AFTER stop, so
     # without re-rolling up here the shareable card would miss the close turnover.
     touched_sessions: set[int] = set()
-    for match in matches:
+    # Oldest first (the venue pages newest first): a close is judged against what
+    # the run held after everything that happened before it.
+    for match in sorted(matches, key=lambda m: _safe_idx(m.get("submission_idx")) or 0):
         submission_idx = match.get("submission_idx")
         if submission_idx is None:
             continue
         order = match.get("order") or {}
         product_id = match.get("product_id") or order.get("product_id") or 0
+        digest = str(
+            match.get("digest")
+            or match.get("order_digest")
+            or order.get("digest")
+            or order.get("order_digest")
+            or ""
+        ).strip()
+        # One match_orders transaction settles BOTH sides under one submission_idx,
+        # so it identifies a fill only together with the user and the order: when
+        # two bot users traded with each other, the second one synced used to find
+        # the first one's row and lose the fill. A row stored without a digest is
+        # the same fill.
         row = query_one(
-            f"SELECT id, product_id, builder_id FROM {table} WHERE submission_idx = %s LIMIT 1",
-            (submission_idx,),
+            f"SELECT id, product_id, builder_id FROM {table} WHERE submission_idx = %s "
+            f"AND user_id = %s AND (%s = '' OR order_digest IS NULL OR lower(order_digest) = %s) LIMIT 1",
+            (submission_idx, int(user_id), digest.lower(), digest.lower()),
         )
         if row:
             # Already in the ledger. Fill in what the SDK match model used to
@@ -1228,13 +1428,6 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         quote_h = abs(from_x18(quote_x18))
         fee_h = abs(from_x18(fee_x18))
         price_h = (quote_h / base_h) if base_h > 0 else Decimal(0)
-        digest = str(
-            match.get("digest")
-            or match.get("order_digest")
-            or order.get("digest")
-            or order.get("order_digest")
-            or ""
-        ).strip()
         # IndexerMatch carries no product_id/name; recover BOTH from open_orders by
         # digest BEFORE the window fallback so (a) the product-scoped window resolve
         # can match the session's product (product_id=0 never matched → orphaned),
@@ -1282,6 +1475,15 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
             except Exception:  # noqa: BLE001 - recovery is best-effort
                 pass
         session_id, source, intent_found, intent_pid, intent_pname = _back_link_intent(digest, network)
+        if not intent_found and digest:
+            # A limit close the user placed carries no digest tag; its own order
+            # row says as much. Without this the time window below took it for an
+            # engine fill whose link was lost.
+            intent_found = bool(query_one(
+                f"SELECT 1 AS hit FROM {table} WHERE order_digest = %s AND user_id = %s "
+                f"AND order_type = 'LIMIT_CLOSE' AND source = 'manual' LIMIT 1",
+                (digest, int(user_id)),
+            ))
         if int(product_id or 0) == 0 and intent_pid:
             # Close tags carry the product (link_digest_intent): the only
             # product source for an instantly-filled close that never rested
@@ -1325,7 +1527,7 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
             # while the rollup still excluded it (source manual): invisible
             # everywhere.
             session_id = _resolve_session_by_window(
-                user_id, network, product_id, _timestamp_or_now(match.get("timestamp"))
+                user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
             if session_id is not None:
                 # A window-recovered fill is an engine fill whose placement
@@ -1378,10 +1580,10 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         if digest:
             recorder_row = query_one(
                 f"SELECT id, fill_size FROM {table} "
-                f"WHERE order_digest = %s "
+                f"WHERE order_digest = %s AND user_id = %s "
                 f"AND submission_idx IS NULL AND COALESCE(order_type, '') NOT ILIKE '%%close%%' "
                 f"ORDER BY id ASC LIMIT 1",
-                (digest,),
+                (digest, int(user_id)),
             )
             if recorder_row:
                 # FILL-PRICE-CONSISTENCY: the venue quote is authoritative. If the
@@ -1400,7 +1602,7 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
                             user_id, product_id, submission_idx, _rec_size,
                             float(base_h), _skew * 100.0, float(price_h),
                         )
-                execute(
+                if not _store_fill(
                     f"""
                     UPDATE {table} SET
                       submission_idx = %s,
@@ -1444,7 +1646,13 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
                       fill_size = CASE WHEN %s > 0 THEN %s ELSE fill_size END,
                       fill_price = CASE WHEN %s > 0 THEN %s ELSE fill_price END,
                       price = CASE WHEN %s > 0 THEN %s ELSE price END,
-                      fill_fee = CASE WHEN %s > 0 THEN %s ELSE fill_fee END
+                      fill_fee = CASE WHEN %s > 0 THEN %s ELSE fill_fee END,
+                      -- A venue match proves the order filled. With nobody
+                      -- polling the order any more the row stayed 'pending'
+                      -- (or falsely 'cancelled'), which no total counts.
+                      status = CASE WHEN COALESCE(status, 'pending') NOT IN ('pending', 'cancelled') THEN status
+                                    WHEN %s >= ABS(size) * 0.999999 THEN 'filled' ELSE 'partially_filled' END,
+                      filled_at = COALESCE(filled_at, %s)
                     WHERE id = %s
                     """,
                     (
@@ -1454,9 +1662,11 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
                         float(price_h), float(price_h),
                         float(price_h), float(price_h),
                         float(fee_h), float(fee_h),
+                        float(base_h), _timestamp_or_now(match.get("timestamp")),
                         recorder_row["id"],
                     ),
-                )
+                ):
+                    continue
                 inserted += 1
                 _maybe_increment_session_win_loss(session_id, pnl_x18)
                 continue
@@ -1501,30 +1711,67 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         # partially-filled close reconciles its first match and inserts the rest.
         if digest:
             _placeholder = query_one(
-                f"SELECT id FROM {table} WHERE user_id = %s "
+                f"SELECT id, size, order_type FROM {table} WHERE user_id = %s "
                 f"AND order_digest = %s AND submission_idx IS NULL ORDER BY id DESC LIMIT 1",
                 (int(user_id), digest),
             )
             if _placeholder:
-                execute(
+                # The placeholder says source='manual' whoever closed, and the
+                # session rollup skips 'manual': absorbing the venue fill into it
+                # hid the close from its own session.
+                booked_session = _session_of_close(
+                    user_id, network, insert_pid, digest,
+                    order_base=(1 if base_amount >= 0 else -1) * abs(Decimal(str(_placeholder.get("size") or 0))),
+                    # Only what filled counts for an order that rested: the run may
+                    # have traded since it was placed, and reduce-only caps the fill.
+                    filled_base=base_amount if _placeholder.get("order_type") == "LIMIT_CLOSE" else None,
+                    tagged_session=session_id, source=source, intent_found=intent_found,
+                    ts=_timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
+                )
+                booked_source = None
+                if booked_session is not None:
+                    session_id = booked_session
+                    booked_source = source = source if source != "manual" else "strategy"
+                if not _store_fill(
                     f"""
                     UPDATE {table}
                     SET submission_idx = %s, fill_fee = %s, fee_x18 = %s,
                         base_filled_x18 = %s, quote_filled_x18 = %s,
+                        -- The placeholder holds the REQUESTED size; the other
+                        -- parts of the same close arrive as rows of their own.
+                        fill_size = CASE WHEN %s > 0 THEN %s ELSE fill_size END,
+                        fill_price = CASE WHEN %s > 0 THEN %s ELSE fill_price END,
+                        source = COALESCE(%s, source),
+                        -- As above: a limit close can still say 'pending' here.
+                        status = CASE WHEN COALESCE(status, 'pending') NOT IN ('pending', 'cancelled') THEN status
+                                      WHEN %s >= ABS(size) * 0.999999 THEN 'closed' ELSE 'partially_filled' END,
                         product_id = COALESCE(NULLIF(product_id, 0), %s),
                         product_name = COALESCE(NULLIF(product_name, ''), %s),
                         strategy_session_id = COALESCE(strategy_session_id, %s)
                     WHERE id = %s
                     """,
                     (submission_idx, f"{fee_h:f}", fee_x18, base_x18, quote_x18,
-                     insert_pid, insert_pname, session_id, _placeholder["id"]),
-                )
+                     float(base_h), float(base_h), float(price_h), float(price_h), booked_source,
+                     float(base_h), insert_pid, insert_pname, session_id, _placeholder["id"]),
+                ):
+                    continue
                 _stamp_venue_fields_on_row(network, int(_placeholder["id"]), match, insert_pid)
                 if session_id:
                     touched_sessions.add(int(session_id))
                 continue
 
-        execute(
+        if digest and source == "manual" and intent_found and _is_first_fill_of_reduce_only(table, user_id, digest):
+            # A take profit rests without a row of its own, so its size is not known.
+            booked_session = _session_of_close(
+                user_id, network, insert_pid, digest, order_base=None, filled_base=base_amount,
+                tagged_session=session_id, source=source, intent_found=intent_found,
+                ts=_timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
+            )
+            if booked_session is not None:
+                session_id, source = booked_session, "strategy"
+                touched_sessions.add(booked_session)
+
+        if not _store_fill(
             f"""
             INSERT INTO {table} (
               user_id, product_id, product_name, order_type, side, size,
@@ -1556,7 +1803,8 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
                 quote_x18,
                 digest or None,
                 session_id,
-                source,
+                # A Desk trade is the user's own: History lists it with theirs.
+                "manual" if source == "desk" else source,
                 # Analytics attribution: this fill came from an order Nadobro
                 # placed iff its digest is registered in order_intents.
                 # `source` cannot carry this — unlinked venue fills default to
@@ -1573,9 +1821,13 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
                 # venue leverage from the positions table, or NULL when unknown.
                 fill_leverage,
             ),
-        )
+        ):
+            continue
         inserted += 1
         _maybe_increment_session_win_loss(session_id, pnl_x18)
+
+    if subaccount:
+        _stamp_fill_wallet(user_id, network, matches, subaccount)
 
     # Re-roll up any session that got a fill this pass so its STORED totals
     # (Volume/Fees/PnL/counts) reflect late-syncing fills — crucially the close
@@ -1601,6 +1853,136 @@ def _write_matches(user_id: int, network: str, matches: list[dict[str, Any]]) ->
         except Exception:  # noqa: BLE001 - re-rollup is best-effort, never break sync
             logger.debug("post-sync session re-rollup failed sid=%s", _sid, exc_info=True)
     return inserted
+
+
+def _store_fill(sql: str, params: tuple) -> bool:
+    """Write one fill; ``False`` when a unique index already holds it.
+
+    One refused row must not abort the sync. It happens when the per-user dedupe
+    index could not be built at boot (db.init_db) and the old one, which allows a
+    ``submission_idx`` once across all users, still stands."""
+    try:
+        execute(sql, params)
+        return True
+    except Exception as exc:
+        if getattr(exc, "pgcode", None) != "23505":  # unique_violation
+            raise
+        logger.warning("fill not stored, a unique index already holds it: %s", exc)
+        return False
+
+
+def _is_first_fill_of_reduce_only(table: str, user_id: int, digest: str) -> bool:
+    """Whether an order can only close and none of its fills is stored yet: the first
+    one decides whose close it is, and the others follow it."""
+    return bool(query_one(
+        f"""
+        SELECT 1 AS hit FROM order_intents oi
+         WHERE oi.order_digest = %s AND oi.value->>'reduce_only' = 'true'
+           AND NOT EXISTS (SELECT 1 FROM {table} t WHERE t.order_digest = oi.order_digest AND t.user_id = %s)
+         LIMIT 1
+        """,
+        (digest, int(user_id)),
+    ))
+
+
+def _session_of_close(
+    user_id: int, network: str, product_id: int, digest: str, *, order_base: Decimal | None,
+    filled_base: Decimal | None = None, tagged_session: int | None, source: str, intent_found: bool,
+    ts: Any, subaccount: str | None,
+) -> int | None:
+    """The session a close order must be booked to, or ``None`` to leave it manual.
+
+    Either the run's own flatten (its digest is tagged with the session), or the
+    user closing by hand what a live run holds: that loss is the run's, and
+    without it the SL rail hands the run its whole loss budget back and prices
+    every later fill against inventory that is gone.
+
+    ``order_base``: the size of the whole order, ``None`` when it is not known. What
+    the user holds of their own comes from the order tags, as in ``live_session``:
+    were the two to disagree, the run's position would pass for the user's.
+    """
+    from src.nadobro.models.database import FILL_TIME_SKEW_SECONDS, get_run_and_other_base_at
+
+    by_hand = tagged_session is None and source == "manual" and intent_found
+    if by_hand:
+        session_id = _resolve_session_by_window(user_id, network, product_id, ts, subaccount=subaccount)
+    else:
+        session_id = tagged_session if source != "manual" else None
+    if session_id is None:
+        return None
+    # What the run held when the close filled. Venue fill times are whole seconds, and
+    # the engine stamps its own fills when it sees them: one that filled just before
+    # the close can carry a later time, so look again with that slack.
+    moments = [ts + timedelta(seconds=s) for s in (1, FILL_TIME_SKEW_SECONDS)] if by_hand else [None]
+    try:
+        lot = Decimal(0)
+        if by_hand:
+            from src.nadobro.trading.live_session import foreign_base_before
+
+            lot = Decimal(str(foreign_base_before(session_id, user_id, network, product_id, digest, at=ts)))
+        theirs = any(
+            _close_is_the_runs(
+                *get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=at),
+                order_base, filled_base=filled_base, by_hand=by_hand, lot=lot,
+            ) for at in moments
+        )
+    except Exception:  # policy: degrade-ok(unknown holding: the close stays manual, as recorded)
+        logger.warning("session holding unreadable sid=%s: close %s left as manual", session_id, digest, exc_info=True)
+        return None
+    if not theirs:
+        return None
+    if by_hand:
+        # Later parts of the same order must follow the first one.
+        from src.nadobro.trading.order_intents import link_digest_intent
+
+        link_digest_intent(
+            digest, network, source="strategy", strategy_session_id=int(session_id), product_id=int(product_id),
+        )
+    return int(session_id)
+
+
+def _close_is_the_runs(
+    run: Decimal, other: Decimal, order_base: Decimal | None, *, filled_base: Decimal | None, by_hand: bool,
+    lot: Decimal = Decimal(0),
+) -> bool:
+    """Whether a signed close reduces the ``run``'s own position (1% tolerance).
+
+    Never when it is larger: a whole-account flatten must not land on a run that
+    held a fraction of it. A close by hand is ambiguous while the account holds
+    more on the same side (``other``), so there it must equal the run's position, and
+    be more than the user's own orders opened there (``lot``): a close goes to those first.
+    With nothing beside the run every reducing close is the run's, in parts too.
+    ``other`` on the opposite side is closes that were left manual: the run's
+    recorded position is already smaller by that much.
+    """
+    def share(close: Decimal, held: Decimal) -> Decimal:
+        """Part of ``held`` the close takes down; 0 when it does not reduce it."""
+        return -close / held if held and (held > 0) == (run > 0) and (close > 0) != (held > 0) else Decimal(0)
+
+    most = Decimal("1.01")
+    closed = order_base if filled_base is None else filled_base
+    if closed is None:
+        return False
+    if not by_hand:
+        return 0 < share(order_base or closed, run) <= most
+    if order_base is not None and share(order_base, run) >= Decimal("0.99"):
+        if abs(order_base) <= abs(lot) * most and (lot > 0) == (run > 0):
+            return False
+        if share(order_base, run) <= most:
+            return True
+    alone = all(abs(held) <= abs(run) / 100 or (held > 0) != (run > 0) for held in (other, lot))
+    return alone and 0 < share(closed, run + other) <= most
+
+
+def _stamp_fill_wallet(user_id: int, network: str, matches: list[dict[str, Any]], subaccount: str) -> None:
+    """Record which wallet these fills belong to (rows that have none yet)."""
+    idxs = [str(m["submission_idx"]) for m in matches if _safe_idx(m.get("submission_idx")) is not None]
+    if idxs:
+        execute(
+            f"UPDATE trades_{_network_table_suffix(network)} SET subaccount = %s "
+            f"WHERE user_id = %s AND subaccount IS NULL AND submission_idx = ANY(%s::numeric[])",
+            (str(subaccount).lower(), int(user_id), idxs),
+        )
 
 
 def _builder_id_of(match: dict[str, Any]) -> int | None:
@@ -1751,7 +2133,7 @@ def _back_link_intent(
 
 
 def _resolve_session_by_window(
-    user_id: int, network: str, product_id: Any, ts: Any
+    user_id: int, network: str, product_id: Any, ts: Any, *, subaccount: str | None = None,
 ) -> int | None:
     """Fallback session attribution when the digest back-link misses: find the
     user's strategy session on this product whose window contains the fill.
@@ -1760,8 +2142,17 @@ def _resolve_session_by_window(
     an ``order_intents`` row for the order; engine fills that never got one land
     untagged and silently vanish from per-session rollups. Attributing by
     product + time window recovers them. Scoped to the fill's own ``network`` and
-    ``product_id`` so it can't cross-link.
+    ``product_id`` so it can't cross-link, and to the fill's wallet
+    (``subaccount``) when known: another wallet's past trades are not this run's.
+    A session whose wallet is unknown only takes fills of the last day.
     """
+    wallet_sql, wallet_params = "", ()
+    if subaccount:
+        wallet_sql = (
+            "AND (left(lower(subaccount), 42) = left(lower(%s), 42) "
+            "OR (subaccount IS NULL AND %s > now() - interval '1 day'))"
+        )
+        wallet_params = (str(subaccount), ts)
     try:
         pid = int(product_id)
     except (TypeError, ValueError):
@@ -1770,15 +2161,16 @@ def _resolve_session_by_window(
         return None
     try:
         row = query_one(
-            """
+            f"""
             SELECT id FROM strategy_sessions
             WHERE user_id = %s AND network = %s AND product_id = %s
               AND started_at <= %s
               AND (stopped_at IS NULL OR stopped_at >= %s)
+              {wallet_sql}
             ORDER BY started_at DESC
             LIMIT 1
             """,
-            (int(user_id), _normalize_network(network), pid, ts, ts),
+            (int(user_id), _normalize_network(network), pid, ts, ts, *wallet_params),
         )
     except Exception:
         logger.debug("window session resolve failed pid=%s", product_id, exc_info=True)
@@ -1791,15 +2183,16 @@ def _resolve_session_by_window(
     # against the session's resolved spot/perp pair.
     try:
         sessions = query_all(
-            """
+            f"""
             SELECT id, product_name FROM strategy_sessions
             WHERE user_id = %s AND network = %s AND strategy = 'dn'
               AND started_at <= %s
               AND (stopped_at IS NULL OR stopped_at >= %s)
+              {wallet_sql}
             ORDER BY started_at DESC
             LIMIT 20
             """,
-            (int(user_id), _normalize_network(network), ts, ts),
+            (int(user_id), _normalize_network(network), ts, ts, *wallet_params),
         )
     except Exception:
         logger.debug("dn window session resolve failed pid=%s", product_id, exc_info=True)

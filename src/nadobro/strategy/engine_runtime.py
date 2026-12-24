@@ -40,6 +40,7 @@ from src.nadobro.engine.risk import RiskEngine
 from src.nadobro.engine.routines.regime_gate import GATE_REASON_HUMAN as GATE_REASON_HUMAN  # noqa: F401
 from src.nadobro.engine.routines.regime_gate import REVGRID_GATE_REASONS as REVGRID_GATE_REASONS  # noqa: F401
 from src.nadobro.engine.routines.regime_gate import VENUE_GATE_REASONS as VENUE_GATE_REASONS  # noqa: F401
+from src.nadobro.engine.routines.regime_gate import gate_resume_text as gate_resume_text  # noqa: F401
 from src.nadobro.engine.types import (
     RiskLimits,
     RiskState,
@@ -91,14 +92,16 @@ CONTROLLER_REGISTRY: Dict[str, type] = {
 # construction
 # --------------------------------------------------------------------------
 def build_adapter(
-    client: object, products: Dict[str, object], on_place: Optional[Any] = None
+    client: object, products: Dict[str, object], on_place: Optional[Any] = None,
+    registry: Optional[Any] = None,
 ) -> NadoAdapterBase:
     """Construct the live Nado adapter from a NadoClient + product-metadata map.
     ``products`` maps trading_pair -> ProductMeta (see adapter/nado.py).
-    ``on_place`` (optional) is called with each placed digest for session linking."""
+    ``on_place`` (optional) is called with each placed digest for session linking.
+    ``registry`` (optional) knows orders placed by an earlier adapter."""
     from src.nadobro.engine.adapter.nado import NadoAdapter
 
-    return NadoAdapter(client, products, on_place=on_place)  # type: ignore[arg-type]
+    return NadoAdapter(client, products, registry=registry, on_place=on_place)  # type: ignore[arg-type]
 
 
 def build_risk_engine(limits: Optional[RiskLimits] = None) -> RiskEngine:
@@ -179,33 +182,91 @@ def build_controller(
 # --------------------------------------------------------------------------
 def _cancel_resting_for_stop(user_id: int, network: str, strategy: str) -> dict:
     """Blocking: cancel the strategy's resting venue orders when the engine stop
-    has no local controller. Scoped to the running session's product when it can
-    be resolved, else to every product the user has open rows/positions on."""
-    only_pid = None
-    try:
+    has no local controller. Scoped to the products of the session being stopped
+    (every stop path finalizes it BEFORE the engine stop, so it is usually no
+    longer 'running'); unresolvable means not cancelled, never account-wide - that
+    also took the user's own orders on other markets (bootshutdownwindow-06)."""
+    from src.nadobro.models.database import get_strategy_session_by_id
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.strategy.pending_cleanup import product_ids_for
+    from src.nadobro.trading.engine_persistence import (
+        resolve_running_session_id, resolve_stopping_session_id,
+    )
+
+    wallet = bot_runtime._load_state(int(user_id), network).get("wallet_address")
+    if bot_runtime._is_other_wallet(int(user_id), wallet):
+        return {"success": False, "error": "the run belongs to a wallet that is no longer linked"}
+    sid = (resolve_running_session_id(strategy, user_id, network)
+           or resolve_stopping_session_id(strategy, user_id, network))
+    row = (get_strategy_session_by_id(int(sid)) if sid else None) or {}
+    pids = product_ids_for(strategy, str(row.get("product_name") or ""), network)
+    if not pids and row.get("product_id") is not None:
+        pids = [int(row["product_id"])]
+    return bot_runtime.cancel_orders_on_products(
+        int(user_id), network, pids, session_id=bot_runtime._own_orders_session(strategy, sid))
+
+
+def _session_fill_provider(session_id: int, network: str, pid_by_pair: dict[str, int]):
+    """A controller's way to ask what its session holds on a pair, from the recorded
+    fills. ``None`` = unknown."""
+    async def provider(pair: str):
+        pid = pid_by_pair.get(str(pair))
+        if pid is None:
+            return None
+        try:
+            from src.nadobro.core.async_utils import run_blocking_db
+            from src.nadobro.models.database import get_session_net_base_by_product
+
+            by_pid = await run_blocking_db(get_session_net_base_by_product, session_id, network)
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown -> the controller falls back to what it knows)
+            logger.warning("session-fill attribution read failed for %s", pair, exc_info=True)
+            return None
+        return (by_pid or {}).get(int(pid))
+
+    return provider
+
+
+def _own_part_reader(telegram_id: int, network: str, session_id: int):
+    """``adapter.own_part`` for a run: what the order tags leave of the account's size."""
+    async def own_part(read_held) -> Optional[tuple[Decimal, Decimal]]:
+        from src.nadobro.core.async_utils import run_blocking_db
         from src.nadobro.models.database import get_strategy_session_by_id
-        from src.nadobro.trading.engine_persistence import resolve_running_session_id
-        sid = resolve_running_session_id(strategy, user_id, network)
-        row = get_strategy_session_by_id(int(sid)) if sid else None
-        if row and row.get("product_id") is not None:
-            only_pid = int(row["product_id"])
-    except Exception:  # policy: degrade-ok(scope only; falls back to every known product)
-        only_pid = None
-    from src.nadobro.trading.trade_service import cancel_resting_orders_for_user
-    return cancel_resting_orders_for_user(int(user_id), network, only_pid=only_pid)
+        from src.nadobro.trading import live_session
+
+        ledger = await run_blocking_db(
+            lambda: live_session.foreign_ledger(telegram_id, network, get_strategy_session_by_id(session_id)))
+        if not ledger[0]:
+            return None
+        held = await read_held()
+        if held is None:
+            raise RuntimeError("the account's position could not be read")
+        own = float(held) - live_session.foreign_part(float(held), ledger)
+        return _dec(str(round(own, 9))), _dec(held)
+
+    return own_part
 
 
 async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) -> dict:
     """Cancel the bot's own venue trigger orders for a strategy stopped WITHOUT a
     local controller (product + session resolved from the running session row;
     falls back to the user's saved product when the session is already
-    finalized). Returns the sweep result; never raises."""
+    finalized). The protective stops stay armed, as in a local stop: this runs before
+    the close, and the sweep that follows it clears them once flat. Returns the sweep
+    result; never raises."""
     from src.nadobro.core.async_utils import run_blocking_db, run_blocking_sdk
     from src.nadobro.strategy.venue_triggers import cancel_bot_trigger_orders
 
-    def _scope() -> tuple[Optional[int], Optional[int]]:
+    def _scope() -> tuple[Optional[int], Optional[int], list]:
         pid: Optional[int] = None
         sid: Optional[int] = None
+        st: dict = {}
+        try:
+            from src.nadobro.strategy.bot_runtime import _load_state
+            st = _load_state(user_id, network) or {}
+        except Exception:  # policy: degrade-ok(the session row can still scope the sweep)
+            logger.debug("trigger sweep: saved run unreadable user=%s", user_id, exc_info=True)
+        stops = [d for d in [st.get("grid_stop_digest"),
+                             *((st.get("_venue_stop") or {}).get("digests") or [])] if d]
         try:
             from src.nadobro.models.database import get_strategy_session_by_id
             from src.nadobro.trading.engine_persistence import resolve_running_session_id
@@ -219,23 +280,22 @@ async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) ->
         if pid is None:
             try:
                 from src.nadobro.config import get_product_id
-                from src.nadobro.strategy.bot_runtime import _load_state
-                st = _load_state(user_id, network) or {}
                 product = str(st.get("product") or "").strip()
                 if product and product.upper() != "MULTI":
                     pid = get_product_id(product, network=network)
             except Exception:  # policy: degrade-ok(no scope -> no sweep)
                 pid = None
-        return pid, sid
+        return pid, sid, stops
 
-    pid, sid = await run_blocking_db(_scope)
+    pid, sid, stops = await run_blocking_db(_scope)
     if not pid:
         return {"success": True, "cancelled": 0, "skipped": "no product to scope the sweep to"}
     from src.nadobro.trading.trade_service import get_user_nado_client
     client = await run_blocking_sdk(get_user_nado_client, user_id, network=network)
     if client is None:
         return {"success": True, "cancelled": 0, "skipped": "no client"}
-    res = await cancel_bot_trigger_orders(client, network, int(pid), session_id=sid)
+    res = await cancel_bot_trigger_orders(
+        client, network, int(pid), session_id=sid, exclude_digests=stops, keep_rail_stops=True)
     if not res.get("success"):
         logger.warning(
             "stop: venue trigger sweep not confirmed user=%s strategy=%s pid=%s: %s",
@@ -320,6 +380,8 @@ class EngineRuntime:
         # the signature last written successfully (see _persist_executors).
         self._persisted_sig: Dict[tuple, Dict[str, tuple]] = {}
         self._persist_inflight: Dict[tuple, "asyncio.Future"] = {}
+        # Runs whose stop sent a close and never learned what it filled.
+        self._unsettled_closes: set = set()
 
     def _key(self, user_id: int, network: str, strategy: str) -> tuple:
         return (user_id, network, strategy)
@@ -356,6 +418,89 @@ class EngineRuntime:
         c = self._controllers.get(self._key(user_id, network, strategy))
         return c is not None and c.state is ControllerState.FAILED
 
+    async def wind_down_failed(self, user_id: int, network: str, strategy: str) -> bool:
+        """Close what a FAILED grid controller still holds; True once nothing is left.
+
+        gridengine-5: ``start`` drops the old executors and clears the run's
+        inventory, and a stop-out needs more than one pass (the venue does not say
+        in its reply what the flatten filled). Rebuilding after one pass laid a new
+        ladder next to a position with no exit. Each executor closes only the base
+        of its own rungs, so a position of the user's is never touched."""
+        from src.nadobro.engine.executors.grid_executor import GridExecutor
+
+        key = self._key(user_id, network, strategy)
+        controller, orch = self._controllers.get(key), self._orchestrators.get(key)
+        if controller is None or orch is None:
+            return True
+        left = [ex for ex in orch.list(controller.id, active_only=True) if isinstance(ex, GridExecutor)]
+        if not left:
+            return True
+        begin_cycle = getattr(controller.adapter, "begin_cycle", None)
+        if callable(begin_cycle):
+            begin_cycle()
+        for ex in left:
+            try:
+                await orch.stop(ex.id)
+            except Exception as exc:  # noqa: BLE001 - the next cycle tries again
+                logger.warning("recovery stop-out of %s not finished (retried next cycle): %s", ex.id, exc)
+        await self._persist_executors(orch, key)
+        return all(ex.is_terminated for ex in left)
+
+    async def _settle_stop(self, key: tuple, orch: ExecutorOrchestrator, controller: Controller) -> None:
+        """Repeat an unfinished stop-out until what its close filled is known.
+
+        ownership-P1: the venue does not say in its reply what a crossing close filled, so
+        one pass never knew. The close that follows a stop then took the run for still
+        holding its position and sold that size again, out of the user's own."""
+        from src.nadobro.engine.executors.grid_executor import GridExecutor
+
+        def _unknown() -> list:
+            return [ex for ex in orch.list(controller.id, active_only=True)
+                    if isinstance(ex, GridExecutor) and ex.stop_unsettled]
+
+        self._unsettled_closes.discard(key)
+        if not _unknown():
+            return
+        self._unsettled_closes.add(key)
+        try:
+            shared = await controller.adapter.own_share(_unknown()[0].trading_pair) is not None
+        except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown is treated as shared: the stop waits)
+            shared = True
+        if not shared:
+            return          # the whole position is the run's: what is left of it is closed by its size
+        deadline, close_sent = time.monotonic() + _STOP_SETTLE_SECONDS, False
+        begin_cycle = getattr(controller.adapter, "begin_cycle", None)
+        while True:
+            if callable(begin_cycle):
+                begin_cycle()
+            for ex in _unknown():
+                try:
+                    await orch.stop(ex.id)
+                except Exception as exc:  # noqa: BLE001 - asked again until the deadline
+                    logger.warning("stop-out of %s not finished yet: %s", ex.id, exc)
+            if not _unknown():
+                self._unsettled_closes.discard(key)
+                return
+            if not close_sent and any(ex.exit_pending for ex in _unknown()):
+                # Orders cancelled moments ago can use up the time before the close goes out.
+                deadline, close_sent = max(deadline, time.monotonic() + _CLOSE_SETTLE_SECONDS), True
+            if time.monotonic() >= deadline:
+                logger.error("stop %s: what the run's last orders filled is not known in time", key)
+                return
+            await asyncio.sleep(0.5)
+
+    def close_unsettled(self, user_id: int, network: str, strategy: str) -> bool:
+        """The last stop of this run sent a close and never learned what it filled."""
+        from src.nadobro.engine.executors.grid_executor import GridExecutor
+
+        key = self._key(user_id, network, strategy)
+        controller, orch = self._controllers.get(key), self._orchestrators.get(key)
+        if controller is not None and orch is not None and any(     # a stop that ran out of time
+                isinstance(ex, GridExecutor) and ex.stop_unsettled
+                for ex in orch.list(controller.id, active_only=True)):
+            return True
+        return key in self._unsettled_closes
+
     async def start(
         self,
         user_id: int,
@@ -367,6 +512,7 @@ class EngineRuntime:
         *,
         limits: Optional[RiskLimits] = None,
         risk_state_provider: Optional[Any] = None,
+        keep_inventory: bool = False,
     ) -> Controller:
         # BUG-ER-1 fix: if a previous instance is still registered (e.g. the
         # controller failed mid-tick or the user restarted the strategy
@@ -387,14 +533,17 @@ class EngineRuntime:
         # new session must NOT inherit the prior run's engine_position_hold (it
         # would skew exposure caps / sizing). PnL is already session-scoped via
         # trades_<network>; this keeps the engine's own position view per-run.
+        # ``keep_inventory``: the SAME run being rebuilt. Its position is still open
+        # on the venue, so the hold is the one thing that must survive.
         cid = deterministic_controller_id(strategy, user_id, network)
         clear_inv = getattr(inventory, "clear_for_controller", None)
-        if callable(clear_inv):
+        if callable(clear_inv) and not keep_inventory:
             try:
                 clear_inv(cid)
             except Exception:  # noqa: BLE001 - best-effort; never block start
                 logger.debug("inventory clear_for_controller failed for %s", cid, exc_info=True)
 
+        self._unsettled_closes.discard(key)
         orch = build_orchestrator(
             limits=limits,
             risk_state_provider=risk_state_provider,
@@ -472,6 +621,7 @@ class EngineRuntime:
             if callable(_begin):
                 _begin()
             await orch.stop_controller(controller.id)
+            await self._settle_stop(key, orch, controller)
             # Final rows are written UNCONDITIONALLY (a tick's pass may be in
             # flight — wait for it, then write), and any row the batch could not
             # reach is swept TERMINATED so is_running/_remote_active never sees a
@@ -744,6 +894,29 @@ def _grid_bounds_for_side(configs: Dict[str, object], side: TradeType, mid: obje
     }
 
 
+def _cap_grid_levels(strategy: str, configs: Dict[str, object], min_notional: object, mid: object) -> None:
+    """GRID-MIN-NOTIONAL-INFLATE: no more rungs than the ladder's size can fund.
+
+    A rung is ``total_amount_quote / levels`` and the client grows any opening order
+    under the venue minimum UP to it, so a small many-level grid would rest more than
+    the configured (and risk-approved) size. Runs on EVERY cycle, before the live
+    config comparison: capped only at build, the next cycle re-quoted the uncapped
+    ladder (gridengine-6). The card shows the same count."""
+    if strategy not in ("grid", "rgrid", "dgrid") or not configs.get("max_open_orders"):
+        return
+    from src.nadobro.quant.ladder import max_levels
+
+    wanted = int(_dec(configs["max_open_orders"]))
+    capped = max(1, min(wanted, max_levels(configs.get("total_amount_quote"), min_notional)))
+    if capped == wanted:
+        return
+    configs["max_open_orders"] = configs["levels_count"] = capped
+    # The band was mapped for the uncapped count and would sit too far from price.
+    configs.update(_grid_bounds_for_side(configs, TradeType.BUY, mid))
+    logger.debug("grid level cap: %s -> %s levels (total=%s min_notional=%s) strategy=%s",
+                 wanted, capped, configs.get("total_amount_quote"), min_notional, strategy)
+
+
 def _apply_mid_controller_config(controller: Controller, configs: Dict[str, object]) -> None:
     """Refresh MarketMakingController attrs read only at __init__."""
     controller.trading_pair = str(configs["trading_pair"])  # type: ignore[attr-defined]
@@ -804,6 +977,79 @@ def _apply_mid_controller_config(controller: Controller, configs: Dict[str, obje
         controller.expected_budget_usd = _dec(  # type: ignore[attr-defined]
             configs.get("expected_budget_usd", "0") or "0"
         )
+    # The mapped floor knows nothing of the profile this session resolved, so every
+    # live edit (or overlay change) put a SPREAD session back inside its own fees.
+    controller.apply_profile_floor()  # type: ignore[attr-defined]
+
+
+def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
+    """Keep a Volume run inside the target and stop it was started with.
+
+    config-vol-dn-midrun-edits-ignored: an edit during the run was shown but never
+    reached the controller. The start card is a consent (fees quoted for a margin, a
+    target and a stop), so an edit may tighten the run at once; a looser one waits for
+    the next run, across a rebuild too. ``state`` is re-merged from the saved settings
+    every cycle, so writing the running values back only makes /status truthful."""
+    if state.get("vol_run_target_usd") is None:
+        state["vol_run_target_usd"] = _f(state, "target_volume_usd", 0.0)
+    if state.get("vol_run_sl_pct") is None:
+        state["vol_run_sl_pct"] = _f(state, "sl_pct", 5.0)
+    target = _f(state, "vol_run_target_usd", 0.0)
+    state["target_volume_usd"] = min(target, _f(state, "target_volume_usd", target))
+    # 0 = no stop at all, the loosest value there is.
+    agreed_sl = _f(state, "vol_run_sl_pct", 5.0)
+    stops = [s for s in (agreed_sl, _f(state, "sl_pct", agreed_sl)) if s > 0]
+    state["sl_pct"] = min(stops) if stops else 0.0
+
+
+def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dict[str, Any]]:
+    """What a live Volume / Delta Neutral run is held to, or None when none is live."""
+    if strategy not in ("vol", "dn"):
+        return None
+    from src.nadobro.strategy.bot_runtime import _load_state
+
+    state = _load_state(telegram_id, network)
+    if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
+        return None
+    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd"),
+            "sl_pct": state.get("vol_run_sl_pct")}
+
+
+def edit_waits_for_next_start(field: str, value: object, running: Optional[Dict[str, Any]]) -> bool:
+    """Does the live run ignore this edit? The size is fixed at Start, and
+    ``_hold_vol_run_terms`` lets a Volume run's target and stop only tighten."""
+    if not running:
+        return False
+    if field in ("session_margin_usd", "fixed_margin_usd"):
+        return True
+    if running["strategy"] != "vol" or field not in ("target_volume_usd", "sl_pct") or running.get(field) is None:
+        return False            # None: the run has not had its first cycle and takes the edit
+    held, new = float(running[field]), float(value or 0)  # type: ignore[arg-type]
+    if field == "sl_pct":       # 0 = no stop, the loosest
+        return held > 0 and (new <= 0 or new > held)
+    return new > held
+
+
+def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:
+    """Hand a running Volume / Delta Neutral controller the terms that may change
+    during a run. Never the size: what is open was sized at the start."""
+    if strategy == "vol" and isinstance(controller, VolumeBotController):
+        controller.target_volume_usd = _dec(configs["target_volume_usd"])
+        controller.session_loss_limit_usd = _dec(configs["vol_session_loss_limit_usd"])
+    elif strategy == "dn" and isinstance(controller, DeltaNeutralController):
+        controller.update_run_terms(configs)
+
+
+def _cap_mid_order_to_deployment(configs: Dict[str, object], limits: RiskLimits) -> None:
+    """Never quote more per side than the size the user deployed.
+
+    The Aggressive profile asks for 1.25x, which the risk engine refuses outright at
+    one level ("LIVE but 0 orders") and which over-deploys on a ladder. Only the
+    overlay used to bring it back, and only when it had a signal. The user's size
+    is the budget, so the order comes down; the cap never goes up."""
+    cap = limits.max_single_order_quote
+    if cap is not None and _dec(configs.get("order_amount_quote", "0") or "0") > cap:
+        configs["order_amount_quote"] = cap
 
 
 def _apply_orchestrator_risk_limits(orch: ExecutorOrchestrator, limits: RiskLimits) -> None:
@@ -1092,6 +1338,10 @@ ENGINE_MAPPED_STRATEGIES = ("grid", "rgrid", "dgrid", "mid", "vol", "dn")
 # How many of THIS session's most-recent recorded fills to seed the fill-anchored
 # exposure VWAP from on (re)build (matches FillAnchoredQuotingController history).
 _FILL_HISTORY_SEED = 200
+# How long a stop asks what its last orders filled (see ``_settle_stop``): past the 15s the
+# adapter gives the venue's archive to list a fill, and within the 30s a stop has.
+_STOP_SETTLE_SECONDS = 17.0
+_CLOSE_SETTLE_SECONDS = 6.0
 
 # These controllers derive live order sizing from config values that can be
 # edited from the UI while the bot remains LIVE. A price move alone changes
@@ -1322,6 +1572,18 @@ def _effective_leverage(settings: Dict[str, Any], fallback: float = 1.0) -> floa
     return max(1.0, raw)
 
 
+def grid_level_step(strategy: str, settings: Dict[str, Any], spread_frac: Decimal) -> tuple[Decimal, Decimal]:
+    """``(step, floor)`` of the maker ladder (classic Grid, D-Grid's ranging phase): the
+    user's spread, floored at a round trip's cost and at the user's own Min Spread. The
+    card shows this step too. The saved Max Spread is not applied: it bounded an auto
+    spread that never runs, and cutting to it would shrink a spread the user chose."""
+    from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
+
+    key = "dgrid_min_spread_bp" if strategy == "dgrid" else "min_spread_bp"
+    floor = max(MIXED_ROUND_TRIP_RATE, Decimal(str(max(0.0, _f(settings, key, 0.0)))) / Decimal(10000))
+    return max(spread_frac, floor), floor
+
+
 # The trigger Reverse Grid's rung SPACING floor (15bp) and the per-side rung cap
 # (12: Nado allows 25 PENDING trigger orders per product per subaccount, and a flat
 # ladder arms 2 x levels). Both live in quant/rgrid_sizing so the pre-start card and
@@ -1463,7 +1725,10 @@ def map_strategy_config(
     # preset multiplier × 24h volume, floored at min-notional, capped at
     # deployed). Use it as the per-order size in place of the deployed-budget
     # sizing. 0/unset → keep the deployed-based size (opt-out, unchanged).
-    _mm_chunk = _f(settings, "mm_cycle_notional_usd", 0.0)
+    # The chunk is frozen at start, so it is capped again at TODAY's deployed size:
+    # leverage lowered mid-run also lowers the per-order risk cap, and a larger
+    # chunk had every order refused (config-standard-preset-keeps-turbo-leverage).
+    _mm_chunk = min(_f(settings, "mm_cycle_notional_usd", 0.0), deployed)
     _chunk_dec = Decimal(str(_mm_chunk)) if _mm_chunk > 0 else None
     # The quoting spread is USER-SET, not one hardcoded value for everyone. Read
     # the strategy's own spread field (the frontend writes rgrid_spread_bp /
@@ -2279,12 +2544,7 @@ def map_strategy_config(
     # because grid exits escalate to a bounded crossing order on the risk path.
     # Measured net at 5bp: -0.0001 / -0.0004 / -0.0003 (trend/range/chop);
     # at ~7bp and above: positive in all three. See tests/engine/backtester/.
-    from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
-
-    _user_floor = Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 0.0)))) / Decimal(10000)
-    _step_floor = max(MIXED_ROUND_TRIP_RATE, _user_floor)
-    if spread_frac < _step_floor:
-        spread_frac = _step_floor
+    spread_frac, _step_floor = grid_level_step(strategy, settings, spread_frac)
     span = spread_frac * Decimal(max(levels - 1, 1))
 
     # GRID-DUAL-UNIT fix: do NOT derive a hard ``limit_price`` stop from the
@@ -2324,7 +2584,7 @@ def map_strategy_config(
         # scales min_spread_between_orders by up to 0.75x and used to clamp it only
         # against a stale 1.5bp PER-SIDE constant, so a 6.8bp floored step became
         # 5.1bp — below the worst-case round trip the floor exists to clear. The
-        # overlay cannot re-derive this (it depends on dgrid_min_spread_bp), so the
+        # overlay cannot re-derive this (it depends on the user's Min Spread), so the
         # value has to travel with the config.
         "step_floor_pct": _step_floor,
         "max_open_orders": levels,
@@ -2385,6 +2645,11 @@ def map_strategy_config(
         cfg["dgrid_trend_follow"] = _as_bool(
             settings.get("dgrid_trend_follow"), _dgrid_trend_uses_trigger
         )
+        # Recorded at start (bot_runtime), like the pair's leverage ceiling: the exchange
+        # refuses triggers on this market, so the trend phase would arm nothing. The
+        # ranging ladder runs throughout; the start message and the card say so.
+        if _dgrid_trend_uses_trigger and _as_bool(settings.get("triggers_refused"), False):
+            cfg["dgrid_trend_follow"] = False
         # (recycle_levels is set for the whole GridExecutor family above.)
         cfg["dgrid_short_window"] = int(max(2, _f(settings, "dgrid_short_window_points", 4)))
         cfg["dgrid_long_window"] = int(max(4, _f(settings, "dgrid_long_window_points", 12)))
@@ -2585,6 +2850,21 @@ def map_risk_limits(
         max_single_order_quote=Decimal(str(deployed)),
         max_position_size_quote=Decimal(str(max(cap, deployed * 1.2))),
     )
+
+
+def note_run_venue_position(
+    telegram_id: int, network: str, strategy: str, snap: Dict[str, Any]
+) -> None:
+    """Hand the session rail's position read to the running Mid controller, so it
+    notices a position the user closed by hand without a venue read of its own
+    (sameproductcontention-5). An unread, estimated or undated position says nothing."""
+    if strategy != "mid" or not snap.get("position_known") or snap.get("position_estimated") \
+            or snap.get("position_unknown"):
+        return
+    read_at = _f(snap, "position_synced_ts", 0.0)
+    controller = RUNTIME._controllers.get((telegram_id, network, strategy))  # noqa: SLF001
+    if read_at > 0 and isinstance(controller, MarketMakingController):
+        controller.note_venue_base(str(_f(snap, "net_base", 0.0)), read_at)
 
 
 def _persist_dn_progress(telegram_id: int, network: str, strategy: str) -> None:
@@ -3231,6 +3511,8 @@ async def _run_engine_cycle_locked(
     if strategy not in ENGINE_MAPPED_STRATEGIES:
         return {"success": False, "error": f"strategy '{strategy}' not engine-mapped"}
 
+    if strategy == "vol":
+        _hold_vol_run_terms(state)
     settings = {k: v for k, v in state.items() if not isinstance(v, (dict, list))}
     _start_lev = _f(settings, "leverage", 1)
     configs = map_strategy_config(strategy, settings, _dec(mid), product=product,
@@ -3246,6 +3528,8 @@ async def _run_engine_cycle_locked(
         telegram_id, network, strategy, product, product_id, configs, state,
         client=client, mid=mid, limits=limits,
     )
+    if strategy == "mid":
+        _cap_mid_order_to_deployment(configs, limits)
 
     # NO_ORDERS_AUDIT-FIX-R2: inject the dgrid candle_provider HERE, because
     # this is where ``client`` and ``product_id`` are available. The provider
@@ -3310,7 +3594,8 @@ async def _run_engine_cycle_locked(
                 from src.nadobro.trading import markout_defense
 
                 return await markout_defense.widen_factor(
-                    _uid, _net, _prod, half_spread_bp=float(half_spread_bp)
+                    _uid, _net, _prod, half_spread_bp=float(half_spread_bp),
+                    product_id=int(product_id),
                 )
             except Exception:  # noqa: BLE001 - a grading outage must not move quotes
                 logger.debug("markout_provider failed product=%s", _prod, exc_info=True)
@@ -3356,6 +3641,13 @@ async def _run_engine_cycle_locked(
             "rebuilding (BUG-TICK-1 recovery)",
             telegram_id, network, strategy,
         )
+        if (strategy in ("grid", "rgrid", "dgrid")
+                and not await RUNTIME.wind_down_failed(telegram_id, network, strategy)):
+            return {
+                "success": True, "action": "engine_winding_down", "strategy": strategy,
+                "engine_diag": {"controller": "recovery", "gate_verdict": "PAUSE",
+                                "gate_reason": "venue_residual", "gate_paused": True},
+            }
     # Build decision. RUNTIME.tick only works on a LOCAL controller, so the
     # process running this cycle must own one. A worker that runs cycles ADOPTS
     # (builds) when it has no local active controller — even if a dead process
@@ -3375,6 +3667,14 @@ async def _run_engine_cycle_locked(
                     else RUNTIME.is_running(telegram_id, network, strategy)),
     )
     if _should_build:
+        # Building opens exposure (Delta Neutral hedges at once), so the run must
+        # still be the live one: a Stop can land while this cycle is working.
+        from src.nadobro.core.async_utils import run_blocking_db as _run_db_live
+        from src.nadobro.strategy.bot_runtime import is_run_live
+        _not_live = {"success": True, "action": "run_no_longer_live", "strategy": strategy}
+        if not await _run_db_live(is_run_live, telegram_id, network, state):
+            logger.info("engine build skipped: run no longer live user=%s strategy=%s", telegram_id, strategy)
+            return _not_live
         # A build OPENS (the ladder / hedge / first buy is placed in on_start,
         # before any tick is gated), so it waits while a loss limit is hit.
         from src.nadobro.core.async_utils import run_blocking_db
@@ -3398,29 +3698,7 @@ async def _run_engine_cycle_locked(
             from src.nadobro.engine.adapter.nado import ProductMeta
 
             meta[product] = ProductMeta(int(product_id), _dec("0.01"), _dec("0.001"), _dec("1"))
-        # GRID-MIN-NOTIONAL-INFLATE fix: each grid level is sized
-        # total_amount_quote / levels, but the venue bumps any sub-min-notional
-        # order UP to its minimum — so a small/many-level grid silently deploys
-        # MORE than the configured (and risk-approved) size. Cap the level count
-        # so each level is at least the venue minimum. Conservative: only ever
-        # REDUCES the level count, never raises it.
-        if strategy in ("grid", "rgrid", "dgrid"):
-            try:
-                _mn = float(getattr(meta.get(product), "min_notional", 0) or 0)
-                _tot = float(configs.get("total_amount_quote") or 0)
-                if _mn > 0 and _tot > 0:
-                    _max_levels = max(1, int(_tot // _mn))
-                    _cur = int(configs.get("max_open_orders") or 1)
-                    if _cur > _max_levels:
-                        configs["max_open_orders"] = _max_levels
-                        configs["levels_count"] = _max_levels
-                        logger.info(
-                            "grid level cap (min-notional): %s -> %s levels "
-                            "(total=%.2f min_notional=%.2f) user=%s strategy=%s",
-                            _cur, _max_levels, _tot, _mn, telegram_id, strategy,
-                        )
-            except Exception:  # noqa: BLE001 - cap is best-effort, never block start
-                logger.debug("grid min-notional level cap skipped", exc_info=True)
+        _cap_grid_levels(strategy, configs, meta[product].min_notional, mid)
         # NO_ORDERS_AUDIT-FIX-R1: DN needs metadata for BOTH legs (spot long +
         # perp short), each with its OWN product_id. The old fallback keyed both
         # legs to the SAME ``product_id`` — which would have traded the perp
@@ -3446,31 +3724,8 @@ async def _run_engine_cycle_locked(
                         except (TypeError, ValueError, AttributeError):
                             continue
 
-                async def _session_fill_provider(
-                    pair: str, _sid=int(_sid), _net=network, _map=_pid_by_pair
-                ):
-                    """Net base this session holds on ``pair``, or None if unknown."""
-                    pid = _map.get(str(pair))
-                    if pid is None:
-                        return None
-                    try:
-                        from src.nadobro.core.async_utils import run_blocking_db
-                        from src.nadobro.models.database import (
-                            get_session_net_base_by_product,
-                        )
-
-                        by_pid = await run_blocking_db(
-                            get_session_net_base_by_product, _sid, _net
-                        )
-                    except Exception:  # noqa: BLE001  # policy: degrade-ok(unknown -> caller falls back to the in-memory book)
-                        logger.warning(
-                            "dn: session-fill attribution read failed for %s", pair,
-                            exc_info=True,
-                        )
-                        return None
-                    return (by_pid or {}).get(int(pid))
-
-                configs["session_fill_provider"] = _session_fill_provider
+                configs["session_fill_provider"] = _session_fill_provider(
+                    int(_sid), network, _pid_by_pair)
         # SPOT-EXIT-GUARANTEE (moved AFTER _materialize_dn_leg_meta, audit round
         # 3: it used to run BEFORE the DN legs were registered, so
         # meta.get("BASE-USDT0") was always None and the floor was DEAD for DN).
@@ -3605,6 +3860,15 @@ async def _run_engine_cycle_locked(
                     configs["venue_baseline"] = _dec(str(_seed))
                 except Exception:  # noqa: BLE001 - an unusable seed is no seed
                     logger.debug("venue baseline restore skipped (unusable %r)", _seed)
+                if strategy == "dgrid" and state.get("grid_net_base") is not None:
+                    # sameproductcontention-4: how much of the venue's position is the
+                    # run's own to clear. The rest belongs to somebody else.
+                    configs["venue_own_base"] = _dec(str(_f(state, "grid_net_base", 0.0)))
+                    # A fill after the last save is not in it, but it is in the session's
+                    # recorded fills once the sync has seen it.
+                    if state.get("strategy_session_id"):
+                        configs["session_fill_provider"] = _session_fill_provider(
+                            int(state["strategy_session_id"]), network, {product: int(product_id)})
         # Fill-anchored (grid/rgrid) exposure VWAP must be peculiar to THIS
         # session + user. Seed it from the run's OWN recorded fills
         # (get_session_recent_fills is scoped by strategy_session_id + user_id) so
@@ -3637,9 +3901,20 @@ async def _run_engine_cycle_locked(
                 _placement_recorder.link_placement(_placement_cid, digest)
 
         adapter = build_adapter(client, meta, on_place=_link_placed_digest)
+        if state.get("strategy_session_id"):
+            adapter.own_part = _own_part_reader(telegram_id, network, int(state["strategy_session_id"]))
+        # Again, now that the reads above are done: from here to the controller being
+        # registered nothing waits, and a registered controller is one Stop can stop.
+        if not await _run_db_live(is_run_live, telegram_id, network, state):
+            return _not_live
         started_controller = await RUNTIME.start(
             telegram_id, network, strategy, configs, adapter, DbInventoryRepository(),
             limits=limits,
+            # mmengine-mid-rebuild-resets-exposure: Mid does nothing about a position
+            # it does not know of, so a rebuild that forgot it quoted a fresh full
+            # deployment on top. Runs > 0 = this run has already cycled (the guard the
+            # restores above use), so a new run still starts clean.
+            keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0,
         )
         # Fail loudly when the controller could not start. If on_start raised
         # (e.g. a leg rejected by the risk gate or the venue), spawn_controller
@@ -3652,6 +3927,8 @@ async def _run_engine_cycle_locked(
             started_controller is not None
             and started_controller.state is ControllerState.FAILED
         )
+        if start_failed and not await _run_db_live(is_run_live, telegram_id, network, state):
+            return _not_live            # stopped while it was starting, not a failure
         if start_failed:
             reason = (
                 getattr(started_controller, "_start_error", None)
@@ -3704,6 +3981,12 @@ async def _run_engine_cycle_locked(
         controller = RUNTIME._controllers.get((telegram_id, network, strategy))  # noqa: SLF001
         orch = RUNTIME._orchestrators.get((telegram_id, network, strategy))      # noqa: SLF001
         if controller is not None and orch is not None:
+            if strategy in ("grid", "rgrid", "dgrid"):
+                try:
+                    _floor: object = controller.adapter.min_notional(product)
+                except Exception:  # noqa: BLE001 - a pair the adapter does not know cannot be ordered either
+                    _floor = 0
+                _cap_grid_levels(strategy, configs, _floor, mid)
             old_sig = _live_config_signature(controller.configs, controller.limits)
             new_sig = _live_config_signature(configs, limits)
             # A grid edit re-places the ladder, so it waits while a loss limit is hit
@@ -3722,6 +4005,10 @@ async def _run_engine_cycle_locked(
                     "engine live config updated user=%s network=%s strategy=%s",
                     telegram_id, network, strategy,
                 )
+
+    if strategy in ("vol", "dn"):
+        _push_run_terms(
+            strategy, RUNTIME._controllers.get((telegram_id, network, strategy)), configs)  # noqa: SLF001
 
     # Overlay read -> controller, every cycle and OUTSIDE the live-config path.
     # D-Grid weighs it when deciding a flip and R-Grid surfaces it on /status, but

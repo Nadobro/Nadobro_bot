@@ -9,6 +9,7 @@ from telegram.error import BadRequest
 from telegram.ext import CallbackContext
 
 from src.nadobro.config import DUAL_MODE_CARD_FLOW, get_product_id, get_product_max_leverage
+from src.nadobro.core.async_utils import run_blocking_sdk
 from src.nadobro.i18n import localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.formatters import escape_md, fmt_trade_preview, fmt_trade_result
 from src.nadobro.handlers.render_utils import plain_text_fallback
@@ -50,6 +51,7 @@ from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_
 logger = logging.getLogger(__name__)
 
 TRADE_CARD_SESSION_KEY = "trade_card_session"
+TRADE_CARD_CONFIRMED_KEY = "trade_card_confirmed"
 TRADE_CARD_TTL_SECONDS = 900
 
 
@@ -197,7 +199,9 @@ def _card_keyboard(session: dict):
     return trade_card_confirm_kb(session_id)
 
 
-def _back_state(current_state: str) -> str:
+def _back_state(current_state: str, order_type: str | None = None) -> str:
+    if current_state == "confirm" and order_type == "limit":
+        return "limit_price"  # a limit order has no TP/SL step
     back_map = {
         "order_type": "direction",
         "product": "order_type",
@@ -214,6 +218,15 @@ def _back_state(current_state: str) -> str:
     return back_map.get(current_state, "direction")
 
 
+def _preview_mid(telegram_id: int, product: str, network: str | None) -> float:
+    """Blocking: the market price a trade preview shows (0 when it cannot be read)."""
+    client = get_user_readonly_client(telegram_id, network=network)
+    pid = get_product_id(product, network=network, client=client) if client else None
+    if pid is None:
+        return 0.0
+    return float((client.get_market_price(pid) or {}).get("mid", 0) or 0)
+
+
 async def _load_preview_fields(session: dict, telegram_id: int) -> None:
     product = session.get("product", "BTC")
     size = float(session.get("size", 0) or 0)
@@ -227,12 +240,7 @@ async def _load_preview_fields(session: dict, telegram_id: int) -> None:
         if order_type == "limit":
             price = float(session.get("limit_price", 0) or 0)
         else:
-            client = get_user_readonly_client(telegram_id, network=network)
-            if client:
-                pid = get_product_id(product, network=network, client=client)
-                if pid is not None:
-                    mp = client.get_market_price(pid)
-                    price = float(mp.get("mid", 0) or 0)
+            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
     except Exception:
         price = 0.0
     est_margin = (size * price) / leverage if leverage > 0 and price > 0 else None
@@ -449,7 +457,8 @@ def _session_matches_query(session: dict, query, session_id: str) -> bool:
 
 async def _execute_card_trade(query, context: CallbackContext, telegram_id: int, session: dict, *, network: str):
     """Place the card's order on ``network`` — the network the card was built on,
-    already verified by the caller to still be the user's network."""
+    already verified by the caller to still be the user's network. The caller has also
+    taken the session, so that a second tap finds nothing to place."""
     direction = session.get("direction", "long")
     order_type = session.get("order_type", "market")
     product = session.get("product", "BTC")
@@ -459,15 +468,12 @@ async def _execute_card_trade(query, context: CallbackContext, telegram_id: int,
 
     if is_trading_paused():
         await _edit_message_safely(query, "⏸ Trading is temporarily paused by admin\\.", home_card_kb())
-        _clear_trade_card_session(context)
         return
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _edit_message_safely(query, f"⚠️ {escape_md(wallet_msg)}", home_card_kb())
-        _clear_trade_card_session(context)
         return
 
-    _clear_trade_card_session(context)
     from src.nadobro.handlers.messages import execute_action_directly
     await execute_action_directly(query, context, telegram_id, {
         "type": "trade_card",
@@ -512,6 +518,8 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
     action = parts[3]
     value = parts[4] if len(parts) > 4 else ""
 
+    if action == "confirm" and context.user_data.get(TRADE_CARD_CONFIRMED_KEY) == session_id:
+        return True  # a second tap: the first one is placing the trade and answers for both
     session = _get_trade_card_session(context, touch=True)
     if not session:
         logger.info("trade_card_expired telegram_id=%s", telegram_id)
@@ -536,6 +544,12 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
         await _render_home_on_card(query, telegram_id)
         return True
 
+    if action == "confirm":
+        # Taken before the first wait: updates run side by side, and a second tap must
+        # find nothing to place.
+        _clear_trade_card_session(context)
+        context.user_data[TRADE_CARD_CONFIRMED_KEY] = session_id
+
     # PREVIEW-NETWORK-BIND: the card (product list, leverage cap, price) was
     # built on session["network"]. It is never re-stamped: once the user is on
     # another network, every further tap expires the card and nothing is sent.
@@ -558,7 +572,7 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
     state = session.get("state", "direction")
 
     if action == "back":
-        session["state"] = _back_state(state)
+        session["state"] = _back_state(state, session.get("order_type"))
         _set_trade_card_session(context, session)
         await _edit_message_safely(query, _build_trade_card_text(session), _card_keyboard(session))
         return True
@@ -570,7 +584,7 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
             _set_trade_card_session(context, session)
             await _edit_message_safely(query, _build_trade_card_text(session), _card_keyboard(session))
             return True
-        wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+        wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
         if not wallet_ready:
             session["error"] = wallet_msg
             _set_trade_card_session(context, session)
@@ -585,7 +599,8 @@ async def handle_trade_card_callback(update: Update, context: CallbackContext, t
         session["product"] = value
         session["state"] = "leverage"
     elif action == "lev":
-        max_leverage = get_product_max_leverage(session.get("product", "BTC"), network=card_network)
+        max_leverage = await run_blocking_sdk(
+            get_product_max_leverage, session.get("product", "BTC"), network=card_network)
         try:
             selected = int(value)
         except (TypeError, ValueError):
@@ -704,7 +719,11 @@ async def handle_trade_card_text_input(update: Update, context: CallbackContext,
         session["state"] = "limit_price" if session.get("order_type") == "limit" else "tpsl"
     elif state == "limit_price":
         session["limit_price"] = value
-        session["state"] = "tpsl"
+        # A limit order cannot carry TP/SL; drop any left over from a market draft.
+        session.pop("tp", None)
+        session.pop("sl", None)
+        await _load_preview_fields(session, telegram_id)
+        session["state"] = "confirm"
     elif state == "tp_input":
         session["tp"] = value
         session["state"] = "tpsl_edit"
@@ -714,11 +733,12 @@ async def handle_trade_card_text_input(update: Update, context: CallbackContext,
 
     _set_trade_card_session(context, session)
     lang = get_active_language()
+    card = _build_confirm_preview(session) if session["state"] == "confirm" else _build_trade_card_text(session)
     try:
         await context.bot.edit_message_text(
             chat_id=session["origin_chat_id"],
             message_id=session["origin_message_id"],
-            text=localize_text(_build_trade_card_text(session), lang),
+            text=localize_text(card, lang),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(_card_keyboard(session), lang),
         )

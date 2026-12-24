@@ -9,14 +9,13 @@ On any parse error or HTTP failure, returns `[]`.
 from __future__ import annotations
 
 import logging
-import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from typing import Iterable
 
 import requests
 
-from src.nadobro.connectors.news import NewsItem
+from src.nadobro.connectors.news import NewsItem, parse_iso_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +47,7 @@ def _parse_pubdate(raw: str) -> float | None:
     try:
         return parsedate_to_datetime(raw).timestamp()
     except Exception:
-        try:
-            return time.mktime(time.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S"))
-        except Exception:
-            return None
+        return parse_iso_timestamp(raw)
 
 
 def fetch_rss_items(

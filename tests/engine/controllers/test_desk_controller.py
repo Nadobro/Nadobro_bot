@@ -225,12 +225,14 @@ def test_spot_tp_exit_sells_actual_fill():
 def test_sl_beats_tp_on_a_gap():
     async def body():
         adapter = MockNadoAdapter(mid=Decimal(100))
-        # Degenerate on purpose: both levels at 100 — a gap that satisfies
-        # both must resolve to stop_loss (capital protection first).
-        plan = spot_market_plan(exits=ExitPlan(tp_price=100.0, sl_price=100.0))
+        plan = spot_market_plan(exits=ExitPlan(tp_price=110.0, sl_price=90.0))
         orch, c, store = make_desk(adapter, [record(plan)])
         await orch.spawn_controller(c)
-        await ticks(orch, c, 5)
+        await ticks(orch, c, 3)
+        # Degenerate on purpose: both levels at 100 — a gap that satisfies
+        # both must resolve to stop_loss (capital protection first).
+        plan.exits.tp_price = plan.exits.sl_price = 100.0
+        await ticks(orch, c, 2)
         evts = [e for e in c.consume_desk_events() if e["type"] == "exit_triggered"]
         assert evts and evts[0]["reason"] == "stop_loss"
 

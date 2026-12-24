@@ -174,3 +174,100 @@ def test_junk_levels_inside_a_valid_payload_are_dropped():
 def test_no_levels_found_is_the_configured_shape_not_an_empty_book():
     _, adapter = _run(_shaped_cfg(levels_provider=_levels()))
     assert len(adapter.placed) == 8          # 4 bids + 4 asks, as configured
+
+
+# --- shaping must not cost a resting rung (midhlsignalpath-sr-shaping-cancels-quotes)
+
+def _tape(configs, mids, *, levels_fn=None, before_tick=None):
+    """Tick once per mid on a flat book; return the live (bid, ask) rungs seen
+    after every tick and the largest per-side notional that ever rested."""
+    adapter = MockNadoAdapter(mid=Decimal(str(mids[0])), auto_fill_market=False)
+    rows, peak = [], Decimal(0)
+
+    async def body():
+        nonlocal peak
+        orch = ExecutorOrchestrator()
+        c = MarketMakingController(
+            user_id=1, orchestrator=orch, adapter=adapter,
+            inventory=InventoryRepository(), configs=configs, controller_id="mm-tape",
+        )
+        await orch.spawn_controller(c)
+        for i, m in enumerate(mids):
+            adapter.set_mid(Decimal(str(m)))
+            if before_tick is not None:
+                before_tick(i, c)
+            await orch.tick_controller(c.id)
+            live = [o for o in adapter._orders.values() if not o.state.is_terminal]
+            sides = {}
+            for o in live:
+                sides.setdefault(o.side.name, []).append(o.amount_base * o.price)
+            rows.append((len(sides.get("BUY", [])), len(sides.get("SELL", []))))
+            peak = max([peak, *(sum(v) for v in sides.values())])
+        return c
+    c = asyncio.run(body())
+    return c, adapter, rows, peak
+
+
+_WOBBLE = [100 + 0.04 * ((i * 7) % 11 - 5) for i in range(40)]
+
+
+@pytest.mark.parametrize("levels", ["2", "4"])
+def test_reweighting_never_drops_a_resting_rung_on_a_flat_book(levels):
+    cfg = {
+        **BASE, "spread_bid_pct": "0.0005", "spread_ask_pct": "0.0005",
+        "ladder_levels": levels, "ladder_step_bp": "5",
+        "price_distance_tolerance": "0.0002",
+        "level_weights_enabled": "1", "level_tolerance_bp": "25",
+        "levels_provider": _levels(support=[99.85], resistance=[100.15]),
+        "margin_quote": "200", "max_net_exposure_pct": "30",
+    }
+    _c, _a, rows, peak = _tape(cfg, _WOBBLE)
+    want = (int(levels), int(levels))
+    assert [r for r in rows if r != want] == []
+    assert peak <= Decimal("1000.000001"), "a side rested more than the user deployed"
+
+
+def test_a_smaller_level_count_keeps_the_near_rung_resting():
+    """The degraded signal feed drops the deepest rung, so the rest are planned
+    larger; the near-touch quote must not be cancelled for that."""
+    cfg = {**BASE, "ladder_levels": "2", "margin_quote": "200", "max_net_exposure_pct": "30"}
+
+    def degrade(i, c):
+        if i == 1:
+            c.ladder_levels = 1
+
+    _c, adapter, rows, peak = _tape(cfg, [100, 100, 100], before_tick=degrade)
+    assert rows[1] == (1, 1) and rows[2] == (1, 1)
+    assert peak <= Decimal("1000.000001")
+
+
+def test_inventory_over_the_cap_still_cancels_the_worsening_side():
+    cfg = {**BASE, "ladder_levels": "2", "margin_quote": "200", "max_net_exposure_pct": "30"}
+
+    def fill(i, c):
+        if i == 1:
+            c._base_value = lambda _mid: Decimal(1200)      # past the one-deployment floor
+
+    _c, _a, rows, _peak = _tape(cfg, [100, 100], before_tick=fill)
+    assert rows[0] == (2, 2)
+    assert rows[1][0] == 0 and rows[1][1] == 2
+
+
+def test_an_empty_rung_refills_with_what_the_other_rungs_leave():
+    """The venue dropped the near rung while the far one still rests at an older,
+    larger size: the near rung comes back at the remainder, not at nothing."""
+    from src.nadobro.engine.adapter.base import OrderState
+
+    cfg = {**BASE, "ladder_levels": "2", "margin_quote": "200", "max_net_exposure_pct": "30"}
+    holder = {}
+
+    def drop(i, c):
+        if i == 1:
+            c._slot(True, 1).size_quote = Decimal(600)      # planned 500/500 again
+            near = c.orchestrator.get(c._slot(True, 0).ex_id).order.id
+            c.adapter._orders[near].state = OrderState.CANCELLED
+            holder["c"] = c
+
+    _c, _a, rows, peak = _tape(cfg, [100, 100], before_tick=drop)
+    assert rows[1] == (2, 2)
+    assert holder["c"]._slot(True, 0).size_quote == Decimal(400)

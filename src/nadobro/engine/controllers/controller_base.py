@@ -49,7 +49,7 @@ LADDER_RECENTER_MIN_INTERVAL_S = 5.0
 # duplicated as a literal so this module keeps no import edge to the routine.
 _VENUE_GATE_REASONS = frozenset({
     "venue_unreadable", "venue_residual", "venue_foreign_position", "venue_min_notional",
-    "stop_budget_too_tight",
+    "stop_budget_too_tight", "venue_position_changed", "venue_rejected_triggers", "venue_cancel_pending",
 })
 
 
@@ -94,6 +94,10 @@ def ladder_recenter_threshold_bp(
 
 
 class Controller(abc.ABC):
+    # True: an ``on_start`` cut short by a cycle timeout is taken up by the next
+    # ``on_tick``, so the controller stays ACTIVE instead of being built again.
+    resumes_interrupted_start: bool = False
+
     def __init__(
         self,
         *,

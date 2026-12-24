@@ -205,9 +205,12 @@ Try again a bit later\.
 🔄 *Revoke 1CT Key \(Nado\)*
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-1\. Open Nado → Settings
-2\. 1\-Click Trading → Advanced 1CT
-3\. Disable the toggle and save
+1\. Stop everything here first: send /stop\_all, then cancel open orders and close positions in 📁 Portfolio
+2\. Open Nado → Settings
+3\. 1\-Click Trading → Advanced 1CT
+4\. Disable the toggle and save
+
+⚠️ Once 1\-Click Trading is off, Nadobro can no longer cancel orders or close positions for you\.
 
 _Your main wallet never moves\. Re\-link anytime from Wallet Vault\._
 ```
@@ -248,9 +251,12 @@ _Pick one below\._
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 *Steps*
-├ 1\. Open Nado → Settings
-├ 2\. 1\-Click Trading → Advanced 1CT
-└ 3\. Disable the toggle and save
+├ 1\. Stop everything here first: send /stop\_all, then cancel open orders and close positions in 📁 Portfolio
+├ 2\. Open Nado → Settings
+├ 3\. 1\-Click Trading → Advanced 1CT
+└ 4\. Disable the toggle and save
+
+⚠️ Once 1\-Click Trading is off, Nadobro can no longer cancel orders or close positions for you\.
 
 _You can also reset Nadobro's stored signer below if you want to link a new key\._
 ```

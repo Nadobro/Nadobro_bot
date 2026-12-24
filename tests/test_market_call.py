@@ -1,6 +1,8 @@
 """Market Call routing, asset resolver, and evidence-pack helpers."""
 from __future__ import annotations
 
+import pytest
+
 from src.nadobro.llm.conversation_intent import classify_conversation_intent, wants_market_call
 from src.nadobro.llm.market_call_service import _deterministic_fallback
 from src.nadobro.llm.market_intel import (
@@ -12,6 +14,21 @@ from src.nadobro.llm.market_intel import (
 from src.nadobro.llm.signal_engine import build_signal
 from src.nadobro.market_data.asset_resolver import resolve_asset
 from src.nadobro.strategy.market_features import compute_tf_features
+
+
+@pytest.fixture(autouse=True)
+def archive_volume(monkeypatch):
+    """The Nado archive's 24h volume; tests must never reach the venue."""
+    from src.nadobro.venue import nado_archive
+
+    state = {"value": 5_000_000.0, "calls": []}
+
+    def _volume(network, product_id, **_kwargs):
+        state["calls"].append((network, product_id))
+        return state["value"]
+
+    monkeypatch.setattr(nado_archive, "get_pair_24h_volume_usd", _volume)
+    return state
 
 
 def test_resolve_eth_is_nado_perp():
@@ -64,7 +81,8 @@ def test_enrich_from_hourly_candles_fills_range_and_change():
             }
         )
     filled = enrich_from_candles({}, candles)
-    assert filled["volume_24h_usd"] == 240.0
+    # aiqa-08: candle volume is in coins, so it must never be labelled USD.
+    assert filled.get("volume_24h_usd") is None
     assert filled["high_24h"] == 110.0 + 23
     assert filled["low_24h"] == 90.0
     assert filled["change_24h_pct"] is not None
@@ -304,3 +322,82 @@ def test_binance_futures_symbol_and_kline_parse():
             "volume": 100.0,
         }
     ]
+
+
+# ── aiqa-08: 24h volume is dollars traded on the venue being quoted ──────
+
+def _coin_candles(*_args, **_kwargs):
+    return [
+        {"time": i, "open": 100_000.0, "high": 100_000.0, "low": 100_000.0,
+         "close": 100_000.0, "volume": 300.0}
+        for i in range(40)
+    ]
+
+
+def _btc_market_call_quote(monkeypatch):
+    from src.nadobro.llm import market_intel as mi
+    from src.nadobro.market_data import hl_client
+    from src.nadobro.market_data.asset_resolver import ResolvedAsset
+    from src.nadobro.venue import nado_client
+
+    monkeypatch.setattr(nado_client, "get_or_create_readonly_client", lambda *a, **k: _FakeNado())
+    monkeypatch.setattr(hl_client, "get_candles_sync", _coin_candles)
+    asset = ResolvedAsset("BTC", "nado_perp", nado_product_id=2, tradeable_on_nado=True)
+    return mi._nado_chart(asset, "4h", "testnet")[1]
+
+
+def test_market_call_volume_is_nado_dollars_not_hyperliquid_coins(monkeypatch, archive_volume):
+    quote = _btc_market_call_quote(monkeypatch)
+    assert quote["volume_24h_usd"] == 5_000_000.0
+    assert archive_volume["calls"] == [("testnet", 2)]
+
+
+def test_market_call_volume_is_unknown_when_the_archive_read_fails(monkeypatch, archive_volume):
+    archive_volume["value"] = None
+    assert _btc_market_call_quote(monkeypatch)["volume_24h_usd"] is None
+
+
+def _price_brief(monkeypatch, fields):
+    from src.nadobro import config
+    from src.nadobro.llm import knowledge_service as ks
+    from src.nadobro.market_data import cmc_client
+    from src.nadobro.venue import nado_client
+
+    monkeypatch.setattr(config, "get_product_id", lambda *a, **k: 2)
+    monkeypatch.setattr(
+        nado_client, "get_or_create_readonly_client", lambda *a, **k: _FakeNado(_coin_candles()))
+    monkeypatch.setattr(ks, "_is_cmc_available", lambda: True)
+    monkeypatch.setattr(ks, "_fetch_fear_greed_index", lambda: "Fear & Greed Index: 50/100 (Neutral)")
+    monkeypatch.setattr(
+        cmc_client, "get_crypto_quotes",
+        lambda _s: {"BTC": {"price": 100_000.0, "change_24h": 1.0, "volume_24h": 40e9}})
+    return ks._execute_price_brief("BTC", network="mainnet", requested_fields=fields)[0]
+
+
+def test_price_brief_shows_nado_dollar_volume(monkeypatch, archive_volume):
+    assert "24h Volume: $5.00M" in _price_brief(monkeypatch, set())
+    assert "24h Volume: $5.00M" in _price_brief(monkeypatch, {"volume"})
+
+
+def test_price_brief_never_passes_off_global_volume_as_nado(monkeypatch, archive_volume):
+    archive_volume["value"] = None
+    assert "24h Volume: N/A" in _price_brief(monkeypatch, set())
+
+
+def test_price_brief_skips_the_volume_read_when_it_is_not_shown(monkeypatch, archive_volume):
+    assert "Price:" in _price_brief(monkeypatch, {"price"})
+    assert archive_volume["calls"] == []
+
+
+def test_equity_share_volume_is_converted_to_dollars(monkeypatch):
+    from src.nadobro.llm import knowledge_service as ks, market_intel as mi
+    from src.nadobro.market_data import fmp_client
+
+    monkeypatch.setattr(fmp_client, "is_available", lambda: True)
+    monkeypatch.setattr(
+        fmp_client, "get_quote",
+        lambda _s: {"price": 200.0, "volume": 1_000_000, "name": "Apple", "change_pct": 1.0})
+    quote, *_ = mi._fmp_legs("AAPL", want_event=False)
+    assert quote["volume_24h_usd"] == 200_000_000.0
+    monkeypatch.setattr(ks, "_is_cmc_available", lambda: False)
+    assert "24h Volume: $200.00M" in ks._execute_offvenue_quote("AAPL")[0]

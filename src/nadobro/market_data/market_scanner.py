@@ -3,6 +3,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
+from src.nadobro.utils.visual import price_text
 from src.nadobro.market_data.price_tracker import get_full_technicals, get_all_technicals, classify_regime
 from src.nadobro.core.async_utils import run_blocking
 
@@ -66,7 +67,7 @@ def _get_sentiment(products: list[str]) -> Optional[str]:
         if not api_key:
             return None
 
-        client = OpenAI(api_key=api_key, base_url="https://api.x.ai/v1")
+        client = OpenAI(api_key=api_key, base_url="https://api.x.ai/v1", timeout=60.0, max_retries=1)
         now = datetime.now(timezone.utc)
         symbols_str = ", ".join(products)
 
@@ -215,7 +216,7 @@ def format_snapshot_for_llm(snapshot: dict, max_chars: int = 6000) -> str:
     for asset in snapshot.get("assets", []):
         product = asset.get("product", "?")
         price = asset.get("current_price", 0)
-        parts = [f"--- {product} @ ${price:,.2f} ---"]
+        parts = [f"--- {product} @ ${price_text(price)} ---"]
 
         rsi = asset.get("rsi_14")
         if rsi is not None:
@@ -223,7 +224,7 @@ def format_snapshot_for_llm(snapshot: dict, max_chars: int = 6000) -> str:
 
         for ema_key in ["ema_9", "ema_21", "ema_50"]:
             if asset.get(ema_key) is not None:
-                parts.append(f"{ema_key.upper()}: ${asset[ema_key]:,.2f}")
+                parts.append(f"{ema_key.upper()}: ${price_text(asset[ema_key])}")
 
         macd = asset.get("macd")
         if macd:
@@ -231,7 +232,7 @@ def format_snapshot_for_llm(snapshot: dict, max_chars: int = 6000) -> str:
 
         bb = asset.get("bollinger")
         if bb:
-            parts.append(f"BB: [{bb['lower']:.2f} — {bb['middle']:.2f} — {bb['upper']:.2f}] %B={bb['pct_b']:.2f}")
+            parts.append(f"BB: [{price_text(bb['lower'])} — {price_text(bb['middle'])} — {price_text(bb['upper'])}] %B={bb['pct_b']:.2f}")
 
         vol = asset.get("volatility")
         if vol is not None:

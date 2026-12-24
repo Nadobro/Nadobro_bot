@@ -23,12 +23,22 @@ from src.nadobro.config import (
     MIN_TRADE_SIZE_USD,
     get_nado_builder_routing_config,
 )
+from src.nadobro.trading.order_intents import TAKE_PROFIT_KIND, session_linked_digests, take_profit_digests
 from src.nadobro.users.user_service import get_user, get_user_nado_client, get_user_readonly_client, update_trade_stats, ensure_active_wallet_ready
 from src.nadobro.venue.nado_archive import query_order_by_digest
-from src.nadobro.venue.product_catalog import is_product_id_isolated_only
+from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd, is_product_id_isolated_only
 from src.nadobro.venue.nado_tooling_service import get_account_snapshot
 
 logger = logging.getLogger(__name__)
+
+
+def _loc(text: str) -> str:
+    """Translate a fixed user-facing message for the language of the current request."""
+    from src.nadobro.i18n import localize_text
+
+    return localize_text(text)
+
+
 _submit_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="nadobro-submit")
 
 
@@ -57,6 +67,12 @@ def _order_submit_timeout_seconds() -> float:
 
 
 _SUBMIT_UNKNOWN_PREFIX = "Order submit status unknown"
+
+
+_BALANCE_UNREAD_MSG = (
+    "Could not read your balance from the exchange right now. Nothing was placed. "
+    "Please try again in a moment."
+)
 
 
 def _unknown_submit_retry_window_seconds() -> float:
@@ -90,41 +106,162 @@ def _parse_trade_timestamp(value) -> float | None:
     return dt.timestamp()
 
 
-def _recent_unknown_market_submit(
+def _recent_unknown_submit(
     telegram_id: int,
     *,
     network: str,
     product_id: int,
     side: str,
     size: float,
+    order_type: str = OrderTypeEnum.MARKET.value,
+    price: float | None = None,
+    window_s: float | None = None,
+    signed_window_s: float | None = None,
+    or_smaller: bool = False,
 ) -> dict | None:
-    """Find a recent market submit whose venue result is still ambiguous."""
+    """Find a recent matching submit whose venue result is still ambiguous. ``or_smaller``
+    also matches a smaller one: a close is recorded at the size that was sent, rounded down
+    to the size step or what was left after a partial fill. ``signed_window_s`` is the
+    window for a submit whose digest is known: its expiry is running since it was signed."""
     try:
         trades = get_trades_by_user(telegram_id, limit=25, network=network) or []
     except Exception:
         return None
     now_ts = time.time()
-    window_s = _unknown_submit_retry_window_seconds()
+    window_s = _unknown_submit_retry_window_seconds() if window_s is None else window_s
     for trade in trades:
         try:
             if int(trade.get("product_id") or 0) != int(product_id):
                 continue
             if str(trade.get("status") or "").lower() != TradeStatus.PENDING.value:
                 continue
-            if str(trade.get("order_type") or "").lower() != OrderTypeEnum.MARKET.value:
+            if str(trade.get("order_type") or "").lower() != str(order_type).lower():
                 continue
             if str(trade.get("side") or "").lower() != str(side).lower():
                 continue
-            if abs(float(trade.get("size") or 0) - float(size)) > 1e-10:
+            if price is not None and abs(float(trade.get("price") or 0) - float(price)) > 1e-10:
                 continue
             if not str(trade.get("error_message") or "").startswith(_SUBMIT_UNKNOWN_PREFIX):
                 continue
+            smaller_by = float(size) - float(trade.get("size") or 0)
+            if abs(smaller_by) > 1e-10 and not (or_smaller and smaller_by > 0):
+                continue
             created_ts = _parse_trade_timestamp(trade.get("created_at"))
-            if created_ts is None or now_ts - created_ts > window_s:
+            limit_s = signed_window_s if signed_window_s is not None and trade.get("order_digest") else window_s
+            if created_ts is None or now_ts - created_ts > limit_s:
                 continue
             return trade
         except Exception:  # policy: degrade-ok(dup-scan row malformed; skipped)
             continue
+    return None
+
+
+def _may_be_live(result: object) -> bool:
+    """The reply to a submit was lost: the order may be on the venue. Never "failed",
+    never sent again."""
+    return isinstance(result, dict) and bool(result.get("outcome_unknown"))
+
+
+def _keep_unknown_submit(
+    trade_id: int | None, result: dict, *, network: str, telegram_id: int, client, product_id: int,
+) -> None:
+    """Keep a submit whose reply was lost: the row stays pending under its digest and the
+    fill sync settles it (filled, or cancelled once it is provably off the book)."""
+    digest = str(result.get("digest") or "")
+    if not trade_id:
+        return
+    try:
+        update_trade(
+            trade_id,
+            {"status": TradeStatus.PENDING.value, "error_message": _submit_unknown_message(result.get("error")),
+             **({"order_digest": digest} if digest else {})},
+            network=network,
+        )
+    except Exception as e:
+        logger.error("trade %s not marked status-unknown (order may be live): %s", trade_id, e)
+    if digest:
+        _enqueue_fill_sync(trade_id, network, telegram_id, client, digest, product_id)
+
+
+def _unknown_submit_payload(result: dict, trade_id: int | None, **fields) -> dict:
+    return {
+        "success": False,
+        "pending": True,
+        "outcome_unknown": True,
+        "trade_id": trade_id,
+        "digest": result.get("digest"),
+        "error": _loc(str(result.get("error") or _submit_unknown_message("no reply"))),
+        **({"accepts_until": result["accepts_until"]} if result.get("accepts_until") else {}),
+        **fields,
+    }
+
+
+def _min_size_message(product_name: str, *, closing: bool = True) -> str:
+    text = (
+        "This is below the exchange's minimum order size for {product}, so nothing was placed. "
+        "Use a larger size, or close the whole position."
+    ) if closing else (
+        "This is below the exchange's minimum order size for {product}, so nothing was placed. "
+        "Use a larger size."
+    )
+    return _loc(text).format(product=product_name)
+
+
+def _below_exchange_minimum(product: str, network: str, client, size: float, price: float) -> bool:
+    """True when the exchange would only take this opening order if it were made bigger."""
+    try:
+        floor = float(get_product_min_quote_notional_usd(product, network=network, client=client) or 0)
+    except Exception as e:  # noqa: BLE001 - unknown floor: the exact size is sent and the venue decides
+        logger.debug("minimum order size unknown for %s: %s", product, e)
+        return False
+    return 0 < float(size) * float(price) < floor * (1 - 1e-9)
+
+
+def _mark_price(client, product_id: int) -> float:
+    """Current mid, 0.0 when it cannot be read."""
+    try:
+        return float((client.get_market_price(product_id) or {}).get("mid", 0) or 0)
+    except Exception as e:  # noqa: BLE001 - callers treat 0 as unknown
+        logger.warning("market price unreadable for product %s: %s", product_id, e)
+        return 0.0
+
+
+_TP_SL_SIDE_ERRORS = {
+    ("tp", True): "Take profit {level} must be above the current price {mark} for a long. Nothing was placed.",
+    ("tp", False): "Take profit {level} must be below the current price {mark} for a short. Nothing was placed.",
+    ("sl", True): "Stop loss {level} must be below the current price {mark} for a long. Nothing was placed.",
+    ("sl", False): "Stop loss {level} must be above the current price {mark} for a short. Nothing was placed.",
+}
+
+
+def _tp_sl_error(is_long: bool, mark: float, tp_price: float | None, sl_price: float | None) -> str | None:
+    """Why these TP/SL levels cannot be used, or None.
+
+    A level on the wrong side of the market fires at once: the TP rests as an immediate
+    close and the stop triggers on the next scan (orders-tpsl-side-not-validated)."""
+    levels = []
+    for kind, raw in (("tp", tp_price), ("sl", sl_price)):
+        if raw is None:
+            continue
+        try:
+            level = float(raw)
+        except (TypeError, ValueError):
+            level = 0.0
+        if not (0 < level < float("inf")):
+            return _loc("Take profit and stop loss must be prices greater than zero. Nothing was placed.")
+        levels.append((kind, level))
+    if not levels:
+        return None
+    if mark <= 0:
+        return _loc(
+            "Could not read the current price to check your take profit and stop loss. "
+            "Nothing was placed. Please try again in a moment."
+        )
+    for kind, level in levels:
+        above = (kind == "tp") == bool(is_long)
+        if (level <= mark) if above else (level >= mark):
+            return _loc(_TP_SL_SIDE_ERRORS[(kind, bool(is_long))]).format(
+                level=_fmt_base(level), mark=_fmt_base(mark))
     return None
 
 
@@ -713,6 +850,47 @@ def _cancel_open_orders_for_product(
     return cancelled, errors
 
 
+def _cancel_session_orders(
+    client, product_id: int, strategy_session_id: int | None, network: str
+) -> tuple[int, list[str], int]:
+    """Cancel the resting orders ONE session placed on a product; everything else on that
+    book is the user's own (sameproductcontention-10). ``(cancelled, errors, left)``. When
+    ownership cannot be told, nothing is cancelled and that is an error, never "clear"."""
+    name = get_product_name(product_id, network=network)
+    try:
+        open_orders = client.get_open_orders(product_id, refresh=True)
+    except Exception as e:  # noqa: BLE001 - reported: an unread book is not an empty one
+        return 0, [f"{name}: open-orders lookup failed ({e})"], 0
+    if open_orders is None:                      # DENIED-vs-EMPTY: unknown, not empty
+        return 0, [f"{_UNKNOWN_BOOK} for {name}"], 0
+    digests = [str(o["digest"]) for o in open_orders if o.get("digest")]
+    if not digests:
+        return 0, [], 0
+    try:
+        if not strategy_session_id:
+            raise RuntimeError("the run has no session id")
+        ours = session_linked_digests(network, digests, int(strategy_session_id))
+    except Exception as e:  # noqa: BLE001 - reported: never cancel an order we cannot call ours
+        logger.warning("cannot tell whose %s orders these are session=%s: %s", name, strategy_session_id, e)
+        return 0, [
+            f"Could not tell which of the {len(digests)} resting {name} orders this run placed, so none "
+            "was cancelled. Check Orders and cancel what you do not want."
+        ], len(digests)
+    cancelled, errors = 0, []
+    for digest in digests:
+        if digest.lower() not in ours:
+            continue
+        try:
+            r = client.cancel_order(product_id, digest)
+            if r.get("success"):
+                cancelled += 1
+            else:
+                errors.append(f"{name}: cancel failed ({r.get('error', 'unknown')})")
+        except Exception as e:  # noqa: BLE001 - reported to the caller as not cancelled
+            errors.append(f"{name}: cancel exception ({e})")
+    return cancelled, errors, sum(1 for d in digests if d.lower() not in ours)
+
+
 def check_rate_limit(telegram_id: int, network: str = "mainnet") -> tuple[bool, str]:
     last_trade = get_last_trade_for_rate_limit(telegram_id, network=network)
     if last_trade and last_trade.get("created_at"):
@@ -789,6 +967,8 @@ def validate_trade(
 
     if not reduce_only:
         balance = client.get_balance()
+        if _balance_unread(balance):
+            return False, _loc(_BALANCE_UNREAD_MSG)
         if not balance.get("exists"):
             return False, "Subaccount not found. Please deposit funds first on Nado."
 
@@ -892,12 +1072,14 @@ def execute_market_order(
         return {"success": False, "error": "Wallet not initialized or key migration required. Check Wallet settings."}
     network = selected_network
     side_value = OrderSide.LONG.value if is_long else OrderSide.SHORT.value
-    unknown_submit = _recent_unknown_market_submit(
+    unknown_submit = _recent_unknown_submit(
         telegram_id,
         network=network,
         product_id=product_id,
         side=side_value,
         size=size,
+        # Waiting longer than the order can live only keeps the position open.
+        signed_window_s=_LOST_CLOSE_WINDOW_SECONDS if reduce_only else None,
     )
     if unknown_submit:
         return {
@@ -906,6 +1088,17 @@ def execute_market_order(
             "trade_id": unknown_submit.get("id"),
             "error": "A matching order submit is still status unknown. Check Portfolio before retrying.",
         }
+
+    mark = _mark_price(client, product_id)
+    # Copy sizing follows the leader and relies on the client's bump to the exchange
+    # minimum; every other order goes out at the size the user asked for or not at all.
+    exact_size = bool(reduce_only) or source != "copy"
+    if exact_size and not reduce_only and mark > 0 and _below_exchange_minimum(product, network, client, size, mark):
+        return {"success": False, "error": _min_size_message(
+            get_product_name(product_id, network=network), closing=False)}
+    levels_error = _tp_sl_error(is_long, mark, tp_price, sl_price)
+    if levels_error:
+        return {"success": False, "error": levels_error}
 
     intent_id = kwargs.get("intent_id")
     order_nonce = kwargs.get("order_nonce") or kwargs.get("client_order_id") or kwargs.get("idempotency_key")
@@ -1016,22 +1209,11 @@ def execute_market_order(
 
     isolated_only = is_product_isolated_only(product, network=network, client=client)
     isolated_margin = None
-    if isolated_only:
-        try:
-            mp = client.get_market_price(product_id)
-            mid = float(mp.get("mid", 0) or 0)
-            if mid > 0 and float(leverage or 0) > 0:
-                isolated_margin = _compute_isolated_margin(size, mid, leverage)
-        except Exception:
-            isolated_margin = None
+    if isolated_only and mark > 0 and float(leverage or 0) > 0:
+        isolated_margin = _compute_isolated_margin(size, mark, leverage)
 
-    # Capture mid price before order for slippage calculation
-    pre_order_mid = 0.0
-    try:
-        pre_mp = client.get_market_price(product_id)
-        pre_order_mid = float(pre_mp.get("mid", 0) or 0)
-    except Exception:  # policy: degrade-ok(slippage display only)
-        pass
+    # Mid price before the order, for the slippage figure
+    pre_order_mid = mark
 
     submit_timeout = _order_submit_timeout_seconds()
     submit_ok, submit_result = _submit_with_timeout(
@@ -1043,8 +1225,15 @@ def execute_market_order(
         isolated_only=isolated_only,
         isolated_margin=isolated_margin,
         reduce_only=bool(reduce_only),
+        never_grow=exact_size,
         timeout_s=submit_timeout,
     )
+    if (submit_ok and reduce_only and submit_result.get("min_notional_block")
+            and _covers_position(client, product_id, size, -1 if is_long else 1)):
+        submit_ok, submit_result = _submit_with_timeout(
+            client.place_market_order, product_id, size, is_buy=is_long, slippage_pct=slippage_pct,
+            isolated_only=isolated_only, isolated_margin=isolated_margin, reduce_only=True, timeout_s=submit_timeout,
+        )
     if not submit_ok:
         unknown_msg = _submit_unknown_message(submit_result)
         try:
@@ -1069,8 +1258,35 @@ def execute_market_order(
                 update_order_intent(intent_id, status="recorded", error=unknown_msg, trade_id=trade_id)
             except Exception as e:
                 logger.debug("order-intent %s unknown-submit marker not written: %s", intent_id, e)
-        return {"success": False, "pending": True, "trade_id": trade_id, "error": unknown_msg}
+        if tp_price is not None or sl_price is not None:
+            unknown_msg += " " + _loc("Your take profit and stop loss were not set.")
+        return {"success": False, "pending": True, "outcome_unknown": True, "trade_id": trade_id, "error": unknown_msg}
     result = submit_result
+    if _may_be_live(result):
+        lost_digest = str(result.get("digest") or "")
+        lost_fill = _resolve_fill_data(client, lost_digest, network) if lost_digest else None
+        if float((lost_fill or {}).get("fill_size") or 0) > 0:
+            # The archive has the fill: it went through after all.
+            result = {**result, "success": True}
+        else:
+            _keep_unknown_submit(
+                trade_id, result, network=network, telegram_id=telegram_id, client=client, product_id=product_id)
+            if intent_id:
+                try:
+                    from src.nadobro.trading.order_intents import update_order_intent
+
+                    update_order_intent(
+                        intent_id, status="submitted", trade_id=trade_id, order_digest=lost_digest or None,
+                        error=_submit_unknown_message(result.get("error")))
+                except Exception as e:
+                    logger.warning("order-intent %s unknown-submit marker not written: %s", intent_id, e)
+            payload = _unknown_submit_payload(result, trade_id)
+            if tp_price is not None or sl_price is not None:
+                payload["error"] += " " + _loc("Your take profit and stop loss were not set.")
+            return payload
+    elif result.get("min_notional_block"):
+        result = {**result, "error": _min_size_message(
+            get_product_name(product_id, network=network), closing=bool(reduce_only))}
 
     if result["success"]:
         digest = result.get("digest", "")
@@ -1194,24 +1410,41 @@ def execute_market_order(
         exec_fee = update_data.get("fees")
         if exec_fee is None:
             exec_fee = update_data.get("fill_fee")
+        # What really traded: the fill, else what the client signed (aligned, or bumped
+        # to the minimum for a copy). A reduce-only order closes at most what was asked.
+        filled_size = abs(float(update_data.get("fill_size") or 0.0))
+        done_size = filled_size or float(result.get("size") or size)
+        if reduce_only:
+            done_size = min(done_size, float(size))
         payload = {
             "success": True,
             "side": "LONG" if is_long else "SHORT",
-            "size": size,
+            "size": done_size,
+            "filled_size": filled_size or None,
             "product": get_product_name(product_id, network=network),
             "price": exec_px,
             "digest": result.get("digest"),
             "network": network,
             "trade_id": trade_id,
+            # For a caller that must account for the whole order: the client may send more
+            # than was asked (it raises an order to the market minimum), an IOC fills less.
+            "sent_size": result.get("size") or size,
         }
+        if float(update_data.get("fill_size") or 0.0) > 0:
+            payload["fill_size"] = float(update_data["fill_size"])
         if exec_fee is not None and float(exec_fee or 0) >= 0:
             payload["fee"] = float(exec_fee or 0)
         tp_result = _place_take_profit_order(
             client=client,
             product_id=product_id,
-            size=size,
+            size=done_size,
             is_long=is_long,
             tp_price=tp_price,
+            network=network,
+            source=source,
+            strategy_session_id=strategy_session_id,
+            isolated_only=isolated_only,
+            isolated_margin=isolated_margin,
         )
         if tp_result:
             payload.update(tp_result)
@@ -1221,7 +1454,7 @@ def execute_market_order(
             product=get_product_name(product_id, network=network),
             is_long=is_long,
             stop_price=sl_price,
-            size=size,
+            size=done_size,
         )
         if sl_result:
             payload.update(sl_result)
@@ -1233,7 +1466,7 @@ def execute_market_order(
                 telegram_id,
                 "order_placed",
                 f"source={source} net={network} product={payload.get('product')} "
-                f"side={payload['side']} size={size} lev={leverage}",
+                f"side={payload['side']} size={done_size} lev={leverage}",
             )
         except Exception as e:
             logger.warning(
@@ -1297,6 +1530,8 @@ def execute_spot_market_order(
         return {"success": False, "error": f"Minimum trade size is ${MIN_TRADE_SIZE_USD}."}
 
     balance = readonly.get_balance() or {}
+    if _balance_unread(balance):
+        return {"success": False, "error": _loc(_BALANCE_UNREAD_MSG)}
     balances = balance.get("balances", {}) or {}
     usdt_balance = float(balances.get(0, balances.get("0", 0)) or 0.0)
     spot_balance = float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
@@ -1346,7 +1581,7 @@ def execute_spot_market_order(
         return {"success": False, "error": "Wallet not initialized or key migration required. Check Wallet settings."}
     network = selected_network
     side_value = OrderSide.LONG.value if is_buy else OrderSide.SHORT.value
-    unknown_submit = _recent_unknown_market_submit(
+    unknown_submit = _recent_unknown_submit(
         telegram_id,
         network=network,
         product_id=spot_product_id,
@@ -1386,6 +1621,7 @@ def execute_spot_market_order(
         size,
         is_buy=is_buy,
         slippage_pct=slippage_pct,
+        never_grow=True,
         timeout_s=submit_timeout,
     )
     if not submit_ok:
@@ -1405,8 +1641,19 @@ def execute_spot_market_order(
                 "reconcile may misread its state: %s",
                 trade_id, e,
             )
-        return {"success": False, "pending": True, "trade_id": trade_id, "error": unknown_msg}
+        return {"success": False, "pending": True, "outcome_unknown": True, "trade_id": trade_id, "error": unknown_msg}
     result = submit_result
+    if _may_be_live(result):
+        lost_digest = str(result.get("digest") or "")
+        lost_fill = _resolve_fill_data(client, lost_digest, network) if lost_digest else None
+        if float((lost_fill or {}).get("fill_size") or 0) > 0:
+            result = {**result, "success": True}
+        else:
+            _keep_unknown_submit(
+                trade_id, result, network=network, telegram_id=telegram_id, client=client, product_id=spot_product_id)
+            return _unknown_submit_payload(result, trade_id)
+    elif result.get("min_notional_block"):
+        result = {**result, "error": _min_size_message(display_asset, closing=False)}
     if result.get("success"):
         digest = result.get("digest", "")
         fill_data = _resolve_fill_data(client, digest, network)
@@ -1436,7 +1683,9 @@ def execute_spot_market_order(
             "side": "BUY" if is_buy else "SELL",
             "asset": display_asset,
             "spot_symbol": spot_symbol,
-            "size": size,
+            "size": float(result.get("size") or size),
+            # None while the fill is not in the archive yet.
+            "filled_size": fill_size if fill_size > 0 else None,
             "price": post_px,
             "product_id": spot_product_id,
             "digest": digest,
@@ -1479,6 +1728,8 @@ def validate_spot_limit_order(
     if notional < MIN_TRADE_SIZE_USD:
         return False, f"Minimum trade size is ${MIN_TRADE_SIZE_USD}."
     balance = client.get_balance() or {}
+    if _balance_unread(balance):
+        return False, _loc(_BALANCE_UNREAD_MSG)
     balances = balance.get("balances", {}) or {}
     usdt_balance = float(balances.get(0, balances.get("0", 0)) or 0.0)
     spot_balance = float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
@@ -1564,6 +1815,18 @@ def execute_spot_limit_order(
         if resolved_order_type == OrderTypeEnum.LIMIT.value:
             resolved_order_type = "LIMIT_CLOSE"
 
+    unknown_submit = _recent_unknown_submit(
+        telegram_id, network=network, product_id=spot_product_id, side=OrderSide.LONG.value if is_buy else OrderSide.SHORT.value,
+        size=size, order_type=resolved_order_type, price=price,
+    )
+    if unknown_submit:
+        return {
+            "success": False,
+            "pending": True,
+            "trade_id": unknown_submit.get("id"),
+            "error": "A matching order submit is still status unknown. Check Portfolio before retrying.",
+        }
+
     limit_trade_data = {
         "user_id": telegram_id,
         "product_id": spot_product_id,
@@ -1594,7 +1857,14 @@ def execute_spot_limit_order(
         post_only=bool(post_only),
         isolated_only=False,
         isolated_margin=None,
+        never_grow=True,
     )
+    if _may_be_live(result):
+        _keep_unknown_submit(
+            trade_id, result, network=network, telegram_id=telegram_id, client=client, product_id=spot_product_id)
+        return _unknown_submit_payload(result, trade_id)
+    if result.get("min_notional_block"):
+        result = {**result, "error": _min_size_message(spot_symbol, closing=False)}
 
     if result.get("success"):
         digest = result.get("digest", "")
@@ -1647,26 +1917,26 @@ def stop_volume_spot_cleanup(
     strategy_session_id: int | None = None,
     max_base_size: float | None = None,
 ) -> dict:
-    """Cancel resting spot orders for one product and market-sell remaining base (Volume spot stop)."""
+    """Cancel the run's own resting spot orders on one product and market-sell the base it
+    still holds (Volume spot stop). ``orders_left`` counts the resting orders it did not place."""
     user = get_user(telegram_id)
     selected_network = str(network or (user.network_mode.value if user else "mainnet"))
     client = get_user_nado_client(telegram_id, network=selected_network)
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
-    cancelled, order_errors = _cancel_open_orders_for_product(client, int(spot_product_id))
-    readonly = get_user_readonly_client(telegram_id, network=selected_network)
-    base = 0.0
-    if readonly:
-        bal = readonly.get_balance() or {}
-        balances = bal.get("balances", {}) or {}
-        base = float(balances.get(int(spot_product_id), balances.get(str(spot_product_id), 0)) or 0.0)
-    base_to_sell = base
+    cancelled, order_errors, orders_left = _cancel_session_orders(
+        client, int(spot_product_id), strategy_session_id, selected_network)
+    cap: float | None = None
     if max_base_size is not None:
         try:
             cap = max(0.0, float(max_base_size or 0.0))
         except (TypeError, ValueError):
             cap = 0.0
-        base_to_sell = min(base, cap)
+    base: float | None = 0.0
+    if cap is None or cap > 1e-12:
+        readonly = get_user_readonly_client(telegram_id, network=selected_network)
+        base = _read_spot_balance(readonly, int(spot_product_id)) if readonly else None
+    base_to_sell = float(base or 0.0) if cap is None else min(float(base or 0.0), cap)
     spot_res: dict = {"success": True, "skipped": True}
     if base_to_sell > 1e-12:
         spot_res = execute_spot_market_order(
@@ -1686,17 +1956,38 @@ def stop_volume_spot_cleanup(
     hard_errors: list[str] = []
     if order_errors:
         hard_errors.extend(order_errors)
-    if base_to_sell > 1e-12 and not spot_res.get("success"):
-        hard_errors.append(str(spot_res.get("error") or "Spot flatten failed"))
+    if base is None:
+        spot_res = {"success": False, "balance_unknown": True}
+        hard_errors.append(
+            f"Could not read your {spot_symbol} balance, so nothing was sold. "
+            "Check Portfolio and sell what is left there."
+        )
+    if base_to_sell > 1e-12:
+        filled = spot_res.get("filled_size")
+        if not spot_res.get("success"):
+            hard_errors.append(str(spot_res.get("error") or "Spot flatten failed"))
+        elif filled is not None and base_to_sell - float(filled) > base_to_sell * 0.01:
+            hard_errors.append(
+                f"Only {float(filled):,.6f} of {base_to_sell:,.6f} {spot_symbol} was sold; "
+                f"{base_to_sell - float(filled):,.6f} is still held. Sell it from Portfolio."
+            )
     return {
         "success": len(hard_errors) == 0,
         "cancelled_orders": cancelled,
+        "orders_left": orders_left,
         "order_errors": order_errors or None,
         "spot_flatten": spot_res,
         "spot_base_detected": base,
         "spot_base_sold": base_to_sell,
+        "error": "; ".join(hard_errors) or None,      # what the stop message shows
         "errors": hard_errors or None,
     }
+
+
+LIMIT_TPSL_REFUSED = (
+    "Take profit and stop loss can't be attached to a limit order. Nothing was placed. "
+    "Place the limit order without them, then set TP/SL once it has filled."
+)
 
 
 def execute_limit_order(
@@ -1717,6 +2008,11 @@ def execute_limit_order(
     open_trade_id: int | None = None,
     **kwargs,
 ) -> dict:
+    if tp_price or sl_price:
+        # Nothing arms them when the order fills later, so accepting them would leave the
+        # user believing the position is protected (orders-limit-tpsl-dropped).
+        return {"success": False, "error": _loc(LIMIT_TPSL_REFUSED)}
+
     selected_network = _resolve_user_network(telegram_id, kwargs.get("network"))
     builder_route = _builder_route_payload(selected_network)
     if builder_route.get("error"):
@@ -1755,6 +2051,24 @@ def execute_limit_order(
             linked_open_trade_id = int(linked_open.get("id"))
         if resolved_order_type == OrderTypeEnum.LIMIT.value:
             resolved_order_type = "LIMIT_CLOSE"
+
+    # Copy sizing relies on the client's bump to the exchange minimum; every other order
+    # goes out at the size the user asked for or not at all.
+    exact_size = bool(reduce_only) or source != "copy"
+    if exact_size and not reduce_only and _below_exchange_minimum(product, network, client, size, price):
+        return {"success": False, "error": _min_size_message(
+            get_product_name(product_id, network=network), closing=False)}
+    unknown_submit = _recent_unknown_submit(
+        telegram_id, network=network, product_id=product_id, side=OrderSide.LONG.value if is_long else OrderSide.SHORT.value,
+        size=size, order_type=resolved_order_type, price=price,
+    )
+    if unknown_submit:
+        return {
+            "success": False,
+            "pending": True,
+            "trade_id": unknown_submit.get("id"),
+            "error": "A matching order submit is still status unknown. Check Portfolio before retrying.",
+        }
 
     limit_trade_data = {
         "user_id": telegram_id,
@@ -1880,16 +2194,34 @@ def execute_limit_order(
         bool(post_only),
         bool(reduce_only),
     )
-    result = client.place_limit_order(
-        product_id,
-        size,
-        price,
+    place_kwargs = dict(
         is_buy=is_long,
         reduce_only=bool(reduce_only),
         post_only=bool(post_only),
         isolated_only=isolated_only,
         isolated_margin=isolated_margin,
     )
+    result = client.place_limit_order(product_id, size, price, never_grow=exact_size, **place_kwargs)
+    if (reduce_only and result.get("min_notional_block")
+            and _covers_position(client, product_id, size, -1 if is_long else 1)):
+        result = client.place_limit_order(product_id, size, price, **place_kwargs)
+    if _may_be_live(result):
+        _keep_unknown_submit(
+            trade_id, result, network=network, telegram_id=telegram_id, client=client, product_id=product_id)
+        if intent_id:
+            try:
+                from src.nadobro.trading.order_intents import update_order_intent
+
+                update_order_intent(
+                    intent_id, status="submitted", trade_id=trade_id, order_digest=result.get("digest"),
+                    error=_submit_unknown_message(result.get("error")))
+            except Exception as e:
+                logger.warning("order-intent %s unknown-submit marker not written: %s", intent_id, e)
+        _clear_portfolio_caches(telegram_id, network)
+        return _unknown_submit_payload(result, trade_id)
+    if result.get("min_notional_block"):
+        result = {**result, "error": _min_size_message(
+            get_product_name(product_id, network=network), closing=bool(reduce_only))}
 
     if result["success"]:
         digest = result.get("digest", "")
@@ -1935,7 +2267,7 @@ def execute_limit_order(
         return {
             "success": True,
             "side": "LONG" if is_long else "SHORT",
-            "size": size,
+            "size": float(result.get("size") or size),
             "product": get_product_name(product_id, network=network),
             "price": price,
             "digest": result.get("digest"),
@@ -1949,7 +2281,52 @@ def execute_limit_order(
     return result
 
 
-def _place_take_profit_order(client, product_id: int, size: float, is_long: bool, tp_price: float | None) -> dict:
+def _tag_resting_close(
+    result: dict, network: str, product_id: int, *, source: str = "manual", strategy_session_id: int | None = None,
+    kind: str | None = None,
+) -> None:
+    """Tag a resting reduce-only order with its owner. Untagged, its fill lands on
+    whatever strategy runs on the product (sameproductcontention-1). A lost reply is
+    tagged too: that order may be resting."""
+    digest = (result or {}).get("digest")
+    if not digest:
+        return
+    from src.nadobro.trading.order_intents import link_digest_intent
+
+    link_digest_intent(
+        str(digest), network, source=source, strategy_session_id=strategy_session_id, product_id=product_id,
+        product_name=get_product_name(product_id, network=network), reduce_only=True, **({"kind": kind} if kind else {}),
+    )
+
+
+def _covers_position(client, product_id: int, size: float, direction: int, sender: str | None = None) -> bool:
+    """True when ``size`` is the whole of what is open there (False when unread)."""
+    open_size = _leg_still_open(client, product_id, sender, direction)
+    return bool(open_size) and float(size) >= open_size - 1e-9
+
+
+def _isolated_leg_sender(client, product_id: int, is_long: bool) -> str | None:
+    """The child subaccount that holds an isolated position just opened. The venue
+    creates it with the first order, so discovery is read past its cache."""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(_POSITION_SETTLE_SECONDS)
+        try:
+            entry = _normalize_net_positions(client.get_all_positions(refresh=True) or []).get(int(product_id))
+        except Exception as e:  # noqa: BLE001 - retried, then reported to the user
+            logger.warning("isolated leg of product %s unreadable: %s", product_id, e)
+            continue
+        for leg in _iter_position_legs(entry):
+            if leg.get("subaccount") and (float(leg.get("signed_amount") or 0) > 0) == is_long:
+                return str(leg["subaccount"])
+    return None
+
+
+def _place_take_profit_order(
+    client, product_id: int, size: float, is_long: bool, tp_price: float | None,
+    network: str = "mainnet", source: str = "manual", strategy_session_id: int | None = None,
+    isolated_only: bool = False, isolated_margin: float | None = None,
+) -> dict:
     if tp_price is None:
         return {}
     try:
@@ -1959,18 +2336,30 @@ def _place_take_profit_order(client, product_id: int, size: float, is_long: bool
     if tp <= 0:
         return {"tp_requested": True, "tp_set": False, "tp_error": "TP price must be greater than 0."}
 
+    placement: dict = {}
+    sender = None
+    if isolated_only:
+        # The position lives on a child subaccount; a reduce-only order on the parent
+        # has nothing to reduce there (orders-tp-isolated-only).
+        sender = _isolated_leg_sender(client, product_id, is_long)
+        if not sender:
+            return {
+                "tp_requested": True, "tp_set": False, "tp_price": tp,
+                "tp_error": _loc(
+                    "Could not find the isolated position yet. Set the take profit from Portfolio."),
+            }
+        placement = {"isolated_only": True, "isolated_margin": isolated_margin, "sender": sender}
     # TP for a long is a sell limit, for a short is a buy limit.
     try:
-        tp_result = client.place_limit_order(
-            product_id,
-            float(size),
-            tp,
-            is_buy=(not is_long),
-            reduce_only=True,
+        tp_result = _place_reducing(
+            client.place_limit_order, product_id, float(size), tp, is_buy=(not is_long), **placement,
+            may_grow=lambda: _covers_position(client, product_id, size, 1 if is_long else -1, sender),
         )
     except TypeError:
         # Backward compatibility for mocked/legacy clients without reduce_only.
         tp_result = client.place_limit_order(product_id, float(size), tp, is_buy=(not is_long))
+    _tag_resting_close(tp_result, network, product_id, source=source, strategy_session_id=strategy_session_id,
+                       kind=TAKE_PROFIT_KIND)
     if tp_result.get("success"):
         return {
             "tp_requested": True,
@@ -1978,12 +2367,16 @@ def _place_take_profit_order(client, product_id: int, size: float, is_long: bool
             "tp_price": tp,
             "tp_digest": tp_result.get("digest"),
         }
-    return {
-        "tp_requested": True,
-        "tp_set": False,
-        "tp_price": tp,
-        "tp_error": tp_result.get("error", "Failed to place TP order."),
-    }
+    return {"tp_requested": True, "tp_set": False, "tp_price": tp, **_tp_failure(tp_result, network, product_id)}
+
+
+def _tp_failure(tp_result: dict, network: str, product_id: int) -> dict:
+    if tp_result.get("min_notional_block"):
+        return {"tp_error": _min_size_message(get_product_name(product_id, network=network))}
+    out = {"tp_error": tp_result.get("error", "Failed to place TP order.")}
+    if _may_be_live(tp_result):
+        out.update(tp_outcome_unknown=True, tp_digest=tp_result.get("digest"))
+    return out
 
 
 def _arm_stop_loss_rule(
@@ -2022,6 +2415,114 @@ def _arm_stop_loss_rule(
     }
 
 
+OLD_TP_MAY_REMAIN = "Your earlier take profit could not be confirmed cancelled. Check Orders and cancel it there."
+NOT_YOURS_BESIDE_RUN = (
+    "A strategy is trading this market, and none of the open position is known to be yours, so there is nothing "
+    "of yours to protect. The strategy has its own stop-loss and take-profit."
+)
+OLD_SL_MAY_REMAIN = "Your earlier stop-loss could not be removed and may still fire. Please set the stop again."
+
+
+def _cancel_bot_take_profits(client, network: str, product_id: int, *, keep: str | None = None) -> bool:
+    """Cancel the take profits the bot placed on a product (never the user's other orders),
+    except ``keep``. False when that could not be confirmed."""
+    kept, ok = str(keep or "").lower(), True
+    try:
+        for sender in _order_sender_params(client, network):
+            orders = client.get_open_orders(product_id, refresh=True, sender=sender)
+            if orders is None:                   # DENIED-vs-EMPTY: unknown, not empty
+                ok = False
+                continue
+            digests = [str(o["digest"]) for o in orders if o.get("digest") and str(o["digest"]).lower() != kept]
+            ours = take_profit_digests(network, digests) if digests else set()
+            for digest in digests:
+                if digest.lower() in ours:
+                    ok = bool(client.cancel_order(product_id, digest, sender=sender).get("success")) and ok
+    except Exception:  # noqa: BLE001 - reported to the user as not confirmed
+        logger.warning("take profits on product %s not confirmed cancelled", product_id, exc_info=True)
+        return False
+    return ok
+
+
+def open_sizes(telegram_id: int, product: str, network: str) -> tuple[float, float]:
+    """``(long, short)`` open on a product across every margin subaccount, read from the
+    venue. RAISES when it cannot be read."""
+    product_id = get_product_id(product, network=network)
+    client = get_user_nado_client(telegram_id, network=network)
+    if product_id is None or not client:
+        raise RuntimeError("Wallet not initialized or market unknown.")
+    entry = _normalize_net_positions(client.get_all_positions(refresh=True) or []).get(int(product_id))
+    long, short = (sum(abs(float(leg.get("signed_amount") or 0)) for leg in _legs_on_side(entry, side))
+                   for side in ("LONG", "SHORT"))
+    return long, short
+
+
+def open_size_on_side(telegram_id: int, product: str, network: str, side: str, *, refresh: bool = False) -> float:
+    """How much is open on one side ("LONG"/"SHORT") of a product, across every margin
+    subaccount. RAISES when it cannot be read: unknown is never "flat"."""
+    product_id = get_product_id(product, network=network)
+    client = get_user_nado_client(telegram_id, network=network)
+    if product_id is None or not client:
+        raise RuntimeError("Wallet not initialized or market unknown.")
+    entry = _normalize_net_positions(client.get_all_positions(refresh=refresh) or []).get(int(product_id))
+    return sum(abs(float(leg.get("signed_amount") or 0)) for leg in _legs_on_side(entry, side))
+
+
+def _legs_on_side(entry: dict | None, side: str | None) -> list[dict]:
+    legs = _iter_position_legs(entry)
+    if not side:
+        return legs
+    return [leg for leg in legs if (float(leg.get("signed_amount") or 0) > 0) == (str(side).upper() == "LONG")]
+
+
+def after_position_closed(
+    telegram_id: int, product: str, network: str, *, cancel_take_profit: bool = False, since: str | None = None,
+    whole: bool = True,
+) -> list[str]:
+    """A close left the product flat, so the stops set for it are over: left armed, one
+    would fire on the next position there (orders-stale-sl-rule). ``since``: when the close
+    began; a stop set after that belongs to a newer position. Returns warnings for the user.
+
+    While a strategy runs on the product the account's net says nothing about the user's own
+    part, so the order tags decide (ownership-P7, -P8). That is also why a close of less than
+    the net (``whole=False``) can have ended it."""
+    from src.nadobro.trading import live_session
+    from src.nadobro.trading.stop_loss_service import (
+        clear_stop_loss_rules, list_active_stop_loss_rules, lot_closed)
+
+    warnings: list[str] = []
+    try:
+        client, product_id = get_user_nado_client(telegram_id, network=network), get_product_id(product, network=network)
+        name = str(product).upper().replace("-PERP", "")
+        armed = any(str(r.get("product") or "").upper().replace("-PERP", "") == name
+                    for r in list_active_stop_loss_rules(telegram_id, network))
+        if not (armed or cancel_take_profit) or not client or product_id is None:
+            return []
+        run = live_session.run_on_market(telegram_id, network, int(product_id))
+        if not whole and run is None:
+            return []
+        # Past the cached list of isolated accounts: a live position must keep its stop.
+        flat = whole and not _normalize_net_positions(
+            client.get_all_positions(refresh=True) or []).get(int(product_id))
+        if run is None and not flat:
+            return []
+        lot = live_session.user_lot(telegram_id, network, run) if run else None
+
+        def _over(rule: dict) -> bool:
+            return lot is None or (flat and not lot.on(str(rule.get("side") or "").upper())) or lot_closed(rule, lot)
+
+        if armed:
+            clear_stop_loss_rules(telegram_id, network, product, reason="position_closed", created_before=since,
+                                  only=_over)
+        if lot is not None and lot.net:
+            return []
+        if cancel_take_profit and not _cancel_bot_take_profits(client, network, int(product_id)):
+            warnings.append(_loc(OLD_TP_MAY_REMAIN))
+    except Exception:  # noqa: BLE001 - the close itself is done; the trigger-time check still guards a stale stop
+        logger.warning("stops of a closed position not cleared user=%s %s", telegram_id, product, exc_info=True)
+    return warnings
+
+
 def apply_tp_sl_to_open_position(
     telegram_id: int,
     product: str,
@@ -2053,19 +2554,27 @@ def apply_tp_sl_to_open_position(
     leverage = float(settings.get("default_leverage", 3) or 3)
     leverage = max(1.0, leverage)
 
+    from src.nadobro.trading import live_session
+
     try:
         net_positions = _normalize_net_positions(client.get_all_positions() or [])
+        # Beside a strategy run the account's net says neither the size nor the side of the
+        # user's own position; the order tags do (ownership-P7).
+        run = live_session.run_on_market(telegram_id, network, int(product_id))
+        lot = live_session.user_lot(telegram_id, network, run) if run else None
     except Exception as exc:  # DENIED-vs-EMPTY: an unreadable position book is UNKNOWN, never flat
         return {"success": False, "error": f"Venue positions unavailable — please retry in a moment ({exc})"}
+    if lot is not None and not lot.net:
+        return {"success": False, "error": _loc(NOT_YOURS_BESIDE_RUN)}
     product_pos = net_positions.get(product_id)
-    if not product_pos:
+    if not product_pos and lot is None:
         return {"success": False, "error": f"No open position on {get_product_name(product_id, network=network)}."}
 
-    legs = _iter_position_legs(product_pos)
-    if not legs:
+    legs = _iter_position_legs(product_pos) if product_pos else []
+    if not legs and lot is None:
         return {"success": False, "error": f"No open position on {get_product_name(product_id, network=network)}."}
-    leg0 = legs[0]
-    signed_amount = float(leg0.get("signed_amount", 0) or 0)
+    leg0 = legs[0] if legs else {}
+    signed_amount = float(leg0.get("signed_amount", 0) or 0) if lot is None else lot.net
     pos_size = abs(signed_amount)
     if pos_size <= 0:
         return {"success": False, "error": f"No open position on {get_product_name(product_id, network=network)}."}
@@ -2074,13 +2583,14 @@ def apply_tp_sl_to_open_position(
     product_name = get_product_name(product_id, network=network)
     sender_leg = leg0.get("subaccount")
 
+    mark = _mark_price(client, product_id)
+    levels_error = _tp_sl_error(
+        is_long, mark, tp_price if tp_price and tp_price > 0 else None, sl_price if sl_price and sl_price > 0 else None)
+    if levels_error:
+        return {"success": False, "error": levels_error}
+
     isolated_only = is_product_isolated_only(product, network=network, client=client)
-    isolated_margin = None
-    if isolated_only:
-        mp = client.get_market_price(product_id)
-        mid = float(mp.get("mid", 0) or 0)
-        if mid > 0:
-            isolated_margin = _compute_isolated_margin(pos_size, mid, leverage)
+    isolated_margin = _compute_isolated_margin(pos_size, mark, leverage) if isolated_only else None
 
     out: dict = {
         "product": product_name,
@@ -2092,25 +2602,30 @@ def apply_tp_sl_to_open_position(
 
     if tp_price is not None and tp_price > 0:
         out["tp_requested"] = True
-        tp_res = client.place_limit_order(
+        tp_res = _place_reducing(
+            client.place_limit_order,
             product_id,
             float(pos_size),
             float(tp_price),
             is_buy=(not is_long),
             isolated_only=isolated_only,
             isolated_margin=isolated_margin,
-            reduce_only=True,
             sender=sender_leg,
+            may_grow=lambda: lot is None,           # what is added would be the run's
         )
+        _tag_resting_close(tp_res, network, product_id, kind=TAKE_PROFIT_KIND)
         if tp_res.get("success"):
             any_ok = True
             out["tp_set"] = True
             out["tp_price"] = float(tp_price)
             out["tp_digest"] = tp_res.get("digest")
+            # Replaced only once the new one rests, so there is never none.
+            if not _cancel_bot_take_profits(client, network, product_id, keep=tp_res.get("digest")):
+                out.setdefault("warnings", []).append(_loc(OLD_TP_MAY_REMAIN))
         else:
             out["tp_set"] = False
             out["tp_price"] = float(tp_price)
-            out["tp_error"] = tp_res.get("error", "Failed to place TP order.")
+            out.update(_tp_failure(tp_res, network, product_id))
 
     if sl_price is not None and sl_price > 0:
         out["sl_requested"] = True
@@ -2125,6 +2640,16 @@ def apply_tp_sl_to_open_position(
         out.update(sl_part)
         if sl_part.get("sl_armed"):
             any_ok = True
+            # The user moved the stop: the old one must not fire any more. The new one is
+            # saved first, so the position is never without a stop.
+            from src.nadobro.trading.stop_loss_service import clear_stop_loss_rules
+
+            try:
+                clear_stop_loss_rules(
+                    telegram_id, network, product_name, reason="replaced", keep_rule_id=sl_part.get("sl_rule_id"))
+            except Exception:  # noqa: BLE001 - said to the user: the old stop may still fire
+                logger.error("old stop-loss not replaced user=%s %s", telegram_id, product_name, exc_info=True)
+                out.setdefault("warnings", []).append(_loc(OLD_SL_MAY_REMAIN))
 
     if out.get("tp_requested") and out.get("sl_requested"):
         out["success"] = bool(any_ok)
@@ -2142,6 +2667,8 @@ def apply_tp_sl_to_open_position(
         if out.get("sl_error"):
             errs.append(str(out["sl_error"]))
         out["error"] = errs[0] if errs else "TP/SL placement failed."
+        if out.get("tp_outcome_unknown"):
+            out.update(pending=True, outcome_unknown=True)
 
     return out
 
@@ -2211,22 +2738,37 @@ def limit_close_position(
         if mid > 0:
             isolated_margin = _compute_isolated_margin(close_sz, mid, leverage)
 
-    r = client.place_limit_order(
+    order_side = "BUY" if not is_long else "SELL"
+    if _recent_unknown_submit(
+        telegram_id, network=network, product_id=product_id, side=order_side, size=close_sz,
+        order_type="LIMIT_CLOSE", price=lp,
+    ):
+        return {
+            "success": False,
+            "pending": True,
+            "error": "A matching order submit is still status unknown. Check Portfolio before retrying.",
+        }
+    r = _place_reducing(
+        client.place_limit_order,
         product_id,
         float(close_sz),
         float(lp),
         is_buy=(not is_long),
         isolated_only=isolated_only,
         isolated_margin=isolated_margin,
-        reduce_only=True,
         sender=sender_leg,
+        may_grow=lambda: close_sz >= pos_size - 1e-9,
     )
-    if not r.get("success"):
-        return {"success": False, "error": r.get("error", "Limit close failed.")}
+    _tag_resting_close(r, network, product_id)
+    lost = _may_be_live(r)
+    if not r.get("success") and not lost:
+        return {"success": False, "error": (
+            _min_size_message(product_name) if r.get("min_notional_block") else r.get("error", "Limit close failed."))}
 
     digest = r.get("digest")
 
     # Record close trade in DB and enqueue for fill sync
+    trade_id = None
     try:
         linked_open_trade = find_open_trade(telegram_id, product_id, network=network)
         trade_id = insert_trade({
@@ -2234,7 +2776,7 @@ def limit_close_position(
             "product_id": product_id,
             "product_name": product_name,
             "order_type": "LIMIT_CLOSE",
-            "side": "BUY" if not is_long else "SELL",
+            "side": order_side,
             "size": close_sz,
             "price": float(lp),
             "leverage": leverage,
@@ -2242,11 +2784,14 @@ def limit_close_position(
             "order_digest": digest,
             "source": "manual",
             "open_trade_id": int(linked_open_trade.get("id")) if linked_open_trade else None,
+            **({"error_message": _submit_unknown_message(r.get("error"))} if lost else {}),
         }, network=network)
         if trade_id and digest:
             _enqueue_fill_sync(trade_id, network, telegram_id, client, digest, product_id)
     except Exception as exc:
         logger.warning("limit_close_position: DB recording failed: %s", exc)
+    if lost:
+        return _unknown_submit_payload(r, trade_id, kind="LIMIT_CLOSE", product=product_name, network=network)
 
     return {
         "success": True,
@@ -2570,7 +3115,9 @@ def _record_close_in_db(
             else:
                 insert_trade(close_trade_data, network=selected_network)
             try:
-                if fill_data:
+                if close_trade_id:
+                    pass  # a queued limit close: sync_pending_fills credits it as it fills
+                elif fill_data:
                     update_trade_stats(telegram_id, close_size * close_price, increment_trade_count=True, network=selected_network)
                 else:
                     update_trade_stats(telegram_id, 0.0, increment_trade_count=True, network=selected_network)
@@ -2632,7 +3179,9 @@ def _record_close_in_db(
             else:
                 insert_trade(close_trade_data, network=selected_network)
             try:
-                if fill_data:
+                if close_trade_id:
+                    pass  # a queued limit close: sync_pending_fills credits it as it fills
+                elif fill_data:
                     update_trade_stats(telegram_id, close_size * close_price, increment_trade_count=True, network=selected_network)
                 else:
                     update_trade_stats(telegram_id, 0.0, increment_trade_count=True, network=selected_network)
@@ -2683,6 +3232,165 @@ def reconcile_close_trade_fill(trade_id: int, network: str, fill_data: dict) -> 
     )
 
 
+_POSITION_SETTLE_SECONDS = 1.0
+# A market close carries a 10 s expiry: past this, one whose reply was lost is dead.
+_LOST_CLOSE_WINDOW_SECONDS = 20.0
+
+
+def _fmt_base(value: float) -> str:
+    return f"{value:,.8f}".rstrip("0").rstrip(".") or "0"
+
+
+def _leg_still_open(client, product_id: int, sender: str | None, direction: int) -> float | None:
+    """What is left of one leg, or ``None`` when the positions could not be read."""
+    try:
+        size, sign = _net_abs_for_subaccount(client.get_all_positions() or [], product_id, sender)
+    except Exception as exc:  # noqa: BLE001 - DENIED-vs-EMPTY: unread is unknown
+        logger.warning("close: positions unreadable after the order on product %s: %s", product_id, exc)
+        return None
+    return size if sign == direction else 0.0
+
+
+def _place_reducing(place, *args, may_grow, **kwargs) -> dict:
+    """Send a reduce-only order at exactly the size asked for.
+
+    The client grows an order to the venue minimum unless told not to, which closed more
+    than the user asked (orders-close-grown-to-min). It may be grown only when it already
+    covers the whole leg, or for a triggered stop, which must close something: reduce-only
+    stops it at the position."""
+    result = place(*args, reduce_only=True, never_grow=True, **kwargs)
+    if result.get("min_notional_block") and may_grow():
+        result = place(*args, reduce_only=True, **kwargs)
+    return result
+
+
+def _close_leg(
+    client, *, telegram_id: int, network: str, product_id: int, leg: dict, target: float, product_open: float,
+    leverage: float, slippage_pct: float, source: str, strategy_session_id: int | None, protective: bool = False,
+    never_grow: bool = False,
+) -> dict:
+    """Market-close ``target`` of one leg and establish what really closed.
+
+    ``protective``: a triggered stop. It is grown to the venue minimum rather than refused
+    (``filled`` may then exceed ``target``), and an unconfirmed close by hand does not hold
+    it back: it keeps its own record of a lost close. ``never_grow``: except where the rest
+    of the leg is somebody else's.
+
+    Returns ``filled`` plus, when it is less than ``target``, ``error``; ``pending`` holds
+    the lost or unconfirmed submit. The rest is sent again only once a shortfall is
+    certain: a second sized close on top of one that filled would close too much."""
+    signed = float(leg.get("signed_amount", 0) or 0)
+    direction, sender = (1 if signed > 0 else -1), leg.get("subaccount")
+    open_now = abs(signed)
+    close_side = OrderSide.SHORT.value if signed > 0 else OrderSide.LONG.value
+    name = get_product_name(product_id, network=network)
+    out: dict = {"filled": 0.0}
+    unconfirmed = None if protective or target >= open_now - 1e-12 else _recent_unknown_submit(
+        telegram_id, network=network, product_id=product_id, side=close_side, size=target,
+        order_type="MARKET_CLOSE", window_s=_LOST_CLOSE_WINDOW_SECONDS,
+        or_smaller=True,
+    )
+    if unconfirmed:
+        return {**out, "pending": {}, "error": (
+            f"A close of {_fmt_base(float(unconfirmed['size']))} {name} was just sent and is not confirmed yet. "
+            "Check Portfolio, then try again in a few seconds.")}
+
+    for _attempt in range(3):
+        size = min(target - out["filled"], open_now)
+        if size <= 1e-12:
+            break
+        whole = size >= open_now - 1e-12
+        iso_only = is_product_id_isolated_only(product_id, network=network, client=client)
+        iso_margin = None
+        if iso_only:
+            mid = float((client.get_market_price(product_id) or {}).get("mid", 0) or 0)
+            if mid > 0:
+                iso_margin = _compute_isolated_margin(size, mid, leverage)
+        r = _place_reducing(
+            client.place_market_order, product_id, size, is_buy=direction < 0, slippage_pct=slippage_pct,
+            isolated_only=iso_only, isolated_margin=iso_margin, sender=sender,
+            may_grow=lambda whole=whole: whole or (protective and not never_grow),
+        )
+        lost = _may_be_live(r)
+        if not r.get("success") and not lost:
+            out["error"] = _min_size_message(name) if r.get("min_notional_block") else str(r.get("error") or "unknown")
+            out["min_notional_block"] = bool(r.get("min_notional_block"))
+            return out
+        digest = str(r.get("digest") or "")
+        # Tag the close digest with its true origin BEFORE the venue match syncs. Close
+        # orders never went through the open-order intent reservation, so their fills
+        # arrived untagged and the window fallback could swallow a manual close into a
+        # concurrent session on the same product (hiding it from History), or orphan a
+        # session close as manual (losing the session's close volume).
+        if digest:
+            try:
+                from src.nadobro.trading.order_intents import link_digest_intent
+
+                link_digest_intent(
+                    digest, network, source=source, strategy_session_id=strategy_session_id,
+                    product_id=product_id, product_name=name,
+                )
+            # policy: degrade-ok(close link best-effort; close fill still records, attribution falls back)
+            except Exception:  # noqa: BLE001 - link is best-effort
+                pass
+        fill_data = _resolve_fill_data(client, digest, network) if digest else None
+        # Aligned down to the size step, or grown; reduce-only stops it at the position.
+        sent = min(open_now, float(r.get("size") or size))
+        archived = min(sent, abs(float((fill_data or {}).get("fill_size") or 0)))
+        filled, left, unread = archived, max(0.0, open_now - archived), False
+        if archived < sent - 1e-9:
+            # Silent or short archive: the position itself says how much closed.
+            read = _leg_still_open(client, product_id, sender, direction)
+            if read is not None and read >= open_now - 1e-9:
+                time.sleep(_POSITION_SETTLE_SECONDS)
+                read = _leg_still_open(client, product_id, sender, direction)
+            unread = read is None
+            if read is not None:
+                filled, left = min(sent, max(archived, open_now - read)), read
+        short = sent - filled > 1e-9
+        if short and (lost or unread or (filled <= 1e-9 and not whole)):
+            # Nobody can say whether it filled: keep it on record, send nothing more.
+            unknown = r if lost else {**r, "error": (
+                f"The exchange took the close of {_fmt_base(sent)} {name} but it could not be confirmed. "
+                "Check Portfolio before trying again.")}
+            trade_id = None
+            try:
+                linked = find_open_trade(
+                    telegram_id, product_id, network=network, side="long" if direction > 0 else "short")
+                trade_id = insert_trade({
+                    "user_id": telegram_id, "product_id": product_id, "product_name": name,
+                    "order_type": "MARKET_CLOSE", "side": close_side, "size": sent, "leverage": leverage,
+                    "status": TradeStatus.PENDING.value, "created_at": datetime.now(timezone.utc).isoformat(),
+                    "source": "manual", "strategy_session_id": strategy_session_id,
+                    "open_trade_id": int(linked["id"]) if linked else None,
+                    "order_digest": digest or None,
+                    "error_message": _submit_unknown_message(unknown.get("error")),
+                }, network=network)
+                if trade_id and digest:
+                    _enqueue_fill_sync(trade_id, network, telegram_id, client, digest, product_id)
+            except Exception as exc:  # noqa: BLE001 - the digest tag above still attributes the fill
+                logger.error("unconfirmed close of product %s not recorded: %s", product_id, exc)
+            return {**out, "pending": _unknown_submit_payload(unknown, trade_id), "error": str(unknown.get("error"))}
+        if filled > 1e-12:
+            fill_price = (fill_data or {}).get("fill_price") or _get_post_fill_price(client, product_id)
+            remaining = max(0.0, product_open - out["filled"])
+            # NOTE: source deliberately NOT forwarded to the synthetic close row — it stays
+            # 'manual' (rollup-excluded) so the intent-tagged venue fill is the SINGLE counted
+            # truth for session close volume; a non-manual source would double-count it.
+            _record_close_in_db(
+                telegram_id, product_id, filled, filled if remaining - filled <= 1e-9 else remaining, close_side,
+                client, fill_price=fill_price, network=network, fill_data=fill_data,
+                order_digest=(digest or None), strategy_session_id=strategy_session_id,
+            )
+            out["filled"] += filled
+        if not short:
+            return out  # what is left, if anything, is under one size step
+        open_now = left
+    if min(target - out["filled"], open_now) > 1e-9:
+        out["error"] = "the book did not have enough size at this price"
+    return out
+
+
 def close_position(
     telegram_id: int,
     product: str,
@@ -2703,6 +3411,9 @@ def close_position(
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
 
+    # ``side``: close only that direction (a stop-loss rule must never close the other one).
+    only_side = kwargs.get("side")
+    began = datetime.now(timezone.utc).isoformat()
     cancelled_orders = 0
     order_errors: list[str] = []
     try:
@@ -2749,8 +3460,9 @@ def close_position(
             }
         return {"success": False, "error": f"No open positions on {product}."}
 
+    legs = _legs_on_side(product_pos, only_side)
     signed_amount = float(product_pos.get("signed_amount", 0) or 0)
-    pos_size = abs(signed_amount)
+    pos_size = sum(abs(float(leg.get("signed_amount") or 0)) for leg in legs) if only_side else abs(signed_amount)
     if pos_size <= 0:
         return {"success": False, "error": f"No open positions on {product}."}
 
@@ -2763,108 +3475,51 @@ def close_position(
     _, settings = get_user_settings(telegram_id)
     leverage = max(1.0, float(settings.get("default_leverage", 3) or 3))
 
-    legs = _iter_position_legs(product_pos)
-    budget = float(close_size)
+    product_name = get_product_name(product_id, network=selected_network)
     total_filled = 0.0
-
+    failed: dict | None = None
     for leg in legs:
-        if budget <= 0:
-            break
-        sub_hint = leg.get("subaccount")
-        leg_cap = abs(float(leg.get("signed_amount", 0) or 0))
-        if leg_cap <= 0:
+        target = min(close_size - total_filled, abs(float(leg.get("signed_amount", 0) or 0)))
+        if target <= 1e-12:
             continue
-        leg_budget = min(budget, leg_cap)
-        leg_remaining = leg_budget
-        close_side = "short" if float(leg.get("signed_amount", 0) or 0) > 0 else "long"
+        res = _close_leg(
+            client, telegram_id=telegram_id, network=selected_network, product_id=product_id, leg=leg,
+            target=target, product_open=pos_size - total_filled, leverage=leverage,
+            slippage_pct=close_slippage_pct, source=source, strategy_session_id=strategy_session_id,
+            protective=bool(kwargs.get("protective")), never_grow=bool(kwargs.get("never_grow")),
+        )
+        total_filled += res["filled"]
+        if res.get("error"):
+            failed = res
+            break
+    if failed is not None:
+        progress = (
+            f"Closed {_fmt_base(total_filled)} of {_fmt_base(close_size)} {product_name}; "
+            f"{_fmt_base(close_size - total_filled)} is still open. "
+        ) if total_filled > 0 else ""
+        out = {"success": False, "cancelled": total_filled, "product": product_name}
+        if failed.get("pending") is not None:
+            return {**out, "pending": True, "outcome_unknown": True, **failed["pending"],
+                    "error": progress + failed["error"]}
+        return {**out, "error": f"{progress}Failed to close position: {failed['error']}",
+                "min_notional_block": bool(failed.get("min_notional_block"))}
 
-        attempts = 0
-        while leg_remaining > 0 and attempts < 3:
-            attempts += 1
-            raw_positions = client.get_all_positions() or []
-            latest_abs, dir_sign = _net_abs_for_subaccount(raw_positions, product_id, sub_hint)
-            if latest_abs <= 0:
-                leg_remaining = 0.0
-                break
-            is_buy = dir_sign < 0
-            this_close_size = min(leg_remaining, latest_abs)
-
-            iso_only = is_product_id_isolated_only(product_id, network=selected_network, client=client)
-            iso_margin = None
-            if iso_only:
-                mp = client.get_market_price(product_id)
-                mid = float(mp.get("mid", 0) or 0)
-                if mid > 0:
-                    iso_margin = _compute_isolated_margin(this_close_size, mid, leverage)
-
-            r = client.place_market_order(
-                product_id,
-                this_close_size,
-                is_buy=is_buy,
-                slippage_pct=close_slippage_pct,
-                reduce_only=True,
-                isolated_only=iso_only,
-                isolated_margin=iso_margin,
-                sender=sub_hint,
-            )
-            if not r.get("success"):
-                return {"success": False, "error": f"Failed to close position: {r.get('error', 'unknown')}"}
-            close_digest = r.get("digest", "")
-            # Tag the close digest with its true origin BEFORE the venue match
-            # syncs. Close orders never went through the open-order intent
-            # reservation, so their fills arrived untagged and the window
-            # fallback could swallow a manual close into a concurrent session
-            # on the same product (hiding it from History), or orphan a
-            # session close as manual (losing the session's close volume).
-            if close_digest:
-                try:
-                    from src.nadobro.trading.order_intents import link_digest_intent
-
-                    link_digest_intent(
-                        str(close_digest),
-                        selected_network,
-                        source=source,
-                        strategy_session_id=strategy_session_id,
-                        product_id=product_id,
-                        product_name=get_product_name(product_id, network=selected_network),
-                    )
-                # policy: degrade-ok(close link best-effort; close fill still records, attribution falls back)
-                except Exception:  # noqa: BLE001 - link is best-effort
-                    pass
-            close_fill_data = _resolve_fill_data(client, close_digest, selected_network) if close_digest else None
-            fill_price = (close_fill_data or {}).get("fill_price") or _get_post_fill_price(client, product_id)
-            # NOTE: source deliberately NOT forwarded to the synthetic close row —
-            # it stays 'manual' (rollup-excluded) so the intent-tagged venue fill
-            # is the SINGLE counted truth for session close volume; forwarding a
-            # non-manual source here would double-count the close in the rollup.
-            _record_close_in_db(
-                telegram_id,
-                product_id,
-                this_close_size,
-                pos_size,
-                close_side,
-                client,
-                fill_price=fill_price,
-                network=selected_network,
-                fill_data=close_fill_data,
-                order_digest=(str(close_digest) or None),
-                strategy_session_id=strategy_session_id,
-            )
-            leg_remaining -= this_close_size
-            budget -= this_close_size
-            total_filled += this_close_size
-
-    post_positions = _normalize_net_positions(client.get_all_positions() or [])
-    post_pos = post_positions.get(product_id)
+    still_open: bool | None = False
+    if full_close_requested:
+        try:
+            post_pos = _normalize_net_positions(client.get_all_positions() or []).get(product_id)
+            still_open = bool(_legs_on_side(post_pos, only_side)) if only_side else bool(
+                post_pos and abs(float(post_pos.get("signed_amount", 0) or 0)) > 0)
+        except Exception as exc:  # noqa: BLE001 - DENIED-vs-EMPTY: unread is not closed
+            logger.warning("close verify: positions unreadable for %s: %s", product, exc)
+            still_open = None
     # Order-book verify with the DENIED-vs-EMPTY discipline: get_open_orders returns
     # None on a budget-denied read, so the old `len(get_open_orders(...) or [])` loop
     # collapsed an UNREADABLE book to "0 remaining" and reported a clean close over
     # orders that still rest (session-312 class; the isolated-child read is denied
     # while the parent read drains the per-user bucket). _resting_orders_by_sender does
     # ONE batched read scoped to this product, falls back to per-sender reads on the
-    # product, and marks an unreadable book with _UNKNOWN_BOOK. (get_all_positions uses
-    # a cache/empty fallback and never returns None, so the position side cannot fail
-    # loud here — the order side is the session-312 mechanism.)
+    # product, and marks an unreadable book with _UNKNOWN_BOOK.
     # AUDIT-SWEEP-2026-09-04-CLOSE-ALL-UNKNOWN-BOOK-POS-BRANCH
     if cancel_open_orders:
         still_resting, verify_errors = _resting_orders_by_sender(
@@ -2877,11 +3532,12 @@ def close_position(
     for err in verify_errors:
         logger.warning("close verify: open-orders read failed for %s — %s", product, err)
     if full_close_requested:
-        still_open = bool(post_pos and abs(float(post_pos.get("signed_amount", 0) or 0)) > 0)
         book_unreadable = _book_unknown(verify_errors)
-        if still_open or post_open_orders or book_unreadable:
+        if still_open is not False or post_open_orders or book_unreadable:
             detail = []
-            if still_open:
+            if still_open is None:
+                detail.append("could not confirm the position is closed")
+            elif still_open:
                 detail.append("position still open")
             if post_open_orders:
                 detail.append(f"{post_open_orders} open orders remain")
@@ -2891,11 +3547,17 @@ def close_position(
                 "success": False,
                 "error": f"Close verification failed for {product}: {', '.join(detail)}.",
             }
+        if not only_side:
+            after_position_closed(telegram_id, product_name, selected_network, since=began)
+        if not post_pos or not float(post_pos.get("signed_amount", 0) or 0):
+            _end_desk_plans_on_closed(telegram_id, selected_network, [product_name])
+    elif source == "manual" and not only_side:
+        after_position_closed(telegram_id, product_name, selected_network, since=began, whole=False)
 
     payload = {
         "success": True,
-        "cancelled": total_filled if total_filled > 0 else close_size,
-        "product": get_product_name(product_id, network=selected_network),
+        "cancelled": total_filled,
+        "product": product_name,
     }
     if cancelled_orders:
         payload["cancelled_orders"] = cancelled_orders
@@ -2904,9 +3566,45 @@ def close_position(
     return payload
 
 
-def _read_spot_balance(readonly, spot_product_id: int) -> float:
-    balances = (readonly.get_balance() or {}).get("balances", {}) or {}
-    return float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
+def _end_desk_plans_on_closed(telegram_id: int, network: str, products) -> None:
+    """A Desk plan must not keep a stop armed on a position that is gone."""
+    try:
+        from src.nadobro.trading.desk_store import end_plans_for_closed_position
+
+        end_plans_for_closed_position(telegram_id, network, products)
+    # policy: degrade-ok(the Desk runner also reads the position itself, only less often)
+    except Exception:  # noqa: BLE001
+        logger.warning("desk plans not ended after a close user=%s", telegram_id, exc_info=True)
+
+
+def _balance_unread(balance: dict | None) -> bool:
+    """True when the venue balance could not be read, so nothing in it means "zero"."""
+    return not balance or bool(balance.get("unavailable") or balance.get("pending"))
+
+
+_BALANCE_READ_ATTEMPTS = 3
+_BALANCE_READ_DELAY_SECONDS = 1.0
+
+
+def _read_spot_balance(readonly, spot_product_id: int) -> float | None:
+    """The wallet's holding of one spot product, or ``None`` when it could not be read.
+
+    Always a fresh venue read: the 30 s cache still holds the balance from before our own
+    sell. A denied read is retried for a couple of seconds, then reported as unknown.
+    """
+    for attempt in range(_BALANCE_READ_ATTEMPTS):
+        if attempt:
+            time.sleep(_BALANCE_READ_DELAY_SECONDS)
+        try:
+            balance = readonly.get_balance(force=True) or {}
+        except Exception as e:  # noqa: BLE001 - unknown, retried and then reported
+            logger.warning("spot balance read failed for product %s: %s", spot_product_id, e)
+            continue
+        if _balance_unread(balance) or balance.get("_cached") or balance.get("exists") is False:
+            continue
+        balances = balance.get("balances") or {}
+        return float(balances.get(spot_product_id, balances.get(str(spot_product_id), 0)) or 0.0)
+    return None
 
 
 def _spot_mid(readonly, spot_product_id: int) -> float:
@@ -2942,26 +3640,43 @@ def _close_spot_leg_with_sweep(
     sold as its own order, so it's treated as flat (dust). If a real position is
     still held after all rounds, returns success=False with the exact residual
     so the stop path surfaces the exposure instead of hiding it."""
+    if max_base is not None and float(max_base) <= 0:
+        return {"success": True, "spot_size": 0.0, "rounds": 0, "skipped": True}
     readonly = get_user_readonly_client(telegram_id, network=network)
     if not readonly:
         return {"success": False, "error": "Readonly client unavailable for spot close."}
 
+    def _unread(rounds: int) -> dict:
+        return {
+            "success": False,
+            "balance_unknown": True,
+            "error": (
+                f"Could not read your {spot_symbol} balance, so the spot leg is not confirmed "
+                "closed. Check Portfolio and close it there if it is still open."
+            ),
+            "rounds": rounds,
+        }
+
     last_sell: dict = {"success": True, "skipped": True, "spot_size": 0.0}
     rounds = 0
+    held = _read_spot_balance(readonly, spot_product_id)
+    if held is None:
+        return _unread(rounds)
     # The user's own balance: whatever the wallet holds beyond what this session
     # bought. Fixed ONCE from the first read so each round sells down to it.
-    floor = 0.0
-    if max_base is not None:
-        floor = max(0.0, _read_spot_balance(readonly, spot_product_id) - max(0.0, float(max_base)))
-    for _ in range(max_rounds):
-        size = _read_spot_balance(readonly, spot_product_id) - floor
-        if size <= 0:
-            return {"success": True, "spot_size": 0.0, "rounds": rounds, "skipped": rounds == 0}
+    floor = max(0.0, held - float(max_base)) if max_base is not None else 0.0
+    sold = 0.0
+    while rounds < max_rounds:
+        size = held - floor
+        if max_base is not None:
+            # Never more than the run bought in total, even if the wallet read lags
+            # our own sell: the difference would come out of the user's own coins.
+            size = min(size, float(max_base) - sold)
+        if size <= 1e-12:
+            break
         mid = _spot_mid(readonly, spot_product_id)
         if mid > 0 and size * mid < MIN_TRADE_SIZE_USD:
-            # Sub-minimum remainder — un-sellable as its own order; treat as flat.
-            return {"success": True, "spot_size": size, "residual_value_usd": size * mid,
-                    "rounds": rounds, "dust": True}
+            break  # un-sellable as its own order; the verification below calls it dust
         rounds += 1
         last_sell = execute_spot_market_order(
             telegram_id, asset, size, is_buy=False, enforce_rate_limit=False,
@@ -2969,16 +3684,27 @@ def _close_spot_leg_with_sweep(
             network=network, spot_product_id=int(spot_product_id), spot_symbol=spot_symbol,
             asset_label=spot_symbol,
         )
+        # A sell whose fill is not known yet counts in full.
+        filled = last_sell.get("filled_size")
+        sold += float(filled) if filled is not None else size
+        held = _read_spot_balance(readonly, spot_product_id)
+        if held is None:
+            return _unread(rounds)
         if not last_sell.get("success"):
-            break  # rejection (e.g. sub-min) — verify below, don't spin
+            break  # rejected or not confirmed — verify below, don't spin
 
     # Final verification — flat, dust-only, or genuinely still exposed.
-    final_size = max(0.0, _read_spot_balance(readonly, spot_product_id) - floor)
+    final_size = max(0.0, held - floor)
     mid = _spot_mid(readonly, spot_product_id)
     final_value = final_size * mid if mid > 0 else 0.0
-    if final_size <= 0 or (mid > 0 and final_value < MIN_TRADE_SIZE_USD):
-        return {"success": True, "spot_size": final_size, "residual_value_usd": final_value,
-                "rounds": rounds}
+    if final_size <= 1e-12 or (mid > 0 and final_value < MIN_TRADE_SIZE_USD):
+        out = {"success": True, "spot_size": final_size, "residual_value_usd": final_value,
+               "rounds": rounds}
+        if final_size > 1e-12:
+            out["dust"] = True
+        if rounds == 0:
+            out["skipped"] = True
+        return out
     return {
         "success": False,
         "error": (
@@ -3172,9 +3898,11 @@ def close_delta_neutral_legs(
 
 
 def cancel_resting_orders_for_user(
-    telegram_id: int, network: str | None = None, *, only_pid: int | None = None
+    telegram_id: int, network: str | None = None, *, only_pid: int | None = None,
+    only_session_id: int | None = None,
 ) -> dict:
-    """Cancel every resting order for the user (optionally one product) WITHOUT
+    """Cancel every resting order for the user (optionally one product, and there
+    only the orders ``only_session_id`` placed) WITHOUT
     flattening positions — the venue half of an engine stop that has no local
     controller to do it (a redeploy stand-down, a cross-process stop). Same
     DENIED-vs-EMPTY discipline as ``close_all_positions``: an unreadable book is
@@ -3185,6 +3913,13 @@ def cancel_resting_orders_for_user(
     client = get_user_nado_client(telegram_id, network=selected_network)
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
+    if only_session_id is not None:
+        if only_pid is None:
+            return {"success": False, "error": "cannot resolve the product to scope the cancel"}
+        cancelled, errors, left = _cancel_session_orders(
+            client, int(only_pid), only_session_id, selected_network)
+        return {"success": not errors, "cancelled_orders": cancelled, "orders_left": left,
+                "order_errors": errors, "error": "; ".join(errors[:4]) or None}
     known_pids: list[int] = []
     try:
         from src.nadobro.models.database import get_open_order_product_ids, get_open_position_product_ids
@@ -3231,15 +3966,20 @@ def close_all_positions(
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
 
+    began = datetime.now(timezone.utc).isoformat()
+
     # Scope: a strategy stop only needs to flatten the one product it traded.
-    # When ``only_product`` resolves to a pid, cancel/close JUST that market.
-    # Unresolvable/None means every market — which the batched order read below
-    # covers at the same cost, so an unscoped manual "close all" is no longer
-    # the slow path it used to be.
-    only_pid = (
-        get_product_id(only_product, network=selected_network, client=client)
-        if only_product else None
-    )
+    # When ``only_product`` resolves to a pid, cancel/close JUST that market. Only a
+    # caller that names NO product means every market: a name that cannot be resolved
+    # must never widen to the whole account (orders-unresolved-product-closes-all).
+    only_pid = None
+    if only_product is not None:
+        only_pid = get_product_id(only_product, network=selected_network, client=client) if only_product else None
+        if only_pid is None:
+            return {
+                "success": False,
+                "error": f"Could not identify the market '{only_product}', so nothing was closed.",
+            }
 
     # Cancel on default + isolated margin subaccounts (orders rest on the same
     # sender as quotes). ONE batched read per sender — see
@@ -3270,7 +4010,13 @@ def close_all_positions(
         scoped=only_pid is not None,
     )
 
-    net_positions = _normalize_net_positions(client.get_all_positions() or [])
+    try:
+        net_positions = _normalize_net_positions(client.get_all_positions() or [])
+    except Exception as exc:  # DENIED-vs-EMPTY: an unreadable position book is UNKNOWN, never flat
+        return {
+            "success": False, "cancelled": 0.0, "products": [], "cancelled_orders": cancelled_orders,
+            "error": f"Venue positions unavailable — please retry in a moment ({exc})",
+        }
     if not net_positions:
         # FAIL LOUD (2026-09-03): "no positions" is only a clean result when the
         # book was actually READ and every resting order was actually cancelled.
@@ -3303,100 +4049,41 @@ def close_all_positions(
 
     cancelled = 0.0
     errors = []
+    pending: dict | None = None
     products_closed = set()
     for pid, p in net_positions.items():
         if only_pid is not None and int(pid) != int(only_pid):
             continue
+        product_open = abs(float(p.get("signed_amount", 0) or 0))
         for leg in _iter_position_legs(p):
+            product_name = leg.get("product_name") or get_product_name(pid, network=selected_network)
+            pos_size = abs(float(leg.get("signed_amount", 0) or 0))
+            if pos_size <= 0:
+                continue
             try:
-                signed_amount = float(leg.get("signed_amount", 0) or 0)
-                pos_size = abs(signed_amount)
-                if pos_size <= 0:
-                    continue
-                is_buy = signed_amount < 0
-                sub_hint = leg.get("subaccount")
-                iso_only = is_product_id_isolated_only(pid, network=selected_network, client=client)
-                iso_margin = None
-                if iso_only:
-                    mp = client.get_market_price(pid)
-                    mid = float(mp.get("mid", 0) or 0)
-                    if mid > 0:
-                        iso_margin = (float(pos_size) * mid) / leverage
-                r = client.place_market_order(
-                    pid,
-                    pos_size,
-                    is_buy=is_buy,
-                    slippage_pct=1.0,
-                    reduce_only=True,
-                    isolated_only=iso_only,
-                    isolated_margin=iso_margin,
-                    sender=sub_hint,
+                # Link the close to its session (source='strategy') so its fill counts
+                # toward the session's turnover; a session-less flatten (/stop_all) is
+                # tagged manual so the window fallback can't swallow it into an unrelated
+                # live session on the same product.
+                res = _close_leg(
+                    client, telegram_id=telegram_id, network=selected_network, product_id=int(pid), leg=leg,
+                    target=pos_size, product_open=max(product_open, pos_size), leverage=leverage, slippage_pct=1.0,
+                    source="strategy" if strategy_session_id else "manual",
+                    strategy_session_id=int(strategy_session_id) if strategy_session_id else None,
                 )
-                if r["success"]:
-                    cancelled += pos_size
-                    product_name = leg.get("product_name", p.get("product_name", get_product_name(pid, network=selected_network)))
-                    products_closed.add(product_name)
-                    close_side = "short" if signed_amount > 0 else "long"
-                    close_digest = r.get("digest", "")
-                    # Link the close digest → session (source='strategy') at
-                    # placement so the venue-synced close fill is attributed to the
-                    # session and COUNTS toward its volume. A session's volume is
-                    # turnover (opens + closes); without this the flatten's ~equal
-                    # close volume orphaned as source='manual', session=null (it
-                    # fills after stopped_at, so the window fallback can't reach it).
-                    # Session-less flattens (/stop_all) are tagged manual so the
-                    # window fallback can't swallow them into an unrelated live
-                    # session on the same product.
-                    if close_digest:
-                        try:
-                            from src.nadobro.trading.order_intents import link_digest_intent
-
-                            if strategy_session_id:
-                                link_digest_intent(
-                                    str(close_digest), selected_network,
-                                    source="strategy",
-                                    strategy_session_id=int(strategy_session_id),
-                                    product_id=pid,
-                                    product_name=product_name,
-                                )
-                            else:
-                                link_digest_intent(
-                                    str(close_digest), selected_network, source="manual",
-                                    product_id=pid,
-                                    product_name=product_name,
-                                )
-                        # policy: degrade-ok(close link best-effort; close fill still records, attribution falls back to window)
-                        except Exception:  # noqa: BLE001 - link is best-effort
-                            pass
-                    close_fill_data = _resolve_fill_data(client, close_digest, selected_network) if close_digest else None
-                    fill_price = (close_fill_data or {}).get("fill_price") or _get_post_fill_price(client, pid)
-                    # Pass the digest through: the recorder row is the venue
-                    # sync's fallback source for product AND session when the
-                    # order_intents write above was lost — without the digest
-                    # the synced close fill lands product_id=0/unattributed
-                    # (invisible to History, missing from the session rollup).
-                    _record_close_in_db(
-                        telegram_id,
-                        pid,
-                        pos_size,
-                        pos_size,
-                        close_side,
-                        client,
-                        fill_price=fill_price,
-                        network=selected_network,
-                        fill_data=close_fill_data,
-                        order_digest=(str(close_digest) or None),
-                        strategy_session_id=(int(strategy_session_id) if strategy_session_id else None),
-                    )
-                else:
-                    errors.append(
-                        f"{leg.get('product_name', get_product_name(pid, network=selected_network))}: "
-                        f"{r.get('error', 'unknown')}"
-                    )
             except Exception as e:
-                errors.append(f"{leg.get('product_name', 'unknown')}: {str(e)}")
+                errors.append(f"{product_name}: {str(e)}")
+                continue
+            cancelled += res["filled"]
+            product_open = max(0.0, product_open - res["filled"])
+            if res["filled"] > 0:
+                products_closed.add(product_name)
+            if res.get("pending") is not None:
+                pending = res["pending"]
+            if res.get("error"):
+                errors.append(f"{product_name}: {res['error']}")
 
-    if cancelled == 0 and errors:
+    if cancelled == 0 and errors and pending is None:
         all_errors = list(errors)
         if order_errors:
             all_errors.extend(order_errors)
@@ -3412,7 +4099,18 @@ def close_all_positions(
     if order_errors:
         result["order_errors"] = order_errors
     # Verify flatten succeeded before reporting success to callers that notify users.
-    post_positions = _normalize_net_positions(client.get_all_positions() or [])
+    positions_read = True
+    try:
+        post_positions = _normalize_net_positions(client.get_all_positions() or [])
+    except Exception as exc:  # noqa: BLE001 - DENIED-vs-EMPTY: unread is not closed
+        logger.warning("close-all verify: positions unreadable: %s", exc)
+        post_positions, positions_read = {}, False
+    if positions_read:
+        gone = [get_product_name(pid, network=selected_network) for pid in net_positions
+                if (only_pid is None or int(pid) == int(only_pid)) and pid not in post_positions]
+        for name in gone:
+            after_position_closed(telegram_id, name, selected_network, since=began)
+        _end_desk_plans_on_closed(telegram_id, selected_network, gone)
     if only_pid is not None:
         # Scoped close: only verify the product we actually flattened, so an
         # unrelated position on another market can't false-fail a strategy stop.
@@ -3423,6 +4121,15 @@ def close_all_positions(
             "Close-all verification failed: open positions remain on "
             + ", ".join(get_product_name(pid, network=selected_network) for pid in post_positions.keys())
         )
+    elif not positions_read:
+        result["success"] = False
+        result["error"] = "Could not confirm that every position is closed. Check Portfolio."
+    if not result["success"] and pending is not None:
+        # One of them may still go through: "failed" would invite a second close.
+        result.update(pending=True, outcome_unknown=True, digest=pending.get("digest"),
+                      trade_id=pending.get("trade_id"), error="; ".join(errors))
+    elif not result["success"] and errors:
+        result["error"] += f" ({'; '.join(errors)})"
     still_resting, verify_errors = _resting_orders_by_sender(
         client, only_pid=only_pid, known_pids=known_pids, network=selected_network,
     )
