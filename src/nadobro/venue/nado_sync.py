@@ -2221,6 +2221,7 @@ def _resolve_session_by_window(
 
 def _write_funding(user_id: int, network: str, payments: list[dict[str, Any]]) -> int:
     inserted = 0
+    paid: list[tuple[int, datetime]] = []
     table = f"funding_payments_{_network_table_suffix(network)}"
     for payment in payments:
         if str(payment.get("type") or "funding") != "funding":
@@ -2253,7 +2254,33 @@ def _write_funding(user_id: int, network: str, payments: list[dict[str, Any]]) -
             ),
         )
         inserted += 1
+        paid.append((product_id, paid_at))
+    if paid:
+        _count_funding_in_runs(user_id, network, paid)
     return inserted
+
+
+def _count_funding_in_runs(user_id: int, network: str, paid: list[tuple[int, datetime]]) -> None:
+    """Bring the runs that newly stored payments belong to up to date at once: their SL
+    and TP are judged after funding, and one that just ended reports it."""
+    from src.nadobro.models.database import rollup_engine_session_pnl_funding
+    from src.nadobro.strategy.engine_runtime import ENGINE_MAPPED_STRATEGIES
+
+    try:
+        runs = query_all(
+            """
+            SELECT id, product_id, started_at, stopped_at FROM strategy_sessions
+            WHERE user_id = %s AND network = %s AND strategy = ANY(%s) AND product_id = ANY(%s)
+              AND (stopped_at IS NULL OR stopped_at >= now() - interval '1 hour')
+            """,
+            (user_id, network, list(ENGINE_MAPPED_STRATEGIES), sorted({pid for pid, _at in paid})),
+        )
+        for run in runs:
+            if any(pid == run["product_id"] and run["started_at"] <= at <= (run["stopped_at"] or at)
+                   for pid, at in paid):
+                rollup_engine_session_pnl_funding(int(run["id"]), network)
+    except Exception:  # policy: degrade-ok(the run's own refresh, every few cycles, counts it)
+        logger.warning("funding not counted in the runs yet user=%s network=%s", user_id, network, exc_info=True)
 
 
 def _write_sync_log_error(user_id: int, network: str, duration_ms: int, error: str) -> None:

@@ -2589,6 +2589,61 @@ def count_open_orders_for_product(user_id: int, network: str, product_id: int) -
         return 0
 
 
+def _run_funding(session_id: int, user_id: int, network: str, product_id: int, started_at, stopped_at) -> float:
+    """The funding a run paid (negative: received) in its time window. Raises when unreadable.
+
+    The venue charges the account's one netted position, which can hold more than the
+    run: a position of the user's own, a copy or a Desk plan. Each payment is size x
+    rate, so the run's part is its own signed size over the size charged; against an
+    opposite position that is more than the payment, or a payment the other way."""
+    suffix = "testnet" if str(network).lower() == "testnet" else "mainnet"
+    rows = query_all(
+        f"""
+        WITH fills AS (
+          SELECT COALESCE(filled_at, created_at) AS at, {_SIDE_SIGN} * {_FILL_BASE} AS base, submission_idx,
+                 (strategy_session_id = %s AND COALESCE(source, '') <> 'manual') IS TRUE AS counted
+            FROM {_trades_table(network)}
+           WHERE user_id = %s AND product_id = %s AND status IN ('filled', 'closed', 'partially_filled')
+        ), book AS (
+          SELECT at, 0 AS seq, CASE WHEN counted THEN base ELSE 0 END AS run,
+                 CASE WHEN counted THEN 0 ELSE base END AS other,
+                 NULL::numeric AS amount, NULL::numeric AS charged
+            FROM fills WHERE counted OR (submission_idx IS NOT NULL AND at >= %s)
+          UNION ALL
+          SELECT paid_at, 1, 0, 0, amount_x18 / 1e18, balance_amount_x18 / 1e18
+            FROM funding_payments_{suffix}
+           WHERE user_id = %s AND product_id = %s AND paid_at >= %s AND (%s IS NULL OR paid_at <= %s)
+        ), held AS (
+          SELECT seq, at, amount, charged, SUM(run) OVER (ORDER BY at, seq) AS run,
+                 SUM(other) OVER (ORDER BY at, seq) + COALESCE((
+                   SELECT (config_snapshot->>'baseline_size')::numeric FROM strategy_sessions WHERE id = %s), 0) AS other
+            FROM book
+        )
+        SELECT at, amount, charged, run, other FROM held WHERE seq = 1 ORDER BY at
+        """,
+        (int(session_id), int(user_id), int(product_id), started_at,
+         int(user_id), int(product_id), started_at, stopped_at, stopped_at, int(session_id)),
+    )
+    total = Decimal(0)
+    for r in rows:
+        amount, run, other = (Decimal(str(r[k])) for k in ("amount", "run", "other"))
+        charged = abs(Decimal(str(r["charged"] or 0)))
+        if abs(other) <= Decimal("1e-9"):
+            total += amount                     # nobody else held any
+        elif charged and abs(abs(run + other) - charged) <= Decimal("0.01") * charged:
+            total += amount * run / (run + other)
+        else:
+            # Whose it is cannot be told. A cost is kept, so it is never hidden; money
+            # received is not credited to the run.
+            logger.warning(
+                "funding share unknown session=%s at=%s amount=%s charged=%s run=%s other=%s: %s",
+                session_id, r["at"], amount, charged, run, other,
+                "counted in full" if amount > 0 else "not credited",
+            )
+            total += max(amount, Decimal(0))
+    return float(total)
+
+
 def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
     """Engine-strategy finalize: source realized PnL + funding that the legacy
     human-column rollup can't see, and write them onto the session.
@@ -2599,8 +2654,8 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
     ``realized_pnl_x18`` (back-linked to the session once the engine writes
     ``order_intents``); when the venue sync hasn't caught up we fall back to the
     recorder rows' buy/sell/fee decomposition (the same math the engine's
-    ``engine_position_hold`` would give). Funding is summed from the venue
-    ``funding_payments_<network>`` feed for the session's product/window.
+    ``engine_position_hold`` would give). Funding is the run's share of the venue's
+    ``funding_payments_<network>`` feed for the session's product/window (``_run_funding``).
 
     Must run AFTER ``rollup_session_from_trades`` (which zeroes ``realized_pnl``
     for engine sessions); this overwrites with the correct value. Gated by the
@@ -2609,7 +2664,6 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
     Returns the resolved ``{realized_pnl, total_funding_paid}`` (empty on error).
     """
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
-    funding_table = "funding_payments_testnet" if str(network).lower() == "testnet" else "funding_payments_mainnet"
     try:
         sess = query_one(
             "SELECT user_id, product_id, started_at, stopped_at FROM strategy_sessions WHERE id = %s",
@@ -2636,17 +2690,8 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
     funding: Optional[float] = 0.0
     if product_id is not None and started_at is not None:
         try:
-            frow = query_one(
-                f"""
-                SELECT COALESCE(SUM(amount_x18), 0) / 1e18 AS funding
-                FROM {funding_table}
-                WHERE user_id = %s AND product_id = %s
-                  AND paid_at >= %s
-                  AND (%s IS NULL OR paid_at <= %s)
-                """,
-                (int(sess["user_id"]), int(product_id), started_at, stopped_at, stopped_at),
-            )
-            funding = float(frow.get("funding") or 0) if frow else 0.0
+            funding = _run_funding(
+                int(session_id), int(sess["user_id"]), network, int(product_id), started_at, stopped_at)
         except Exception:  # a failed read must not erase the funding already paid
             logger.warning("funding of session %s unreadable", session_id, exc_info=True)
             funding = None
