@@ -437,15 +437,34 @@ async def handle_position_management_intent(update, context: CallbackContext, te
     if action == "set_tp_sl":
         tp = intent.get("tp_price")
         sl = intent.get("sl_price")
-        product = intent.get("product") or "BTC"
+        product = intent.get("product")
         if tp is None and sl is None:
             await _reply_md_safe(
                 update.message,
                 localize_text("I need a TP and/or SL price \\(e\\.g\\. *set TP on BTC at 69500*\\)\\.", lang),
             )
             return True
+        if not product:
+            await _reply_md_safe(
+                update.message,
+                localize_text(
+                    "Which market is that for? Nothing was changed\\. Name the coin, like *set SL on ETH at 3400*\\.",
+                    lang,
+                ),
+            )
+            return True
         result = await run_blocking(apply_tp_sl_to_open_position, telegram_id, product, tp, sl)
         await _reply_md_safe(update.message, fmt_bracket_result(result))
+        return True
+
+    if action == "close_unclear":
+        await _reply_md_safe(
+            update.message,
+            localize_text(
+                "I can't tell how much to close, so nothing was closed\\. Give the amount in coins, like *close 0\\.5 ETH*\\. To close all of it, send *close ETH*\\.",
+                lang,
+            ),
+        )
         return True
 
     if action in ("limit_close", "close_market"):

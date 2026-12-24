@@ -1810,7 +1810,7 @@ def _is_chat_command(text: str, network: str) -> bool:
         return len(words) >= 2 or text.lower() == "stop"
     managed = parse_position_management_intent(text, network=network)
     if managed:
-        return managed.get("action") in ("close_all", "limit_close", "close_market")
+        return managed.get("action") in ("close_all", "limit_close", "close_market", "close_unclear")
     if parse_interaction_intent(text, network=network):
         return True
     from src.nadobro.trading import desk_parser, desk_plans

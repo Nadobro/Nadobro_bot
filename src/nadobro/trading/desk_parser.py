@@ -27,7 +27,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from src.nadobro.utils.text_intent import command_text
+from src.nadobro.utils.text_intent import command_text, plain_numbers
 from src.nadobro.trading.desk_plans import (
     DEFAULT_TWAP_INTERVAL_SECONDS,
     EntryTrigger,
@@ -451,7 +451,7 @@ def parse_desk_intent(
     """
     if not looks_like_desk_text(text):
         return DeskParseResult(not_trade=True)
-    text = command_text(text) or text
+    text = plain_numbers(command_text(text) or text)
     return _with_canonical_spot(
         _parse_desk_intent(
             text, perp_symbols=perp_symbols, spot_symbols=spot_symbols,

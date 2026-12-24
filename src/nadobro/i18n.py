@@ -1849,6 +1849,20 @@ _TEXTS = {
         "ru": "⏸ Торговля временно приостановлена администратором\\.",
         "ko": "⏸ 관리자에 의해 거래가 일시 중지되었습니다\\.",
     },
+    "Which market is that for? Nothing was changed\\. Name the coin, like *set SL on ETH at 3400*\\.": {
+        "zh": "这是针对哪个市场？未做任何更改\\。请写明币种，例如 *set SL on ETH at 3400*\\。",
+        "fr": "Pour quel marché ? Rien n'a été modifié\\. Indiquez la crypto, par exemple *set SL on ETH at 3400*\\.",
+        "ar": "لأي سوق؟ لم يتغير أي شيء\\. اذكر العملة، مثل *set SL on ETH at 3400*\\.",
+        "ru": "Для какого рынка? Ничего не изменено\\. Укажите монету, например *set SL on ETH at 3400*\\.",
+        "ko": "어느 마켓인가요? 변경된 것은 없습니다\\. 코인을 함께 적어 주세요\\. 예: *set SL on ETH at 3400*",
+    },
+    "I can't tell how much to close, so nothing was closed\\. Give the amount in coins, like *close 0\\.5 ETH*\\. To close all of it, send *close ETH*\\.": {
+        "zh": "无法判断要平多少仓，因此未平仓\\。请用币的数量说明，例如 *close 0\\.5 ETH*\\。如需全部平仓，请发送 *close ETH*\\。",
+        "fr": "Je ne sais pas quelle quantité fermer, donc rien n'a été fermé\\. Indiquez la quantité en crypto, par exemple *close 0\\.5 ETH*\\. Pour tout fermer, envoyez *close ETH*\\.",
+        "ar": "لا أستطيع تحديد الكمية المطلوب إغلاقها، لذلك لم يُغلق شيء\\. اذكر الكمية بعدد العملات، مثل *close 0\\.5 ETH*\\. لإغلاق المركز بالكامل أرسل *close ETH*\\.",
+        "ru": "Непонятно, сколько закрыть, поэтому ничего не закрыто\\. Укажите количество в монетах, например *close 0\\.5 ETH*\\. Чтобы закрыть всё, отправьте *close ETH*\\.",
+        "ko": "얼마나 청산할지 알 수 없어 아무것도 청산하지 않았습니다\\. 코인 수량으로 적어 주세요\\. 예: *close 0\\.5 ETH*\\. 전부 청산하려면 *close ETH*를 보내세요\\.",
+    },
     "I can place this trade from text, but I need a bit more info\\.": {
         "zh": "我可以根据文本下单，但还需要更多信息\\。",
         "fr": "Je peux placer ce trade depuis le texte, mais il me manque encore quelques infos\\.",

@@ -29,15 +29,42 @@ def _extract_direction(text_lower: str) -> Optional[str]:
     return None
 
 
-from src.nadobro.utils.text_intent import command_text  # noqa: E402,F401  (re-exported)
+from src.nadobro.utils.text_intent import command_text, plain_numbers  # noqa: E402,F401  (re-exported)
+
+_CLOSE_VERB = r"\b(?:close|exit|flatten|square|reduce|liquidate)\b"
+_USD_WORD = r"(?:usdt0?|usdc|usd|dollars?|bucks)"
+
+
+def normalize_numbers(text_lower: str) -> str:
+    """``plain_numbers``, and without the "$" of a PRICE ("at $4,200" -> "at 4200").
+
+    The "$" of an AMOUNT stays: the caller must see that it is dollars, not coins."""
+    return re.sub(
+        r"((?:\b(?:tp|sl|take\s*-?profit|stop\s*-?loss|limit|price|at)\b\s*[:=@]?|@)\s*)\$\s*(?=\d)",
+        r"\1", plain_numbers(text_lower),
+    )
+
+
+def _is_percent(text_lower: str, end: int) -> bool:
+    return bool(re.match(r"\s*(?:%|percent\b|pct\b)", text_lower[end:]))
+
+
+def _is_dollars(text_lower: str, span: tuple[int, int]) -> bool:
+    return bool(
+        re.search(r"\$\s*$", text_lower[: span[0]])
+        or re.match(rf"\s*{_USD_WORD}\b", text_lower[span[1]:])
+    )
 
 
 def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Optional[dict]:
     raw = command_text(text) or ""
     if not raw:
         return None
-    text_lower = raw.lower()
+    text_lower = normalize_numbers(raw.lower())
     if not any(word in text_lower for word in TRADE_KEYWORDS):
+        return None
+    # "close my long 2 ETH" ends a position. It must never open another one.
+    if re.search(_CLOSE_VERB + r".*\b(?:buy|sell|long|short)\b", text_lower):
         return None
 
     direction = _extract_direction(text_lower)
@@ -57,15 +84,23 @@ def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Opti
     limit_price = None
     consumed = []
 
-    tp_match = re.search(r"\btp\s*[:=]?\s*(\d+(?:\.\d+)?)\b", text_lower)
+    unreadable = []
+    _at = r"\s*(?:price\s*)?(?:at\b|[:=@])?\s*(\d+(?:\.\d+)?)\b"
+    tp_match = re.search(r"\b(?:tp|take\s*-?profit)\b" + _at, text_lower)
     if tp_match:
-        tp = float(tp_match.group(1))
         consumed.append(tp_match.span(1))
+        if _is_percent(text_lower, tp_match.end(1)):
+            unreadable.append("tp (as a price)")
+        else:
+            tp = float(tp_match.group(1))
 
-    sl_match = re.search(r"\bsl\s*[:=]?\s*(\d+(?:\.\d+)?)\b", text_lower)
+    sl_match = re.search(r"\b(?:sl|stop\s*-?loss)\b" + _at, text_lower)
     if sl_match:
-        sl = float(sl_match.group(1))
         consumed.append(sl_match.span(1))
+        if _is_percent(text_lower, sl_match.end(1)):
+            unreadable.append("sl (as a price)")
+        else:
+            sl = float(sl_match.group(1))
 
     limit_match = re.search(r"\blimit(?:\s+at|\s+price|@)?\s*(\d+(?:\.\d+)?)\b", text_lower)
     if limit_match:
@@ -76,7 +111,9 @@ def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Opti
             limit_price = None
 
     # "Long 2 SOL 5x at 83.0" — treat explicit "at <price>" as a limit order (not a market quote).
-    at_price_match = re.search(r"\bat\s+(\d+(?:\.\d+)?)\b", text_lower)
+    at_price_match = next(
+        (m for m in re.finditer(r"(?:\bat\s+|@\s*)(\d+(?:\.\d+)?)\b", text_lower)
+         if m.span(1) not in consumed), None)
     if at_price_match:
         try:
             at_px = float(at_price_match.group(1))
@@ -96,15 +133,21 @@ def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Opti
         span = m.span(0)
         if any(span[0] >= c[0] and span[1] <= c[1] for c in consumed):
             continue
+        if _is_percent(text_lower, span[1]):
+            continue
         try:
             numeric_tokens.append((float(m.group(0)), span))
         except ValueError:
             pass
 
     size = numeric_tokens[0][0] if numeric_tokens else None
+    size_usd = None
     if order_type == "limit" and limit_price is None and len(numeric_tokens) >= 2:
         size = numeric_tokens[0][0]
         limit_price = numeric_tokens[1][0]
+    # This parser orders in coins. "$100 of ETH" must never become 100 ETH.
+    if numeric_tokens and _is_dollars(text_lower, numeric_tokens[0][1]):
+        size_usd, size = size, None
 
     # A side word is what makes text an order. Without one, only an explicit
     # limit instruction counts — "top 5 news in the ETH market today" used to
@@ -120,10 +163,13 @@ def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Opti
         missing.append("side")
     if not product:
         missing.append("product")
-    if size is None:
+    if size_usd is not None:
+        missing.append("size in coins")
+    elif size is None:
         missing.append("size")
     if order_type == "limit" and limit_price is None:
         missing.append("limit_price")
+    missing.extend(unreadable)
 
     return {
         "kind": "trade",
@@ -131,6 +177,7 @@ def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Opti
         "product": product,
         "order_type": order_type,
         "size": size,
+        "size_usd": size_usd,
         "leverage": leverage,
         "limit_price": limit_price,
         "tp": tp,
@@ -174,13 +221,13 @@ def parse_interaction_intent(text: str, network: str = "mainnet", client=None) -
     _cmd = command_text(raw)
     if _cmd is not None and re.search(r"\b(close|exit)\b", _cmd.lower()):
         text_lower = _cmd.lower()
-        if re.search(r"\b(all|everything)\b", text_lower) and re.search(
+        product = _extract_product(text_lower, network=network, client=client)
+        if not product and re.search(r"\b(all|everything)\b", text_lower) and re.search(
             r"\b(position|positions|order|orders|trade|trades)\b",
             text_lower,
         ):
             return {"kind": "interaction", "action": "close_all", "raw": raw}
 
-        product = _extract_product(text_lower, network=network, client=client)
         if product:
             return {
                 "kind": "interaction",
@@ -279,6 +326,37 @@ def _parse_close_all_nl(text_lower: str) -> bool:
     return False
 
 
+def _close_size(text_lower: str, product: str, price_span=None) -> tuple[Optional[float], bool]:
+    """``(size in coins, unclear)`` for a typed close.
+
+    No amount means the whole position. An amount that cannot be read as coins
+    ("half", "50%", "$100", "in 10 minutes") is unclear, and unclear must never
+    turn into the whole position."""
+    if re.search(r"\b(?:half|quarter|third|part|partial|partially|some)\b", text_lower):
+        return None, True
+    size = None
+    for m in re.finditer(r"\b\d+(?:\.\d+)?\b", text_lower):
+        if price_span and m.span(0) == price_span:
+            continue
+        if _is_percent(text_lower, m.end()):
+            if float(m.group(0)) == 100:
+                continue
+            return None, True
+        if _is_dollars(text_lower, m.span(0)) or size is not None:
+            return None, True
+        if not (
+            re.search(r"\b(?:close|exit|reduce|flatten|market\s+close)\s+$", text_lower[: m.start()])
+            and re.match(rf"\s+{re.escape(product.lower())}\b", text_lower[m.end():])
+        ):
+            return None, True
+        size = float(m.group(0))
+    return size, False
+
+
+def _unclear_close(product: str) -> dict:
+    return {"kind": "position", "action": "close_unclear", "product": product}
+
+
 def _parse_limit_close_nl(text_lower: str, network: str, client) -> Optional[dict]:
     has_close = bool(
         re.search(r"\b(close|exit|flatten|reduce)\b", text_lower)
@@ -289,24 +367,17 @@ def _parse_limit_close_nl(text_lower: str, network: str, client) -> Optional[dic
     product = _extract_product(text_lower, network=network, client=client)
     if not product:
         return None
-    price = None
-    m = re.search(r"(?:at|@)\s*(\d+(?:\.\d+)?)\b", text_lower)
-    if m:
-        price = float(m.group(1))
-    else:
-        m2 = re.search(rf"\b{re.escape(product.lower())}\s+(\d+(?:\.\d+)?)\b", text_lower)
-        if m2:
-            price = float(m2.group(1))
-    if price is None or price <= 0:
-        return None
-    # Partial: "close 0.5 btc at 3000"
-    size = None
-    m3 = re.search(
-        rf"\b(?:close|exit|reduce)\s+(\d+(?:\.\d+)?)\s+{re.escape(product.lower())}\b",
-        text_lower,
+    m = re.search(r"(?:\bat|@)\s*(\d+(?:\.\d+)?)\b", text_lower) or re.search(
+        rf"\b{re.escape(product.lower())}\s+(\d+(?:\.\d+)?)\b", text_lower
     )
-    if m3:
-        size = float(m3.group(1))
+    if not m or _is_percent(text_lower, m.end(1)):
+        return None
+    price = float(m.group(1))
+    if price <= 0:
+        return None
+    size, unclear = _close_size(text_lower, product, m.span(1))
+    if unclear:
+        return _unclear_close(product)
     return {
         "kind": "position",
         "action": "limit_close",
@@ -326,16 +397,9 @@ def _parse_market_close_nl(text_lower: str, network: str, client) -> Optional[di
     product = _extract_product(text_lower, network=network, client=client)
     if not product:
         return None
-    # Routed to limit close when an explicit exit price is present
-    if re.search(r"(?:at|@)\s*(\d+(?:\.\d+)?)\b", text_lower):
-        return None
-    size = None
-    m = re.search(
-        rf"\b(?:close|exit|reduce)\s+(\d+(?:\.\d+)?)\s+{re.escape(product.lower())}\b",
-        text_lower,
-    )
-    if m:
-        size = float(m.group(1))
+    size, unclear = _close_size(text_lower, product)
+    if unclear:
+        return _unclear_close(product)
     return {
         "kind": "position",
         "action": "close_market",
@@ -360,22 +424,23 @@ def parse_position_management_intent(text: str, network: str = "mainnet", client
     if not raw:
         return None
     text = raw
-    text_lower = raw.lower()
+    text_lower = normalize_numbers(raw.lower())
 
     trade = parse_trade_intent(text, network=network, client=client)
-    if trade and not trade.get("missing"):
+    if trade and (not trade.get("missing") or trade.get("size_usd") is not None):
         return None
 
     # TP / SL on open position
     has_tp = bool(re.search(r"\b(?:tp|take\s*-?profit)\b", text_lower))
     has_sl = bool(re.search(r"\b(?:sl|stop\s*-?loss)\b", text_lower))
     if (has_tp or has_sl) and _looks_like_bracket_command(text_lower):
-        tp, sl = _extract_tp_sl_prices(text_lower)
-        if tp is None and sl is None:
+        # A percent is not a price: ask for the price, never set a stop at 20.
+        percent = bool(re.search(r"\d\s*(?:%|percent\b|pct\b)", text_lower))
+        tp, sl = (None, None) if percent else _extract_tp_sl_prices(text_lower)
+        if tp is None and sl is None and not percent:
             return None
+        # No market named: the handler asks. It used to be read as BTC.
         product = _extract_product(text_lower, network=network, client=client)
-        if not product:
-            product = "BTC"
         return {
             "kind": "position",
             "action": "set_tp_sl",
@@ -385,7 +450,10 @@ def parse_position_management_intent(text: str, network: str = "mainnet", client
             "raw": raw,
         }
 
-    if _parse_close_all_nl(text_lower):
+    # "close all my ETH" names one market: it is that position, not every position.
+    if _parse_close_all_nl(text_lower) and not _extract_product(
+        text_lower, network=network, client=client
+    ):
         return {"kind": "position", "action": "close_all", "raw": raw}
 
     lim = _parse_limit_close_nl(text_lower, network, client)
