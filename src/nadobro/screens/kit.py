@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -22,6 +22,12 @@ RUNNING, WAITING, NEEDS_YOU, STOPPED = "🟢", "🟡", "🔴", "⚪"
 MINUS = "−"
 BLUE, GREEN, RED = "primary", "success", "danger"
 CALLBACK_LIMIT = 64  # bytes, Telegram's own limit
+
+# Where a button leads when more than one area has it. One callback always means one thing.
+HOME, OPEN_BOT, OTHER_BOTS, MORE = "nav:main", "strategy:status", "nav:strategy_hub", "x:home:more"
+PORTFOLIO, HISTORY, ORDERS = "portfolio:view", "portfolio:history", "portfolio:orders"
+MARKET_MAKER = "x:mm"  # its start card, with the mode the user chose last
+NADO = {"mainnet": "https://app.nado.xyz", "testnet": "https://testnet.nado.xyz"}
 
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
 _CODE = re.compile(r"`(.+?)`", re.S)
@@ -57,12 +63,20 @@ def _translated(key: str, lang: str) -> str:
     return key
 
 
+def word(key: str) -> str:
+    """One translated word that goes into a slot or a label."""
+    return _translated(key, i18n.get_active_language())
+
+
 def _fill(template: str, values: dict, lang: str) -> str:
     def value(match):
         v = values[match.group(1)]
         out = v if isinstance(v, Html) else html.escape(str(v), quote=False)
-        # Figures and addresses read left to right inside an Arabic sentence.
-        return f"\u2068{out}\u2069" if lang == "ar" else out
+        before = template[:match.start()]
+        # Figures and addresses read left to right inside an Arabic sentence. Not in text that a
+        # tap copies: the marks cannot be seen and would be copied too.
+        marks = lang == "ar" and before.count("<code>") == before.count("</code>")
+        return f"\u2068{out}\u2069" if marks else out
 
     return _SLOT.sub(value, template)
 
@@ -85,6 +99,12 @@ def block(*lines: Optional[str]) -> Html:
     return Html("\n".join(x for x in lines if x))
 
 
+def sentences(*parts: Optional[str]) -> Html:
+    """Sentences of one paragraph. Chinese puts no space between them."""
+    gap = "" if i18n.get_active_language() == "zh" else " "
+    return Html(gap.join(x for x in parts if x))
+
+
 def page(*blocks: Optional[str]) -> str:
     """Blocks with an empty line between them."""
     return "\n\n".join(x for x in blocks if x)
@@ -97,16 +117,25 @@ def button(key: str, action: str = "", color: str | None = None, *, chosen: bool
     """A button. ``key`` is translated; its value goes in a slot: ``"Stop loss: {value}"``."""
     lang = i18n.get_active_language()
     label = _SLOT.sub(lambda m: str(values[m.group(1)]), _translated(key, lang))
-    extra: dict = {"style": color} if color else {}
+    return _button(label, action, color, chosen, url, copy)
+
+
+def _button(label: str, action: str, color: str | None, chosen: bool, url: str | None = None,
+            copy: str | None = None) -> InlineKeyboardButton:
     if not url and copy is None and not 0 < len(action.encode()) <= CALLBACK_LIMIT:
-        raise ValueError(f"button {key!r}: callback data must be 1 to {CALLBACK_LIMIT} bytes, got {action!r}")
+        raise ValueError(f"button {label!r}: callback data must be 1 to {CALLBACK_LIMIT} bytes, got {action!r}")
     return InlineKeyboardButton(
         text=f"✓ {label}" if chosen else label,
         callback_data=None if url or copy is not None else action,
         url=url,
         copy_text=_copy(copy),
-        api_kwargs=extra or None,
+        api_kwargs={"style": color} if color else None,
     )
+
+
+def pick(label: str, action: str, color: str | None = None, *, chosen: bool = False) -> InlineKeyboardButton:
+    """A button that is only a name or a figure, so there is nothing to translate."""
+    return _button(label, action, color, chosen)
 
 
 def _copy(value: str | None):
@@ -118,11 +147,15 @@ def _copy(value: str | None):
 
 
 # A phone shows about this many characters of a label before it cuts it off.
-_ROOM = {1: 34, 2: 17, 3: 11, 4: 8}
+_ROOM = {1: 34, 2: 18, 3: 11, 4: 8}
 
 
 def _wide(label: str) -> int:
     return sum(2 if ord(ch) > 0x2E7F else 1 for ch in label)
+
+
+def rows(buttons: Sequence[InlineKeyboardButton], width: int) -> list[Sequence[InlineKeyboardButton]]:
+    return [buttons[i:i + width] for i in range(0, len(buttons), width)]
 
 
 def keyboard(*rows: Iterable[Optional[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
@@ -141,11 +174,50 @@ def keyboard(*rows: Iterable[Optional[InlineKeyboardButton]]) -> InlineKeyboardM
     return InlineKeyboardMarkup(out)
 
 
+def open_nado(network: str, color: str | None = None) -> InlineKeyboardButton:
+    """Mainnet and Testnet are two apps: the wrong one would show another account."""
+    return button("Open Nado", color=color, url=NADO[_known(network)])
+
+
+# ── callbacks ───────────────────────────────────────────────────
+
+def net(network: str) -> str:
+    """"m" or "t": the network a card was drawn for."""
+    return _known(network)[0]
+
+
+def plain(value) -> str:
+    """A number inside a callback: 500, 7.2, and "?" when it is not known. 12.50 and 12.5 are the same."""
+    if value is None:
+        return "?"
+    d = _dec(value).quantize(Decimal("1e-12"), rounding=ROUND_HALF_UP)
+    return f"{d.normalize():f}" if d else "0"
+
+
+def short_digest(digest: Optional[str]) -> str:
+    """The part of an order digest that fits in a callback, as handlers/orders_view.py cuts it."""
+    return (digest or "").lower().removeprefix("0x")[:16]
+
+
+def position_action(network: str, coin: str) -> str:
+    return f"x:tr:pos:{net(network)}:{coin}"
+
+
+def exit_action(network: str, coin: str, kind: str) -> str:
+    """``kind``: "sl" or "tp", of an open position."""
+    return f"x:tr:exit:{net(network)}:{coin}:{kind}"
+
+
+def close_action(network: str, coin: str, part: str) -> str:
+    """The close review of ``part``, "all" or "half". It closes nothing by itself."""
+    return f"x:tr:close:{net(network)}:{coin}:{part}"
+
+
 # ── figures ─────────────────────────────────────────────────────
 # ``None`` always means "not known yet". It is never shown as zero.
 
 def loading() -> str:
-    return _translated("loading", i18n.get_active_language())
+    return word("loading")
 
 
 def _dec(value) -> Decimal:
@@ -166,20 +238,44 @@ def dollars(value) -> str:
     return usd(value, 0 if _dec(value) == _dec(value).to_integral_value() else 2)
 
 
+def cents(value, rounding=ROUND_HALF_UP) -> Decimal:
+    """The amount as it is shown, so figures on one card add up."""
+    return _dec(value).quantize(Decimal("0.01"), rounding=rounding)
+
+
+def worth(value) -> str:
+    """An amount whose sign is said in words: a short may come with a minus, and so may fees."""
+    return usd(None if value is None else abs(_dec(value)))
+
+
 def signed(value) -> str:
     """A result: always with its sign, except an exact zero."""
     text = usd(value)
     return text if value is None or text.startswith(MINUS) or text == "$0.00" else f"+{text}"
 
 
+def tick(value) -> Decimal:
+    """Five figures, and never less than cents: a $2.1234 coin is not a $2.12 coin."""
+    d = _dec(value)
+    places = min(12, max(2, 4 - d.adjusted())) if d else 2
+    return d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+
+
 def price(value) -> str:
     """A market price, with as many decimals as a small coin needs."""
     if value is None:
         return loading()
-    a = abs(_dec(value))
-    if a >= 1 or a == 0:
-        return usd(value)
-    return usd(value, min(12, 3 - a.adjusted()))
+    whole, _, rest = f"{tick(value):,f}".partition(".")
+    return f"${whole}.{rest.rstrip('0').ljust(2, '0')}"
+
+
+def level(value) -> str:
+    """A price somebody chose: "$3,920", with decimals only when it has them."""
+    return price(value).removesuffix(".00")
+
+
+def times(leverage) -> str:
+    return loading() if leverage is None else f"{plain(leverage)}x"
 
 
 def coins(value, name: str) -> str:
@@ -193,7 +289,8 @@ def coins(value, name: str) -> str:
 def percent(value) -> str:
     if value is None:
         return loading()
-    text = f"{_dec(value):f}"
+    # A float such as 7.000000000000001 is 7%.
+    text = f"{_dec(value).quantize(Decimal('1e-6'), rounding=ROUND_HALF_UP):f}"
     return f"{text.rstrip('0').rstrip('.') if '.' in text else text}%"
 
 
@@ -211,6 +308,12 @@ def address(value: str) -> str:
     return value if len(value) <= 12 else f"{value[:6]}…{value[-4:]}"
 
 
+def maybe_secret(sent: str) -> bool:
+    """What was sent has the shape of a private key or of a recovery phrase. Never repeat it."""
+    text = sent.strip()
+    return bool(re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", text) or re.fullmatch(r"[A-Za-z]+(\s+[A-Za-z]+){11,23}", text))
+
+
 def clock(ts: float | None) -> Html:
     """A time of day that each phone shows in its own time zone."""
     if ts is None:
@@ -223,18 +326,31 @@ def updated(ts: float | None) -> Optional[Html]:
     return None if ts is None else Html(f"<i>{say('Updated {time}', time=clock(ts))}</i>")
 
 
+def _known(network: str) -> str:
+    """An unknown network is never drawn as test money, and never becomes a button."""
+    name = str(network).strip().lower()
+    if name not in NADO:
+        raise ValueError(f"unknown network {network!r}")
+    return name
+
+
 def network_name(network: str) -> str:
     """"Mainnet" / "Testnet": names, the same in every language."""
-    return "Mainnet" if str(network).lower() == "mainnet" else "Testnet"
+    return _known(network).capitalize()
 
 
 def is_real(network: str) -> bool:
-    return str(network).lower() == "mainnet"
+    return _known(network) == "mainnet"
 
 
 def money_kind(network: str) -> str:
     """Goes in the ``{money}`` slot of a review: real money or test money."""
-    return _translated("Real money" if is_real(network) else "Test money", i18n.get_active_language())
+    return word("Real money" if is_real(network) else "Test money")
+
+
+def left_to_stop(result, limit) -> Decimal:
+    """What is left before the stop loss, from the figures as they are shown. Zero or less: reached."""
+    return cents(result) + abs(cents(limit))
 
 
 def stop_line(result, limit) -> Optional[Html]:

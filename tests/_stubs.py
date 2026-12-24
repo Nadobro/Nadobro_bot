@@ -64,6 +64,10 @@ def install_test_stubs() -> None:
             def __init__(self, text):
                 self.text = text
 
+        class _CopyTextButton:
+            def __init__(self, text):
+                self.text = text
+
         class _ReplyKeyboardRemove:
             pass
 
@@ -110,6 +114,7 @@ def install_test_stubs() -> None:
         telegram_mod.InlineKeyboardMarkup = _InlineKeyboardMarkup
         telegram_mod.ReplyKeyboardMarkup = _ReplyKeyboardMarkup
         telegram_mod.KeyboardButton = _KeyboardButton
+        telegram_mod.CopyTextButton = _CopyTextButton
         telegram_mod.ReplyKeyboardRemove = _ReplyKeyboardRemove
         telegram_mod.BotCommand = _BotCommand
         telegram_mod.WebAppInfo = _WebAppInfo

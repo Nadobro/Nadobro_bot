@@ -27,7 +27,7 @@ def test_a_result_always_carries_its_sign(value, shown):
 
 
 @pytest.mark.parametrize("value, shown", [
-    (100000, "$100,000.00"), (0.5123, "$0.5123"), (0.00001234, "$0.00001234"),
+    (100000, "$100,000.00"), (0.5123, "$0.5123"), (0.00001234, "$0.00001234"), (2.1234, "$2.1234"), (9.5, "$9.50"),
 ])
 def test_a_small_coin_keeps_its_decimals(value, shown):
     assert kit.price(value) == shown
@@ -89,3 +89,51 @@ def test_the_plain_fallback_keeps_every_word():
 def test_colours_and_the_chosen_mark_reach_the_button():
     kb = kit.keyboard([kit.button("Trade", "a", kit.GREEN)], [kit.button("Home", "b", chosen=True)])
     assert buttons_of(kit.Screen("x", kb)) == ["Trade {green}", "✓ Home"]
+
+
+def test_an_address_in_arabic_is_copied_without_invisible_marks():
+    with language_context("ar"):
+        line = kit.say("Account  `{wallet}`", wallet="0xabc")
+        assert "<code>0xabc</code>" in line
+        assert "\u2068$1.00\u2069" in kit.say("Free to use  **{amount}**", amount="$1.00")
+
+
+@pytest.mark.parametrize("value, shown", [(0.07 * 100, "7%"), (0.068, "0.068%"), (50, "50%"), (None, "loading")])
+def test_a_percent_never_shows_float_noise(value, shown):
+    assert kit.percent(value) == shown
+
+
+@pytest.mark.parametrize("value, sent", [
+    (None, "?"), (100.0, "100"), (12.50, "12.5"), (0.1 + 0.2, "0.3"), (-0.0, "0"), (-0.5, "-0.5"), (0.00001234, "0.00001234"),
+])
+def test_a_number_in_a_callback_has_one_spelling(value, sent):
+    assert kit.plain(value) == sent
+
+
+def test_what_is_left_adds_up_with_the_figures_shown():
+    # −$3.13 and −$10.00 are on the card, so what is left is $6.87.
+    assert kit.usd(-3.125) == "−$3.13" and kit.usd(kit.left_to_stop(-3.125, 10)) == "$6.87"
+    assert kit.left_to_stop(-5, 5) == 0 and kit.left_to_stop(-6, -5) == -1
+
+
+def test_the_worth_of_a_short_has_no_minus():
+    assert kit.worth(-1000) == "$1,000.00" and kit.worth(None) == "loading"
+
+
+@pytest.mark.parametrize("sent, secret", [
+    ("a" * 64, True), (" 0x" + "1F" * 32 + " ", True), ("apple " * 12, True), ("apple " * 24, True),
+    ("0x" + "a" * 40, False), ("long ETH $200 5x", False), ("apple " * 11, False), ("", False),
+])
+def test_a_private_key_and_a_recovery_phrase_are_noticed(sent, secret):
+    assert kit.maybe_secret(sent) is secret
+
+
+def test_open_nado_goes_to_the_app_of_the_network():
+    assert kit.open_nado("mainnet").url == "https://app.nado.xyz"
+    assert kit.open_nado("testnet").url == "https://testnet.nado.xyz"
+
+
+def test_chinese_sentences_have_no_space_between_them():
+    assert kit.sentences("a.", None, "b.") == "a. b."
+    with language_context("zh"):
+        assert kit.sentences("a。", "b。") == "a。b。"
