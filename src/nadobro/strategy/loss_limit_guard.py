@@ -179,7 +179,8 @@ def _close_everything(telegram_id: int, network: str) -> list[str]:
     from src.nadobro.models.database import get_user_active_mirrors_v2
     from src.nadobro.strategy import pending_cleanup
     from src.nadobro.strategy.bot_runtime import (
-        _is_other_wallet, _load_state, _stop_running_strategy, retry_pending_cleanups,
+        _is_other_wallet, _load_state, _stop_running_strategy, is_stop_in_progress,
+        retry_pending_cleanups,
     )
     from src.nadobro.strategy.strategy_lifecycle import cleanup_strategy_positions
     from src.nadobro.trading import desk_store
@@ -204,6 +205,8 @@ def _close_everything(telegram_id: int, network: str) -> list[str]:
             if result["engine_ok"] and result["cleanup_ok"] and result["triggers_ok"]:
                 return None
             return str(result["cleanup_error"] or result["engine_error"] or "orders not confirmed cancelled")
+        if is_stop_in_progress(telegram_id, network):
+            return "still being stopped"       # that stop is selling; a second sale would double it
         # Stopped already, perhaps by an earlier pass whose venue half failed. That
         # half is on record: finish it, or an entry trigger stays armed. The spot leg
         # of vol / dn has to be sold here, as the flatten below only covers perps.

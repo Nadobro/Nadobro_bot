@@ -219,6 +219,25 @@ def test_an_unsold_spot_leg_is_sold_before_its_record_is_cleared(closing):
     assert guard._close_everything(1, "mainnet") == []
 
 
+def test_nothing_is_sold_while_another_stop_is_still_selling_it(closing, monkeypatch):
+    closing.state = {"running": False, "strategy": "vol"}
+    closing.pending = [("k", {"strategy": "vol", "status": "in_progress"})]
+    monkeypatch.setattr(bot_runtime, "is_stop_in_progress", lambda *_a: True)
+    assert guard._close_everything(1, "mainnet") == ["strategy: still being stopped"]
+    assert "sell spot" not in closing.order
+    monkeypatch.setattr(bot_runtime, "is_stop_in_progress", lambda *_a: False)
+    assert guard._close_everything(1, "mainnet") == []
+    assert "sell spot" in closing.order, "a stop that died half way left the sale to do"
+
+
+def test_a_leftover_of_an_unlinked_wallet_is_not_sold_from_this_one(closing, monkeypatch):
+    closing.state = {"running": False, "strategy": "vol"}
+    closing.pending = [("k", {"strategy": "vol", "flatten_unconfirmed": True, "wallet_address": "0xold"})]
+    monkeypatch.setattr(bot_runtime, "_is_other_wallet", lambda _uid, wallet: wallet == "0xold")
+    assert guard._close_everything(1, "mainnet") == []
+    assert "sell spot" not in closing.order
+
+
 def test_a_copy_that_cannot_close_counts_only_while_something_is_open(closing):
     closing.copy = (False, "nothing to reduce")
     closing.flat = {"success": True, "products": ["BTC-PERP"]}
