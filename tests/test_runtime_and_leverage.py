@@ -774,6 +774,14 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ), patch(
             "src.nadobro.strategy.strategy_lifecycle.stop_volume_spot_cleanup", return_value={"success": True}
         ) as spot_cleanup, patch(
+            # The run's records: every order accounted for, no fill on this market.
+            # Unpatched, this read whatever other tests left under session 77.
+            "src.nadobro.strategy.strategy_lifecycle.cancel_resting_orders_for_user", return_value={"success": True}
+        ), patch(
+            "src.nadobro.strategy.strategy_lifecycle._record_unseen_fills", return_value=True
+        ), patch(
+            "src.nadobro.models.database.get_session_net_base_by_product", return_value={}
+        ), patch(
             "src.nadobro.strategy.strategy_lifecycle.close_all_positions"
         ) as close_all:
             res = cleanup_strategy_positions(42, "mainnet", state)
