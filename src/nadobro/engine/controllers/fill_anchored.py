@@ -258,6 +258,7 @@ class FillAnchoredQuotingController(MarketMakingController):
 
     # -- quoting --------------------------------------------------------------
     async def on_tick(self) -> None:
+        await self._sync_loss_halt()
         # Absorb fills BEFORE pricing (the whole point of fill anchoring).
         for ex in self.my_executors(active_only=True):
             await self.orchestrator.tick(ex.id)
@@ -274,7 +275,12 @@ class FillAnchoredQuotingController(MarketMakingController):
         allow_sell = exposure["sell"]
 
         await self.evaluate_quote_gate(self.trading_pair)
-        if self.gate_paused and base_value != 0:
+        if self.loss_halt:
+            # Unlike the presence-first regime gate below, a hit loss limit also
+            # keeps a FLAT book out of the market.
+            allow_buy = allow_buy and base_value < 0
+            allow_sell = allow_sell and base_value > 0
+        elif self.gate_paused and base_value != 0:
             # PRESENCE-FIRST: a paused gate is reduce-only only once a position is
             # HELD (stop adding, keep closing). While FLAT the grid still places its
             # entry quotes so it ENTERS the market first — the gate governs adds only

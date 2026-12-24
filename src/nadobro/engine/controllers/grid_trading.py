@@ -215,7 +215,7 @@ class GridController(Controller):
         pair = str(self.configs.get("trading_pair"))
         await self.evaluate_quote_gate(pair, adverse_trend=self.GATE_ADVERSE_TREND)
         active = self.my_executors()
-        if not active and self._executor_id is None:
+        if not active and self._executor_id is None and not self.loss_halt:
             # Presence-first: the ladder is spawned at on_start regardless of the
             # gate, so this only fires if that initial spawn FAILED (e.g. a transient
             # venue error). Retry it — the market entry is never gate-blocked; the
@@ -229,13 +229,17 @@ class GridController(Controller):
             mid = None
         # Reset & continue: re-center the ladder around the new mid as price
         # drifts (no position close).
-        await self._maybe_recenter(_dec(mid) if mid is not None else None)
+        # A re-center re-places entries, so it waits while a loss limit is hit.
+        if not self.loss_halt:
+            await self._maybe_recenter(_dec(mid) if mid is not None else None)
         exposure = self.exposure_allowed_sides(pair, mid) if mid else {"buy": True, "sell": True}
         entry_side_allowed = exposure["buy"] if self.SIDE is TradeType.BUY else exposure["sell"]
         for ex in active:
             # PAUSE / cap blocks NEW entry levels only; fills, close legs and
             # stops keep managing through the executor tick below.
             ex.suppress_new_entries = self.gate_paused or not entry_side_allowed
+            if self.loss_halt and isinstance(ex, GridExecutor):
+                await ex.withdraw_resting_opens()
             await self.orchestrator.tick(ex.id)
 
     def grid_metrics(self) -> Dict[str, object]:

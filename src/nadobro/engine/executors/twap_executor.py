@@ -25,7 +25,7 @@ from typing import Dict, Optional
 logger = logging.getLogger(__name__)
 
 from src.nadobro.engine.adapter.base import Fill, NadoAdapterBase, NadoOrder, OrderState
-from src.nadobro.engine.executor_base import Executor
+from src.nadobro.engine.executor_base import Executor, order_may_still_rest
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.types import CloseType, OrderType, TradeType, _dec
 
@@ -45,6 +45,8 @@ class TWAPExecutorConfig:
     # ABOVE it (buy low / sell high), re-anchored to the live mid every slice
     # so the quotes follow price. 0 = legacy at-mid pricing.
     maker_offset_bp: float = 0.0
+    # Slices that close an existing position: the venue then refuses to flip it.
+    reduce_only: bool = False
 
     def __post_init__(self) -> None:
         self.total_amount_quote = _dec(self.total_amount_quote)
@@ -132,7 +134,7 @@ class TWAPExecutor(Executor):
             order = await self._guard(
                 lambda: self.adapter.place_order(
                     self.trading_pair, self.config.side, OrderType.LIMIT_MAKER,
-                    amount_base, px, self.config.leverage, False,
+                    amount_base, px, self.config.leverage, self.config.reduce_only,
                 ),
                 label="twap_maker",
             )
@@ -144,7 +146,7 @@ class TWAPExecutor(Executor):
             order = await self._guard(
                 lambda: self.adapter.place_order(
                     self.trading_pair, self.config.side, OrderType.MARKET,
-                    amount_base, None, self.config.leverage, False,
+                    amount_base, None, self.config.leverage, self.config.reduce_only,
                 ),
                 label="twap_taker",
             )
@@ -270,8 +272,8 @@ class TWAPExecutor(Executor):
         return base
 
     async def on_stop(self, close_type: CloseType = CloseType.EARLY_STOP) -> None:
-        if self.is_terminated:
-            return
+        if self.is_terminated and not order_may_still_rest(self):
+            return                    # (a stop whose cancel failed may be repeated)
         # BUG-TWAP-1 fix on stop: don't leave a resting maker slice live on
         # the venue after termination. Cancel and absorb partials first.
         if self.is_maker and self.current_order is not None and not self._current_filled():

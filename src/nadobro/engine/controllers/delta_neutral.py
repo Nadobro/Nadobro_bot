@@ -873,6 +873,8 @@ class DeltaNeutralController(Controller):
             self.phase = DNPhase.WAITING
 
     async def _tick_waiting(self) -> None:
+        if self.loss_halt:
+            return                    # loss limit hit: no new hedge until it clears
         if self.wait_until is not None and time.time() >= self.wait_until:
             self.wait_until = None
             self.phase = DNPhase.OPENING

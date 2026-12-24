@@ -11,16 +11,19 @@ Implemented in Phase 4.
 from __future__ import annotations
 
 import abc
+import logging
 import time
 import uuid
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from src.nadobro.engine.adapter.base import NadoAdapterBase
-from src.nadobro.engine.executor_base import Executor
+from src.nadobro.engine.executor_base import Executor, order_may_still_rest
 from src.nadobro.engine.inventory import InventoryRepository
 from src.nadobro.engine.risk import ExecutorRequest
-from src.nadobro.engine.types import RiskLimits
+from src.nadobro.engine.types import CloseType, RiskLimits
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # avoid a runtime import cycle (orchestrator imports nothing here)
     from src.nadobro.engine.orchestrator import ExecutorOrchestrator
@@ -124,6 +127,35 @@ class Controller(abc.ABC):
         self._banked_counts: Dict[str, int] = {
             "orders_placed": 0, "orders_filled": 0, "orders_cancelled": 0,
         }
+
+    # -- loss limits --------------------------------------------------------
+    # Why the account's loss limits currently forbid new exposure ("" = they
+    # don't). Set by the orchestrator before every tick. Contract for on_tick
+    # while it is set: open nothing, add to nothing, take opening orders that
+    # already rest off the venue — and keep every exit (close legs, stops,
+    # trails, planned closes) running.
+    loss_halt: str = ""
+
+    def set_loss_halt(self, reason: str) -> None:
+        reason = str(reason or "")
+        if reason != self.loss_halt:
+            logger.warning(
+                "controller %s: %s", self.id,
+                f"loss limit ({reason}) — reduce-only" if reason
+                else f"loss limit cleared ({self.loss_halt}) — new orders allowed",
+            )
+        self.loss_halt = reason
+
+    async def _retry_unconfirmed_cancels(self) -> None:
+        """While halted: cancel again every order whose first cancel was not
+        confirmed. Its executor has ended, so nothing else would touch the order —
+        and it could still fill."""
+        for ex in self.my_executors(active_only=False):
+            if ex.is_terminated and order_may_still_rest(ex):
+                try:
+                    await ex.on_stop(CloseType.EARLY_STOP)
+                except Exception:  # noqa: BLE001 - still unconfirmed; next tick again
+                    logger.warning("controller %s: loss-limit cancel retry failed", self.id, exc_info=True)
 
     # -- state transitions (called by the orchestrator) -------------------
     @property
@@ -307,7 +339,8 @@ class Controller(abc.ABC):
 
     @property
     def gate_paused(self) -> bool:
-        return getattr(self, "gate_verdict", "QUOTE") == "PAUSE"
+        """No NEW exposure this tick: the regime gate says so, or a loss limit does."""
+        return bool(self.loss_halt) or getattr(self, "gate_verdict", "QUOTE") == "PAUSE"
 
     def consume_gate_event(self) -> Optional[Dict[str, str]]:
         """Pop the pending QUOTE<->PAUSE transition (None if no flip)."""

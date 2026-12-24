@@ -50,6 +50,18 @@ class ExecutorFailed(Exception):
     """Raised when an executor exhausts its retry budget on an adapter call."""
 
 
+def order_may_still_rest(ex: object) -> bool:
+    """Is an order of this executor possibly live on the venue? True after a stop
+    whose cancel was not confirmed, when nothing drives the executor any more."""
+    for attr in ("order", "entry_order", "close_order", "current_order"):
+        state = getattr(getattr(ex, attr, None), "state", None)
+        if state is not None and not getattr(state, "is_terminal", True):
+            # A TWAP taker slice is a market order nobody polls; it never rests.
+            if attr != "current_order" or getattr(ex, "is_maker", True):
+                return True
+    return False
+
+
 class Executor(abc.ABC):
     MAX_ATTEMPTS = 3
     BASE_BACKOFF = 0.01  # seconds; exponential per attempt

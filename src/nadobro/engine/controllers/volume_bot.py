@@ -583,7 +583,50 @@ class VolumeBotController(Controller):
             self._floor_block_logged = False
         self.leg_quoted_ts = now
 
+    @staticmethod
+    def _buy_may_still_rest(buy_ex: Executor) -> bool:
+        """A stop that ended FAILED can leave its order live on the venue."""
+        state = getattr(getattr(buy_ex, "order", None), "state", None)
+        return state is not None and not getattr(state, "is_terminal", True)
+
+    async def _hold_buys_for_loss_limit(self) -> bool:
+        """While a loss limit is hit: pull a working buy, sell what it bought, then
+        sit flat between cycles. True when this tick is fully handled here; the
+        sell side is never touched. ``cycle_gap`` restarts the loop by itself once
+        the limit clears."""
+        if not self.loss_halt:
+            return False
+        if self.phase == "pending_fill" and self.buy_id is not None:
+            buy_ex = self.orchestrator.get(self.buy_id)
+            if buy_ex is None:
+                return False
+            was_cross = self.last_order_kind == "buy_cross"
+            if not buy_ex.is_terminated or self._buy_may_still_rest(buy_ex):
+                await self.orchestrator.stop(buy_ex.id)  # type: ignore[attr-defined]
+                if not buy_ex.is_terminated or self._buy_may_still_rest(buy_ex):
+                    return True                          # cancel unconfirmed: retry
+            if was_cross:
+                self._merge_buy_fill(buy_ex)
+            else:
+                self._sync_buy_progress(buy_ex)
+            self.buy_id = None
+            if self.entry_base > 0:
+                self.session_volume_usd += self.entry_quote
+                self.phase = "filled_wait_close"
+                await self._start_sell_cycle()
+            else:
+                self.phase = "cycle_gap"
+            return True
+        if self.phase == "cycle_gap":
+            return True
+        if self.phase == "market_closed":
+            return self.entry_base - self.sold_base <= 0
+        return False
+
     async def _start_buy_cycle(self) -> bool:
+        if self.loss_halt:
+            self.phase = "cycle_gap"
+            return False
         touch = await self._touch()
         if touch is None:
             self._enter_market_closed()
@@ -1009,6 +1052,9 @@ class VolumeBotController(Controller):
         if self._finish_cycle_and_continue_marker:
             self._finish_cycle_and_continue_marker = False
             await self._after_cycle()
+            return
+
+        if await self._hold_buys_for_loss_limit():
             return
 
         if self.phase == "market_closed":

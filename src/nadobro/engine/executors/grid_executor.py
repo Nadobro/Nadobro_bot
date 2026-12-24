@@ -325,6 +325,102 @@ class GridExecutor(Executor):
         if placed:
             self._last_place_ts = time.time()
 
+    async def _withdraw_open(self, lv: GridLevel, *, why: str, defer_close: bool = False) -> bool:
+        """Take one level's resting OPEN off the venue. True only when the slot is
+        genuinely free afterwards; False when the order may still rest, its last
+        fills are unknown, or it had filled (its close leg is then working)."""
+        oid = lv.open_order_id
+        if oid is None:
+            return True
+        # Cancel the stale resting open, then re-poll to capture any partial fill
+        # that landed before the cancel (BUG-GR-1 pattern).
+        try:
+            # Deliberately NOT via self._guard: _guard counts failures against the
+            # executor's budget and TERMINATES it FAILED after a few, and
+            # _terminate() does not cancel resting orders — so a spell of cancel
+            # errors killed the ladder outright and it never re-quoted again,
+            # reproducing the very stale-quote symptom this branch exists to fix
+            # (probed: 4 failed re-centers -> FAILED, then zero orders on every
+            # later tick). This runs again next cycle, so a transient cancel
+            # failure must cost nothing but this round. Audit round 3.
+            await self.adapter.cancel_order(oid)
+            self.orders_cancelled += 1
+        except Exception as exc:  # noqa: BLE001
+            # RECENTER-ORPHAN (fail closed). ``cancel_order`` only returns after
+            # verifying the order really is off the book, so an exception here
+            # means it is STILL LIVE on the venue. Freeing the slot would re-quote
+            # on top of it AND drop its id, so nothing could ever cancel it again —
+            # the ladder would run at double the intended exposure. Keep the level
+            # bound to its live order and let the next cycle retry.
+            logger.warning(
+                "grid %s: %s cancel failed for %s (retrying next cycle, level kept): %s",
+                self.id, why, oid, exc,
+            )
+            return False
+        try:
+            refreshed = await self.adapter.order_status(oid)
+            self._ingest(lv, refreshed, self.open_side, opening=True)
+        except Exception as exc:  # noqa: BLE001
+            # FAIL CLOSED, like the cancel above (audit round 4). The cancel
+            # SUCCEEDED, so this order is off the book — but we do not know how
+            # much of it FILLED before it went. Freeing the slot here discards that
+            # fill: the level is re-quoted as if empty, the held base is never given
+            # a close leg, and the position silently drifts from what the ladder
+            # thinks it holds. Keep the level and re-probe next cycle; the id is
+            # retained so the fill can still be recovered.
+            logger.warning(
+                "grid %s: %s status probe failed for %s (%s) — keeping the level so an "
+                "unknown partial fill is not discarded",
+                self.id, why, oid, exc,
+            )
+            return False
+        lv.open_order_id = None
+        if lv.filled_base > 0:
+            # Partial inventory now held — book its close leg and keep it.
+            lv.state = GridLevelState.OPEN_ORDER_FILLED
+            if not defer_close:
+                await self._place_close(lv)
+            return False
+        return True
+
+    async def withdraw_resting_opens(self) -> None:
+        """Pull every resting ENTRY off the venue; close legs and stops stay.
+
+        ``suppress_new_entries`` only stops NEW levels — the ladder already on the
+        book keeps filling. That is right for a regime pause and wrong for a hit
+        loss limit, where each of those fills is fresh exposure past the limit."""
+        if self.is_terminated:
+            return
+        for lv in self.levels:
+            if lv.state is GridLevelState.OPEN_ORDER_PLACED and lv.open_order_id is not None:
+                if await self._withdraw_open(lv, why="loss-limit withdraw", defer_close=True):
+                    lv.state = GridLevelState.NOT_ACTIVE
+        # Closes second and one by one: a rejected close must not leave the other
+        # entries resting, nor (via _guard) terminate the executor that holds the stop.
+        await self._place_missing_closes()
+
+    async def _place_missing_closes(self) -> None:
+        """Place the close leg of every filled level that has none yet; a failure
+        leaves the level as it is for the next tick."""
+        for lv in self.levels:
+            if lv.state is not GridLevelState.OPEN_ORDER_FILLED or lv.close_order_id is not None:
+                continue
+            amount = lv.filled_base - lv._close_recorded - lv._close_booked_base
+            if amount <= 0:
+                lv.state = GridLevelState.COMPLETE
+                continue
+            try:
+                order = await self.adapter.place_order(
+                    self.trading_pair, self.close_side, OrderType.LIMIT_MAKER,
+                    amount, lv.close_price, self.config.leverage, True,
+                )
+            except Exception as exc:  # noqa: BLE001 - retried next tick; the stop still covers the base
+                logger.warning("grid %s: close leg not placed yet (retry next tick): %s", self.id, exc)
+                continue
+            lv.close_order_id = order.id
+            lv.state = GridLevelState.CLOSE_ORDER_PLACED
+            self.orders_placed += 1
+
     async def recenter(self, start_price: object, end_price: object) -> None:
         """Re-quote the resting (unfilled) open ladder around a new ``[start,
         end]`` band WITHOUT realizing the held position. Levels that hold
@@ -346,64 +442,7 @@ class GridExecutor(Executor):
                 kept.append(lv)  # holding inventory — leave the close leg working
                 continue
             if lv.state is GridLevelState.OPEN_ORDER_PLACED and lv.open_order_id is not None:
-                # Cancel the stale resting open, then re-poll to capture any
-                # partial fill that landed before the cancel (BUG-GR-1 pattern).
-                oid = lv.open_order_id
-                cancelled = False
-                try:
-                    # Deliberately NOT via self._guard: _guard counts failures
-                    # against the executor's budget and TERMINATES it FAILED after
-                    # a few, and _terminate() does not cancel resting orders — so a
-                    # spell of cancel errors killed the ladder outright and it never
-                    # re-quoted again, reproducing the very stale-quote symptom this
-                    # branch exists to fix (probed: 4 failed re-centers -> FAILED,
-                    # then zero orders on every later tick). A re-center is
-                    # OPPORTUNISTIC and runs again next cycle, so a transient cancel
-                    # failure must cost nothing but this round. Audit round 3.
-                    await self.adapter.cancel_order(oid)
-                    self.orders_cancelled += 1
-                    cancelled = True
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "grid %s: recenter cancel failed for %s (retrying next "
-                        "cycle, level kept): %s", self.id, oid, exc,
-                    )
-                if not cancelled:
-                    # RECENTER-ORPHAN (fail closed). ``cancel_order`` only returns
-                    # after verifying the order really is off the book, so an
-                    # exception here means it is STILL LIVE on the venue. Freeing
-                    # the slot would re-quote on top of it AND drop its id, so
-                    # nothing could ever cancel it again — the ladder would run at
-                    # double the intended exposure. Keep the level bound to its
-                    # live order and let the next re-center retry.
-                    # Latent while the re-center almost never fired; routine once
-                    # the threshold was capped to the band (6946ee5).
-                    kept.append(lv)
-                    continue
-                try:
-                    refreshed = await self.adapter.order_status(oid)
-                    self._ingest(lv, refreshed, self.open_side, opening=True)
-                except Exception as exc:  # noqa: BLE001
-                    # FAIL CLOSED, like the cancel above (audit round 4). The
-                    # cancel SUCCEEDED, so this order is off the book — but we do
-                    # not know how much of it FILLED before it went. Freeing the
-                    # slot here discards that fill: the level is re-quoted as if
-                    # empty, the held base is never given a close leg, and the
-                    # position silently drifts from what the ladder thinks it
-                    # holds. Keep the level and re-probe next cycle; the id is
-                    # retained so the fill can still be recovered.
-                    logger.warning(
-                        "grid %s: recenter status probe failed for %s (%s) — keeping "
-                        "the level so an unknown partial fill is not discarded",
-                        self.id, oid, exc,
-                    )
-                    kept.append(lv)
-                    continue
-                lv.open_order_id = None
-                if lv.filled_base > 0:
-                    # Partial inventory now held — book its close leg and keep it.
-                    lv.state = GridLevelState.OPEN_ORDER_FILLED
-                    await self._place_close(lv)
+                if not await self._withdraw_open(lv, why="recenter"):
                     kept.append(lv)
                     continue
             # NOT_ACTIVE, COMPLETE, or an emptied open: this slot is free to recycle.
@@ -637,6 +676,7 @@ class GridExecutor(Executor):
             return
         for level in self.levels:
             await self._process_level(level, mid)
+        await self._place_missing_closes()
         if self.config.recycle_levels:
             # Continuous grid: re-arm round-tripped levels so the band keeps
             # working. New entries still pass through _maybe_place_opens, which

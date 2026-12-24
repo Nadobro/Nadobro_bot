@@ -335,6 +335,9 @@ def setup_bot():
     from src.nadobro.handlers.desk_handler import cmd_desk
 
     app.add_handler(CommandHandler("desk", with_user_serialized(cmd_desk)))
+    from src.nadobro.handlers.limits_handler import cmd_limits
+
+    app.add_handler(CommandHandler("limits", with_user_serialized(cmd_limits)))
 
     # ``with_callback_ack`` sits OUTSIDE the serialization wrapper on purpose: the
     # button spinner is cleared before we queue behind this user's previous
@@ -588,6 +591,7 @@ async def run_bot():
         BotCommand("airdrop", "Check your Ink airdrop allocation"),
         BotCommand("mm_status", "Live market-making dashboard"),
         BotCommand("mm_fills", "Recent MM fills"),
+        BotCommand("limits", "Daily loss and total drop limits"),
         BotCommand("stop_all", "Stop strategies and flatten bot exposure"),
         BotCommand("revoke", "Revoke your 1CT signer"),
         BotCommand("agent_on", "Turn on managed AI"),

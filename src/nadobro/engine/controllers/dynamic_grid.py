@@ -589,6 +589,7 @@ class DynamicGridController(Controller):
                 self._phase_confirm_streak = 0
             now = time.time()
             if (self.reset_threshold_bp > 0 and mid is not None
+                    and not self.loss_halt        # a re-center re-places entries
                     and self.realized_move_bp >= self.reset_threshold_bp
                     and (now - self._last_recenter_ts) >= _DGRID_RECENTER_MIN_INTERVAL_S
                     # AUDIT-DENY-2026-09-02-F3: never recenter (cancel+replace the
@@ -610,6 +611,8 @@ class DynamicGridController(Controller):
                     exposure["buy"] if ex.__class__ is GridExecutor else exposure["sell"]
                 )
                 ex.suppress_new_entries = self.gate_paused or not worsening_allowed
+                if self.loss_halt and isinstance(ex, GridExecutor):
+                    await ex.withdraw_resting_opens()
                 await self.orchestrator.tick(ex.id)
             await self._maybe_book_profit(mid)
             return
@@ -1035,6 +1038,7 @@ class DynamicGridController(Controller):
             self._phase_confirm_streak = 0
         self._refresh_trend_config()
         if self._trend is not None:
+            self._trend.set_loss_halt(self.loss_halt)
             await self._trend.on_tick()
             self._mirror_trend_hold()
 
