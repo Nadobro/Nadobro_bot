@@ -4244,6 +4244,19 @@ def localize_text(text: str, lang: str | None = None) -> str:
     return _translate_lookup(_TEXTS, text, selected)
 
 
+def _button_extras(btn) -> dict:
+    """The parts of a button a translation must not drop: its colour and anything else
+    sent past the library. PTB 22.6 has no ``style`` field, so ours travel in
+    ``api_kwargs``; newer releases have the field itself."""
+    extras = {
+        name: value for name in ("style", "icon_custom_emoji_id")
+        if (value := getattr(btn, name, None)) is not None
+    }
+    if passed := dict(getattr(btn, "api_kwargs", None) or {}):
+        extras["api_kwargs"] = passed
+    return extras
+
+
 def localize_markup(markup, lang: str | None = None):
     selected = normalize_lang(lang)
     if selected == "en" or markup is None:
@@ -4266,6 +4279,7 @@ def localize_markup(markup, lang: str | None = None):
                         web_app=btn.web_app,
                         switch_inline_query_chosen_chat=btn.switch_inline_query_chosen_chat,
                         copy_text=btn.copy_text,
+                        **_button_extras(btn),
                     )
                 )
             rows.append(new_row)
@@ -4273,7 +4287,9 @@ def localize_markup(markup, lang: str | None = None):
     if isinstance(markup, ReplyKeyboardMarkup):
         rows = []
         for row in markup.keyboard:
-            rows.append([KeyboardButton(localize_label(btn.text, selected)) for btn in row])
+            rows.append([
+                KeyboardButton(localize_label(btn.text, selected), **_button_extras(btn)) for btn in row
+            ])
         return ReplyKeyboardMarkup(
             rows,
             resize_keyboard=markup.resize_keyboard,

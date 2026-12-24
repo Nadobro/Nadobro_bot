@@ -99,13 +99,17 @@ def _render_markup(markup) -> str:
                 if dest is None:
                     url = getattr(btn, "url", None)
                     web_app = getattr(btn, "web_app", None)
-                    if url:
+                    copy_text = getattr(btn, "copy_text", None)
+                    if copy_text is not None:
+                        dest = f"copy:{copy_text.text}"
+                    elif url:
                         dest = f"url:{url}"
                     elif web_app is not None:
                         dest = f"web_app:{getattr(web_app, 'url', '')}"
                     else:
                         dest = "<none>"
-                cells.append(f"[{btn.text}] → {dest}")
+                style = getattr(btn, "style", None) or (getattr(btn, "api_kwargs", None) or {}).get("style")
+                cells.append(f"[{btn.text}]{f'({style})' if style else ''} → {dest}")
             out.append("  |  ".join(cells))
         return "\n".join(out) or "<no rows>"
 

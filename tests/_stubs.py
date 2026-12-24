@@ -43,8 +43,10 @@ def install_test_stubs() -> None:
                 self.url = url
 
         class _InlineKeyboardButton:
-            def __init__(self, text, callback_data=None, url=None, web_app=None):
+            def __init__(self, text, callback_data=None, url=None, web_app=None, copy_text=None, api_kwargs=None):
                 self.text = text
+                self.copy_text = copy_text
+                self.api_kwargs = api_kwargs or {}
                 self.callback_data = callback_data
                 self.url = url
                 self.web_app = web_app
