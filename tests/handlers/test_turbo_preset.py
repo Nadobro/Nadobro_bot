@@ -1,40 +1,29 @@
 """Turbo Volume preset — the coherent setting trio, per strategy.
 
-The preset exists because leverage, the inventory allowance, and the session
-SL interact: leverage scales uPnL as % of margin linearly (the rail's unit),
-and the caps must fit at least one full-size fill or the book goes one-sided
-after every fill. These tests pin the written values and the coherence rules.
+Leverage and the inventory allowance interact: the caps must fit at least one
+full-size fill or the book goes one-sided after every fill. The stop loss and the
+take profit are the user's own numbers and are never written (owner rule 2026-12-24).
 """
 
 from _stubs import install_test_stubs
 
 install_test_stubs()
 
+import pytest  # noqa: E402
+
 from src.nadobro.handlers.strategy_handler import (  # noqa: E402
-    _TURBO_ADVERSE_MOVE_PCT,
     _replace_mm_preset,
     _turbo_preset_settings,
-    _turbo_session_sl_pct,
-)
-from src.nadobro.quant.liquidation import (  # noqa: E402
-    fallback_mmf,
-    liquidation_safety,
-    safe_max_sl_pct,
 )
 
 
 def test_mid_turbo_writes_the_coherent_trio_at_pair_max():
-    # Product-owner directive 2026-08: Turbo deploys at per-asset PAIR MAX,
-    # not a flat 10x. Pass the pair mmf so the session stop is clamped to the
-    # liquidation-safe ceiling.
-    mmf = fallback_mmf(1.0 / 50.0)
-    cfg = _turbo_preset_settings("mid", product_max_leverage=50.0, mmf=mmf)
+    # Product-owner directive 2026-08: Turbo deploys at per-asset PAIR MAX, not a flat 10x.
+    cfg = _turbo_preset_settings("mid", product_max_leverage=50.0)
     assert cfg["mm_leverage_override"] == 50          # pair max, not min(10, 50)
     assert cfg["mm_quote_mode"] == "touch"
     assert cfg["inventory_soft_limit_usd"] == 0.0     # auto = deployed
     assert cfg["max_net_exposure_pct"] == 100.0       # one full-size fill fits
-    assert cfg["sl_pct"] > 0                           # armed, scaled with leverage
-    assert cfg["tp_pct"] == 0.0                       # no session profit-stop
     assert cfg["interval_seconds"] == 5
     assert cfg["spread_bp"] == 2.0
     assert cfg["mm_preset"] == "turbo"
@@ -48,49 +37,23 @@ def test_turbo_leverage_is_the_pair_max():
     assert _turbo_preset_settings("mid", 1.0)["mm_leverage_override"] == 1
 
 
-def test_turbo_stop_is_liquidation_safe_at_pair_max():
-    """The Turbo stop must scale with leverage AND stay at or below the
-    liquidation-safe ceiling S*, so a max-leverage Turbo passes the pre-start
-    liquidation guard rather than sitting inside the liquidation buffer."""
-    for pair_max in (20, 40, 50):
-        mmf = fallback_mmf(1.0 / pair_max)
-        cfg = _turbo_preset_settings("grid", float(pair_max), mmf=mmf)
-        sl = cfg["sl_pct"]
-        assert sl <= safe_max_sl_pct(pair_max, mmf) + 1e-9
-        verdict = liquidation_safety(
-            leverage=pair_max, mmf=mmf, sl_pct=sl, sl_armed=True,
-        )
-        assert verdict.ok, (pair_max, sl, verdict.reason)
+@pytest.mark.parametrize("sid", ["grid", "rgrid", "dgrid", "mid"])
+def test_turbo_never_writes_a_stop_or_a_target(sid):
+    cfg = _turbo_preset_settings(sid, 50.0)
+    assert not {"sl_pct", "tp_pct", "rgrid_stop_loss_pct", "rgrid_take_profit_pct"} & set(cfg)
 
 
-def test_turbo_stop_scales_to_the_adverse_move_target_when_below_the_ceiling():
-    """Below the safe ceiling the stop follows the fixed adverse-move target
-    (sl% = target × leverage), preserving a leverage-independent price cushion."""
-    # No mmf -> uncapped: sl% = target × leverage (floored at the min).
-    sl = _turbo_session_sl_pct(20.0, mmf=None)
-    assert abs(sl - _TURBO_ADVERSE_MOVE_PCT * 20.0) < 0.11  # truncated to 1 decimal
-
-
-def test_rgrid_dgrid_write_their_own_sl_keys_and_keep_tp():
-    """rgrid/dgrid rails read rgrid_stop_loss_pct; their TP and level
-    mechanics must NOT be disturbed (position exits flow through barriers)."""
-    mmf = fallback_mmf(1.0 / 50.0)
+def test_rgrid_dgrid_write_their_own_spread_keys():
     # rgrid's Turbo spread is the trigger engine's 15bp step floor (writing 3bp
     # showed a spread the engine silently replaced); dgrid's GRID ladder keeps 3bp.
     for sid, spread_key, spread in (("rgrid", "rgrid_spread_bp", 15.0), ("dgrid", "dgrid_spread_bp", 3.0)):
-        cfg = _turbo_preset_settings(sid, 50.0, mmf=mmf)
-        assert cfg["rgrid_stop_loss_pct"] > 0
-        assert cfg["rgrid_stop_loss_pct"] <= safe_max_sl_pct(50.0, mmf) + 1e-9
+        cfg = _turbo_preset_settings(sid, 50.0)
         assert cfg[spread_key] == spread
-        assert "rgrid_take_profit_pct" not in cfg
-        assert "tp_pct" not in cfg
         assert "levels" not in cfg
 
 
-def test_grid_keeps_tp_and_touch_mode_stays_mid_only():
-    cfg = _turbo_preset_settings("grid", 50.0, mmf=fallback_mmf(1.0 / 50.0))
-    assert cfg["sl_pct"] > 0
-    assert "tp_pct" not in cfg
+def test_touch_mode_stays_mid_only():
+    cfg = _turbo_preset_settings("grid", 50.0)
     assert "mm_quote_mode" not in cfg
     assert "inventory_soft_limit_usd" not in cfg
 

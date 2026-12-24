@@ -1882,7 +1882,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         return False
 
     try:
-        value = float(text.strip().removesuffix("%"))      # "5%" is 5
+        value = float(text.strip().removesuffix("%" if field.endswith("_pct") else ""))   # "5%" is 5
         if not math.isfinite(value):     # "nan" passes every range check below
             raise ValueError(text)
     except (TypeError, ValueError):

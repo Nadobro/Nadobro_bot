@@ -20,7 +20,7 @@ class Book:
         p = rig.mp.setattr
         p(rig.ls, "get_live_session_snapshot", rig.real_snapshot)
         p(rig.mdb, "get_open_position_rows_for_product", lambda *_a: [dict(r) for r in self.rows])
-        p(rig.mdb, "get_session_live_metrics", lambda *_a, **_k: {})
+        p(rig.mdb, "get_session_live_metrics", lambda *_a, **_k: {"fills": 0})
         p(rig.mdb, "get_session_turnover", lambda *_a, **_k: {})
         p(rig.mdb, "count_open_orders_for_product", lambda *_a, **_k: 0)
 
