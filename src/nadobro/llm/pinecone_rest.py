@@ -11,6 +11,7 @@ Sync on purpose: every caller already runs off the event loop.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Optional
 
 import requests
@@ -20,6 +21,9 @@ logger = logging.getLogger(__name__)
 CONTROL_PLANE_URL = "https://api.pinecone.io"
 API_VERSION = "2025-01"
 TIMEOUT_SECONDS = 15.0
+# A new serverless index usually needs a few seconds before it has a host.
+CREATE_POLL_ATTEMPTS = 10
+CREATE_POLL_SECONDS = 2.0
 
 
 class PineconeError(RuntimeError):
@@ -78,6 +82,12 @@ class PineconeIndex:
         return _call(self._session, "POST", f"{self._base}/vectors/upsert", self._api_key, body)
 
 
+def _is_ready(described: dict) -> bool:
+    status = described.get("status")
+    ready = status.get("ready", True) if isinstance(status, dict) else True
+    return bool(described.get("host")) and bool(ready)
+
+
 def connect_index(
     api_key: str, index_name: str, *, dimension: int, metric: str = "cosine",
     cloud: str = "aws", region: str = "us-east-1",
@@ -96,6 +106,11 @@ def connect_index(
             "name": index_name, "dimension": int(dimension), "metric": metric,
             "spec": {"serverless": {"cloud": cloud, "region": region}},
         })
+        for _ in range(CREATE_POLL_ATTEMPTS):
+            if _is_ready(created):
+                break
+            time.sleep(CREATE_POLL_SECONDS)
+            created = _call(session, "GET", f"{CONTROL_PLANE_URL}/indexes/{index_name}", api_key)
         host = str(created.get("host") or "")
         logger.info("Created Pinecone index: %s", index_name)
     if not host:

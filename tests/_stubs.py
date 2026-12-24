@@ -3,7 +3,13 @@ import types
 
 
 def install_test_stubs() -> None:
-    # Telegram
+    # Telegram. When the real package is already in use, finish loading it: a missing
+    # ``telegram.ext`` was replaced by an empty module, and every later import of a
+    # handler failed (tests/engine/test_sltp_invariants.py run on its own).
+    if getattr(sys.modules.get("telegram"), "__path__", None):
+        import telegram.constants  # noqa: F401
+        import telegram.error  # noqa: F401
+        import telegram.ext  # noqa: F401
     telegram_mod = sys.modules.get("telegram") or types.ModuleType("telegram")
     telegram_constants = sys.modules.get("telegram.constants") or types.ModuleType("telegram.constants")
     telegram_ext = sys.modules.get("telegram.ext") or types.ModuleType("telegram.ext")
@@ -69,8 +75,25 @@ def install_test_stubs() -> None:
         class _TelegramError(Exception):
             pass
 
-        class _BadRequest(_TelegramError):
+        class _NetworkError(_TelegramError):
             pass
+
+        class _BadRequest(_NetworkError):
+            pass
+
+        class _TimedOut(_NetworkError):
+            pass
+
+        class _Forbidden(_TelegramError):
+            pass
+
+        class _ChatMigrated(_TelegramError):
+            pass
+
+        class _RetryAfter(_TelegramError):
+            def __init__(self, retry_after):
+                super().__init__(f"Retry in {retry_after} seconds")
+                self.retry_after = retry_after
 
         telegram_constants.ParseMode = _ParseMode
         telegram_constants.ChatAction = _ChatAction
@@ -90,6 +113,11 @@ def install_test_stubs() -> None:
         telegram_mod.WebAppInfo = _WebAppInfo
         telegram_error.TelegramError = _TelegramError
         telegram_error.BadRequest = _BadRequest
+        telegram_error.NetworkError = _NetworkError
+        telegram_error.TimedOut = _TimedOut
+        telegram_error.Forbidden = _Forbidden
+        telegram_error.ChatMigrated = _ChatMigrated
+        telegram_error.RetryAfter = _RetryAfter
 
         sys.modules["telegram"] = telegram_mod
         sys.modules["telegram.constants"] = telegram_constants

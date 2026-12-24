@@ -1,3 +1,4 @@
+import math
 import os
 import time
 import logging
@@ -80,7 +81,34 @@ def _cmc_get(path: str, params: dict = None, timeout: int = 8) -> dict:
     return data.get("data", {})
 
 
+def _best_coin(info) -> dict:
+    """The coin meant by a ticker. CMC lists every coin sharing it, clones included."""
+    coins = [c for c in (info if isinstance(info, list) else [info]) if isinstance(c, dict)]
+
+    def _rank(coin: dict) -> tuple:
+        cap = ((coin.get("quote") or {}).get("USD") or {}).get("market_cap") or 0
+        return (coin.get("is_active") == 0, coin.get("cmc_rank") or float("inf"), -cap)
+
+    return min(coins, key=_rank) if coins else {}
+
+
+def quote_is_same_asset(row: dict, venue_mid) -> bool:
+    """False when CMC's price says its coin only shares the ticker of the venue's."""
+    try:
+        mid = float(venue_mid)
+        return mid > 0 and abs(float(row["price"]) - mid) <= 0.05 * mid
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def get_crypto_quotes(symbols: list[str]) -> dict:
+    """Quotes keyed by upper-case symbol. Known stocks and commodities are left
+    out: their ticker on CMC belongs to an unrelated token."""
+    from src.nadobro.market_data.asset_resolver import is_non_crypto
+
+    symbols = [s for s in symbols if not is_non_crypto(s)]
+    if not symbols:
+        return {}
     cache_key = f"quotes_{'_'.join(sorted(s.upper() for s in symbols))}"
     cached = _get_cached(cache_key)
     if cached:
@@ -95,29 +123,25 @@ def get_crypto_quotes(symbols: list[str]) -> dict:
         else:
             unknown_syms.append(sym.upper())
 
-    raw = {}
+    coins: dict[str, dict] = {}
     if known_ids:
-        raw.update(_cmc_get("/v2/cryptocurrency/quotes/latest", {"id": ",".join(known_ids)}))
+        for info in _cmc_get("/v2/cryptocurrency/quotes/latest", {"id": ",".join(known_ids)}).values():
+            coin = _best_coin(info)
+            coins[str(coin.get("symbol") or "").upper()] = coin
     if unknown_syms:
         try:
             sym_data = _cmc_get("/v2/cryptocurrency/quotes/latest", {"symbol": ",".join(unknown_syms)})
             for sym_key, info in sym_data.items():
-                if isinstance(info, list):
-                    for item in info:
-                        raw[str(item.get("id", sym_key))] = item
-                else:
-                    raw[str(info.get("id", sym_key))] = info
+                coins[str(sym_key).upper()] = _best_coin(info)
         except Exception as e:
             logger.warning(f"CMC symbol lookup failed for {unknown_syms}: {e}")
 
-    if not raw:
+    coins = {sym: coin for sym, coin in coins.items() if sym and coin}
+    if not coins:
         return {}
 
     result = {}
-    for cmc_id_str, info in raw.items():
-        if isinstance(info, list):
-            info = info[0]
-        sym = info.get("symbol", "")
+    for sym, info in coins.items():
         quote = info.get("quote", {}).get("USD", {})
         result[sym] = {
             "name": info.get("name", sym),
@@ -245,6 +269,14 @@ def get_latest_news(limit: int = 5) -> list[dict]:
         return []
 
 
+def format_price(price: float) -> str:
+    """Dollar price; coins under $1 keep four significant digits, not "$0.00"."""
+    price = float(price or 0)
+    if not 0 < price < 1:
+        return f"${price:,.2f}"
+    return f"${price:.{3 - math.floor(math.log10(price))}f}"
+
+
 def format_crypto_quote(data: dict) -> str:
     sym = data.get("symbol", "?")
     name = data.get("name", sym)
@@ -264,7 +296,7 @@ def format_crypto_quote(data: dict) -> str:
 
     lines = [
         f"{name} ({sym})",
-        f"  Price: ${price:,.2f}",
+        f"  Price: {format_price(price)}",
         f"  1h: {arrow_1h}{c1h:.2f}% | 24h: {arrow_24h}{c24h:.2f}% | 7d: {arrow_7d}{c7d:.2f}% | 30d: {arrow_30d}{c30d:.2f}%",
         f"  Market Cap: ${mc:,.0f}",
         f"  24h Volume: ${vol:,.0f}",

@@ -3,5 +3,8 @@ __pycache__
 *.pyc
 .pytest_cache
 .venv
-*.session
-*.session-journal
+**/*.session
+**/*.session-journal
+**/.env*
+**/.fly-bootstrap.env
+**/.relay_auth_token_generated

@@ -37,7 +37,7 @@ import time
 from decimal import Decimal
 from enum import Enum
 import inspect
-from typing import Optional
+from typing import Dict, Optional
 
 from src.nadobro.engine.controllers.controller_base import Controller
 from src.nadobro.engine.executor_base import Executor
@@ -68,6 +68,12 @@ def _int_cfg(value: object, default: int) -> int:
         return default
 
 
+# An open that could not read what the account holds tries again this much later,
+# and tells the user on the third try in a row.
+_OPEN_RETRY_SECONDS = 15.0
+_OPEN_UNREAD_NOTIFY_AFTER = 3
+
+
 class DNPhase(Enum):
     OPENING = "OPENING"
     HOLDING = "HOLDING"
@@ -77,21 +83,15 @@ class DNPhase(Enum):
 
 
 class DeltaNeutralController(Controller):
+    resumes_interrupted_start = True
+
     def __init__(self, **kwargs: object) -> None:
         super().__init__(name="delta_neutral", **kwargs)  # type: ignore[arg-type]
         self.long_pair = str(self.cfg("trading_pair_long"))
         self.short_pair = str(self.cfg("trading_pair_short"))
         self.hedge_ratio = _dec(self.cfg("hedge_ratio", "1"))
         self.leg_amount_quote = _dec(self.cfg("leg_amount_quote", "50"))
-        self.max_drift_pct = _dec(self.cfg("max_drift_pct", "0.05"))
-        # Hold the hedged pair this long before closing both legs. Default 1h;
-        # the engine_runtime mapping clamps the user setting to [60s, 24h]. Note
-        # we only default on None — hold_seconds=0 is a valid "close immediately"
-        # value (used in tests), so a falsy-zero `or` fallback would be wrong.
-        self.hold_seconds = max(0, _int_cfg(self.cfg("hold_seconds"), 3600))
-        # Volume farming: repeat open→hold→close this many times.
-        self.total_cycles = max(1, _int_cfg(self.cfg("cycles"), 1))
-        self.cycle_gap_seconds = max(0, _int_cfg(self.cfg("cycle_gap_seconds"), 30))
+        self._read_run_terms()
         # Strictly 1x short by design; surfaced so the perp leg's executor and
         # the adapter size isolated margin = full notional.
         self.leverage = max(1, _int_cfg(self.cfg("leverage"), 1))
@@ -122,24 +122,6 @@ class DeltaNeutralController(Controller):
         self.cumulative_funding: Decimal = _dec(self.cfg("restore_funding_usd", "0") or "0")
         self._funding_reported: Decimal = self.cumulative_funding
 
-        # Hold + funding-flip exit (engine-v2): ``hold_seconds`` is the PLANNED
-        # CLOSE time (the user's "Hold"). The hedge closes when it elapses and is
-        # NEVER held past it. A confirmed funding flip closes BOTH legs EARLY
-        # (debounced) so the short stops paying funding; the user can also close
-        # manually any time, and the drift / dead-leg gates fire earlier still.
-        #   - funding_exit_enabled=False simply disables the early funding exit;
-        #     the hedge still closes at hold_seconds.
-        #   - the short earns funding while rate > flip_threshold; "flip" =
-        #     rate <= flip_threshold for funding_flip_confirmations polls in a row.
-        # ``min_hold_seconds`` is retained only as the max_hold floor (so a
-        # configured max cap can never be shorter than the hold itself).
-        self.min_hold_seconds = self.hold_seconds
-        _max_hold = max(0, _int_cfg(self.cfg("max_hold_seconds"), 86400))
-        self.max_hold_seconds = max(_max_hold, self.min_hold_seconds) if _max_hold > 0 else 0
-        self.funding_exit_enabled = bool(self.cfg("funding_exit_enabled", True))
-        self.funding_flip_threshold = _dec(self.cfg("funding_flip_threshold", "0"))
-        self.funding_flip_confirmations = max(1, _int_cfg(self.cfg("funding_flip_confirmations"), 2))
-        self.funding_poll_seconds = max(0, _int_cfg(self.cfg("funding_poll_seconds"), 60))
         # Last observed perp funding rate + consecutive-unfavorable debounce,
         # surfaced for status/telemetry (dn_last_funding_rate / dn_unfavorable_count).
         self.last_funding_rate: Optional[Decimal] = None
@@ -160,9 +142,55 @@ class DeltaNeutralController(Controller):
         self._residual_alerted = False
         # False only while a CLOSING pass that never opened anything is in flight.
         self._cycle_counts = True
+        # Opens in a row put off because the account could not be read.
+        self._open_unread = 0
         # User-facing execution events, drained by engine_runtime each tick
         # (same transport as the regime gate's pause/resume notifications).
         self._dn_events: list[dict] = []
+
+    # -- run terms ---------------------------------------------------------
+    # How long, how often and when to get out. Never the leg size or hedge ratio.
+    _RUN_TERM_KEYS = (
+        "max_drift_pct", "hold_seconds", "max_hold_seconds", "cycles", "cycle_gap_seconds",
+        "funding_exit_enabled", "funding_flip_threshold", "funding_flip_confirmations",
+        "funding_poll_seconds",
+    )
+
+    def _read_run_terms(self) -> None:
+        self.max_drift_pct = _dec(self.cfg("max_drift_pct", "0.05"))
+        # Hold the hedged pair this long before closing both legs. Default 1h;
+        # the engine_runtime mapping clamps the user setting to [60s, 24h]. Note
+        # we only default on None — hold_seconds=0 is a valid "close immediately"
+        # value (used in tests), so a falsy-zero `or` fallback would be wrong.
+        self.hold_seconds = max(0, _int_cfg(self.cfg("hold_seconds"), 3600))
+        # Volume farming: repeat open→hold→close this many times.
+        self.total_cycles = max(1, _int_cfg(self.cfg("cycles"), 1))
+        self.cycle_gap_seconds = max(0, _int_cfg(self.cfg("cycle_gap_seconds"), 30))
+        # Hold + funding-flip exit (engine-v2): ``hold_seconds`` is the PLANNED
+        # CLOSE time (the user's "Hold"). The hedge closes when it elapses and is
+        # NEVER held past it. A confirmed funding flip closes BOTH legs EARLY
+        # (debounced) so the short stops paying funding; the user can also close
+        # manually any time, and the drift / dead-leg gates fire earlier still.
+        #   - funding_exit_enabled=False simply disables the early funding exit;
+        #     the hedge still closes at hold_seconds.
+        #   - the short earns funding while rate > flip_threshold; "flip" =
+        #     rate <= flip_threshold for funding_flip_confirmations polls in a row.
+        # ``min_hold_seconds`` is retained only as the max_hold floor (so a
+        # configured max cap can never be shorter than the hold itself).
+        self.min_hold_seconds = self.hold_seconds
+        _max_hold = max(0, _int_cfg(self.cfg("max_hold_seconds"), 86400))
+        self.max_hold_seconds = max(_max_hold, self.min_hold_seconds) if _max_hold > 0 else 0
+        self.funding_exit_enabled = bool(self.cfg("funding_exit_enabled", True))
+        self.funding_flip_threshold = _dec(self.cfg("funding_flip_threshold", "0"))
+        self.funding_flip_confirmations = max(1, _int_cfg(self.cfg("funding_flip_confirmations"), 2))
+        self.funding_poll_seconds = max(0, _int_cfg(self.cfg("funding_poll_seconds"), 60))
+
+    def update_run_terms(self, configs: Dict[str, object]) -> None:
+        """Take the user's edits during a run (config-vol-dn-midrun-edits-ignored)."""
+        fresh = {k: configs[k] for k in self._RUN_TERM_KEYS if k in configs}
+        if any(self.configs.get(k) != v for k, v in fresh.items()):
+            self.configs.update(fresh)
+            self._read_run_terms()
 
     # -- helpers ----------------------------------------------------------
     def _emit_dn(self, kind: str, detail: str = "") -> None:
@@ -177,19 +205,23 @@ class DeltaNeutralController(Controller):
             return Decimal(0)
         return self.inventory.get(self.user_id, pair, self.id).net_amount_base
 
-    async def _account_net_base(self, pair: str) -> Decimal:
+    async def _account_net_base(self, pair: str) -> Optional[Decimal]:
         """Exposure on ``pair`` for the ADMISSION decision (may I open?).
 
-        Venue when readable, else the book. NO attribution cap: refusing to open
-        is always safe, so here we want the most pessimistic view available.
+        Venue truth, or ``None`` when it could not be read. The book is no stand-in
+        for a failed read: every (re)build clears it, so it says "flat" exactly when
+        a hedge was left behind (unknownoutcomesiblings-11). It does answer for a
+        coin the venue answered about and does not list. NO attribution cap:
+        refusing to open is always safe.
         """
-        book = self._net_base(pair)
         try:
             venue = await self.adapter.held_base(pair)
-        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(fall back to the book; a failed read must not look flat)
+        except Exception as exc:  # noqa: BLE001  # policy: degrade-ok(unknown -> the open waits)
             logger.warning("delta_neutral: held_base failed on %s: %s", pair, exc)
-            return book
-        return book if venue is None else _dec(venue)
+            return None
+        if venue is None:
+            return self._net_base(pair) if self.adapter.balance_not_listed(pair) else None
+        return _dec(venue)
 
     async def _sweepable_net_base(self, pair: str) -> tuple[Decimal, Decimal]:
         """``(sweepable, unattributable)`` base on ``pair`` for the SWEEP.
@@ -330,6 +362,14 @@ class DeltaNeutralController(Controller):
                 user_id=self.user_id, controller_id=self.id, adapter=self.adapter,
                 inventory=self.inventory,
             )
+            # Ours from here on: a cycle timeout can cut the spawn short with the
+            # order at the venue. The orchestrator then finishes it, and _tick_opening
+            # finds the leg by this id.
+            ex.finish_when_interrupted = True
+            if side is TradeType.BUY:
+                self.long_id = ex.id
+            else:
+                self.short_id = ex.id
             ok = await self.spawn_executor(
                 ex, ExecutorRequest(order_amount_quote=amount_quote, position_size_quote=amount_quote)
             )
@@ -392,9 +432,13 @@ class DeltaNeutralController(Controller):
         # DN refuse to open, go CLOSING, read flat, return to WAITING and refuse
         # again: a WAITING<->CLOSING spin on a fraction of a cent.
         _existing = {}
+        _unread = []
         _tol = self._residual_tolerance_quote()
         for _p in (self.long_pair, self.short_pair):
             _n = await self._account_net_base(_p)
+            if _n is None:
+                _unread.append(_p)
+                continue
             if _n == 0:
                 continue
             try:
@@ -422,6 +466,10 @@ class DeltaNeutralController(Controller):
             self._cycle_counts = False
             await self._close_both_now(CloseType.EARLY_STOP)
             return
+        if _unread:
+            self._wait_for_a_readable_account(_unread)
+            return
+        self._open_unread = 0
         self.hedge_broken = False
         self.opened_at = None
 
@@ -458,7 +506,10 @@ class DeltaNeutralController(Controller):
         # If the short underfilled, trim the long so the hedge is balanced from
         # the start rather than waiting for the drift gate to react.
         await self._rebalance_after_open()
+        await self._hold()
 
+    async def _hold(self) -> None:
+        """Both legs are open: start the hold."""
         now = time.time()
         self.opened_at = now
         if self.first_cycle_open_ts is None:
@@ -469,7 +520,41 @@ class DeltaNeutralController(Controller):
         self.last_funding_rate = self.entry_funding_rate
         self.funding_unfavorable_count = 0
         self._last_funding_poll_ts = None
+        self._cycle_counts = True
         self.phase = DNPhase.HOLDING
+
+    async def _tick_opening(self) -> None:
+        """An open that a cycle timeout cut short. Its orders have been seen through
+        by the orchestrator: go on from the legs that are there."""
+        legs = [self._ex(self.long_id), self._ex(self.short_id)]
+        if all(ex is not None and not ex.is_terminated for ex in legs):
+            await self._hold()               # an uneven fill is the drift gate's
+            return
+        if any(ex is not None and (not ex.is_terminated or _dec(getattr(ex, "entry_base", 0) or 0) > 0)
+               for ex in legs):
+            self._emit_dn("leg_rollback", "the open was cut short with one leg in place")
+            self._abort_cycles = True
+            await self._close_both_now(CloseType.EARLY_STOP)
+            return
+        logger.warning("delta_neutral: the open was cut short before any leg was in place; "
+                       "trying again (controller=%s)", self.id)
+        self.long_id = self.short_id = None
+        self.wait_until = time.time() + _OPEN_RETRY_SECONDS
+        self.phase = DNPhase.WAITING
+
+    def _wait_for_a_readable_account(self, pairs: list[str]) -> None:
+        """Put the open off: what the account holds on ``pairs`` is unknown, and a
+        hedge opened now could sit on top of one already there. Nothing traded, so no
+        cycle counts and the run stays up."""
+        self._open_unread += 1
+        logger.warning(
+            "delta_neutral: open put off — could not read %s (try %s, controller=%s)",
+            ", ".join(pairs), self._open_unread, self.id,
+        )
+        if self._open_unread == _OPEN_UNREAD_NOTIFY_AFTER:
+            self._emit_dn("open_waiting", ", ".join(pairs))
+        self.wait_until = time.time() + _OPEN_RETRY_SECONDS
+        self.phase = DNPhase.WAITING
 
     async def _rebalance_after_open(self) -> None:
         """Trim the over-hedged long leg when the short underfilled, so the legs
@@ -602,14 +687,16 @@ class DeltaNeutralController(Controller):
         (gather(return_exceptions=True)) — a throttled cancel on one leg left
         it open with no retry and no signal."""
         self.last_close_type = close_type
-        for eid in (self.long_id, self.short_id):
-            await self._safe_stop(eid, close_type)
+        # First, so that a cycle timeout between the two stops leaves CLOSING to
+        # finish them.
         self.phase = DNPhase.CLOSING
         self._close_deadline = time.time() + self.close_deadline_seconds
         self._close_stuck_notified = False
         self._residual_ids = []
         self._residual_attempts = 0
         self._residual_alerted = False
+        for eid in (self.long_id, self.short_id):
+            await self._safe_stop(eid, close_type)
 
     def _both_legs_terminated(self) -> bool:
         for eid in (self.long_id, self.short_id):
@@ -694,11 +781,11 @@ class DeltaNeutralController(Controller):
                     oc, user_id=self.user_id, controller_id=self.id,
                     adapter=self.adapter, inventory=self.inventory,
                 )
+                self._residual_ids.append(sweep.id)    # before it can be cut short
                 ok = await self.spawn_executor(
                     sweep, ExecutorRequest(order_amount_quote=value)
                 )
                 if ok:
-                    self._residual_ids.append(sweep.id)
                     logger.warning(
                         "delta_neutral: sweeping residual %s %s on %s (attempt %s)",
                         side.name, net, pair, self._residual_attempts,
@@ -733,13 +820,17 @@ class DeltaNeutralController(Controller):
         for ex in self.my_executors(active_only=True):
             await self.orchestrator.tick(ex.id)
 
+        if self.orchestrator.finishing(self.id):
+            return                           # what it placed is not known yet
         if self.phase is DNPhase.HOLDING:
             await self._tick_holding()
         elif self.phase is DNPhase.CLOSING:
             await self._tick_closing()
         elif self.phase is DNPhase.WAITING:
             await self._tick_waiting()
-        # OPENING is only transient inside _open_cycle; DONE is terminal.
+        elif self.phase is DNPhase.OPENING:
+            await self._tick_opening()
+        # DONE is terminal.
 
     async def _tick_holding(self) -> None:
         # Leg integrity FIRST: the drift gate below needs both leg values > 0,
@@ -770,8 +861,12 @@ class DeltaNeutralController(Controller):
         # Drift gate (safety): close both immediately if the hedge breaks, and
         # do NOT start further cycles — a broken hedge signals something wrong.
         if self.hedge_ratio > 0:
-            long_value = await self._leg_value(self.long_pair)
-            short_value = await self._leg_value(self.short_pair)
+            try:
+                long_value = await self._leg_value(self.long_pair)
+                short_value = await self._leg_value(self.short_pair)
+            except Exception as exc:  # noqa: BLE001 - unreadable price: the timer below must still run
+                logger.warning("delta_neutral: drift not checked this tick: %s", exc)
+                long_value = short_value = Decimal(0)
             if short_value > 0 and long_value > 0:
                 target_long = short_value / self.hedge_ratio
                 drift = abs(long_value - target_long) / max(long_value, target_long)
@@ -873,6 +968,10 @@ class DeltaNeutralController(Controller):
             self.phase = DNPhase.WAITING
 
     async def _tick_waiting(self) -> None:
+        if self.cycles_completed >= self.total_cycles:
+            # The user lowered the cycle count to what has already been done.
+            self.phase = DNPhase.DONE
+            return
         if self.wait_until is not None and time.time() >= self.wait_until:
             self.wait_until = None
             self.phase = DNPhase.OPENING

@@ -15,6 +15,7 @@ from src.nadobro.trading.desk_parser import (
     parse_desk_intent,
 )
 from src.nadobro.trading.desk_plans import ExecutionPlan
+from src.nadobro.engine.desk_plan import validate_plan
 
 PERPS = {"BTC", "ETH", "SOL", "HYPE"}
 SPOTS = {"BTC", "ETH", "SOL", "QQQX", "SPYX"}
@@ -292,3 +293,45 @@ def test_plan_round_trips_through_dict():
     q = ExecutionPlan.from_dict(p.to_dict())
     assert q.to_dict() == p.to_dict()
     assert q.entry_trigger.pct == -2.0
+
+
+# -- SPOT-ALIAS: the live spot catalog is KBTC / WETH, not BTC / ETH ---------
+
+REAL_SPOTS = {"KBTC", "WETH", "QQQX"}
+REAL_PERPS = {"BTC", "ETH", "SOL"}
+
+
+def _real(text):
+    from src.nadobro.trading.desk_parser import parse_desk_intent
+
+    return parse_desk_intent(
+        text, perp_symbols=REAL_PERPS, spot_symbols=REAL_SPOTS, allow_llm=False,
+    )
+
+
+def test_a_spot_buy_of_eth_lands_on_the_real_weth_market():
+    for text in ("buy $150 of ETH on spot", "can you buy $150 of ETH on spot?",
+                 "please buy 150 usd of eth spot"):
+        res = _real(text)
+        assert res.plan is not None, text
+        assert (res.plan.market, res.plan.product, res.plan.side) == ("spot", "WETH", "buy"), text
+        assert res.plan.size_quote == 150
+        assert validate_plan(
+            res.plan, perp_symbols=REAL_PERPS, spot_symbols=REAL_SPOTS,
+            mid_price=3000.0, min_notional_usd=100.0,
+        ) == []
+
+
+def test_a_spot_buy_below_the_venue_minimum_is_refused_not_grown():
+    res = _real("buy $50 of BTC on spot")
+    assert res.plan.product == "KBTC"
+    problems = validate_plan(
+        res.plan, perp_symbols=REAL_PERPS, spot_symbols=REAL_SPOTS,
+        mid_price=90000.0, min_notional_usd=100.0,
+    )
+    assert problems == ["Order is below the $100 minimum size."]
+
+
+def test_a_question_about_buying_is_not_a_desk_plan():
+    assert _real("should I buy ETH on spot now?").not_trade is True
+    assert _real("is it a good time to buy $200 of BTC").not_trade is True

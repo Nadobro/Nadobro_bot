@@ -158,31 +158,61 @@ def test_the_listener_is_registered_once_however_often_it_is_asked():
 
 # --- the side-convention self-check ----------------------------------------
 
-def test_an_inverted_side_convention_disables_the_component(monkeypatch):
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
     monkeypatch.setattr(hs, "_SIDE_CHECK_MIN_SAMPLES", 4)
     hs.ensure_registered()
+    return now
+
+
+def _window(clock, price, move, *, side="B", ticks=1):
+    """One 5 s window: the price moves, trades print on one side, sessions tick."""
+    clock[0] += 6.0
+    for px in (price, price + move):
+        hl_ws._dispatch(_book(bids=((px, 5.0),), asks=((px + 0.2, 5.0),)))
+    if side:
+        hl_ws._dispatch(_trades(rows=((price, 5.0, side, f"0x{clock[0]}"),)))
+    for _ in range(ticks):
+        out = hs.build_components("BTC-PERP", price)
+    return out
+
+
+def test_an_inverted_side_convention_disables_the_component(clock):
     # Net buying every round while the price falls: the mapping is backwards.
-    price = 100.0
-    for i in range(10):
-        price -= 0.5
-        hl_ws._dispatch(_book(bids=((price, 5.0),), asks=((price + 0.2, 5.0),)))
-        hl_ws._dispatch(_trades(rows=((price, 5.0, "B", f"0x{i}"),)))
-        hs.build_components("BTC-PERP", price)
-    out = hs.build_components("BTC-PERP", price)
+    for i in range(5):
+        out = _window(clock, 100.0 - i, -0.5)
     assert out["side_convention_disabled"] is True
     assert out["components"]["trade_imbalance"] is None
 
 
-def test_a_consistent_convention_is_left_enabled(monkeypatch):
-    monkeypatch.setattr(hs, "_SIDE_CHECK_MIN_SAMPLES", 4)
-    hs.ensure_registered()
-    price = 100.0
+def test_a_consistent_convention_is_left_enabled(clock):
     for i in range(10):
-        price += 0.5
-        hl_ws._dispatch(_book(bids=((price, 5.0),), asks=((price + 0.2, 5.0),)))
-        hl_ws._dispatch(_trades(rows=((price, 5.0, "B", f"0x{i}"),)))
-        hs.build_components("BTC-PERP", price)
-    assert hs.build_components("BTC-PERP", price)["side_convention_disabled"] is False
+        out = _window(clock, 100.0 + i, 0.5)
+    assert out["side_convention_disabled"] is False
+
+
+# midhlsignalpath-per-user-signal-state
+def test_flat_windows_are_no_evidence_against_the_convention(clock):
+    for _ in range(19):
+        _window(clock, 100.0, 0.0)
+        _window(clock, 100.0, 0.5, side="")
+    out = _window(clock, 100.0, -0.5)
+    assert out["side_convention_disabled"] is False
+
+
+def test_many_sessions_reading_one_window_are_one_sample(clock):
+    out = _window(clock, 100.0, -0.5, ticks=20)
+    assert out["side_convention_disabled"] is False
+
+
+def test_every_session_reads_the_same_flow_off_the_same_book():
+    hl_ws._dispatch(_book())
+    hs.build_components("BTC-PERP", 100.1)
+    hl_ws._dispatch(_book(bids=((100.0, 50.0),), asks=((100.2, 5.0),)))
+    first, second = (hs.build_components("BTC-PERP", 100.1)["components"]["ofi"] for _ in "ab")
+    assert first == second != 0
 
 
 def test_a_disabled_feed_reports_degraded(monkeypatch):

@@ -68,3 +68,32 @@ def test_universal_floor_applies_to_non_fast_strategies(monkeypatch):
 def test_turbo_interval_five_seconds_passes_for_all_mm_strategies():
     for strategy in ("grid", "rgrid", "dgrid", "mid"):
         assert effective_interval_seconds(strategy, 5) == 5.0
+
+
+# config-interval-buttons-capped-8s
+@pytest.mark.parametrize("fast,offered", [(None, [5, 8]), ("12", [5, 12]), ("4", [5])])
+def test_rgrid_only_offers_intervals_it_runs_at(monkeypatch, fast, offered):
+    from src.nadobro.handlers import strategy_handler as sh
+
+    if fast:
+        monkeypatch.setenv("NADO_FAST_CADENCE_SECONDS", fast)
+    rows = sh._strategy_config_section_kb("rgrid", "setup").inline_keyboard
+    seconds = [int(b.callback_data.rsplit(":", 1)[1]) for row in rows for b in row
+               if ":rgrid:interval_seconds:" in str(b.callback_data) and ":set:" in b.callback_data]
+    assert seconds == offered
+    if fast != "4":
+        assert all(effective_interval_seconds("rgrid", s) == s for s in seconds)
+
+
+def test_status_shows_the_interval_the_run_is_ticked_at(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.nadobro.strategy import bot_runtime
+
+    monkeypatch.setattr(bot_runtime, "get_user",
+                        lambda _uid: SimpleNamespace(network_mode=SimpleNamespace(value="testnet")))
+    monkeypatch.setattr(bot_runtime, "_load_state", lambda *_a: {
+        "running": True, "strategy": "rgrid", "product": "BTC", "interval_seconds": 120})
+    monkeypatch.setattr(bot_runtime, "is_trading_paused", lambda: False)
+    monkeypatch.setattr(bot_runtime, "query_all", lambda *_a, **_k: [])
+    assert bot_runtime.get_user_bot_status(7)["interval_seconds"] == 8.0

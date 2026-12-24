@@ -124,8 +124,8 @@ def test_the_longest_real_confirms_fit_in_64_bytes():
     """Worst cases that the renderers actually produce."""
     worst = [
         # float repr at its longest (the vault amounts are raw floats)
-        vault_handler._deposit_confirm_card(-1.2345678901234567e-308, None, network="mainnet"),
-        vault_handler._withdraw_confirm_card(1.2345678901234567e-308, 0.0, 0.0, network="testnet"),
+        vault_handler._deposit_confirm_card(-1.2345678901234567e-308, None, network="mainnet", nonce="0a1b2c3d"),
+        vault_handler._withdraw_confirm_card(1.2345678901234567e-308, {}, network="testnet", nonce="0a1b2c3d"),
     ]
     callbacks = [btn.callback_data for _text, kb in worst for row in kb.inline_keyboard for btn in row]
     callbacks += [
@@ -153,11 +153,11 @@ def _est():
         lambda: orders_view.cancel_callback_for({}, 0),
         lambda: orders_view.render_cancel_all_confirm(),
         lambda: portfolio_deck.render_close_all_confirm(),
-        lambda: vault_handler._deposit_confirm_card(100.0),
-        lambda: vault_handler._withdraw_confirm_card(1.0, 1.0, 0.1),
+        lambda: vault_handler._deposit_confirm_card(100.0, nonce="0a1b2c3d"),
+        lambda: vault_handler._withdraw_confirm_card(1.0, {}, nonce="0a1b2c3d"),
         lambda: strategy_handler._vol_fee_quote_key(_est(), 0.0),
         lambda: keyboards.trade_confirm_kb(),
-        lambda: keyboards.copy_confirm_kb(),
+        lambda: keyboards.copy_confirm_kb(setup_id="0a1b2c3d"),
         lambda: portfolio_deck.portfolio_deck_kb(True, True),
     ],
     ids=[
@@ -187,14 +187,14 @@ def test_executing_buttons_are_tagged_with_the_network_they_were_rendered_on():
     assert "pos:close_all:testnet" in callbacks
     assert "pos:close_all" not in callbacks
     assert _callbacks(keyboards.trade_confirm_kb(network="testnet"))[1] == "exec_trade:pending:testnet"
-    assert _callbacks(keyboards.copy_confirm_kb(network="testnet"))[0] == "copy:confirm:testnet"
+    assert _callbacks(keyboards.copy_confirm_kb(network="testnet", setup_id="0a1b2c3d"))[0] == "copy:confirm:0a1b2c3d:testnet"
     assert keyboards.confirm_close_all_kb(network="mainnet").inline_keyboard[0][0].callback_data == (
         "pos:confirm_close_all:mainnet"
     )
     start = keyboards.strategy_action_kb("grid", "BTC", ["BTC"], network="testnet").inline_keyboard[0][0]
     assert start.callback_data == "strategy:start:grid:BTC:testnet"
-    _text, deposit = vault_handler._deposit_confirm_card(250.0, None, network="testnet")
-    assert deposit.inline_keyboard[0][0].callback_data == "vault:deposit:confirm:250.0:testnet"
+    _text, deposit = vault_handler._deposit_confirm_card(250.0, None, network="testnet", nonce="0a1b2c3d")
+    assert deposit.inline_keyboard[0][0].callback_data == "vault:deposit:confirm:0a1b2c3d:testnet"
 
 
 def _snapshot(network):
@@ -413,6 +413,7 @@ def test_desk_draft_is_armed_only_on_its_own_network(monkeypatch, current):
 
     monkeypatch.setattr(desk_handler, "_edit_loc", _edit)
     monkeypatch.setattr(desk_handler, "_network_of", lambda _tid: current)
+    monkeypatch.setattr(desk_handler, "is_trading_paused", lambda: False)
     monkeypatch.setattr(desk_handler.desk_store, "get_plan", lambda pid, net: tables[net].get(pid))
     monkeypatch.setattr(desk_handler.desk_store, "count_confirmed_today", lambda *_a: 0)
     monkeypatch.setattr(desk_handler.desk_store, "confirm_plan", lambda *a: confirmed.append(a) or True)

@@ -17,6 +17,15 @@ def provider_timeout_seconds(provider: str, default: float) -> float:
     return max(1.0, env_float(key, float(default)))
 
 
+def native_client_limits(provider: str, timeout: float = 60.0) -> dict[str, Any]:
+    """Constructor limits for a native OpenAI-SDK client.
+
+    The SDK defaults to a 600s read timeout and two retries, so a provider that
+    accepts the connection and then stalls holds a chat turn for half an hour.
+    """
+    return {"timeout": provider_timeout_seconds(provider, timeout), "max_retries": 1}
+
+
 def provider_retry_count(provider: str, default: int = 1) -> int:
     key = f"{provider.upper()}_RETRY_COUNT"
     return max(0, min(5, env_int(key, int(default))))

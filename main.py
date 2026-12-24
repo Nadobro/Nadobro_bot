@@ -370,7 +370,7 @@ async def run_bot():
         stop_runtime_supervisor,
     )
     from src.nadobro.runtime.scheduler import handle_alert_job
-    from src.nadobro.trading.execution_queue import register_handlers, start_workers, stop_workers
+    from src.nadobro.trading.execution_queue import register_handlers, start_workers
     from src.nadobro.trading.copy_service import set_copy_bot_app
     from src.nadobro.trading.copy_service import start_copy_polling, stop_copy_polling
     from src.nadobro.vault.vault_deposit_watch_service import set_vault_watch_bot_app
@@ -709,6 +709,13 @@ async def run_bot():
         stop_scheduler()
         if strategy_scheduler_enabled():
             await get_scheduler().stop()
+        # Before the wait below, or it keeps opening copies until the process ends. An order
+        # it is sending is on record and is looked up at the next boot.
+        await stop_copy_polling()
+        # A stop-loss that already started must finish closing and tell the user, and
+        # an order already sent must land, before the platform kills the process.
+        from src.nadobro.runtime.shutdown import finish_open_work
+        await finish_open_work()
         await portfolio_ws.stop()
         try:
             from src.nadobro.market_data.hl_ws import hl_ws
@@ -716,10 +723,8 @@ async def run_bot():
             await hl_ws.stop()
         except Exception:  # noqa: BLE001 - shutdown must not raise
             logger.debug("Hyperliquid feed stop failed", exc_info=True)
-        await stop_copy_polling()
         stop_runtime()
         stop_runtime_supervisor()
-        await stop_workers()
         await bot_app.updater.stop()
         await bot_app.stop()
         await bot_app.shutdown()

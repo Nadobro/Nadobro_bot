@@ -43,6 +43,7 @@ from src.nadobro.models.database import (
 logger = logging.getLogger(__name__)
 
 ORDER_INTENT_PREFIX = "order_intent:"
+TAKE_PROFIT_KIND = "take_profit"
 ACTIVE_STATUSES = {"pending", "recorded", "submitted", "filled"}
 
 # AUDIT-FIX-OI-1: a local lock prevents the in-process race when two coroutines
@@ -251,6 +252,9 @@ def link_digest_intent(
     strategy_session_id: int | None = None,
     product_id: int | None = None,
     product_name: str | None = None,
+    reduce_only: bool = False,
+    kind: str | None = None,
+    keep_existing: bool = False,
 ) -> bool:
     """Tag an order digest with its ``source`` (and session, when known) so the
     venue match-sync (``nado_sync._back_link_intent``) attributes the fill
@@ -260,9 +264,10 @@ def link_digest_intent(
     (``DbTradeRecorder._link_intent``): every bot-originated order — opens AND
     closes, manual AND strategy — must leave a digest tag, because an untagged
     fill is indistinguishable from external venue activity. Best-effort: a link
-    failure must never fail the order that produced the digest.
+    failure must never fail the order that produced the digest. ``keep_existing``:
+    a tag the order got when it was placed stays as it is.
 
-    Returns True when the row was written, False otherwise.
+    Returns True when the order is tagged, False otherwise.
     """
     import json
 
@@ -281,16 +286,19 @@ def link_digest_intent(
         value["product_id"] = int(product_id)
     if product_name:
         value["product_name"] = str(product_name)
+    if reduce_only:
+        value["reduce_only"] = True
+    if kind:
+        value["kind"] = str(kind)
     intent_id = f"close:{network}:{digest}"
+    on_conflict = "DO NOTHING" if keep_existing else (
+        "DO UPDATE SET order_digest = EXCLUDED.order_digest, value = EXCLUDED.value, updated_at = now()")
     try:
         execute(
-            """
+            f"""
             INSERT INTO order_intents (intent_id, status, value, order_digest, updated_at)
             VALUES (%s, 'filled', %s::jsonb, %s, now())
-            ON CONFLICT (intent_id) DO UPDATE SET
-              order_digest = EXCLUDED.order_digest,
-              value = EXCLUDED.value,
-              updated_at = now()
+            ON CONFLICT (intent_id) {on_conflict}
             """,
             (intent_id, json.dumps(value), str(digest)),
         )
@@ -304,3 +312,47 @@ def link_digest_intent(
             digest, network, source, strategy_session_id, exc_info=True,
         )
         return False
+
+
+def session_linked_digests(network: str, digests: list[str], strategy_session_id: int) -> set[str]:
+    """Which of ``digests`` (returned lower-case) this strategy session placed: tagged in
+    ``order_intents`` or recorded as one of its trades. RAISES when the database cannot be
+    read, because "could not tell" is not "not ours" (``get_bot_linked_digests`` returns an
+    empty set for both)."""
+    from src.nadobro.db import query_all
+
+    wanted = sorted({str(d).strip().lower() for d in digests if str(d or "").strip()})
+    if not wanted:
+        return set()
+    net = "testnet" if str(network).lower() == "testnet" else "mainnet"
+    rows = query_all(
+        f"""
+        SELECT lower(order_digest) AS digest FROM order_intents
+         WHERE lower(order_digest) = ANY(%s) AND (intent_id LIKE %s OR intent_id LIKE %s)
+           AND value->>'strategy_session_id' = %s
+        UNION
+        SELECT lower(order_digest) FROM trades_{net}
+         WHERE strategy_session_id = %s AND lower(order_digest) = ANY(%s)
+        """,
+        (wanted, f"engine:{net}:%", f"close:{net}:%", str(int(strategy_session_id)),
+         int(strategy_session_id), wanted),
+    )
+    return {str(r["digest"]) for r in rows or []}
+
+
+def take_profit_digests(network: str, digests: list[str]) -> set[str]:
+    """Which of ``digests`` (returned lower-case) are take profits the bot placed for a
+    manual position. RAISES when the database cannot be read."""
+    from src.nadobro.db import query_all
+
+    wanted = sorted({str(d).strip().lower() for d in digests if str(d or "").strip()})
+    if not wanted:
+        return set()
+    rows = query_all(
+        """
+        SELECT lower(order_digest) AS digest FROM order_intents
+         WHERE lower(order_digest) = ANY(%s) AND intent_id LIKE %s AND value->>'kind' = %s
+        """,
+        (wanted, f"close:{network}:%", TAKE_PROFIT_KIND),
+    )
+    return {str(r["digest"]) for r in rows or []}

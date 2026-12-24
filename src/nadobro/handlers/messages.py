@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 import time
 import asyncio
@@ -9,7 +10,7 @@ from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, resolve_reply_button_text
 from src.nadobro.users.user_service import (
     get_or_create_user, get_user_readonly_client, get_user_wallet_info, get_user,
-    ensure_active_wallet_ready, save_linked_signer, get_user_nado_client,
+    ensure_active_wallet_ready, save_linked_signer, wallet_change_refusal, get_user_nado_client,
 )
 from src.nadobro.trading.trade_service import execute_market_order, execute_limit_order
 from src.nadobro.trading.trade_service import close_position, close_all_positions, get_trade_analytics
@@ -23,8 +24,8 @@ from src.nadobro.core.crypto import encrypt_with_server_key
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
 from src.nadobro.handlers.formatters import (
-    escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
-    fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
+    alert_target_text, escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
+    order_failure_text, fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
     fmt_alert_menu_intro, fmt_close_all_confirm, fmt_mode_view, fmt_strategy_hub_intro,
     fmt_bro_answer_card, fmt_referral_dashboard,
 )
@@ -39,6 +40,7 @@ from src.nadobro.handlers.keyboards import (
 )
 from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.trade_card import (
+    _get_trade_card_session,
     open_trade_card_from_message,
     handle_trade_card_text_input,
     is_trade_card_mode_enabled,
@@ -48,9 +50,18 @@ from src.nadobro.handlers.home_card import (
     open_home_card_view_from_message,
 )
 from src.nadobro.handlers.render_utils import plain_text_fallback
-from src.nadobro.handlers.state_reset import clear_pending_user_state
+from src.nadobro.handlers.state_reset import (
+    TRADE_CARD_TEXT_STATES, clear_pending_user_state, leave_strategy_prompt, leave_typed_confirms,
+    leave_typed_prompts,
+    pause_trade_card_input,
+)
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
-from src.nadobro.handlers.wallet_view import build_wallet_view_payload, hydrate_wallet_flow_context
+from src.nadobro.handlers.wallet_view import (
+    build_wallet_view_payload,
+    hydrate_wallet_flow_context,
+    note_key_message,
+    remove_key_messages,
+)
 from src.nadobro.handlers.formatters import fmt_points_dashboard
 from src.nadobro.users.points_service import (
     get_points_dashboard,
@@ -62,6 +73,7 @@ from src.nadobro.strategy.strategy_pending_input import (
     clear_strategy_pending_input,
     load_strategy_pending_input,
 )
+from src.nadobro.users.wallet_handover import detach_previous_accounts, read_signer_registration
 from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 from src.nadobro.users.referral_service import (
     auto_generate_referral_code,
@@ -108,9 +120,11 @@ from src.nadobro.handlers.intent_handlers import (
     handle_pending_text_trade_confirmation,
     handle_position_management_intent,
     handle_trade_intent_message,
+    pending_expired,
 )
-from src.nadobro.handlers.intent_parser import parse_interaction_intent
-from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
+from src.nadobro.trading.text_trade_pending import TEXT_CLOSE_ALL_PENDING_TTL_SECONDS
+from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk, run_blocking_sdk_capped
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
 logger = logging.getLogger(__name__)
@@ -251,7 +265,7 @@ async def _execute_authorized_action(message, context, telegram_id: int, action_
         if result.get("success"):
             msg = f"✅ Closed {escape_md(str(result.get('cancelled', 0)))} {escape_md(result.get('product', product))} position size\\."
         else:
-            msg = f"❌ Close failed: {escape_md(result.get('error', 'unknown error'))}"
+            msg = order_failure_text(result, "❌ Close failed:")
         await _reply_loc(message, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=persistent_menu_kb())
         return bool(result.get("success")), str(result.get("error", ""))
 
@@ -264,7 +278,7 @@ async def _execute_authorized_action(message, context, telegram_id: int, action_
             products = ", ".join(result.get("products", []))
             msg = f"✅ Closed total size {escape_md(str(result.get('cancelled', 0)))} across {escape_md(products)}\\."
         else:
-            msg = f"❌ Close failed: {escape_md(result.get('error', 'unknown error'))}"
+            msg = order_failure_text(result, "❌ Close failed:")
         await _reply_loc(message, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=persistent_menu_kb())
         return bool(result.get("success")), str(result.get("error", ""))
 
@@ -516,7 +530,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_pending_question(update, context, telegram_id, text):
         return
 
-    if await handle_trade_card_text_input(update, context, telegram_id, text):
+    if await _handle_trade_card_text(update, context, telegram_id, text):
         return
 
     if await handle_pending_text_trade_confirmation(update, context, telegram_id, text):
@@ -589,6 +603,15 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_interaction_intent_message(update, context, telegram_id, text):
         return
 
+    if text.strip().lower() == "confirm":
+        # Any tap ends a typed preview. Never let the chat answer as if it had acted.
+        await _reply_loc(
+            update.message,
+            "ℹ️ Nothing is waiting for a confirm\\. Send the request again\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return
+
     # Abuse / cost guard: the managed-agent path below makes LLM + market/DB
     # calls. Throttle it per-user so a single account can't spam expensive
     # inference. Quick paths above (buttons, trade flows) are intentionally not
@@ -626,6 +649,9 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
 
 async def _dispatch_reply_button(update, context, telegram_id, callback_data, text):
     lang = get_active_language()
+    leave_typed_prompts(context)
+    await leave_strategy_prompt(context, telegram_id)
+    await leave_typed_confirms(context, telegram_id)
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
 
@@ -729,10 +755,14 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         await update.message.chat.send_action(ChatAction.TYPING)
         with timed_metric("msg.wallet.view"):
             msg, reply_markup = await run_blocking(build_wallet_view_payload, telegram_id, context, True)
-        await _reply_loc(update.message, 
+        sent = await _reply_loc(update.message,
             msg,
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(reply_markup, lang),
+        )
+        await note_key_message(
+            context, telegram_id, msg,
+            getattr(sent, "chat_id", None), getattr(sent, "message_id", None),
         )
         return
 
@@ -885,7 +915,7 @@ async def _handle_trade_flow_button(update, context, telegram_id, callback_data)
             )
             _clear_trade_flow(context)
             return
-        wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+        wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
         if not wallet_ready:
             await _reply_loc(update.message, 
                 f"⚠️ {escape_md(wallet_msg)}",
@@ -949,7 +979,7 @@ async def _handle_trade_flow_button(update, context, telegram_id, callback_data)
         product = flow.get("product", "BTC")
         user = get_user(telegram_id)
         network = user.network_mode.value if user else "mainnet"
-        max_leverage = get_product_max_leverage(product, network=network)
+        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
         if leverage > max_leverage:
             await _reply_loc(update.message, 
                 f"⚠️ Max leverage for {escape_md(product)} is {escape_md(str(max_leverage))}x\\.",
@@ -1066,6 +1096,8 @@ async def _go_back(update, context, flow, state, telegram_id):
         "confirm": ("tpsl", trade_tpsl_kb, "Set TP/SL or skip:"),
     }
 
+    if state == "confirm" and flow.get("order_type") == "limit":
+        state = "tpsl"  # a limit order has no TP/SL step to go back to
     if state in back_map:
         prev_state, kb_fn, prompt = back_map[state]
         flow["state"] = prev_state
@@ -1118,6 +1150,15 @@ async def _refuse_stale_trade_flow(update, context, telegram_id, built, current)
     )
 
 
+def _preview_mid(telegram_id: int, product: str, network: str | None) -> float:
+    """Blocking: the market price a trade preview shows (0 when it cannot be read)."""
+    client = get_user_readonly_client(telegram_id, network=network)
+    pid = get_product_id(product, network=network, client=client) if client else None
+    if pid is None:
+        return 0.0
+    return float((client.get_market_price(pid) or {}).get("mid", 0) or 0)
+
+
 async def _move_to_confirm(update, context, telegram_id, flow):
     # PREVIEW-NETWORK-BIND: only preview (and later confirm) on the network the
     # flow started on.
@@ -1135,6 +1176,9 @@ async def _move_to_confirm(update, context, telegram_id, flow):
 
     if order_type == "limit":
         action = "limit_long" if direction == "long" else "limit_short"
+        # Left over from a market draft: a limit order cannot carry them.
+        flow.pop("tp", None)
+        flow.pop("sl", None)
     else:
         action = direction
 
@@ -1143,12 +1187,7 @@ async def _move_to_confirm(update, context, telegram_id, flow):
         if order_type == "limit":
             price = flow.get("limit_price", 0)
         else:
-            client = get_user_readonly_client(telegram_id, network=network)
-            if client:
-                pid = get_product_id(product, network=network, client=client)
-                if pid is not None:
-                    mp = client.get_market_price(pid)
-                    price = mp.get("mid", 0)
+            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
     except Exception:
         # Preview falls through with price=0 and est_margin=None below — safe
         # for the user, but we want a log line so a broken price endpoint
@@ -1184,6 +1223,9 @@ async def _move_to_confirm(update, context, telegram_id, flow):
 
 
 async def _execute_trade_flow(update, context, telegram_id, flow):
+    # Taken before the first wait: updates run side by side, and a second Confirm must
+    # find nothing to place.
+    _clear_trade_flow(context)
     direction = flow.get("direction", "long")
     order_type = flow.get("order_type", "market")
     product = flow.get("product", "BTC")
@@ -1198,8 +1240,6 @@ async def _execute_trade_flow(update, context, telegram_id, flow):
         await _refuse_stale_trade_flow(update, context, telegram_id, network, current_network)
         return
 
-    _clear_trade_flow(context)
-
     if is_trading_paused():
         await _reply_loc(update.message, 
             "⏸ Trading is temporarily paused by admin\\.",
@@ -1208,7 +1248,7 @@ async def _execute_trade_flow(update, context, telegram_id, flow):
         )
         return
 
-    wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
+    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
     if not wallet_ready:
         await _reply_loc(update.message, 
             f"⚠️ {escape_md(wallet_msg)}",
@@ -1283,13 +1323,7 @@ async def _handle_trade_flow_free_text(update, context, telegram_id, text):
             context.user_data["trade_flow_limit_price_input"] = True
             return True
         flow["limit_price"] = price
-        flow["state"] = "tpsl"
-        _set_trade_flow(context, flow)
-        await _reply_loc(update.message, 
-            f"💲 Limit price: {escape_md(str(price))} → Set TP/SL or skip:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_tpsl_kb(),
-        )
+        await _move_to_confirm(update, context, telegram_id, flow)
         return True
 
     if context.user_data.get("trade_flow_tp_input"):
@@ -1392,7 +1426,7 @@ async def _handle_pending_trade(update, context, telegram_id, text):
 
         action = pending["action"]
         product = pending["product"]
-        max_leverage = get_product_max_leverage(product, network=network)
+        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
         if leverage > max_leverage:
             if explicit_leverage:
                 await _reply_loc(update.message, 
@@ -1404,12 +1438,7 @@ async def _handle_pending_trade(update, context, telegram_id, text):
 
         price = 0
         try:
-            client = get_user_readonly_client(telegram_id, network=network)
-            if client:
-                pid = get_product_id(product, network=network, client=client)
-                if pid is not None:
-                    mp = client.get_market_price(pid)
-                    price = mp.get("mid", 0)
+            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
         except Exception:
             # Same fallback as the other preview branch — est_margin=None is
             # safe; we only need the log line for visibility. (Audit 2026-05.)
@@ -1454,7 +1483,7 @@ async def _handle_pending_trade(update, context, telegram_id, text):
         action = pending["action"]
         product = pending["product"]
         leverage = _get_user_settings(telegram_id, context).get("default_leverage", 3)
-        max_leverage = get_product_max_leverage(product, network=network)
+        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
         if leverage > max_leverage:
             leverage = max_leverage
 
@@ -1493,6 +1522,38 @@ def _is_valid_main_address(text: str) -> bool:
     return len(t) == 40 and bool(re.fullmatch(r"[0-9a-fA-F]{40}", t))
 
 
+_SIGNER_CHECK_CEILING_SECONDS = 10.0
+
+
+async def _hand_over_wallet(update, context, telegram_id: int, main_addr: str, network: str) -> None:
+    """Detach the accounts this wallet moved away from, and tell both sides."""
+    try:
+        detached = await run_blocking(detach_previous_accounts, telegram_id, main_addr, network)
+    except Exception:  # policy: degrade-ok(the new link is already saved)
+        logger.warning("wallet handover failed uid=%s", telegram_id, exc_info=True)
+        return
+    for account in detached:
+        try:
+            await context.bot.send_message(
+                chat_id=account["telegram_id"],
+                text=localize_text(
+                    "🔑 The trading key this account used on Nado {network} was replaced from another "
+                    "Telegram account. This account can no longer trade that wallet there, and any "
+                    "strategy it was running there was stopped. If this was not you, check your "
+                    "1-Click Trading settings on Nado now.",
+                    account["language"],
+                ).format(network=network),
+            )
+        except Exception as exc:
+            logger.warning("wallet handover: notice not delivered uid=%s: %s", account["telegram_id"], exc)
+    if any(account["was_running"] for account in detached):
+        await _reply_loc(
+            update.message,
+            "⚠️ Another Telegram account was running a strategy on this wallet. It was stopped, but it could "
+            "not cancel its orders or close its position. Check your open orders and positions now.",
+        )
+
+
 async def _handle_wallet_flow(update, context, telegram_id, text):
     await run_blocking(hydrate_wallet_flow_context, context, int(telegram_id))
     flow = context.user_data.get("wallet_flow")
@@ -1517,29 +1578,54 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
             await run_blocking(clear_wallet_pending_flow, int(telegram_id))
             await _reply_loc(update.message, "⚠️ Session expired. Tap the Wallet button to start again.")
             return True
+        refusal = await run_blocking(wallet_change_refusal, telegram_id, main_addr)
+        if refusal:
+            # The flow stays open: the same address can be sent again after stopping.
+            await _reply_loc(update.message, "❌ {msg}", msg=refusal)
+            return True
+        # The address is public, so a pasted one proves nothing. Only its owner
+        # can register this bot's signer on Nado. The pending signer is kept on
+        # a refusal, so sending the address again retries.
+        network = await active_network(telegram_id)
+        registered = None
+        if network:
+            registered = await run_blocking_sdk_capped(
+                read_signer_registration, telegram_id, main_addr, linked_addr, network,
+                timeout_seconds=_SIGNER_CHECK_CEILING_SECONDS, default=None,
+            )
+        if registered is None:
+            await _reply_loc(
+                update.message,
+                "⏳ Could not check your trading key on Nado right now. Nothing was linked. "
+                "Send your wallet address again in a minute.",
+            )
+            return True
+        if not registered:
+            await _reply_loc(
+                update.message,
+                "❌ Nado {network} does not show this bot's trading key for that address yet. "
+                "Nothing was linked. Check the address, save the key on Nado and confirm the "
+                "wallet transaction, then send the address again.",
+                network=network,
+            )
+            return True
         pk_bytes = pk_hex.encode("utf-8")
         ciphertext = encrypt_with_server_key(pk_bytes)
-        save_linked_signer(telegram_id, main_addr, linked_addr, ciphertext)
+        await run_blocking(save_linked_signer, telegram_id, main_addr, linked_addr, ciphertext)
         # SECURITY: append-only audit trail for a sensitive key event.
         try:
             from src.nadobro.users.audit_log import record_audit_event
 
-            record_audit_event(telegram_id, "wallet_linked", f"signer={linked_addr}")
+            await run_blocking(record_audit_event, telegram_id, "wallet_linked", f"signer={linked_addr}")
         except Exception:
             pass
-        # SECURITY: delete the chat message that displayed the 1CT private key —
-        # it's now encrypted at rest and registered on Nado, so leaving the
-        # plaintext key in chat history is pure downside.
-        connect_msg = context.user_data.pop("wallet_connect_msg", None)
-        if connect_msg:
-            try:
-                await context.bot.delete_message(
-                    chat_id=connect_msg.get("chat_id"),
-                    message_id=connect_msg.get("message_id"),
-                )
-            except Exception:
-                pass
-        for key in ("wallet_flow", "wallet_linked_signer_pk", "wallet_main_address", "wallet_linked_signer_address"):
+        # SECURITY: the signer is now encrypted at rest and registered on Nado,
+        # so leaving it readable in chat history is pure downside.
+        await remove_key_messages(context.bot, telegram_id)
+        # Previews built on the previous wallet must not trade with this one.
+        await leave_typed_confirms(context, telegram_id)
+        for key in ("wallet_flow", "wallet_linked_signer_pk", "wallet_main_address", "wallet_linked_signer_address",
+                    "trade_card_session", "pending_trade", "vol_fee_quote", "vault_confirm"):
             context.user_data.pop(key, None)
         await run_blocking(clear_wallet_pending_flow, int(telegram_id))
         await _delete_user_message(update)
@@ -1549,6 +1635,7 @@ async def _handle_wallet_flow(update, context, telegram_id, text):
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=persistent_menu_kb(),
         )
+        await _hand_over_wallet(update, context, telegram_id, main_addr, network)
         return True
 
     return False
@@ -1585,6 +1672,57 @@ def _should_update_streaming_draft(text: str, last_len: int, last_ts: float, now
     return text[-1].isspace() or text[-1] in ".,;:!?)]}\n"
 
 
+# Digits with an optional decimal point and exponent; commas only as exact thousands
+# groups, so a decimal comma ("0,0215") is asked for again and never misread.
+_TYPED_AMOUNT = re.compile(r"(?:\d+|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?(?:e[+-]?\d{1,2})?|\.\d+", re.IGNORECASE)
+
+
+def _alert_target(text: str, condition: str) -> float | None:
+    """The alert level in ``text``, or None when it is not clearly one number.
+
+    A price or PnL may carry ``$``, a funding rate ``%``. A price must be above 0."""
+    raw = "".join(text.split()) if re.fullmatch(r"\s*[-+$\s]*\S+\s*%?\s*", text) else ""
+    funding = condition.startswith("funding")
+    sign, body = re.fullmatch(r"([-+]?\$?[-+]?)(.*)", raw).groups()
+    if funding:
+        body = body.removesuffix("%")
+    if (funding and "$" in sign) or len(sign.replace("$", "")) > 1 or not _TYPED_AMOUNT.fullmatch(body):
+        return None
+    value = float(body.replace(",", "")) * (-1.0 if "-" in sign else 1.0)
+    if not math.isfinite(value) or (value <= 0 and condition in ("above", "below")):
+        return None
+    return value
+
+
+CARD_WAITS_FOR_A_NUMBER = (
+    "⌨️ Your trade card is waiting for a number, like `0\\.05`\\. "
+    "Type it, or tap *🏠 Home* to do something else\\."
+)
+
+
+async def _handle_trade_card_text(update, context, telegram_id, text) -> bool:
+    """Typed text for the guided card: only while the user is on it, only a number.
+
+    A command is obeyed instead ("close all" used to vanish), and anything else gets
+    a visible answer. Neither renews the card's 15 minutes; a valid number does."""
+    session = _get_trade_card_session(context)
+    if not session or session.get("text_input_paused") or session.get("state") not in TRADE_CARD_TEXT_STATES:
+        return False
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if math.isfinite(value) and value > 0:
+        # The card's own preview may come next: "confirm" must not mean an older one.
+        await leave_typed_confirms(context, telegram_id)
+        return await handle_trade_card_text_input(update, context, telegram_id, text)
+    if await run_blocking(_is_chat_command, text, session.get("network") or "mainnet"):
+        pause_trade_card_input(context)
+        return False
+    await _reply_loc(update.message, CARD_WAITS_FOR_A_NUMBER, parse_mode=ParseMode.MARKDOWN_V2)
+    return True
+
+
 async def _handle_pending_alert(update, context, telegram_id, text):
     pending = context.user_data.get("pending_alert")
     if not pending:
@@ -1592,16 +1730,20 @@ async def _handle_pending_alert(update, context, telegram_id, text):
 
     product = pending["product"]
     pre_selected_condition = pending.get("condition")
-    context.user_data.pop("pending_alert", None)
-
     valid_conditions = ("above", "below", "funding_above", "funding_below", "pnl_above", "pnl_below")
+    words = text.lower().split(maxsplit=1) or [""]
 
+    if words[0] not in valid_conditions and await run_blocking(_is_chat_command, text, "mainnet"):
+        context.user_data.pop("pending_alert", None)
+        return False
+
+    # The prompt stays armed until an alert exists: one typo used to end it, and the
+    # corrected price then created nothing (ui-alert-typo-drops-pending).
     if pre_selected_condition:
         # Condition was picked via button — user only enters target value
         condition = pre_selected_condition
-        try:
-            target = float(text.strip())
-        except ValueError:
+        target = _alert_target(text, condition)
+        if target is None:
             await _reply_loc(update.message,
                 "⚠️ Invalid value\\. Please enter a number\\.",
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -1609,29 +1751,20 @@ async def _handle_pending_alert(update, context, telegram_id, text):
             return True
     else:
         # Legacy flow: user types "above 100000"
-        try:
-            parts = text.lower().split()
-            condition = parts[0]
-            target = float(parts[1])
-        except (ValueError, IndexError):
+        condition = words[0]
+        target = _alert_target(words[1], condition) if len(words) == 2 else None
+        if condition not in valid_conditions or target is None:
             await _reply_loc(update.message,
                 "⚠️ Invalid format\\. Use: `above 100000` or `below 90000`",
                 parse_mode=ParseMode.MARKDOWN_V2,
             )
             return True
 
-    if condition not in valid_conditions:
-        await _reply_loc(update.message,
-            "⚠️ Invalid condition\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-        return True
-
     # Defensive wrap: an unhandled exception here was the root cause of the
     # "I can't create alerts" bug — any DB failure crashed the handler with
     # no user-visible reply. (Audit 2026-05.)
     try:
-        result = create_alert(telegram_id, product, condition, target)
+        result = await run_blocking(create_alert, telegram_id, product, condition, target)
     except Exception:
         logger.exception(
             "alert create failed user=%s product=%s condition=%s",
@@ -1644,12 +1777,8 @@ async def _handle_pending_alert(update, context, telegram_id, text):
         )
         return True
     if result["success"]:
-        if condition.startswith("funding"):
-            target_str = f"{target:,.4f}%"
-        elif condition.startswith("pnl"):
-            target_str = f"${target:,.2f}"
-        else:
-            target_str = f"${target:,.2f}"
+        context.user_data.pop("pending_alert", None)
+        target_str = alert_target_text(condition, target)
         await _reply_loc(update.message, 
             f"✅ Alert set\\!\n"
             f"{escape_md(result['product'])} {escape_md(condition)} "
@@ -1664,6 +1793,33 @@ async def _handle_pending_alert(update, context, telegram_id, text):
             reply_markup=persistent_menu_kb(),
         )
     return True
+
+
+def _is_chat_command(text: str, network: str) -> bool:
+    """Is this a request to the bot, not a failed attempt at the number asked for?
+
+    Deliberately narrow: whatever is not recognised is asked for again. Nothing
+    that starts like a number passes, and neither does "sl 1.5", which the chat
+    would apply to a live position without a confirmation. A desk order counts when
+    it names a product and a size; the desk shows its own confirm card. Sync, and it
+    may load the product catalog: call it via run_blocking."""
+    words = text.split()
+    if not words or not words[0][0].isalpha():
+        return False
+    if not any(ch.isdigit() for ch in text):
+        return len(words) >= 2 or text.lower() == "stop"
+    managed = parse_position_management_intent(text, network=network)
+    if managed:
+        return managed.get("action") in ("close_all", "limit_close", "close_market")
+    if parse_interaction_intent(text, network=network):
+        return True
+    from src.nadobro.trading import desk_parser, desk_plans
+
+    if not desk_parser.looks_like_desk_text(text):
+        return False
+    perps, spots = desk_plans.resolve_catalogs(network)
+    order = desk_parser.parse_desk_intent(text, perp_symbols=perps, spot_symbols=spots, allow_llm=False)
+    return order.plan is not None and not order.clarify
 
 
 async def _handle_pending_strategy_input(update, context, telegram_id, text):
@@ -1721,12 +1877,19 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     # directional_bias is only a numeric field for Mid Mode; other strategies
     # use the discrete neutral/long/short string set via set_text.
     if field == "directional_bias" and strategy != "mid":
-        context.user_data.pop("pending_strategy_input", None)
+        await leave_strategy_prompt(context, telegram_id)
         return False
 
     try:
         value = float(text.strip())
+        if not math.isfinite(value):     # "nan" passes every range check below
+            raise ValueError(text)
     except (TypeError, ValueError):
+        _cmd_user = await run_blocking(get_user, telegram_id)
+        _cmd_net = _cmd_user.network_mode.value if _cmd_user else "mainnet"
+        if await run_blocking(_is_chat_command, str(text or "").strip(), _cmd_net):
+            await leave_strategy_prompt(context, telegram_id)
+            return False
         await _reply_loc(update.message,
             "⚠️ Invalid value\\. Please enter a number\\. Example: `1\\.2`",
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -1802,7 +1965,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         "dn_hold_seconds": (60, 86400),
         "dn_cycles": (1, 100),
         "mm_leverage_override": (1, 50),
-        "mm_duration_minutes": (1, 14400),
+        "mm_duration_minutes": (0, 14400),   # 0 = until stopped
         "twap_pause_move_bp": (0, 5000),
     }
     # The trigger Reverse Grid arms ``levels`` rungs on EACH side and Nado holds at
@@ -1835,12 +1998,22 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         except Exception:  # noqa: BLE001 - degrade to the global cap
             hi = 50
         lo = 1
-    if value < lo or value > hi:
+    from src.nadobro.strategy.engine_runtime import running_terms
+    from src.nadobro.handlers.strategy_handler import (
+        _align_session_size, _conf_for_card, _next_start_note, _zero_turns_it_off,
+    )
+
+    # A typed 0.5 is neither "until stopped" (0) nor a whole minute: it used to be
+    # possible to store a 30-second cap.
+    _part_minute = field == "mm_duration_minutes" and 0 < value < 1
+    if (value < lo or value > hi or _part_minute) and not _zero_turns_it_off(strategy, field, value):
         if field == "mm_leverage_override" and _lev_product:
             msg = (
                 f"⚠️ Max leverage for {escape_md(_lev_product)} is {hi}x\\. "
                 f"Enter 1–{hi}\\."
             )
+        elif _part_minute:
+            msg = "⚠️ Enter 1 minute or more, or `0` to run until you stop it\\."
         else:
             msg = f"⚠️ Value out of range\\. Allowed: {escape_md(str(lo))} to {escape_md(str(hi))}"
         await _reply_loc(update.message,
@@ -1861,20 +2034,18 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
             cfg[field] = int(value)
         else:
             cfg[field] = value
-        if field == "notional_usd":
-            from src.nadobro.users.settings_service import sync_cycle_notional_with_margin
-
-            sync_cycle_notional_with_margin(strategies, strategy)
+        _align_session_size(strategies, strategy, field)
 
     network, settings = update_user_settings(telegram_id, _mutate)
-    conf = settings.get("strategies", {}).get(strategy, {})
+    conf = _conf_for_card(settings, strategy, context, network)
     context.user_data.pop("pending_strategy_input", None)
     await run_blocking(clear_strategy_pending_input, int(telegram_id))
     continue_callback = f"strategy:config:{strategy}"
     if section:
         continue_callback = f"strategy:config_section:{strategy}:{section}"
     await _reply_loc(update.message, 
-        fmt_strategy_update(strategy, network, conf),
+        fmt_strategy_update(strategy, network, conf, field)
+        + _next_start_note(field, value, await run_blocking(running_terms, telegram_id, network, strategy)),
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⚙️ Continue Editing", callback_data=continue_callback)],
@@ -2169,6 +2340,10 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
     route = str(result.get("route") or "unknown")
     increment_counter(f"managed_agent.route.{route}")
     reply_markup = persistent_menu_kb() if result.get("show_menu") else None
+    if route == "strategy_start_card":
+        context.user_data[f"strategy_pair:{result['strategy']}"] = result["product"]
+        reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "▶ Open start card", callback_data=f"strategy:preview:{result['strategy']}")]])
     raw = (result.get("response") or "").strip() or "Done."
     if route == "analysis":
         answer_mode = str(result.get("mode") or answer_mode_for_text(text))
@@ -2194,6 +2369,17 @@ async def _handle_pending_text_close_all_confirmation(update, context, telegram_
         return False
 
     normalized = (text or "").strip().lower()
+    confirm_words = ("confirm", "yes", "y", "execute", "close all")
+    if isinstance(pending, dict) and pending_expired(pending, TEXT_CLOSE_ALL_PENDING_TTL_SECONDS):
+        context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
+        if normalized not in confirm_words or normalized == "close all":
+            return False  # nothing is pending any more: "close all" asks afresh
+        await _reply_loc(update.message,
+            "⌛ That close\\-all request expired\\. Nothing was sent\\. Send it again if you still want it\\.",
+            parse_mode=ParseMode.MARKDOWN_V2,
+            reply_markup=persistent_menu_kb(),
+        )
+        return True
     if normalized in ("cancel", "no", "n", "abort"):
         context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
         await _reply_loc(update.message, 
@@ -2219,7 +2405,7 @@ async def _handle_pending_text_close_all_confirmation(update, context, telegram_
         )
         return True
 
-    if normalized not in ("confirm", "yes", "y", "execute", "close all"):
+    if normalized not in confirm_words:
         await _reply_loc(update.message, 
             "Type `confirm` to close all positions or `cancel` to discard\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -2257,7 +2443,7 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
 
     if action == "close_all":
         # Bound to the network this prompt was built on (PREVIEW-NETWORK-BIND).
-        context.user_data[PENDING_TEXT_CLOSE_ALL_KEY] = {"network": network}
+        context.user_data[PENDING_TEXT_CLOSE_ALL_KEY] = {"network": network, "_ts": time.time()}
         await _reply_loc(update.message, 
             fmt_close_all_confirm() + "\n\nType `confirm` to execute or `cancel` to discard\\.",
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -2269,7 +2455,12 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
         product = intent.get("product")
         if not product:
             return False
-        await execute_action_directly(update, context, telegram_id, {"type": "close_position", "product": product})
+        from src.nadobro.handlers.intent_handlers import prompt_text_close_confirmation
+
+        await prompt_text_close_confirmation(
+            update.message, context, telegram_id,
+            network=await active_network(telegram_id), product=str(product),
+        )
         return True
 
     return False

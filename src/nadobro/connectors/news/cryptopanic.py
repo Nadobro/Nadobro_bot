@@ -7,7 +7,7 @@ import os
 
 import requests
 
-from src.nadobro.connectors.news import NewsItem
+from src.nadobro.connectors.news import NewsItem, parse_iso_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -39,21 +39,13 @@ def fetch(limit: int = 10) -> list[NewsItem]:
             continue
         currencies = post.get("currencies") or []
         tickers = [c.get("code") for c in currencies if isinstance(c, dict) and c.get("code")]
-        published_raw = post.get("published_at") or ""
-        published_at = None
-        try:
-            from email.utils import parsedate_to_datetime
-
-            published_at = parsedate_to_datetime(published_raw).timestamp() if published_raw else None
-        except Exception:
-            published_at = None
         out.append(
             NewsItem(
                 title=title,
                 url=url,
                 source="CryptoPanic",
                 category="crypto",
-                published_at=published_at,
+                published_at=parse_iso_timestamp(post.get("published_at")),
                 tickers=tickers,
             )
         )

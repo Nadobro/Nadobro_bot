@@ -982,6 +982,15 @@ def list_perp_names(network: str = "mainnet", client=None, refresh: bool = False
     return [name for name, _ in entries]
 
 
+def cached_perp_names() -> set[str]:
+    """Perp names of every network, CACHE ONLY: chat routing runs on the event loop."""
+    return {
+        str(name)
+        for entry in list(_catalog_cache.values())
+        for name in ((entry.get("data") or {}).get("perps") or {})
+    }
+
+
 def list_dn_product_names(network: str = "mainnet", client=None, refresh: bool = False) -> list[str]:
     catalog = get_dn_pair_catalog(network=network, client=client, refresh=refresh)
     entries = list((catalog.get("pairs") or {}).items())

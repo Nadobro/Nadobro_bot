@@ -7,7 +7,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.nadobro.handlers.orders_view import cancel_callback_for, order_kind_label, sorted_orders
 from src.nadobro.handlers.network_guard import bind_cb, normalize_network
-from src.nadobro.utils.visual import b, divider, esc, money, pct, pnl_dot, signed_money
+from src.nadobro.utils.visual import b, divider, esc, money, pct, pnl_dot, price_text, signed_money
 from src.nadobro.handlers import ui
 
 # Per the workflow plan: Positions and Orders share a single screen with
@@ -70,19 +70,20 @@ def render_positions_view(
         direction = "📈 long" if is_long else "📉 short"
         product_id = pos.get("product_id")
         mark_price = marks.get(int(product_id)) if product_id is not None else None
-        mark_str = money(mark_price) if mark_price is not None else "—"
+        mark_str = f"${price_text(mark_price)}" if mark_price is not None else "—"
         est_pnl = _dec(pos.get("est_pnl"))
         upnl_pct = pos.get("upnl_pct")
         pct_part = f" ({pct(_dec(upnl_pct))})" if upnl_pct is not None else ""
         liq_val = pos.get("est_liq_price")
+        liq_str = f"${price_text(_dec(liq_val))}" if liq_val is not None else "—"
         leverage = pos.get("leverage")
         leverage_str = f"{_dec(leverage):g}x" if leverage is not None else "—"
         lines.extend([
             f"{idx}. {b(symbol)}  {direction} · {margin} · {leverage_str}",
-            f"    Entry {money(_dec(pos.get('avg_entry_price')))} → Mark {mark_str}",
+            f"    Entry ${price_text(_dec(pos.get('avg_entry_price')))} → Mark {mark_str}",
             f"    Size {abs(_dec(pos.get('amount')))} · Value {money(_dec(pos.get('notional_value')))}",
             f"    uPnL {pnl_dot(est_pnl)} {signed_money(est_pnl)}{pct_part}"
-            f" · Liq {money(_dec(liq_val)) if liq_val is not None else '—'}",
+            f" · Liq {liq_str}",
             "",
         ])
     if not positions:
@@ -97,7 +98,7 @@ def render_positions_view(
         lines.append(
             f"{idx}. {b(symbol)}  {side} · {esc(kind)} · "
             f"size {abs(_dec(order.get('amount') or order.get('size')))} @ "
-            f"{money(_dec(order.get('price') or order.get('limit_price')))}"
+            f"${price_text(_dec(order.get('price') or order.get('limit_price')))}"
         )
         if snapshot_network is not None:
             order_action_rows.append(

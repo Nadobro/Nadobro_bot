@@ -11,10 +11,11 @@ Implemented in Phase 1.
 from __future__ import annotations
 
 import abc
+import asyncio
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import AsyncIterator, List, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, List, Optional
 
 from src.nadobro.engine.types import OrderType, TradeType
 from src.nadobro.utils.env import env_int
@@ -33,6 +34,19 @@ from src.nadobro.utils.env import env_int
 # must not resize orders as a side effect). <=0 disables it. Read at call time so
 # a redeploy — or a test monkeypatch — picks up the new value.
 _OPENING_CAP_PER_CYCLE = env_int("NADO_MAX_OPENINGS_PER_CYCLE", 20)
+
+
+# Placements still being sent or tracked, for every adapter in the process. Each is
+# its own task, so cancelling the caller (SIGTERM, a cycle timeout) cannot stop an
+# order that is already on its way from being tracked and linked to its run.
+inflight_placements: set["asyncio.Task[Any]"] = set()
+
+
+def track_inflight(step: Coroutine[Any, Any, Any]) -> "asyncio.Task[Any]":
+    task = asyncio.ensure_future(step)
+    inflight_placements.add(task)
+    task.add_done_callback(inflight_placements.discard)
+    return task
 
 
 class OrderState(Enum):
@@ -63,6 +77,11 @@ class AdapterThrottled(AdapterError):
     the budget until reads also 429 and the gateway circuit opens (prod 2026-09-04)."""
 
 
+class AdapterClosed(AdapterThrottled):
+    """The strategy is stopping, so the entry was NOT sent. A throttle subclass on
+    purpose: every caller already treats that as "not placed, not a failure"."""
+
+
 @dataclass
 class NadoOrder:
     id: str
@@ -81,6 +100,22 @@ class NadoOrder:
         if self.filled_base <= 0:
             return None
         return self.filled_quote / self.filled_base
+
+
+class AdapterOutcomeUnknown(AdapterError):
+    """A placement was SENT but the venue's reply was lost: the order may be live.
+
+    Never retry it — a re-send is a second order. ``order`` is the order as the
+    adapter now tracks it (its id is ``digest``, computed before sending):
+    adopt it and poll ``order_status`` like any placed order; the adapter reports
+    it gone only once the venue can no longer accept it. ``order`` is ``None``
+    only when the digest could not be computed, and then nothing can be tracked."""
+
+    def __init__(self, message: str, *, digest: Optional[str] = None,
+                 order: Optional[NadoOrder] = None) -> None:
+        super().__init__(message)
+        self.digest = digest
+        self.order = order
 
 
 @dataclass
@@ -136,6 +171,10 @@ class NadoAdapterBase(abc.ABC):
 
     connector_name: str = "nado"
 
+    # False = an opening order that the venue finds too small is refused, not grown
+    # to the venue minimum. The Desk sets it: its user confirmed an exact size.
+    grow_openings: bool = True
+
     # -- per-cycle placement budget (see _OPENING_CAP_PER_CYCLE) --------------
     # State is lazy (getattr-defaulted) so every concrete adapter — live,
     # simulated, or a test double — inherits the budget without changing its
@@ -167,6 +206,30 @@ class NadoAdapterBase(abc.ABC):
         self._reads_throttled_last_cycle = int(getattr(self, "_cycle_reads_throttled", 0))
         self._cycle_reads_throttled = 0
         self._status_epoch = int(getattr(self, "_status_epoch", 0)) + 1
+
+    # -- stopping (lifecycle-tick-places-after-stop) --------------------------
+    # Stop runs beside the tick that is placing the ladder. Once closed, an entry
+    # is refused wherever it comes from (a new executor, a grid rung, a trigger);
+    # exits and protective stops still pass, so a position can always be closed.
+    def close_openings(self) -> None:
+        """Refuse every exposure-growing placement until :meth:`open_openings`."""
+        self._openings_closed = True
+
+    def open_openings(self) -> None:
+        self._openings_closed = False
+        self._late_openings_disowned = False
+
+    def disown_late_openings(self) -> None:
+        """Stop has finished: an entry whose reply arrives from now on has no owner,
+        so the adapter cancels it itself."""
+        self._late_openings_disowned = True
+
+    def openings_closed(self) -> bool:
+        return bool(getattr(self, "_openings_closed", False))
+
+    def _refuse_if_closed(self, op: str) -> None:
+        if self.openings_closed():
+            raise AdapterClosed(f"{op} not sent: the strategy is stopping")
 
     def _note_read_throttled(self) -> None:
         """Record one open-orders read this cycle that the venue budget denied
@@ -202,6 +265,8 @@ class NadoAdapterBase(abc.ABC):
         requote placements. Controllers consult this to DEFER further OPENING
         quotes (never a reducing/exit quote) to the next cycle. Cap <=0 disables
         the bound entirely."""
+        if self.openings_closed():
+            return True
         cap = _OPENING_CAP_PER_CYCLE
         if cap <= 0:
             return False
@@ -245,7 +310,7 @@ class NadoAdapterBase(abc.ABC):
         executor stays ACTIVE, never FAILED). The HARD rails are unaffected: cancel_order
         and place_stop_order never raise AdapterThrottled, and the session SL/TP rail runs
         outside the engine on_tick path."""
-        return int(getattr(self, "_cycle_executes_throttled", 0)) > 0
+        return self.openings_closed() or int(getattr(self, "_cycle_executes_throttled", 0)) > 0
 
     @abc.abstractmethod
     async def place_order(
@@ -336,12 +401,12 @@ class NadoAdapterBase(abc.ABC):
         order. Replaces a resting quote with NO gap between the cancel and the
         re-place, and for ONE execute round trip instead of two.
 
-        Failure is atomic and TOTAL: on any error this raises
-        :class:`AdapterError`, and because the venue processes the request as
-        one unit, a failure means the OLD order is still resting and nothing new
-        was placed. That invariant is what lets a caller fall back to the
-        classic cancel-then-place safely — a fused replace can never leave a
-        half-done state, so it is never worse than doing the two separately.
+        A REJECTION is atomic and TOTAL: this raises :class:`AdapterError`, the
+        OLD order is still resting and nothing new was placed, so a caller may
+        fall back to the classic cancel-then-place. A LOST REPLY is not a
+        rejection: it raises :class:`AdapterOutcomeUnknown`, the old order may be
+        gone and the new one (``exc.order``) may be live. Adopt that order; never
+        fall back, a second placement could be a second quote.
 
         Concrete default raises ``NotImplementedError``: only the live adapter
         (and the test doubles that exercise replace) implement it, and no
@@ -450,6 +515,20 @@ class NadoAdapterBase(abc.ABC):
         digest as its ``id``. Concrete default raises ``NotImplementedError``."""
         raise NotImplementedError
 
+    #: Set by the engine for a strategy run. Awaited with a reader of the account's signed
+    #: size: ``own_share``'s answer.
+    own_part: Optional[Callable[
+        [Callable[[], Awaitable[Optional[Decimal]]]], Awaitable[Optional[tuple[Decimal, Decimal]]]]] = None
+
+    async def own_share(self, trading_pair: str) -> Optional[tuple[Decimal, Decimal]]:
+        """``(the run's signed part, the account's signed size)`` on ``trading_pair``, while
+        somebody else's position (the user's, a copy's, the Desk's) is netted into the same
+        number. None = no such position is known, so ``held_base`` is the run's. RAISES when
+        unreadable."""
+        if self.own_part is None:
+            return None
+        return await self.own_part(lambda: self.held_base(trading_pair))
+
     async def held_base(self, trading_pair: str) -> Optional[Decimal]:
         """Base units of ``trading_pair`` the account ACTUALLY holds, per the
         VENUE — the spot balance for a spot product, the signed position size for
@@ -467,6 +546,18 @@ class NadoAdapterBase(abc.ABC):
         than conclude "flat" from a failed read.
         """
         return None
+
+    def balance_not_listed(self, trading_pair: str) -> bool:
+        """True when the last ``held_base`` returned ``None`` because the venue
+        ANSWERED and simply does not list the coin (an account that never held it),
+        rather than because the read failed. Only for "may I open?"."""
+        return False
+
+    def fill_is_final(self, order_id: str) -> bool:
+        """Is the CANCELLED that ``order_status`` last returned for this order the
+        last word on its size? False while the fills archive may still list a fill
+        that beat the cancel: asking again can then show more filled."""
+        return True
 
     async def funding_since(self, trading_pair: str, since_ts: float) -> Decimal:
         """Net funding the user has *received* on ``trading_pair`` since

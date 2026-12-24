@@ -66,6 +66,21 @@ def _alerts_table(network: str) -> str:
     return f"alerts_{network}"
 
 
+def _linked_wallet_only(col: str, user_id: int) -> str:
+    """SQL condition: the row belongs to the wallet the user has linked now.
+
+    A user can unlink one wallet and link another; their totals and history are
+    the linked wallet's. ``col`` holds a subaccount hex or an owner address, so
+    only the owner part (0x + 40) is compared: isolated children share it. Rows
+    without a recorded wallet stay visible, and so does everything while no
+    wallet is linked."""
+    return (
+        f"(COALESCE({col}, '') = '' OR left(lower({col}), 42) = COALESCE("
+        f"(SELECT NULLIF(lower(main_address), '') FROM users WHERE telegram_id = {int(user_id)}), "
+        f"left(lower({col}), 42)))"
+    )
+
+
 def init_db():
     from src.nadobro.db import init_db as _init
     _init()
@@ -668,6 +683,21 @@ def pause_copy_mirror(mirror_id: int):
     )
 
 
+def pause_copy_mirrors(mirror_ids: list[int]) -> list[int]:
+    """Pause these mirrors in one statement and return the ones that are paused now. Safe
+    to repeat after a lost connection."""
+    def _pause(cur):
+        cur.execute(
+            """UPDATE copy_mirrors SET paused = true
+               WHERE id = ANY(%s) AND active = true AND NOT stop_requested
+               RETURNING id""",
+            ([int(i) for i in mirror_ids],),
+        )
+        return [int(r["id"]) for r in cur.fetchall()]
+
+    return run_transaction(_pause)
+
+
 def resume_copy_mirror(mirror_id: int):
     execute(
         "UPDATE copy_mirrors SET paused = false WHERE id = %s AND active = true",
@@ -773,7 +803,8 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
                           margin_per_trade: float = 50.0, max_leverage: float = 10.0,
                           cumulative_stop_loss_pct: float = 50.0,
                           cumulative_take_profit_pct: float = 100.0,
-                          total_allocated_usd: float = 500.0) -> Optional[int]:
+                          total_allocated_usd: float = 500.0,
+                          follower_address: Optional[str] = None) -> Optional[int]:
     # UNIQUE(user_id, trader_id, network) routes every restart through this
     # upsert, so the DO UPDATE must reset the WHOLE accounting spine — a
     # restart that kept the previous run's cumulative_fees_usd started the
@@ -796,10 +827,11 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
         # owns this mirror until it has flattened. A restart must never reset
         # accounting and resume new opens over a tracked copy position.
         cur.execute(
-            """SELECT id FROM copy_mirrors
+            """SELECT id, active, stop_requested FROM copy_mirrors
                WHERE user_id = %s AND trader_id = %s AND network = %s
                  AND (
-                   stop_requested = true
+                   active = true
+                   OR stop_requested = true
                    OR EXISTS (
                      SELECT 1 FROM copy_positions p
                      WHERE p.mirror_id = copy_mirrors.id AND p.status = 'open'
@@ -809,6 +841,10 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
             (int(user_id), int(trader_id), network),
         )
         pending = cur.fetchone()
+        if pending and pending.get("active") and not pending.get("stop_requested"):
+            # A healthy copy, running or paused. Stopping it is the user's decision, and
+            # the upsert below would reset its accounting under the open positions.
+            return None
         if pending:
             # Rehydrate a legacy inactive orphan into the same flatten-only
             # retry path as a current failed stop. This query is under the
@@ -824,14 +860,16 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
         cur.execute(
             """INSERT INTO copy_mirrors
                (user_id, trader_id, network, margin_per_trade, max_leverage,
-                cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd, active)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true)
+                cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd,
+                follower_address, active)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, true)
                ON CONFLICT (user_id, trader_id, network) DO UPDATE
                    SET margin_per_trade = EXCLUDED.margin_per_trade,
                        max_leverage = EXCLUDED.max_leverage,
                        cumulative_stop_loss_pct = EXCLUDED.cumulative_stop_loss_pct,
                        cumulative_take_profit_pct = EXCLUDED.cumulative_take_profit_pct,
                        total_allocated_usd = EXCLUDED.total_allocated_usd,
+                       follower_address = EXCLUDED.follower_address,
                        active = true,
                        paused = false,
                        auto_stopped_reason = NULL,
@@ -846,7 +884,8 @@ def create_copy_mirror_v2(user_id: int, trader_id: int, network: str,
                        stopped_at = NULL
                RETURNING id""",
             (user_id, trader_id, network, margin_per_trade, max_leverage,
-             cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd),
+             cumulative_stop_loss_pct, cumulative_take_profit_pct, total_allocated_usd,
+             follower_address),
         )
         row = cur.fetchone()
         return row["id"] if row else None
@@ -1014,7 +1053,7 @@ def settle_closed_manual_positions(user_id: int, network: str) -> None:
     execute(
         f"""
         WITH pos AS (
-          SELECT id, product_id, isolated, side, size AS psize, avg_entry_price, opened_at,
+          SELECT id, product_id, isolated, subaccount, side, size AS psize, avg_entry_price, opened_at,
                  LEAD(opened_at) OVER (PARTITION BY product_id, isolated ORDER BY opened_at) AS next_open
           FROM positions
           WHERE user_id = %s AND network = %s AND status = 'closed'
@@ -1034,8 +1073,10 @@ def settle_closed_manual_positions(user_id: int, network: str) -> None:
             AND t.strategy_session_id IS NULL AND COALESCE(t.source, 'manual') = 'manual'
             AND t.submission_idx IS NOT NULL
             AND t.status IN ('filled', 'closed', 'partially_filled')
-            AND (CASE WHEN p.side = 'long' THEN t.side IN ('short', 'sell')
-                      ELSE t.side IN ('long', 'buy') END)
+            AND (p.subaccount IS NULL OR t.subaccount IS NULL
+                 OR left(lower(p.subaccount), 42) = left(lower(t.subaccount), 42))
+            AND (CASE WHEN p.side = 'long' THEN lower(t.side) IN ('short', 'sell')
+                      ELSE lower(t.side) IN ('long', 'buy') END)
             AND COALESCE(t.filled_at, t.created_at) > p.opened_at
             AND COALESCE(t.filled_at, t.created_at) < COALESCE(p.next_open, now())
         ),
@@ -1130,6 +1171,34 @@ def set_mirror_session(mirror_id: int, session_id: int) -> None:
     )
 
 
+def set_mirror_follower(mirror_id: int, address: str) -> None:
+    """Record the wallet of a mirror that predates ``follower_address``."""
+    execute(
+        "UPDATE copy_mirrors SET follower_address = %s WHERE id = %s AND follower_address IS NULL",
+        (str(address).lower(), int(mirror_id)),
+    )
+
+
+def get_reentry_blocks(mirror_id: int) -> list:
+    """``{product_id, side}`` the user left on the venue during THIS run of the
+    mirror (starting a copy again resets ``created_at``, so it begins clean)."""
+    return query_all(
+        """SELECT DISTINCT p.product_id, p.side
+           FROM copy_positions p JOIN copy_mirrors m ON m.id = p.mirror_id
+           WHERE p.mirror_id = %s AND p.status = 'closed'
+             AND p.reentry_blocked AND p.closed_at >= m.created_at""",
+        (int(mirror_id),),
+    )
+
+
+def clear_reentry_block(mirror_id: int, product_id: int) -> None:
+    execute(
+        """UPDATE copy_positions SET reentry_blocked = false
+           WHERE mirror_id = %s AND product_id = %s AND reentry_blocked""",
+        (int(mirror_id), int(product_id)),
+    )
+
+
 def reduce_copy_position(
     position_id: int, new_size: float, new_leader_size: float, pnl_delta: float = 0.0
 ) -> None:
@@ -1176,7 +1245,9 @@ def grow_copy_position(
     )
 
 
-def close_copy_position(position_id: int, pnl: float = 0.0, reason: str = "leader_closed"):
+def close_copy_position(
+    position_id: int, pnl: float = 0.0, reason: str = "leader_closed", block_reentry: bool = False
+):
     """Close a copy position, folding the final slice into the whole-trade
     accumulators.
 
@@ -1188,6 +1259,8 @@ def close_copy_position(position_id: int, pnl: float = 0.0, reason: str = "leade
     racing sync paths) matches 0 rows instead of double-counting. The separate
     mirror ledger (``copy_mirrors.cumulative_pnl``) already booked this slice via
     ``_settle_copy_close`` and is untouched here.
+
+    ``block_reentry``: see :func:`get_reentry_blocks`.
     """
     execute(
         """UPDATE copy_positions
@@ -1195,9 +1268,10 @@ def close_copy_position(position_id: int, pnl: float = 0.0, reason: str = "leade
                pnl = COALESCE(pnl, 0) + %s,
                closed_size = COALESCE(closed_size, 0) + COALESCE(size, 0),
                closed_at = %s,
-               close_reason = %s
+               close_reason = %s,
+               reentry_blocked = %s
            WHERE id = %s AND status = 'open'""",
-        (pnl, datetime.now(timezone.utc).isoformat(), reason, position_id),
+        (pnl, datetime.now(timezone.utc).isoformat(), reason, bool(block_reentry), position_id),
     )
 
 
@@ -1222,7 +1296,7 @@ def get_latest_copy_snapshot(trader_id: int, network: str) -> Optional[dict]:
 
 _STRATEGY_SESSION_INSERT_COLS = frozenset({
     "user_id", "strategy", "product_id", "product_name", "network",
-    "started_at", "status", "config_snapshot",
+    "started_at", "status", "config_snapshot", "subaccount",
 })
 
 
@@ -1232,6 +1306,13 @@ def insert_strategy_session(data: dict) -> Optional[int]:
         filtered["started_at"] = datetime.now(timezone.utc).isoformat()
     if "status" not in filtered:
         filtered["status"] = "running"
+    if "subaccount" not in filtered and filtered.get("user_id") is not None:
+        try:
+            owner = query_one("SELECT main_address FROM users WHERE telegram_id = %s", (filtered["user_id"],))
+            if owner and owner.get("main_address"):
+                filtered["subaccount"] = str(owner["main_address"]).lower()
+        except Exception:  # policy: degrade-ok(NULL = wallet unknown; learned later from the run's own orders)
+            pass
     cols = list(filtered.keys())
     vals = [filtered[c] for c in cols]
     query = pgsql.SQL("INSERT INTO strategy_sessions ({}) VALUES ({}) RETURNING id").format(
@@ -1243,6 +1324,28 @@ def insert_strategy_session(data: dict) -> Optional[int]:
         vals,
     )
     return row["id"] if row else None
+
+
+def stamp_session_wallets(user_id: int, network: str) -> None:
+    """Record the wallet of sessions started before it was stored, learned from
+    fills of orders the run itself placed (never from a time-window guess)."""
+    execute(
+        f"""
+        UPDATE strategy_sessions s
+           SET subaccount = o.subaccount
+          FROM (
+            SELECT DISTINCT ON (t.strategy_session_id) t.strategy_session_id AS sid, t.subaccount
+              FROM {_trades_table(network)} t
+              JOIN strategy_sessions unknown ON unknown.id = t.strategy_session_id AND unknown.subaccount IS NULL
+              JOIN order_intents oi ON oi.order_digest = t.order_digest
+               AND (oi.value->>'strategy_session_id') = t.strategy_session_id::text
+             WHERE t.user_id = %s AND t.subaccount IS NOT NULL AND t.strategy_session_id IS NOT NULL
+             ORDER BY t.strategy_session_id, t.id
+          ) o
+         WHERE s.id = o.sid AND s.user_id = %s AND s.network = %s AND s.subaccount IS NULL
+        """,
+        (int(user_id), int(user_id), network),
+    )
 
 
 _STRATEGY_SESSION_UPDATE_COLS = frozenset({
@@ -1461,6 +1564,43 @@ def _session_match_where(session_id: int, user_id: Optional[int] = None) -> tupl
     )
 
 
+# One fill row as signed base. Rows spell the side long/short, a limit close BUY/SELL.
+_SIDE_SIGN = "(CASE WHEN lower(side) IN ('long', 'buy') THEN 1 WHEN lower(side) IN ('short', 'sell') THEN -1 ELSE 0 END)"
+_FILL_BASE = "ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))"
+
+
+def get_run_and_other_base_at(
+    session_id: int, user_id: int, network: str, product_id: int, *, at=None,
+) -> tuple[Decimal, Decimal]:
+    """``(run, other)``: the signed base a run held on one product from its own
+    counted fills, and what the account held beside it there (the position the run
+    started on top of, plus every venue fill since that is not counted in the run).
+    Up to ``at`` (``None`` = all fills). Raises when it cannot be read."""
+    row = query_one(
+        f"""
+        WITH run AS (
+          SELECT started_at, COALESCE((config_snapshot->>'baseline_size')::numeric, 0) AS baseline
+            FROM strategy_sessions WHERE id = %s
+        ), fills AS (
+          SELECT {_SIDE_SIGN} * {_FILL_BASE} AS base, submission_idx,
+                 COALESCE(filled_at, created_at) AS ts,
+                 (strategy_session_id = %s AND COALESCE(source, '') <> 'manual') IS TRUE AS counted
+            FROM {_trades_table(network)}
+           WHERE user_id = %s AND product_id = %s
+             AND status IN ('filled', 'closed', 'partially_filled')
+        )
+        SELECT COALESCE(SUM(base) FILTER (WHERE counted), 0) AS run,
+               COALESCE(SUM(base) FILTER (WHERE NOT counted AND submission_idx IS NOT NULL
+                                            AND ts >= (SELECT started_at FROM run)), 0)
+                 + COALESCE((SELECT baseline FROM run), 0) AS other
+          FROM fills
+         WHERE %s::timestamptz IS NULL OR ts <= %s
+        """,
+        (int(session_id), int(session_id), int(user_id), int(product_id), at, at),
+    ) or {}
+    return Decimal(str(row.get("run") or 0)), Decimal(str(row.get("other") or 0))
+
+
 def _session_realized_pnl(
     session_id: int, table: str, user_id: Optional[int] = None
 ) -> float:
@@ -1481,8 +1621,17 @@ def _derive_session_realized_pnl(
     where: str,
     params: list,
     session_id: int,
-) -> float | None:
-    """Replay this session's fills to realize closed legs while residual inventory remains.
+) -> float:
+    """Replay this session's fills to realize closed legs while residual inventory
+    remains (gross of fees, see ``_gross_realized``)."""
+    rows = _session_fill_rows(table, where, params, session_id)
+    realized = _gross_realized(rows)
+    _log_session_replay_diagnostics(session_id, rows, realized)
+    return realized
+
+
+def _session_fill_rows(table: str, where: str, params: list, session_id: int) -> list[dict]:
+    """A session's own counted fills in time order, as its PnL replay reads them.
 
     SESSION-PNL-CONTAMINATION (2026-07-27): a run reported realized +$205.72 when
     its own fills were worth ~$1.56. The replay had closed 0.03256 BTC against a
@@ -1496,9 +1645,7 @@ def _derive_session_realized_pnl(
     pinned here. This is the same class of leak the product+time-window fallback
     caused (see ``_session_match_where``), from the opposite direction.
     """
-    from src.nadobro.quant.portfolio_calculator import realized_pnl_windows_from_rows
-
-    rows = query_all(
+    return query_all(
         f"""
         SELECT
           COALESCE(NULLIF(product_id, 0), (
@@ -1520,16 +1667,66 @@ def _derive_session_realized_pnl(
         """,
         (int(session_id), *tuple(params), int(session_id)),
     )
+
+
+def _gross_realized(rows: list[dict]) -> float:
     # GROSS of fees (GRIDFAM-2026-09-27-RAIL-FEE-2X): the venue quote_filled is
     # net of fee, so pricing fills at |quote|/base baked the round-tripped fees
     # into realized PnL — and every consumer ALSO subtracts ``fees`` (the SL/TP
     # rail's session_pnl_net, the stored (realized - total_fees)/volume Cost/$1M).
     # Replay at the real match price; fees stay the standalone metric.
-    realized = float(
-        realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0
-    )
-    _log_session_replay_diagnostics(session_id, rows, realized)
-    return realized
+    from src.nadobro.quant.portfolio_calculator import realized_pnl_windows_from_rows
+
+    return float(realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0)
+
+
+# How far a fill's recorded time may sit from the venue read that first showed it:
+# the engine stamps a fill when its poll sees it, minutes late in a throttled cycle.
+FILL_TIME_SKEW_SECONDS = 300.0
+
+
+def get_run_fills_missing_from_position(
+    session_id: int, user_id: int, network: str, product_id: int, *, run_size: float, synced_ts: float,
+) -> dict | None:
+    """What a run's own fills changed since a stored position row was read, or
+    ``None`` when the row already reflects them all. ``run_size`` is the run's
+    signed size in that row.
+
+    Returns the signed ``base`` they added, their ``cost`` (sum of base x price)
+    and the ``realized`` PnL they booked. The missing fills are the newest ones
+    whose removal gives ``run_size``; the recorded times pick between several
+    such points (a close and re-entry of the same size) and decide alone when
+    none matches. Raises when the fills cannot be read."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    where, params = _session_match_where(session_id, user_id)
+    rows = [r for r in _session_fill_rows(_trades_table(network), where, params, int(session_id))
+            if int(r.get("product_id") or 0) == int(product_id)]
+    fills = [_fill_signed_base_price_ts(r, gross_of_fees=True) for r in rows]
+    size = Decimal(str(run_size))
+    held = sum((f[1] for f in fills if f), Decimal(0))
+    by_time, matches = 0, []
+    for k in range(len(rows) + 1):
+        if abs(held - size) <= Decimal("0.01") * max(abs(held), abs(size)):
+            matches.append(k)
+        if k == len(rows):
+            break
+        # +1: venue fill times are whole seconds, rounded down.
+        age = rows[-1 - k]["filled_at"].timestamp() + 1 - float(synced_ts)
+        if age <= -FILL_TIME_SKEW_SECONDS:
+            break
+        by_time += age > 0
+        fill = fills[-1 - k]
+        held -= fill[1] if fill else 0
+    missing = min(matches, key=lambda k: abs(k - by_time), default=by_time)
+    if not missing:
+        return None
+    newest = [f for f in fills[-missing:] if f]
+    return {
+        "base": float(sum(f[1] for f in newest)),
+        "cost": float(sum(f[1] * f[2] for f in newest)),
+        "realized": _gross_realized(rows) - _gross_realized(rows[:-missing]),
+    }
 
 
 # Realized PnL beyond this multiple of the session's own price range x traded
@@ -1621,22 +1818,12 @@ def get_session_live_metrics(
               -- The session's OWN net open base and signed cash flow, so PnL can
               -- be marked to the live mid against THIS run's position only (no
               -- account-aggregate contamination). base/quote prefer venue x18.
-              COALESCE(SUM(
-                CASE WHEN side = 'long'
-                       THEN  ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))
-                     WHEN side = 'short'
-                       THEN -ABS(COALESCE(NULLIF(base_filled_x18, 0) / 1e18, fill_size, size, 0))
-                     ELSE 0 END
-              ), 0) AS net_base,
-              COALESCE(SUM(
-                CASE WHEN side = 'short'
-                       THEN  ABS(COALESCE(NULLIF(quote_filled_x18, 0) / 1e18,
-                                          ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)))
-                     WHEN side = 'long'
-                       THEN -ABS(COALESCE(NULLIF(quote_filled_x18, 0) / 1e18,
-                                          ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)))
-                     ELSE 0 END
-              ), 0) AS signed_cash,
+              COALESCE(SUM({_SIDE_SIGN} * {_FILL_BASE}), 0) AS net_base,
+              COALESCE(SUM(-{_SIDE_SIGN} * ABS(COALESCE(
+                NULLIF(quote_filled_x18, 0) / 1e18,
+                ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
+              ))), 0) AS signed_cash,
+              EXTRACT(EPOCH FROM MAX(COALESCE(filled_at, created_at))) AS last_fill_ts,
               -- Realized PnL building blocks (flat-aware decision below). The
               -- venue per-match realized_pnl_x18 is authoritative; the recorder
               -- buy/sell cash-flow is ONLY equal to realized PnL when the run is
@@ -1649,11 +1836,7 @@ def get_session_live_metrics(
                 WHERE source = 'strategy' AND fill_price IS NOT NULL AND submission_idx IS NULL
               ) AS pending_sync,
               COALESCE(SUM(
-                CASE WHEN side = 'short'
-                       THEN  ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
-                     WHEN side = 'long'
-                       THEN -ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
-                     ELSE 0 END
+                -{_SIDE_SIGN} * ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
               ) FILTER (WHERE fill_price IS NOT NULL), 0) AS recorder_gross
             FROM {table}
             WHERE {where}
@@ -1683,6 +1866,7 @@ def get_session_live_metrics(
         "net_base": net_base,
         "signed_cash": float(row.get("signed_cash") or 0),
         "realized_pnl": realized,
+        "last_fill_ts": float(row.get("last_fill_ts") or 0),
     }
 
 
@@ -1744,16 +1928,17 @@ def get_account_realized_pnl_windows(user_id: int, network: str, now=None) -> di
     try:
         rows = query_all(
             f"""
-            SELECT DISTINCT ON (submission_idx)
+            SELECT DISTINCT ON (submission_idx, COALESCE(order_digest, ''))
                    product_id, side, fill_size, size, fill_price, price, isolated,
                    base_filled_x18, quote_filled_x18,
                    COALESCE(filled_at, created_at) AS filled_at
             FROM {table}
             WHERE user_id = %s
               AND submission_idx IS NOT NULL
+              AND {_linked_wallet_only('subaccount', user_id)}
               AND COALESCE(product_id, 0) <> 0
               AND status IN ('filled', 'closed', 'partially_filled')
-            ORDER BY submission_idx, COALESCE(filled_at, created_at), id
+            ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at), id
             """,
             (int(user_id),),
         )
@@ -1767,10 +1952,49 @@ def get_account_realized_pnl_windows(user_id: int, network: str, now=None) -> di
 # per-session results straight from the venue's own ledger (2026-09-16).
 # ---------------------------------------------------------------------------
 
+def _book_venue_pnl(user_id: int, network: str, rows: list[dict]) -> None:
+    """Pin what each stored window has realized so far to its last change, before
+    ``rows`` move that change forward. Safe on its own: it only splits a stored
+    figure by time, the window's total stays ``venue_positions.realized_pnl``."""
+    newest: dict[tuple[int, bool, int], int] = {}
+    for r in rows or []:
+        try:
+            key = (int(r.get("product_id") or 0), bool(r.get("isolated")), int(r.get("open_id") or 0))
+            newest[key] = max(newest.get(key, 0), int(r.get("update_ts") or 0))
+        except (TypeError, ValueError):
+            continue
+    if not newest:
+        return
+    keys = list(newest)
+    execute(
+        """
+        INSERT INTO venue_pnl_bookings (venue_position_id, hour, booked_at, pnl)
+        SELECT v.id, date_trunc('hour', v.update_ts), v.update_ts, v.realized_pnl - b.total
+          FROM unnest(%s::int[], %s::boolean[], %s::numeric[], %s::bigint[])
+               AS n (product_id, isolated, open_id, update_ts)
+          JOIN venue_positions v
+            ON v.user_id = %s AND v.network = %s AND v.product_id = n.product_id
+           AND v.isolated = n.isolated AND v.open_id = n.open_id
+         CROSS JOIN LATERAL (SELECT COALESCE(SUM(pnl), 0) AS total FROM venue_pnl_bookings
+                              WHERE venue_position_id = v.id) b
+         WHERE v.update_ts < to_timestamp(n.update_ts) AND v.realized_pnl <> b.total
+        ON CONFLICT (venue_position_id, hour) DO UPDATE
+           SET pnl = venue_pnl_bookings.pnl + EXCLUDED.pnl,
+               booked_at = GREATEST(venue_pnl_bookings.booked_at, EXCLUDED.booked_at)
+        """,
+        ([k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys], [newest[k] for k in keys],
+         int(user_id), network),
+    )
+
+
 def upsert_venue_positions(user_id: int, network: str, rows: list[dict]) -> int:
     """Insert or refresh venue position windows (keyed by product/isolated/open_id).
     Windows are venue facts: an existing row is updated in place (an OPEN window
     keeps changing until it closes), attribution columns are preserved."""
+    try:
+        _book_venue_pnl(user_id, network, rows)
+    except Exception:  # policy: degrade-ok(only the 24h/7d/30d split loses precision; the ledger write must go on)
+        logger.warning("venue pnl booking failed user=%s network=%s", user_id, network, exc_info=True)
     n = 0
     for r in rows or []:
         try:
@@ -1812,6 +2036,7 @@ def upsert_venue_positions(user_id: int, network: str, rows: list[dict]) -> int:
                   realized_pnl = EXCLUDED.realized_pnl, net_funding = EXCLUDED.net_funding,
                   net_interest = EXCLUDED.net_interest, update_ts = EXCLUDED.update_ts,
                   close_reason = EXCLUDED.close_reason, close_digest = EXCLUDED.close_digest,
+                  subaccount = COALESCE(NULLIF(EXCLUDED.subaccount, ''), venue_positions.subaccount),
                   is_open = EXCLUDED.is_open, product_name = COALESCE(EXCLUDED.product_name, venue_positions.product_name),
                   synced_at = now()
                 """,
@@ -1843,7 +2068,13 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
     (the opening order's digest is a fill of that session), then to the single
     session active on that product when the window opened, else 'manual'
     (only once the window is closed and old enough for late fills to have
-    synced). Then refresh each touched session's venue totals."""
+    synced). The time match needs the session to have run on the window's own
+    wallet; a session whose wallet is unknown only takes windows of the last day
+    (otherwise a newly linked wallet's history lands on past runs). Then refresh each touched session's venue totals.
+
+    A Delta Neutral run gets a venue PnL only when every product it traded has a
+    window of the run: one leg alone is a directional result its hedge cancelled.
+    Without it the cards use the fill-derived PnL, which covers both legs."""
     table = _trades_table(network)
     execute(
         f"""
@@ -1888,12 +2119,18 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
                        AND s.product_id = v2.product_id
                        AND s.started_at <= v2.open_ts
                        AND COALESCE(s.stopped_at, now()) >= v2.open_ts
+                       AND (COALESCE(v2.subaccount, '') = ''
+                            OR left(lower(s.subaccount), 42) = left(lower(v2.subaccount), 42)
+                            OR (s.subaccount IS NULL AND v2.open_ts > now() - interval '1 day'))
                      ORDER BY s.started_at DESC LIMIT 1) AS sid,
                    (SELECT count(*) FROM strategy_sessions s
                      WHERE s.user_id = v2.user_id AND s.network = v2.network
                        AND s.product_id = v2.product_id
                        AND s.started_at <= v2.open_ts
-                       AND COALESCE(s.stopped_at, now()) >= v2.open_ts) AS n
+                       AND COALESCE(s.stopped_at, now()) >= v2.open_ts
+                       AND (COALESCE(v2.subaccount, '') = ''
+                            OR left(lower(s.subaccount), 42) = left(lower(v2.subaccount), 42)
+                            OR (s.subaccount IS NULL AND v2.open_ts > now() - interval '1 day'))) AS n
               FROM venue_positions v2
              WHERE v2.user_id = %s AND v2.network = %s AND v2.strategy_session_id IS NULL
                AND v2.source IS NULL AND v2.open_ts IS NOT NULL
@@ -1912,9 +2149,17 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
         (int(user_id), network),
     )
     execute(
-        """
+        f"""
         UPDATE strategy_sessions s
-           SET venue_realized_pnl = agg.pnl, venue_trade_count = agg.n
+           SET venue_realized_pnl = CASE WHEN s.strategy = 'dn' AND EXISTS (
+                 SELECT 1 FROM {table} t
+                  WHERE t.strategy_session_id = s.id AND t.user_id = s.user_id
+                    AND COALESCE(t.product_id, 0) <> 0
+                    AND t.status IN ('filled', 'closed', 'partially_filled')
+                    AND NOT EXISTS (SELECT 1 FROM venue_positions w
+                                     WHERE w.strategy_session_id = s.id AND w.product_id = t.product_id)
+               ) THEN NULL ELSE agg.pnl END,
+               venue_trade_count = agg.n
           FROM (
             SELECT strategy_session_id AS sid, SUM(realized_pnl) AS pnl, COUNT(*) AS n
               FROM venue_positions
@@ -1931,13 +2176,16 @@ def get_venue_positions(
     user_id: int, network: str, *, limit: int = 200, offset: int = 0,
     session_id: int | None = None, include_open: bool = True,
 ) -> list[dict]:
-    """Venue position windows newest first (by last change), joined with the
-    owning session's strategy label. ``[]`` on any error."""
+    """Venue position windows of the linked wallet, newest first (by last
+    change), joined with the owning session's strategy label. One session's
+    windows are returned whichever wallet it ran on. ``[]`` on any error."""
     where = "v.user_id = %s AND v.network = %s"
     params: list = [int(user_id), network]
     if session_id is not None:
         where += " AND v.strategy_session_id = %s"
         params.append(int(session_id))
+    else:
+        where += f" AND {_linked_wallet_only('v.subaccount', user_id)}"
     if not include_open:
         where += " AND v.is_open = false"
     params.extend([int(limit), int(offset)])
@@ -1978,6 +2226,8 @@ def count_venue_positions(user_id: int, network: str, *, session_id: int | None 
     if session_id is not None:
         where += " AND strategy_session_id = %s"
         params.append(int(session_id))
+    else:
+        where += f" AND {_linked_wallet_only('subaccount', user_id)}"
     try:
         row = query_one(f"SELECT count(*) AS n FROM venue_positions WHERE {where}", tuple(params))
         return int((row or {}).get("n") or 0)
@@ -1985,30 +2235,45 @@ def count_venue_positions(user_id: int, network: str, *, session_id: int | None 
         return 0
 
 
-def get_venue_positions_oldest_open_id(user_id: int, network: str) -> Optional[int]:
-    try:
-        row = query_one(
-            "SELECT MIN(open_id) AS oldest FROM venue_positions WHERE user_id = %s AND network = %s",
-            (int(user_id), network),
-        )
-        val = (row or {}).get("oldest")
-        return int(val) if val is not None else None
-    except Exception:
-        return None
+def get_stale_open_venue_windows(
+    user_id: int, network: str, subaccount: str, returned: list[int], limit: int,
+) -> list[dict]:
+    """Windows of this wallet the ledger holds as open and the venue's newest
+    page (``returned`` open ids) did not include, least recently read first."""
+    return query_all(
+        """
+        SELECT id, open_id, product_id FROM venue_positions
+         WHERE user_id = %s AND network = %s AND is_open = true
+           AND (COALESCE(subaccount, '') = '' OR left(lower(subaccount), 42) = left(lower(%s), 42))
+           AND NOT (open_id = ANY(%s::numeric[]))
+         ORDER BY synced_at ASC NULLS FIRST, id
+         LIMIT %s
+        """,
+        (int(user_id), network, str(subaccount), [int(i) for i in returned], int(limit)),
+    )
+
+
+def touch_venue_window(row_id: int) -> None:
+    execute("UPDATE venue_positions SET synced_at = now() WHERE id = %s", (int(row_id),))
 
 
 def get_venue_pnl_windows(user_id: int, network: str) -> dict:
-    """Realized PnL per window from the venue position ledger, bucketed by the
-    window's last change (its close for a closed window). Wins/losses count
+    """Realized PnL per period from the venue position ledger. What a window
+    realized before its last change counts when it happened
+    (``venue_pnl_bookings``), the rest at the last change (its close for a
+    closed window). Wins/losses count
     CLOSED windows. ``{}`` when the user has no windows yet (so the caller can
     show 'syncing' instead of a fabricated number) or on error."""
     try:
         row = query_one(
-            """
+            f"""
             SELECT COUNT(*) AS n,
-                   COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '24 hours'), 0) AS p24,
-                   COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '7 days'), 0) AS p7,
-                   COALESCE(SUM(realized_pnl) FILTER (WHERE update_ts > now() - interval '30 days'), 0) AS p30,
+                   COALESCE(SUM(realized_pnl - b.total) FILTER (WHERE update_ts > now() - interval '24 hours'), 0)
+                     + COALESCE(SUM(b.p24), 0) AS p24,
+                   COALESCE(SUM(realized_pnl - b.total) FILTER (WHERE update_ts > now() - interval '7 days'), 0)
+                     + COALESCE(SUM(b.p7), 0) AS p7,
+                   COALESCE(SUM(realized_pnl - b.total) FILTER (WHERE update_ts > now() - interval '30 days'), 0)
+                     + COALESCE(SUM(b.p30), 0) AS p30,
                    COALESCE(SUM(realized_pnl), 0) AS pall,
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl > 0) AS wins,
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl < 0) AS losses,
@@ -2019,7 +2284,15 @@ def get_venue_pnl_windows(user_id: int, network: str) -> dict:
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl > 0 AND update_ts > now() - interval '30 days') AS wins_30d,
                    COUNT(*) FILTER (WHERE is_open = false AND realized_pnl < 0 AND update_ts > now() - interval '30 days') AS losses_30d
               FROM venue_positions
+             CROSS JOIN LATERAL (
+               SELECT COALESCE(SUM(pnl), 0) AS total,
+                      SUM(pnl) FILTER (WHERE booked_at > now() - interval '24 hours') AS p24,
+                      SUM(pnl) FILTER (WHERE booked_at > now() - interval '7 days') AS p7,
+                      SUM(pnl) FILTER (WHERE booked_at > now() - interval '30 days') AS p30
+                 FROM venue_pnl_bookings WHERE venue_position_id = venue_positions.id
+             ) b
              WHERE user_id = %s AND network = %s
+               AND {_linked_wallet_only('subaccount', user_id)}
             """,
             (int(user_id), network),
         )
@@ -2072,7 +2345,8 @@ def get_analytics_fills(user_id: int, network: str) -> list[dict]:
     the two disagreed (Volume $0.00 next to Realized +$16.73) and "All" volume
     was capped at 200 fills. One source now feeds both.
 
-    Deduped per ``submission_idx`` (unique per match — verified on mainnet), so
+    Deduped per ``submission_idx`` + order (unique per match — verified on
+    mainnet; both sides of a self-match share the idx), so
     the bot's synthetic close rows and duplicate recorder rows never
     double-count. ``[]`` on any error so the deck never raises.
 
@@ -2085,7 +2359,7 @@ def get_analytics_fills(user_id: int, network: str) -> list[dict]:
     try:
         return query_all(
             f"""
-            SELECT DISTINCT ON (submission_idx)
+            SELECT DISTINCT ON (submission_idx, COALESCE(order_digest, ''))
                    product_id, product_name, side,
                    fill_size, size, fill_price, price,
                    base_filled_x18, quote_filled_x18, fee_x18,
@@ -2095,8 +2369,9 @@ def get_analytics_fills(user_id: int, network: str) -> list[dict]:
             FROM {table}
             WHERE user_id = %s
               AND submission_idx IS NOT NULL
+              AND {_linked_wallet_only('subaccount', user_id)}
               AND status IN ('filled', 'closed', 'partially_filled')
-            ORDER BY submission_idx, COALESCE(filled_at, created_at), id
+            ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at), id
             """,
             (int(user_id),),
         )
@@ -2158,7 +2433,8 @@ def get_paired_trades(
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     # product_id 0 = product-less venue fills (this indexer's match feed carries no
     # product_id); excluded so per-product pairing never mixes BTC with ETH.
-    where = ["user_id = %s", "submission_idx IS NOT NULL", "COALESCE(product_id, 0) <> 0"]
+    where = ["user_id = %s", "submission_idx IS NOT NULL", "COALESCE(product_id, 0) <> 0",
+             _linked_wallet_only("subaccount", user_id)]
     params: list = [int(user_id)]
     if product_id is not None:
         where.append("product_id = %s")
@@ -2166,13 +2442,13 @@ def get_paired_trades(
     try:
         rows = query_all(
             f"""
-            SELECT DISTINCT ON (submission_idx)
+            SELECT DISTINCT ON (submission_idx, COALESCE(order_digest, ''))
                    product_id, side, fill_size, size, fill_price, price,
                    base_filled_x18, quote_filled_x18, fee_x18, fill_fee, fees, builder_fee,
                    submission_idx, COALESCE(filled_at, created_at) AS filled_at
             FROM {table}
             WHERE {" AND ".join(where)}
-            ORDER BY submission_idx, COALESCE(filled_at, created_at)
+            ORDER BY submission_idx, COALESCE(order_digest, ''), COALESCE(filled_at, created_at)
             """,
             tuple(params),
         )
@@ -2593,6 +2869,7 @@ def get_signal_outcomes(
 def insert_fill_sync(data: dict) -> Optional[int]:
     cols = ["trade_id", "network", "user_id", "subaccount_hex", "order_digest", "product_id", "placed_at_ts"]
     filtered = {k: v for k, v in data.items() if k in cols and v is not None}
+    filtered["credited_fill_size"] = 0
     col_names = list(filtered.keys())
     vals = [filtered[c] for c in col_names]
     query = pgsql.SQL("INSERT INTO fill_sync_queue ({}) VALUES ({}) RETURNING id").format(
@@ -2614,21 +2891,31 @@ def get_pending_fill_syncs(limit: int = 100) -> list:
 
 
 def claim_pending_fill_syncs(limit: int = 100, stale_after_minutes: int = 10) -> list:
-    """Atomically claim pending fill-sync rows for one worker/process."""
+    """Atomically claim pending fill-sync rows for one worker/process.
+
+    Rows ROTATE: never-tried first, then least recently tried. Ordering by age
+    alone handed every tick the same oldest rows, so ten resting limit orders
+    blocked every other user's fill. A row is re-tried no sooner than 1/30 of
+    its age, capped at 2 minutes: a young order is checked on every tick, one
+    that has been resting for hours costs a venue read every couple of minutes.
+    """
     return query_all(
         """
         WITH claim AS (
             SELECT id
             FROM fill_sync_queue
-            WHERE status = 'pending'
+            WHERE (status = 'pending'
+                   AND (last_attempt_at IS NULL
+                        OR last_attempt_at <= now() - LEAST((now() - created_at) / 30, interval '2 minutes')))
                OR (status = 'processing' AND claimed_at < now() - (%s * interval '1 minute'))
-            ORDER BY created_at ASC
+            ORDER BY last_attempt_at ASC NULLS FIRST, created_at ASC
             FOR UPDATE SKIP LOCKED
             LIMIT %s
         )
         UPDATE fill_sync_queue q
         SET status = 'processing',
             claimed_at = now(),
+            last_attempt_at = now(),
             attempts = attempts + 1
         FROM claim
         WHERE q.id = claim.id
@@ -2650,6 +2937,26 @@ def resolve_fill_sync(sync_id: int):
         "UPDATE fill_sync_queue SET status = 'resolved', claimed_at = NULL, resolved_at = %s WHERE id = %s",
         (datetime.now(timezone.utc).isoformat(), sync_id),
     )
+
+
+def claim_fill_sync_credit(sync_id: int, filled_size: float, *, legacy_credited: float = 0.0) -> float:
+    """Base size of this order not yet credited to the user's volume; marks it
+    credited in the same statement, so no fill is ever credited twice. The
+    amount lives on the queue row because nado_sync writes the trade row's
+    ``fill_size`` too. ``legacy_credited`` stands in for a row queued before the
+    column existed."""
+    row = execute_returning(
+        """
+        UPDATE fill_sync_queue q
+           SET credited_fill_size = GREATEST(p.credited, %s)
+          FROM (SELECT id, COALESCE(credited_fill_size, %s) AS credited
+                  FROM fill_sync_queue WHERE id = %s FOR UPDATE) p
+         WHERE q.id = p.id
+        RETURNING GREATEST(%s - p.credited, 0) AS uncredited
+        """,
+        (float(filled_size), float(legacy_credited), int(sync_id), float(filled_size)),
+    )
+    return float((row or {}).get("uncredited") or 0.0)
 
 
 def expire_fill_sync(sync_id: int):
@@ -2824,6 +3131,7 @@ def insert_vault_lp_event(
     tx_digest: str | None = None,
     event_ts=None,
     network: str = "mainnet",
+    subaccount: str | None = None,
 ) -> None:
     table = _vault_lp_events_table(network)
     # Archive rows (submission_idx NOT NULL) UPSERT so a corrected re-sync can
@@ -2832,14 +3140,15 @@ def insert_vault_lp_event(
     # never match the partial unique index, so they always insert as before.
     execute(
         f"""INSERT INTO {table}
-            (user_id, event_type, quote_usdt0, nlp_amount, submission_idx, tx_digest, event_ts)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            (user_id, event_type, quote_usdt0, nlp_amount, submission_idx, tx_digest, event_ts, subaccount)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (user_id, event_type, submission_idx) WHERE submission_idx IS NOT NULL
             DO UPDATE SET
                 quote_usdt0 = COALESCE(EXCLUDED.quote_usdt0, {table}.quote_usdt0),
                 nlp_amount  = COALESCE(EXCLUDED.nlp_amount, {table}.nlp_amount),
                 tx_digest   = COALESCE(EXCLUDED.tx_digest, {table}.tx_digest),
-                event_ts    = COALESCE(EXCLUDED.event_ts, {table}.event_ts)""",
+                event_ts    = COALESCE(EXCLUDED.event_ts, {table}.event_ts),
+                subaccount  = COALESCE(EXCLUDED.subaccount, {table}.subaccount)""",
         (
             telegram_id,
             event_type,
@@ -2848,19 +3157,23 @@ def insert_vault_lp_event(
             submission_idx,
             tx_digest,
             event_ts,
+            subaccount.lower() if subaccount else None,
         ),
     )
 
 
-def get_vault_lp_events(telegram_id: int, network: str = "mainnet", limit: int = 500) -> list:
+def get_vault_lp_events(
+    telegram_id: int, network: str = "mainnet", limit: int = 500, *, subaccount: str,
+) -> list:
+    """One wallet's vault events: a user may have linked several over time."""
     table = _vault_lp_events_table(network)
     return query_all(
         f"""SELECT event_type, quote_usdt0, nlp_amount, submission_idx, tx_digest, event_ts
             FROM {table}
-            WHERE user_id = %s
+            WHERE user_id = %s AND subaccount = %s
             ORDER BY event_ts ASC NULLS LAST, id ASC
             LIMIT %s""",
-        (telegram_id, limit),
+        (telegram_id, str(subaccount).lower(), limit),
     )
 
 
@@ -2889,10 +3202,8 @@ def get_session_net_base_by_product(session_id: int, network: str) -> dict[int, 
     rows = query_all(
         f"""
         SELECT product_id,
-               COALESCE(SUM(CASE WHEN LOWER(side) = 'long'
-                                 THEN COALESCE(fill_size, 0) ELSE 0 END), 0) AS bought,
-               COALESCE(SUM(CASE WHEN LOWER(side) = 'short'
-                                 THEN COALESCE(fill_size, 0) ELSE 0 END), 0) AS sold
+               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} > 0), 0) AS bought,
+               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} < 0), 0) AS sold
           FROM {table}
          WHERE strategy_session_id = %s
            AND COALESCE(fill_size, 0) > 0

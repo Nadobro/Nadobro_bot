@@ -178,8 +178,8 @@ def test_close_all_with_unreadable_positions_fails_loud_not_flat():
          patch.object(trade_service, "get_product_name", return_value="BTC-PERP"), \
          patch("src.nadobro.models.database.get_open_order_product_ids", return_value=[BTC]), \
          patch("src.nadobro.models.database.get_open_position_product_ids", return_value=[]):
-        with pytest.raises(RuntimeError):
-            trade_service.close_all_positions(1, "mainnet", only_product="BTC-PERP")
+        res = trade_service.close_all_positions(1, "mainnet", only_product="BTC-PERP")
+    assert res["success"] is False and "positions unavailable" in res["error"]
 
 
 # -------------------------------------------------------------- nado_sync ---

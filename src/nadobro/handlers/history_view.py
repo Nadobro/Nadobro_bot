@@ -19,7 +19,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from src.nadobro.utils.visual import b, divider, esc, money, pnl_dot, signed_money
+from src.nadobro.utils.visual import b, divider, esc, money, pnl_dot, price_text, signed_money
 from src.nadobro.handlers import ui
 
 PAGE_SIZE = 5
@@ -96,10 +96,10 @@ def window_lines(row: dict[str, Any], network: str) -> list[str]:
     tag = _source_tag(row)
     head = f"{b(pair)}  {side} · {margin} · {tag}" + (f" · {when}" if when else "")
     if is_open:
-        detail = f"    {_fmt_size(size)} @ {money(entry)} · OPEN · held {_hold_duration(row.get('open_ts'), None)}"
+        detail = f"    {_fmt_size(size)} @ ${price_text(entry)} · OPEN · held {_hold_duration(row.get('open_ts'), None)}"
     else:
         detail = (
-            f"    {_fmt_size(size)} @ {money(entry)} → {money(exit_px)} · "
+            f"    {_fmt_size(size)} @ ${price_text(entry)} → ${price_text(exit_px)} · "
             f"held {_hold_duration(row.get('open_ts'), row.get('update_ts'))}"
         )
     result = f"    Realized {pnl_dot(pnl)} {signed_money(pnl)} · Fees -{money(abs(fees))}"

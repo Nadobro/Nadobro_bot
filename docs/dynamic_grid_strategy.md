@@ -31,7 +31,9 @@ Over the user's short/long windows of 1m candles:
 
 Phase handoffs are flat-to-flat: RGRID→GRID flattens the delegate
 (`flatten_now`, cancelling its entry rungs first) before the ladder arms;
-GRID→RGRID stops the ladder executor (reduce-only flatten) first.
+GRID→RGRID stops the ladder executor (reduce-only flatten) first. The next phase
+arms only when that is finished: while an old order cannot be cancelled, or a close
+has not reported what it filled, the switch waits and is tried again every tick.
 
 ## Foreign positions and the run baseline (2026-09-16)
 
@@ -51,16 +53,27 @@ baseline is known; an unreadable venue defers and the card shows why. A rebuild
 of the controller mid-session (worker handoff / recovery) restores the persisted
 baseline so the run's own position is still read as the run's.
 
-Do not trade manually on a market where D-Grid is running: the venue cannot
-tell the run's fills from yours, so a later manual add is treated as the run's
-exposure (closed as a residual at the next phase change, flattened on Stop).
+A fill between the last save and the rebuild is not in the saved size. Until a phase
+has armed again, D-Grid therefore also asks the session's recorded fills: when they
+account for the whole position it is the run's and is closed. The record follows the
+venue by up to one sync (about 30 s); the run holds with the message above until then.
+
+A residual is closed only up to what the last phase was last known to hold, on the
+same side. Anything else on the product (your own later trade, a copy, the Desk) is
+somebody else's: D-Grid closes nothing and holds with the same message until it is
+gone. Trading by hand on a market where D-Grid runs therefore pauses it at the next
+phase change; in the trend phase it pauses at once (see `reverse_grid_strategy.md`).
+
+On an isolated-margin-only market the exchange takes no trigger orders, so there is no
+trend phase: the ranging ladder runs throughout, and the start message and the card say
+so. The Reverse Grid refuses to start there.
 
 ## Settings (Core / Regime / Risk tabs, all wired end-to-end)
 
 | Setting | Key |
 |---|---|
 | Margin, leverage, levels (1–20 for the ladder; the trend phase caps at 12/side) | `notional_usd`, `mm_leverage_override`, `levels` |
-| Starting spread, spread band | `dgrid_spread_bp`, `dgrid_min_spread_bp`, `dgrid_max_spread_bp` |
+| Starting spread, min spread (floors the ladder's step, as do round-trip fees) | `dgrid_spread_bp`, `dgrid_min_spread_bp` |
 | Auto-switch / Grid only | `dgrid_trend_follow` |
 | Variance thresholds | `dgrid_trend_on_variance_ratio`, `dgrid_range_on_variance_ratio` |
 | Windows | `dgrid_short_window_points`, `dgrid_long_window_points` |

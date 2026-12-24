@@ -84,27 +84,31 @@ async def levels_for(coin: str) -> dict:
     key = str(coin or "").upper().strip()
     if not key:
         return dict(_EMPTY)
-    now = time.time()
     cached = _cache.get(key)
-    if cached and (now - cached[0]) < _TTL_S:
-        return cached[1]
-    if key in _inflight:
-        return cached[1] if cached else dict(_EMPTY)
-    _inflight.add(key)
+    if (cached is None or time.time() - cached[0] >= _TTL_S) and key not in _inflight:
+        from src.nadobro.core.async_utils import fire_and_forget
+
+        _inflight.add(key)
+        fire_and_forget(_refresh(key), name="hl-levels")
+    return cached[1] if cached else dict(_EMPTY)
+
+
+async def _refresh(key: str) -> None:
+    levels: dict = {}
     try:
         from src.nadobro.core.async_utils import run_blocking_bg
 
         levels = await run_blocking_bg(_fetch, key)
     except Exception:  # noqa: BLE001 - a dead candle feed just leaves the shape alone
         logger.debug("hl levels fetch failed coin=%s", key, exc_info=True)
-        # Re-stamp so a broken feed is not retried on every tick.
-        _cache[key] = (now, cached[1] if cached else dict(_EMPTY))
-        return _cache[key][1]
     finally:
         _inflight.discard(key)
-
-    _cache[key] = (now, levels)
-    return levels
+    if not any(levels.values()):
+        # The candle client answers a failed request with no candles. Keep the last
+        # levels, but stamped, so a broken feed is not asked on every tick.
+        cached = _cache.get(key)
+        levels = cached[1] if cached else dict(_EMPTY)
+    _cache[key] = (time.time(), levels)
 
 
 def cached_levels(coin: str) -> Optional[dict]:

@@ -48,6 +48,7 @@ class SessionPnlRailTests(unittest.IsolatedAsyncioTestCase):
              patch.object(engine_runtime.RUNTIME, "stop", new=self._engine_stop), \
              patch.object(bot_runtime, "_finalize_session") as fin, \
              patch.object(bot_runtime, "_save_state"), \
+             patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
              patch.object(bot_runtime, "_notify", new=AsyncMock()), \
              patch.object(bot_runtime, "_strategy_display_name", return_value="DGRID"):
             res = await bot_runtime._evaluate_session_pnl_rail(
@@ -92,6 +93,7 @@ class SessionPnlRailTests(unittest.IsolatedAsyncioTestCase):
              patch.object(engine_runtime.RUNTIME, "stop", new=AsyncMock()), \
              patch.object(bot_runtime, "_finalize_session"), \
              patch.object(bot_runtime, "_save_state"), \
+             patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
              patch.object(bot_runtime, "_notify", new=AsyncMock()), \
              patch.object(bot_runtime, "_sweep_session_triggers_async", new=AsyncMock(return_value=True)), \
              patch.object(bot_runtime, "_strategy_display_name", return_value="DGRID"):
@@ -229,6 +231,7 @@ class SessionPnlRailTests(unittest.IsolatedAsyncioTestCase):
              patch.object(engine_runtime.RUNTIME, "stop", new=self._engine_stop), \
              patch.object(bot_runtime, "_finalize_session") as fin, \
              patch.object(bot_runtime, "_save_state"), \
+             patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
              patch.object(bot_runtime, "_notify", new=AsyncMock()), \
              patch.object(bot_runtime, "_strategy_display_name", return_value="DGRID"):
             res = await bot_runtime._evaluate_session_pnl_rail(
@@ -588,6 +591,7 @@ class MultiprocessTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_delegated_timeout_does_not_run_local_fallback(self):
         state = {
             "running": True,
+            "boot_id": bot_runtime.BOOT_ID,
             "strategy": "dgrid",
             "product": "BTC",
             "interval_seconds": 60,
@@ -601,12 +605,13 @@ class MultiprocessTimeoutTests(unittest.IsolatedAsyncioTestCase):
 
         def save_state(_user, _network, updated):
             saved.append(dict(updated))
+            return True
 
         async def timed_out_submit(_payload):
             raise asyncio.TimeoutError()
 
         with patch.object(bot_runtime, "_load_state", side_effect=load_state), \
-             patch.object(bot_runtime, "_save_state", side_effect=save_state), \
+             patch.object(bot_runtime, "_save_state_if_live", side_effect=save_state), \
              patch.object(bot_runtime, "_run_cycle", new=local_run), \
              patch.object(bot_runtime, "_mark_cycle_error", new=mark_error), \
              patch.object(bot_runtime, "_strategy_use_multiprocess", return_value=True), \
@@ -666,6 +671,7 @@ class OverlayDisarmedBarrierTests(unittest.IsolatedAsyncioTestCase):
              patch.object(engine_runtime.RUNTIME, "stop", new=AsyncMock()), \
              patch.object(bot_runtime, "_finalize_session"), \
              patch.object(bot_runtime, "_save_state"), \
+             patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
              patch.object(bot_runtime, "_notify", new=AsyncMock()), \
              patch.object(bot_runtime, "_strategy_display_name", return_value="MID"):
             res = await bot_runtime._evaluate_session_pnl_rail(
@@ -741,6 +747,7 @@ class LiqProximityRailTests(unittest.IsolatedAsyncioTestCase):
              patch.object(engine_runtime.RUNTIME, "stop", new=AsyncMock()), \
              patch.object(bot_runtime, "_finalize_session") as fin, \
              patch.object(bot_runtime, "_save_state"), \
+             patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
              patch.object(bot_runtime, "_notify", new=AsyncMock()), \
              patch.object(bot_runtime, "_strategy_display_name", return_value="GRID"):
             res = await bot_runtime._evaluate_session_pnl_rail(

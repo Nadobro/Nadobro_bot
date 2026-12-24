@@ -156,3 +156,65 @@ def test_brief_falls_back_when_llm_fails(monkeypatch):
     text, _ = asyncio.run(morning_brief.render_morning_brief(network="mainnet"))
     assert "Market Snapshot" in text
     assert "BTC" in text
+
+
+# ── aiqa-12: real dollar figures survive, invented ones do not ──────────────
+
+_FIGURE_NEWS = [
+    NewsItem(title="Spot ETFs pull in $1.2 billion as BTC nears record", url="https://c.d/1",
+             source="CoinDesk", category="crypto", summary="Startup raises $400M; treasury now holds 80K BTC"),
+]
+
+
+def _brief_with(monkeypatch, llm, *, rows=True):
+    import src.nadobro.llm.bro_llm as bro_llm
+
+    async def _snap(*_a, **_k):
+        payload = await _stub_snapshot()
+        if not rows:
+            payload.rows = []
+        return payload
+
+    async def _news(**_kwargs):
+        return news_aggregator.NewsBundle(
+            items=_FIGURE_NEWS, by_category={"crypto": _FIGURE_NEWS}, sources_used=["CoinDesk"], generated_at=0.0)
+
+    monkeypatch.setattr(market_snapshot, "gather_snapshot", _snap)
+    monkeypatch.setattr(news_aggregator, "fetch_news_bundle", _news)
+    monkeypatch.setattr(bro_llm, "chat_json", llm)
+    return asyncio.run(morning_brief.render_morning_brief(network="mainnet"))[0]
+
+
+def _model_says(*lines):
+    return lambda *_a, **_k: ({"snapshot_lines": list(lines), "news_drivers": [], "insight": "ok"}, "grok")
+
+
+def test_fallback_brief_keeps_headline_figures(monkeypatch):
+    def _down(*_a, **_k):
+        raise RuntimeError("no key")
+
+    text = _brief_with(monkeypatch, _down)
+    assert "Spot ETFs pull in $1.2 billion as BTC nears record" in text
+    assert "$—" not in text
+
+
+@pytest.mark.parametrize("line", [
+    "ETFs took $1.2B", "ETFs took $1.2 billion", "a raise of $400M",
+    "BTC volume $1.20B, OI $890.00M", "range $78,900-$81,600", "holding $81K",
+])
+def test_model_may_repeat_any_figure_it_was_given(monkeypatch, line):
+    assert line in _brief_with(monkeypatch, _model_says(line))
+
+
+@pytest.mark.parametrize("line, shown", [
+    ("ETFs took $1.2 trillion", "ETFs took $—"),
+    ("BTC at $95,000 now", "BTC at $— now"),
+    ("a raise of $400B.", "a raise of $—."),
+])
+def test_invented_figures_are_still_blanked(monkeypatch, line, shown):
+    assert shown in _brief_with(monkeypatch, _model_says(line))
+
+
+def test_figures_are_checked_even_without_market_rows(monkeypatch):
+    text = _brief_with(monkeypatch, _model_says("BTC at $95,000", "ETFs took $1.2B"), rows=False)
+    assert "BTC at $—" in text and "$1.2B" in text

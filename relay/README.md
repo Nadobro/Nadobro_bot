@@ -14,7 +14,11 @@ A FastAPI + Telethon relay that proxies DM conversations between Nadobro users a
 
 - **Nadobro side:** LOWIQPTS pending refresh state is stored in in-memory `bot_data`. Use **one running bot process per Telegram bot token** (single Fly Machine or one webhook worker group with sticky routing). Multiple unrelated processes backing the same token will drop pending rows so replies like `0` or inline **Yes** fall through to other handlers.
 
-- **Relay side:** Incoming @lowiqpts messages are routed to the single most recently touched active session when several users refresh close together (one Telethon account talks to @lowiqpts). Heavy concurrent usage can interleave conversations.
+- **Relay side:** One Telethon account talks to @lowiqpts for every user, and replies carry no session id, so only **one conversation is open at a time**. Another user's `POST /sessions/start` gets `channel_busy` at once.
+  - A message we sent keeps the channel until @lowiqpts answers it, even if the user cancelled, for at most `RELAY_ANSWER_WAIT_SECONDS`. The late answer to a cancelled conversation is dropped.
+  - With nothing unanswered, a holder gives way to a waiting user after `RELAY_SESSION_IDLE_SECONDS` without a message or `RELAY_SESSION_MAX_SECONDS` in total. The next conversation can start `RELAY_SESSION_HANDOFF_SECONDS` after the last message.
+
+- **Reply routing:** A reply that names the wallet of a finished conversation is dropped. Any message from @lowiqpts counts as the answer to the oldest unanswered message, so if it ever sends an interim "working on it" note, or answers after `RELAY_ANSWER_WAIT_SECONDS`, a report without a wallet address could still reach the next user. Raise the limits if that happens.
 
 ## Prerequisites
 
@@ -77,23 +81,27 @@ client.disconnect()
 | `RELAY_AUTH_TOKEN` | Yes | — | Shared secret for Bearer auth (same as `LOWIQPTS_RELAY_AUTH_TOKEN` in Nadobro) |
 | `LOWIQPTS_USERNAME` | No | `lowiqpts` | Telegram username to DM |
 | `SESSION_PATH` | No | `/data/relay.session` | Path to Telethon session file |
+| `RELAY_ANSWER_WAIT_SECONDS` | No | `1800` | How long an unanswered message keeps the channel (@lowiqpts can take 20+ minutes) |
+| `RELAY_SESSION_IDLE_SECONDS` | No | `300` | Silence after which a conversation with nothing unanswered gives way to a waiting user |
+| `RELAY_SESSION_MAX_SECONDS` | No | `900` | Total time after which a conversation with nothing unanswered gives way to a waiting user |
+| `RELAY_SESSION_HANDOFF_SECONDS` | No | `10` | Quiet time between two users' conversations |
 | `PORT` | No | `8080` | HTTP server port |
 
 ## Deploy to Fly.io
 
+Run every `fly` command from the **repo root**: `relay/fly.toml` builds with the repo root as the Docker context. Keep the Telethon session file and token files out of the image. Both `.dockerignore` files exclude them, and the relay reads its session from the `/data` volume.
+
 ### One-time setup
 
 ```bash
-cd relay
-
 # Create the Fly app
 fly apps create nadobro-relay
 
 # Create a persistent volume for the Telethon session file
-fly volumes create relay_data --size 1 --region ams
+fly volumes create relay_data --size 1 --region ams --app nadobro-relay
 
 # Set secrets
-fly secrets set \
+fly secrets set --app nadobro-relay \
   TELEGRAM_API_ID="your_api_id" \
   TELEGRAM_API_HASH="your_api_hash" \
   DATABASE_URL="postgresql://user:pass@host:port/db" \
@@ -101,8 +109,8 @@ fly secrets set \
 
 # Upload your session file to the volume
 # Option A: Deploy first, then SSH in and copy the file
-fly deploy
-fly ssh console
+fly deploy . --config relay/fly.toml
+fly ssh console --app nadobro-relay
 # Inside the machine:
 # mkdir -p /data
 # then paste/upload your .session file to /data/relay.session
@@ -116,8 +124,18 @@ fly ssh console
 ### Deploy
 
 ```bash
-fly deploy
+fly deploy . --config relay/fly.toml
 ```
+
+### Check the image for leaked logins
+
+Images built before the root `.dockerignore` excluded these files may contain them:
+
+```bash
+fly ssh console --app nadobro-relay -C "ls -a /app/relay"
+```
+
+If a `.session` or `.relay_auth_token_generated` file is listed, end that Telegram session from the account's device list, log in again, and rotate `RELAY_AUTH_TOKEN`.
 
 ### Verify
 

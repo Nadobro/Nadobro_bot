@@ -20,6 +20,7 @@ Run just these::
 
 No DB or network required — these exercise pure config/resolution logic.
 """
+
 from __future__ import annotations
 
 from decimal import Decimal
@@ -28,17 +29,20 @@ import pytest
 
 from src.nadobro.strategy.engine_runtime import (
     ENGINE_MAPPED_STRATEGIES,
-    map_strategy_config,
+    map_risk_limits, map_strategy_config,
 )
+
 from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
 
 MID = Decimal("100")
+
 PRODUCT = "BTC-PERP"
 
 
 # --------------------------------------------------------------------------- #
 # Green invariants — must always hold (guard against regression)              #
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "strategy,conf,expected",
@@ -75,6 +79,7 @@ def test_every_engine_strategy_resolves_some_sltp_without_crashing():
 # xfail invariants — known bugs from the audit. Fix the code, then delete the  #
 # marker (strict=True makes an unexpected pass fail CI).                       #
 # --------------------------------------------------------------------------- #
+
 
 def test_vol_uses_user_session_margin():
     """A user's vol 'Session margin' must size the run. (VOL-MARGIN fixed:
@@ -116,6 +121,7 @@ def test_vol_target_volume_and_cap_reach_the_controller():
 # distance check; these pin that the guard blocks the dangerous configs and    #
 # leaves normal ones alone.                                                     #
 # --------------------------------------------------------------------------- #
+
 
 def test_liq_guard_blocks_loose_and_disarmed_high_lev_but_not_tight():
     """LIQ-GUARD-SAFE-SL-MATH + LIQ-GUARD-DISARMED-SL-HIGH-LEV: at pair-max
@@ -324,6 +330,7 @@ def test_classic_ladder_does_not_turn_a_margin_percent_into_a_level_barrier():
 #     half its budget — reserving for an overshoot that was not happening).        #
 # --------------------------------------------------------------------------- #
 
+
 def test_sltp_overshoot_buffer_only_ever_tightens_the_stop():
     """The effective SL trigger is <= the user's sl_pct at every leverage (fires
     at/before the user's number, never after), equals it EXACTLY when the market is
@@ -464,11 +471,14 @@ def test_venue_stop_is_gated_off_and_wired_as_a_reduce_only_backstop():
     #    lands where the rail also stands down (VENUE-STOP-REENTRY);
     #  - reconciles orphaned reduce-only stops by product (VENUE-STOP-ORPHAN);
     #  - min-reprice interval bounds churn (VENUE-STOP-CHURN);
-    #  - cancelled on the fired + duration-cap + stale-session exits (>=3 sites).
+    #  - cancelled on the fired + duration-cap + stale-session exits, which all
+    #    end through _stop_session_steps -> _clear_stopped_run_triggers.
     assert "_effective_leverage(" in vs
     assert "reconcile_venue_stops(" in vs
     assert "NADO_VENUE_STOP_MIN_REPRICE_SECONDS" in vs
-    assert br.count("cancel_session_venue_stop(") >= 3
+    steps = br[br.index("async def _stop_session_steps("):]
+    assert "_clear_stopped_run_triggers(" in steps[:steps.index("\nasync def ", 1)]
+    assert br.count("await _stop_session(") >= 3
 
 
 # Note on DN-RAIL (Critical) and SLTP-GROSS / GRID-TP-DEAD:
@@ -476,6 +486,7 @@ def test_venue_stop_is_gated_off_and_wired_as_a_reduce_only_backstop():
 # session to assert directly. They are tracked as checklist items in
 # docs/audit/SELF_REVIEW_WORKFLOW.md and should get dedicated integration tests
 # when the fixes land. The cheapest structural guard ships below.
+
 
 def test_dn_is_an_engine_mapped_strategy_so_a_rail_can_target_it():
     """DN must be a recognized engine strategy (precondition for a session rail).
@@ -500,6 +511,7 @@ def test_dn_is_an_engine_mapped_strategy_so_a_rail_can_target_it():
 # entry_price / v_quote_balance), so that path returned 0.0 for CROSS
 # positions too whenever the DB row was stale.
 
+
 def test_isolated_position_upnl_is_derived_not_dropped():
     """An isolated position with no venue est_pnl must still yield real uPnL."""
     from src.nadobro.quant.portfolio_calculator import derive_unrealized_pnl
@@ -518,19 +530,54 @@ def test_isolated_position_upnl_is_derived_not_dropped():
     assert abs(float(upnl) - (-3.0)) < 0.01
 
 
-def test_isolated_upnl_reaches_the_session_rail():
-    """The rail reads live_session._aggregate_position_rows; an isolated row
-    must contribute its loss so SL can fire."""
-    from src.nadobro.trading.live_session import _aggregate_position_rows
+# What get_open_position_rows_for_product returns for an isolated row: the venue's
+# IsolatedPositionMetrics has no entry, liquidation price or PnL, so they are NULL.
+def _isolated_db_row() -> dict:
+    import time
 
-    rows = [{
-        "product_id": 2, "side": "short", "size": "1", "signed_amount": "-1",
-        "entry_price": "100", "mark_price": "110",   # short at 100, now 110
-        "est_pnl": None, "isolated": True, "synced_ts": 0,
-    }]
-    view = _aggregate_position_rows(rows)
-    assert view["upnl"] < 0, "isolated loss must reach the rail (was 0.0)"
-    assert abs(view["upnl"] - (-10.0)) < 1e-6
+    return {"side": "long", "size": 1.0, "avg_entry_price": None, "est_liq_price": None, "est_pnl": None,
+            "margin_used": 100.0, "leverage": 30.0, "isolated": True, "synced_ts": time.time()}
+
+
+class _IsolatedVenue:
+    """Long 1 opened at 3000, now 2700, as NadoClient reports an isolated child."""
+
+    denied = False
+
+    def get_market_price(self, _pid):
+        return {"mid": 2700.0}
+
+    def get_all_positions(self):
+        if self.denied:
+            raise RuntimeError("rate limited")
+        return [{"product_id": 4, "amount": 1.0, "signed_amount": 1.0, "side": "LONG", "price": 0.0,
+                 "v_quote_balance": -3000.0}]
+
+
+def _isolated_position(venue) -> dict:
+    from unittest import mock
+
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import live_session
+
+    with mock.patch("src.nadobro.models.database.get_open_position_rows_for_product",
+                    lambda *_a, **_k: [_isolated_db_row()]):
+        return live_session._venue_position(1, "mainnet", 4, venue)
+
+
+def test_isolated_upnl_reaches_the_session_rail():
+    """unknownoutcomesiblings-03: a FRESH stored isolated row cannot be priced, and
+    adding it as $0 blinded the stop to the whole loss. The venue read prices it."""
+    view = _isolated_position(_IsolatedVenue())
+    assert abs(view["upnl"] - (-300.0)) < 1e-6
+    assert not view.get("unknown")
+
+
+def test_an_isolated_position_nobody_can_price_is_unknown_not_flat_pnl():
+    venue = _IsolatedVenue()
+    venue.denied = True
+    view = _isolated_position(venue)
+    assert view["unknown"] is True and view["size_signed"] == 1.0
 
 
 def test_cross_position_with_explicit_est_pnl_is_unchanged():
@@ -815,6 +862,7 @@ def test_the_dgrid_tier_denominator_is_the_margin_the_rail_measures():
 # When one is fixed, strict mode turns the XPASS into a failure — delete the
 # marker in the same PR as the fix.
 
+
 @pytest.mark.xfail(strict=True, reason="ADVISOR-SIZE-SIGN: confidence is a magnitude "
                                       "multiplier on a SIGNED scale, so LOWERING it "
                                       "weakens a trim instead of deepening it")
@@ -974,7 +1022,6 @@ def test_the_trail_giveback_tracks_the_clamped_arm():
     c.trading_pair = "BTC-PERP"
 
     assert c._trail_giveback() == c._arm_pct()
-
 
 
 def test_dgrid_reversal_flip_respects_the_classifier_hysteresis():
@@ -1248,6 +1295,7 @@ def test_dgrid_trend_spawn_closes_a_venue_residual_before_the_delegate_baselines
                "dgrid_trend_follow": 1, "trend_uses_trigger": True, "trend_rgrid": trend_cfg}
         dg = DynamicGridController(user_id=1, orchestrator=ExecutorOrchestrator(),
                                    adapter=a, inventory=InventoryRepository(), configs=cfg)
+        dg._phase_net = Decimal("0.5")                # what the grid phase last held
         assert dg._inventory_net_base() == 0          # the inventory gate would pass...
         assert a.venue_held["P"] == Decimal("0.5")    # ...but the venue is NOT flat
 
@@ -1629,6 +1677,7 @@ def _run_rail_once(snap, *, sl, tp):
          patch.object(engine_runtime.RUNTIME, "stop", new=AsyncMock()), \
          patch.object(bot_runtime, "_finalize_session") as fin, \
          patch.object(bot_runtime, "_save_state"), \
+         patch.object(bot_runtime, "_save_state_if_live", return_value=True), \
          patch.object(bot_runtime, "_notify", new=AsyncMock()), \
          patch.object(bot_runtime, "_strategy_display_name", return_value="RGRID"):
         res = asyncio.run(bot_runtime._evaluate_session_pnl_rail(
@@ -1726,3 +1775,2052 @@ def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
     cfg = map_strategy_config("mid", state, Decimal("60000"), product="BTC", leverage=5)
     assert cfg["max_base_quote"] == Decimal("100.0")
     assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")
+
+
+@pytest.mark.parametrize("is_long", [True, False])
+def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypatch):
+    """gridengine-8: a long opened by one $100 rung has a stop worth ~$99. Our own
+    client applied the RESTING-order minimum to it and refused it on every tick,
+    so the position had no venue stop. It must be sent, at the size asked, and it
+    may not be grown to reach the minimum either."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.venue import nado_client as nc
+
+    sent: dict = {}
+
+    class _Triggers:
+        def place_price_trigger_order(self, **kw):
+            sent.update(kw)
+            return SimpleNamespace(digest="0xstop")
+
+    client = nc.NadoClient.from_address("0x" + "9f3c" * 10, "testnet")
+    client._initialized = True
+    client.client = SimpleNamespace(context=SimpleNamespace(trigger_client=_Triggers()))
+    monkeypatch.setattr(client, "_gateway_allowed", lambda **_k: True)
+    monkeypatch.setattr(client, "_warm_product_increment_cache", lambda _pid: None)
+    monkeypatch.setattr(nc, "get_nado_builder_routing_config", lambda _n: (1, 10))
+    for cache, value in (
+        (nc._size_increment_cache, 0.00005), (nc._size_increment_x18_cache, 5 * 10 ** 13),
+        (nc._price_increment_cache, 1.0), (nc._price_increment_x18_cache, 10 ** 18),
+        (nc._min_size_x18_cache, 100 * 10 ** 18),
+    ):
+        monkeypatch.setitem(cache, ("testnet", 2), value)
+
+    res = asyncio.run(client.place_reduce_only_stop(
+        product_id=2, close_size=0.001, stop_price=99200.0 if is_long else 100800.0,
+        position_is_long=is_long))
+    assert res["success"] is True, res
+    assert sent["reduce_only"] is True
+    assert abs(int(sent["amount_x18"])) == 10 ** 15, "a protective stop never changes size"
+
+
+def test_a_fill_the_archive_has_not_listed_never_escapes_the_stop():
+    """gridengine-10 / mmengine-offbook-unindexed-fill-cancelled: SL/TP can only act
+    on a position the engine knows. A filled entry that left the book before the
+    archive listed it must stay tracked, never be booked CANCELLED with zero."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.adapter.nado import NadoAdapter, ProductMeta
+    from src.nadobro.engine.types import OrderType, TradeType
+
+    listed: list = []
+
+    async def get_matches(**_k):
+        return list(listed)
+
+    client = SimpleNamespace(
+        place_limit_order=lambda *_a, **_k: {"success": True, "digest": "0xsltp-lag"},
+        get_open_orders=lambda *_a, **_k: [], get_matches=get_matches)
+    adapter = NadoAdapter(client, {PRODUCT: ProductMeta(2, Decimal(1), Decimal("0.001"), Decimal(1), True)})
+
+    async def run():
+        order = await adapter.place_order(
+            PRODUCT, TradeType.BUY, OrderType.LIMIT_MAKER, Decimal(1), Decimal(99))
+        first = await adapter.order_status(order.id)
+        assert not first.state.is_terminal, "the position was written off"
+        listed.append({"digest": order.id, "base_filled": "1", "quote_filled": "99", "fee": "0"})
+        assert (await adapter.order_status(order.id)).filled_base == Decimal(1)
+
+    asyncio.run(run())
+
+
+def test_the_grid_stop_never_ends_with_an_unlisted_fill_open():
+    """gridengine-10: price falls through the ladder and the stop at once. The stop
+    must stay active until every rung's fill is known, then close all of it, once."""
+    pytest.importorskip("nado_protocol")
+    import asyncio
+
+    from src.nadobro.engine.adapter import nado
+    from src.nadobro.engine.adapter.nado import NadoAdapter
+    from tests.engine.test_adapter_fill_index_lag import FINE, LotVenue, _fine_grid
+
+    venue = LotVenue()
+    adapter = NadoAdapter(venue, FINE)
+    grid = _fine_grid(adapter, None, limit_price=Decimal(97500))
+
+    async def run():
+        async def no_wait(_s):
+            return None
+        saved, nado._late_fill_pause = nado._late_fill_pause, no_wait
+        try:
+            await grid.on_create()
+            for digest in list(venue.book):
+                venue.fill(digest)
+            venue.mid = 97000.0
+            await grid.on_tick()
+            assert not grid.is_terminated, "stopped out with the position open and no close sent"
+            venue.index()
+            for _ in range(2):
+                adapter.begin_cycle()
+                await grid.on_tick()
+                for digest in list(venue.book):
+                    venue.fill(digest)
+                venue.index()
+            assert grid.is_terminated and abs(venue.position) < 1e-9
+        finally:
+            nado._late_fill_pause = saved
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["throttled", "rejected"])
+def test_an_interrupted_ladder_leaves_no_rung_outside_the_stop(failure):
+    """gridengine-3: every resting rung must belong to a live executor. A ladder cut
+    short by a throttle or a rejection was dropped with its rungs still resting:
+    their fills were invisible to SL/TP and a second full ladder was laid on top."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError, AdapterThrottled
+    from src.nadobro.engine.executors.grid_executor import GridExecutor, GridExecutorConfig
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        async def place_order(self, *a, **k):
+            if len(self.placed) == 3:
+                raise (AdapterThrottled if failure == "throttled" else AdapterError)("no")
+            return await super().place_order(*a, **k)
+
+    async def run():
+        adapter, orch = Adapter(mid=MID, auto_fill_market=False), ExecutorOrchestrator()
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        assert await orch.spawn(ex)
+        assert orch.list("G", active_only=True) == [ex]
+        assert {lv.open_order_id for lv in ex.levels} - {None} == set(adapter._orders)
+
+    asyncio.run(run())
+
+
+def test_nothing_opens_after_stop_and_exits_still_pass():
+    """lifecycle-tick-places-after-stop: once a strategy is stopping no rail watches
+    it, so no entry may reach the venue from the tick in progress; an exit must."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterThrottled
+    from src.nadobro.engine.controllers.grid_trading import GridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import OrderType, TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Slow(MockNadoAdapter):
+        async def place_order(self, *a, **k):
+            await asyncio.sleep(0.01)
+            return await super().place_order(*a, **k)
+
+    async def run():
+        adapter, orch = Slow(mid=MID, auto_fill_market=False), ExecutorOrchestrator()
+        controller = GridController(
+            user_id=1, orchestrator=orch, adapter=adapter, inventory=InventoryRepository(),
+            configs=dict(trading_pair=PRODUCT, start_price=95, end_price=99, limit_price=0,
+                         total_amount_quote=600, min_spread_between_orders="0.005",
+                         step_pct="0.005", levels_count=6, max_open_orders=6, side="BUY"))
+        start = asyncio.create_task(orch.spawn_controller(controller))
+        while not adapter.placed:
+            await asyncio.sleep(0.001)
+        await orch.stop_controller(controller.id)
+        await start
+        assert [o for o in adapter._orders.values() if not o.state.is_terminal] == []
+        with pytest.raises(AdapterThrottled):
+            await adapter.place_order(PRODUCT, TradeType.BUY, OrderType.MARKET, Decimal(1))
+        await adapter.place_order(PRODUCT, TradeType.SELL, OrderType.MARKET, Decimal(1), None, 1, True)
+
+    asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# unknownoutcomesiblings-01 / -02 — a DENIED venue position read is unknown,    #
+# never flat. The rail subtracted the run's baseline from an unreadable         #
+# position, invented a -baseline loss and flattened a user-owned long that was  #
+# in profit; and it trusted a frozen uPnL while the price kept moving.          #
+# --------------------------------------------------------------------------- #
+class _PositionsDenied:
+    def __init__(self, mark):
+        self.mark = mark
+
+    def get_all_positions(self):
+        raise RuntimeError("positions read budget-denied")
+
+    def get_market_price(self, _pid):
+        return {"mid": self.mark}
+
+    def get_open_orders(self, _pid):
+        return None
+
+
+def _snapshot_with_denied_positions(monkeypatch, *, rows, mark, session=None, metrics=None):
+    pytest.importorskip("psycopg2")
+    from src.nadobro.models import database as dbm
+    from src.nadobro.trading import live_session
+
+    monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a, **_k: rows)
+    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: metrics or {})
+    monkeypatch.setattr(dbm, "get_session_turnover", lambda *_a, **_k: {})
+    monkeypatch.setattr(dbm, "count_open_orders_for_product", lambda *_a, **_k: 1)
+    return live_session.get_live_session_snapshot(
+        7, "mainnet", {"id": 77, "product_id": 2, "status": "running", **(session or {})},
+        state={"notional_usd": 100.0}, client=_PositionsDenied(mark),
+    )
+
+
+def _stale_row(**over):
+    return {"side": "long", "size": "0.02", "avg_entry_price": "60000", "est_liq_price": None,
+            "est_pnl": "0", "margin_used": "30", "leverage": 12, "isolated": False,
+            "synced_ts": 1.0, **over}
+
+
+def test_an_unreadable_position_is_not_a_loss_and_stops_nothing(monkeypatch):
+    """unknownoutcomesiblings-01: the user's own 1 ETH long is the baseline, the
+    run traded nothing and price ROSE. Nothing is stored and the read is denied."""
+    snap = _snapshot_with_denied_positions(
+        monkeypatch, rows=[], mark=3050.0,
+        session={"config_snapshot": {"baseline_size": 1.0, "baseline_entry": 3000.0}},
+    )
+    assert snap["net_base"] == 0 and snap["session_pnl_net"] == 0
+    assert snap["position_known"] is False
+    assert _run_rail_once(snap, sl=10.0, tp=20.0) == (None, None)
+    # and the rail itself refuses any figure read off an unknown position
+    bad = {**_calm_snap(-50.0), "position_known": False}
+    assert _run_rail_once(bad, sl=10.0, tp=20.0) == (None, None)
+
+
+def test_a_stale_position_is_revalued_at_the_live_mark_when_the_venue_read_fails(monkeypatch):
+    """unknownoutcomesiblings-02: 0.02 BTC @60000 with BTC at 57000 is -$60, not
+    the $0 the last sync stored; a 10% SL on $100 must fire."""
+    snap = _snapshot_with_denied_positions(monkeypatch, rows=[_stale_row()], mark=57000.0)
+    assert snap["session_pnl_net"] == pytest.approx(-60.0)
+    assert snap["position_known"] is True and snap["position_estimated"] is True
+    assert snap["entry_price"] == pytest.approx(60000.0)
+    assert _run_rail_once(snap, sl=10.0, tp=0.0) == ((True, None), "sl_hit")
+
+
+def test_a_take_profit_never_fires_on_an_estimated_position(monkeypatch):
+    """unknownoutcomesiblings-02: profit is only taken on a position actually read."""
+    snap = _snapshot_with_denied_positions(monkeypatch, rows=[_stale_row()], mark=63000.0)
+    assert snap["session_pnl_net"] == pytest.approx(60.0)
+    assert _run_rail_once(snap, sl=10.0, tp=20.0) == (None, None)
+
+
+def test_a_loss_closed_by_hand_is_booked_to_the_run_that_held_it(monkeypatch):
+    """sameproductcontention-8: the user closes a live run's position by hand. That
+    close was tagged 'manual' and left out of the session, so the SL rail gave the
+    run its whole loss budget back. It is the run's, in parts too, and never when it
+    is a larger, whole-account close or may be the user's own position: booked to the
+    run, a close of that hands the run's position to the user, out of the SL's sight."""
+    pytest.importorskip("psycopg2")
+    from datetime import datetime, timezone
+    from decimal import Decimal as D
+
+    from src.nadobro.models import database as dbm
+    from src.nadobro.trading import live_session, order_intents
+    from src.nadobro.venue import nado_sync as ns
+
+    account = {}
+    monkeypatch.setattr(live_session, "foreign_base_before", lambda *_a, **_k: float(account["lot"]))
+    monkeypatch.setattr(ns, "_resolve_session_by_window", lambda *_a, **_k: 77)
+    monkeypatch.setattr(order_intents, "link_digest_intent", lambda *_a, **_k: True)
+    monkeypatch.setattr(dbm, "get_run_and_other_base_at", lambda *_a, **_k: (account["run"], account["other"]))
+
+    def booked(order, *, run="0.01", other="0", lot="0", filled=None, tagged=None, source="manual"):
+        account.update(run=D(run), other=D(other), lot=D(lot))
+        return ns._session_of_close(1, "mainnet", 2, "0xd", order_base=order and D(order), filled_base=filled and D(filled),
+                                    tagged_session=tagged, source=source, intent_found=True,
+                                    ts=datetime.now(timezone.utc), subaccount=None)
+
+    assert booked("-0.01") == 77                                   # exactly the run's long
+    assert booked("0.01", run="-0.01") == 77                       # ... or its short
+    assert booked("-0.004") == 77                                  # a part of it, nothing else to close
+    assert booked("0.01") is None                                  # not a close of a long
+    assert booked("-0.01", run="0") is None
+    assert booked("-0.02785", run="0.0032") is None                # whole-account flatten
+    # The user opened 0.01 of their own beside the run: a close goes to that first.
+    assert booked("-0.004", other="0.01", lot="0.01") is None
+    assert booked("-0.02", other="0.01", lot="0.01") is None
+    assert booked("-0.01", other="0.01", lot="0.01") is None
+    assert booked("-0.01", lot="0.01") is None                     # ... its own fill not synced yet
+    # Too small to explain the close, or a position from before the run (its baseline).
+    assert booked("-0.01", other="0.004", lot="0.004") == 77
+    assert booked("-0.01", other="0.01") == 77
+    # A take profit: the size of the whole order is not known.
+    assert booked(None, filled="-0.01") == 77
+    assert booked(None, filled="-0.01", other="0.004", lot="0.004") is None
+    # A larger close left manual took the run's first 0.01 too; it bought 0.01 again.
+    assert booked("-0.01", run="0.02", other="-0.01") == 77
+    assert booked("-0.015", run="0.02", other="-0.01") is None
+    # A limit close for 0.01 filled after the run was down to 0.005.
+    assert booked("-0.01", run="0.005", filled="-0.005") == 77
+    # the run's own stop
+    assert booked("-0.02785", run="0.0032", tagged=5, source="strategy") is None
+    assert booked("-0.0032", run="0.0032", tagged=5, source="strategy") == 5
+
+
+def test_a_position_closed_since_the_last_read_loses_its_money_once(monkeypatch):
+    """unknownoutcomesiblings-02: 0.01 BTC bought @60000 on $100 and closed @59400
+    is -6%. With the position read throttled, the stored row still shows the lot:
+    realized -6 plus the row's -6 fired a 10% SL at 6%."""
+    pytest.importorskip("psycopg2")
+    from datetime import datetime, timezone
+
+    from src.nadobro.models import database as dbm
+
+    def fill(side, price, ts):
+        return {"product_id": 2, "side": side, "fill_size": 0.01, "fill_price": price, "isolated": False,
+                "filled_at": datetime.fromtimestamp(ts, timezone.utc)}
+
+    def snapshot(fills, *, mark, realized):
+        monkeypatch.setattr(dbm, "_session_fill_rows", lambda *_a, **_k: fills)
+        metrics = {"realized_pnl": realized, "last_fill_ts": fills[-1]["filled_at"].timestamp()}
+        return _snapshot_with_denied_positions(
+            monkeypatch, rows=[_stale_row(size="0.01", synced_ts=1000.0)], mark=mark, metrics=metrics)
+
+    opened, closed = fill("long", 60000, 500), fill("short", 59400, 1100)
+    snap = snapshot([opened, closed], mark=59400.0, realized=-6.0)
+    assert snap["session_pnl_net"] == pytest.approx(-6.0) and snap["net_base"] == 0
+    assert _run_rail_once(snap, sl=10.0, tp=0.0) == (None, None)
+    # The run bought back at 59400: from there on, only the new lot moves.
+    again = [opened, closed, fill("long", 59400, 1200)]
+    assert snapshot(again, mark=59400.0, realized=-6.0)["session_pnl_net"] == pytest.approx(-6.0)
+    snap = snapshot(again, mark=59000.0, realized=-6.0)
+    assert snap["session_pnl_net"] == pytest.approx(-10.0) and snap["net_base"] == pytest.approx(0.01)
+    assert _run_rail_once(snap, sl=10.0, tp=0.0) == ((True, None), "sl_hit")
+    # The engine noticed the opening fill only after the sync that already showed it.
+    late = [fill("long", 60000, 1100)]
+    assert snapshot(late, mark=59400.0, realized=0.0)["session_pnl_net"] == pytest.approx(-6.0)
+
+
+def _bot_runtime_tree():
+    import ast
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    return ast.parse((repo / "src" / "nadobro" / "strategy" / "bot_runtime.py").read_text())
+
+
+def test_session_rails_never_close_the_whole_account():
+    """lifecycle-rail-flattens-whole-account / orders-rail-closes-whole-account:
+    every close_all_positions the runtime makes for a strategy names the run's own
+    product. An unscoped call market-closes every position on the account.
+    Behaviour is proven in tests/strategy/test_rail_product_scope.py; this reads
+    the source so it runs in the pytest-only CI job."""
+    import ast
+
+    calls = [
+        node for node in ast.walk(_bot_runtime_tree()) if isinstance(node, ast.Call)
+        and any(
+            isinstance(ref, ast.Name) and ref.id == "close_all_positions"
+            for ref in (node.func, *node.args)
+        )
+    ]
+    assert calls, "the rails' close call moved - point this guardrail at it"
+    for call in calls:
+        assert "only_product" in {kw.arg for kw in call.keywords}, (
+            f"bot_runtime.py:{call.lineno} closes the whole account"
+        )
+
+
+def test_a_position_closed_before_start_is_never_the_runs_pnl(monkeypatch):
+    """accounting-stale-baseline-phantom-pnl: the positions table still shows a
+    position the user closed just before Start. It is neither a baseline nor this
+    run's PnL, and when the venue cannot be read the position is unknown - not
+    the old row, not flat."""
+    pytest.importorskip("psycopg2")
+    import time
+
+    from src.nadobro.models import database as dbm
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.trading import live_session
+
+    stale = {"side": "long", "size": 0.01, "avg_entry_price": 70000.0, "est_pnl": -100.0,
+             "synced_ts": time.time() - 40}
+    monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a: [dict(stale)])
+    created = []
+    monkeypatch.setattr(bot_runtime, "insert_strategy_session", lambda d: created.append(d) or 1)
+    for strategy in ("grid", "rgrid", "dgrid", "mid"):
+        bot_runtime._create_session(1, strategy, "BTC", "mainnet", {})
+        assert "baseline_size" not in created[-1]["config_snapshot"], strategy
+
+    class _Venue:
+        denied = False
+
+        def get_all_positions(self):
+            if self.denied:
+                raise RuntimeError("denied")
+            return []
+
+        def get_market_price(self, _pid):
+            return {"mid": 60000.0}
+
+    venue = _Venue()
+    now = time.time()
+    flat = live_session._venue_position(1, "mainnet", 2, venue, started_ts=now)
+    assert flat["size_signed"] == 0.0 and not flat.get("unknown")
+    venue.denied = True
+    unread = live_session._venue_position(1, "mainnet", 2, venue, started_ts=now)
+    assert unread["upnl"] == 0.0 and unread["unknown"] is True
+
+
+def test_the_volume_rail_is_measured_against_the_users_margin(monkeypatch):
+    """config-vol-rail-margin-100: the per-cycle settings merge puts the $100
+    defaults back into the keys the rail reads first; a $500 run must still be
+    judged against $500."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.trading.live_session import _resolve_margin
+    from src.nadobro.users import settings_service
+
+    cfg = dict(bot_runtime._strategy_defaults("vol"), session_margin_usd=500.0)
+    assert cfg["notional_usd"] == cfg["fixed_margin_usd"] == 100.0  # why this can go wrong
+    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", cfg))
+    state = {"strategy": "vol", "session_margin_usd": 500.0, "fixed_margin_usd": 500.0,
+             "notional_usd": 500.0}
+    bot_runtime._merge_saved_settings(1, state)
+    assert _resolve_margin(state, None) == 500.0
+
+
+def test_a_cycle_can_never_bring_a_stopped_run_back():
+    """lifecycle-stop-undone-by-inflight-cycle: Stop does not wait for a cycle
+    that is working, so nothing inside a cycle may save its copy of the run
+    unconditionally - it would write running=True over the Stop. Behaviour:
+    tests/strategy/test_stop_during_cycle.py."""
+    import ast
+
+    cycle = {
+        "_run_cycle", "_run_sltp_safety_rails", "_evaluate_session_pnl_rail",
+        "_evaluate_mm_duration_rail", "_mark_cycle_error", "handle_strategy_job",
+    }
+    seen = set()
+    for fn in ast.walk(_bot_runtime_tree()):
+        if isinstance(fn, ast.AsyncFunctionDef) and fn.name in cycle:
+            seen.add(fn.name)
+            names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+            assert not names & {"_save_state", "_save_state_async"}, f"{fn.name} saves unconditionally"
+    assert seen == cycle
+
+
+def test_every_automatic_stop_runs_as_the_protected_sequence():
+    """lifecycle-cycle-timeout-aborts-stoploss / bootshutdownwindow-01: a stop that
+    clears ``running`` and then closes inside the cycle is cut in half by the
+    cycle timeout or a shutdown. Behaviour: tests/strategy/test_protected_stop.py."""
+    import ast
+
+    for fn in ast.walk(_bot_runtime_tree()):
+        if isinstance(fn, ast.AsyncFunctionDef) and fn.name in {
+            "_evaluate_session_pnl_rail", "_evaluate_mm_duration_rail",
+        }:
+            called = {n.func.id for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            assert "_stop_session" in called, fn.name
+            assert "close_coro" not in called, f"{fn.name} closes inside the cycle"
+
+
+def test_a_run_from_an_older_process_is_refused_before_any_rail_or_trade():
+    """bootshutdownwindow-02: a redeploy never trades or flattens a leftover run,
+    even when the boot stand-down could not reach its row. Behaviour:
+    tests/strategy/test_boot_database_error.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    job = text[text.index("async def handle_strategy_job("):]
+    assert job.index("_is_from_older_process(") < job.index("_run_cycle(")
+    assert '"boot_id": BOOT_ID' in text[text.index("def start_user_bot("):]
+
+
+def test_a_run_never_acts_on_a_wallet_linked_after_it_started():
+    """walletrelinkstalestate-rail-flattens-new-wallet: the venue client is resolved
+    by user, so a cycle must compare the run's wallet with the linked one before
+    any rail reads a position or closes one. Behaviour:
+    tests/strategy/test_wallet_change.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    cycle = text[text.index("async def _run_cycle("):]
+    guard = cycle.index("_is_other_wallet")
+    for later in ("close_delta_neutral_legs", "get_user_nado_client", "_run_sltp_safety_rails("):
+        assert guard < cycle.index(later), later
+
+
+def test_no_strategy_cleanup_cancels_orders_on_other_markets():
+    """bootshutdownwindow-06: every cancel sweep the runtime makes names a product;
+    unscoped it also takes the user's take-profits on every other market.
+    Behaviour: tests/strategy/test_boot_cancel_scope.py."""
+    import ast
+
+    calls = [
+        n for n in ast.walk(_bot_runtime_tree()) if isinstance(n, ast.Call)
+        and any(isinstance(r, ast.Name) and r.id == "cancel_resting_orders_for_user" for r in (n.func, *n.args))
+    ]
+    assert calls
+    for call in calls:
+        assert "only_pid" in {kw.arg for kw in call.keywords}, call.lineno
+
+
+def test_a_trading_pause_never_skips_the_stop_loss():
+    """lifecycle-pause-disables-stoploss: the admin pause used to return from the
+    cycle before any SL/TP rail. Every pause exit after the Delta Neutral auto-close
+    goes through the rails. Behaviour: tests/strategy/test_pause_keeps_stops.py."""
+    from pathlib import Path
+
+    text = Path("src/nadobro/strategy/bot_runtime.py").read_text()
+    cycle = text[text.index("async def _run_cycle("):]
+    pause = cycle[cycle.index("is_trading_paused"):cycle.index("run_engine_cycle(")]
+    before_rails = pause[:pause.index("_run_sltp_safety_rails(")]
+    assert before_rails.count('return True, "maintenance_pause"') == 1
+    assert '"maintenance_pause"' in pause[pause.rindex("_run_sltp_safety_rails("):]
+
+
+def test_the_start_guard_never_reads_a_denied_book_as_empty():
+    """sameproductcontention-9: get_open_orders returns None when the read was
+    denied; only a refresh read says so. Behaviour: tests/strategy/test_start_guard_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+
+    class _Denied:
+        def get_open_orders(self, _pid, refresh=False, sender=None):
+            return None if refresh else []
+
+    with pytest.raises(RuntimeError):
+        bot_runtime._open_orders_before_start(_Denied(), "mainnet", 2)
+
+
+def test_the_venue_stop_survives_an_unread_position_and_a_denied_cancel():
+    """unknownoutcomesiblings-13 / -14: the exchange-side stop is dropped only when
+    the position is KNOWN flat and the venue CONFIRMED the cancel."""
+    import asyncio
+    import os
+    from unittest import mock
+
+    from src.nadobro.strategy.venue_stop import sync_session_venue_stop
+
+    class _Denied:
+        async def cancel_trigger_orders(self, **_k):
+            return {"success": False, "rate_limited": True}
+
+        async def get_trigger_orders(self, **_k):
+            return None
+
+    flat = {"product_id": 2, "has_position": False, "position_size": 0.0}
+    with mock.patch.dict(os.environ, {"NADO_VENUE_STOP_ENABLED": "1"}):
+        for snap in (dict(flat, position_unknown=True), dict(flat, position_known=False), flat):
+            state = {"_venue_stop": {"product_id": 2, "digests": ["0x1"]}}
+            assert asyncio.run(sync_session_venue_stop(_Denied(), snap, 10.0, state)) is False
+            assert state["_venue_stop"]["digests"] == ["0x1"], snap
+
+
+def test_a_foreign_position_is_neither_judged_nor_closed_by_the_rail():
+    """sameproductcontention-1: the user's own trade on the run's product tripped the
+    run's stop and was market-closed with it. Behaviour, including the closes:
+    tests/strategy/test_foreign_position.py."""
+    import inspect
+    from pathlib import Path
+
+    from src.nadobro.trading import live_session as ls
+
+    foreign, entry, _taken = ls._replay_foreign_fills(
+        [{"order_digest": "0x1", "side": "long", "base": 0.1, "price": 60000.0}])
+    assert abs(ls.foreign_part(0.105, (foreign, entry, 0.005)) - 0.1) < 1e-12
+    # The run's own exposure always stays the rail's, also when the user's position was
+    # closed by an order the bot has no tag for and only the run's size is left. That
+    # held for every size but one: a run as large as the user's position.
+    assert ls.foreign_part(0.005, (foreign, entry, 0.005)) == 0.0
+    assert ls.foreign_part(0.1, (foreign, entry, 0.1)) == 0.0
+    assert ls.foreign_part(0.105, (0.0, 0.0, 0.0)) == 0.0
+    assert "foreign_part(" in inspect.getsource(ls.get_live_session_snapshot)
+    # What the run holds comes from its order tags, never from the session's rows:
+    # an untagged fill lands there by time window.
+    assert "order_intents" in inspect.getsource(ls._load_own_base)
+    assert "net_base" not in inspect.getsource(ls.foreign_ledger)
+
+    root = Path("src/nadobro/strategy")
+    for name, func, whole in (
+        ("bot_runtime.py", "async def _close_session_product(", "close_all_positions, telegram_id"),
+        ("strategy_lifecycle.py", "def cleanup_strategy_positions(", "return close_all_positions("),
+    ):
+        body = (root / name).read_text()
+        body = body[body.index(func):]
+        assert body.index("close_own_part_only") < body.index(whole), name
+
+
+def test_a_stopped_controller_cannot_open_another_leg():
+    """lifecycle-stop-undone-by-inflight-cycle: Stop landed while Delta Neutral waited
+    for its long leg, and the controller then opened the short on top of a confirmed
+    Stop. Behaviour: tests/strategy/test_stop_during_open.py."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+
+    async def body():
+        orch, states = ExecutorOrchestrator(), []
+
+        async def _stops_midway():
+            await orch.stop_controller("dn:1:mainnet")
+
+        async def _on_stop(_reason):
+            return None
+
+        controller = SimpleNamespace(
+            id="dn:1:mainnet", on_start=_stops_midway, on_stop=_on_stop,
+            _set_active=lambda: states.append("ACTIVE"), _set_stopped=lambda: states.append("STOPPED"),
+            _set_failed=lambda: states.append("FAILED"))
+        assert await orch.spawn_controller(controller) is False
+        assert states == ["STOPPED"]
+        leg = SimpleNamespace(id="leg", controller_id="dn:1:mainnet", is_terminated=False)
+        assert await orch.spawn(leg) is False and orch.list() == []
+
+    asyncio.run(body())
+
+
+def test_an_unread_position_after_a_stopped_cycle_is_not_flat():
+    """lifecycle-stop-undone-by-inflight-cycle: a failed read left no record and no
+    warning. Behaviour: tests/strategy/test_stop_during_cycle.py."""
+    import inspect
+
+    import pytest
+
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime as br
+
+    src = inspect.getsource(br._settle_stopped_cycle)
+    read = src.index("_active_position_size_for_product")
+    assert "if position is None:" in src[read:] and "errors.append" in src[src.index("if position is None:"):]
+
+
+def test_the_users_own_lot_is_not_taken_for_a_missing_run_fill(monkeypatch):
+    """unknownoutcomesiblings-02 x sameproductcontention-1: the run holds two 0.01 lots
+    and the user is short 0.01 beside it, so the stored row nets to 0.01. That is not a
+    row that misses the run's newest lot: counting the lot again put its loss in twice."""
+    pytest.importorskip("psycopg2")
+    from datetime import datetime, timezone
+
+    from src.nadobro.models import database as dbm
+    from src.nadobro.trading import live_session
+
+    def fill(ts):
+        return {"product_id": 2, "side": "long", "fill_size": 0.01, "fill_price": 60000, "isolated": False,
+                "filled_at": datetime.fromtimestamp(ts, timezone.utc)}
+
+    monkeypatch.setattr(dbm, "_session_fill_rows", lambda *_a, **_k: [fill(500), fill(900)])
+    monkeypatch.setattr(live_session, "foreign_ledger", lambda *_a, **_k: (-0.01, 59800.0, 0.02))
+    snap = _snapshot_with_denied_positions(
+        monkeypatch, mark=59700.0,
+        # 0.02 bought @60000 less 0.01 sold @59800 = 0.01 at a cost of 602.
+        rows=[_stale_row(size="0.01", avg_entry_price="60200", synced_ts=1000.0)],
+        metrics={"realized_pnl": 0.0, "last_fill_ts": 900.0})
+    # The run's own 0.02 @60000, now 59700: -$6 on $100. Not -$8.
+    assert snap["net_base"] == pytest.approx(0.02) and snap["session_pnl_net"] == pytest.approx(-6.0)
+    assert _run_rail_once(snap, sl=7.5, tp=0.0) == (None, None)
+
+
+# --------------------------------------------------------------------------- #
+# Desk plan exits. Behaviour in full: tests/engine/controllers/test_desk_exit_safety.py
+# --------------------------------------------------------------------------- #
+
+
+def test_the_copy_budget_caps_all_copied_positions_together():
+    """copydesk-08-copy-budget-not-a-cap: the stop is a percentage of the budget, so margin
+    beyond the budget made every loss larger than the percentage the user set.
+    Behaviour: tests/trading/test_copy_money_guards.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    # $500 budget, one $400 position open: $100 is left, whatever the trade size asks for.
+    held = [{"size": 8.0, "entry_price": 100.0, "leverage": 2.0}]
+    left = 500.0 - cs._committed_margin(990_001, held, 250.0)
+    assert left == pytest.approx(100.0)
+    assert cs._fit_to_budget(5.0, 100.0, 2.0, left, 100.0) * 100.0 / 2.0 == pytest.approx(100.0)
+    # A sub-minimum rest is not raised to the minimum past the budget: nothing is opened.
+    assert cs._fit_to_budget(5.0, 100.0, 1.0, 50.0, 100.0) == 0.0
+
+
+def test_a_copy_never_acts_on_a_wallet_it_was_not_started_on(monkeypatch):
+    """walletrelinkstalestate-copy-acts-on-new-wallet: the flatten (user stop, SL/TP rail)
+    sold positions of the wallet linked later. Behaviour: tests/trading/test_copy_money_guards.py."""
+    pytest.importorskip("psycopg2")
+    from types import SimpleNamespace
+
+    from src.nadobro.trading import copy_service as cs
+
+    sent = []
+    monkeypatch.setattr(cs, "get_user", lambda _u: SimpleNamespace(main_address="0xBBBB"))
+    monkeypatch.setattr(cs, "get_copy_mirror", lambda _m: {"id": 5, "follower_address": "0xaaaa"})
+    monkeypatch.setattr(cs, "get_open_copy_positions", lambda _m: [
+        {"id": 1, "product_id": 2, "product_name": "BTC-PERP", "side": "long", "size": 1.0}])
+    monkeypatch.setattr(cs, "execute_market_order", lambda **k: sent.append(k) or {"success": True})
+    closed, _pnl, _notional, errors = cs._flatten_mirror_positions(5, 42, "mainnet")
+    assert sent == [] and closed == 0 and errors
+
+
+def _row_order(monkeypatch, cs, replies, **over):
+    """cs._trade_row on one $100 position against scripted venue replies."""
+    sent = []
+    row = {"id": 990_007, "product_id": 2, "product_name": "BTC-PERP", "side": "long",
+           "size": 1.0, "entry_price": 100.0, "leverage": 1.0, "leader_size": 10.0}
+    monkeypatch.setattr(cs, "_orders_restored", True)
+    monkeypatch.setattr(cs, "set_bot_state", lambda *_a: None)
+    monkeypatch.setattr(cs, "_ROW_ORDERS", {})
+    monkeypatch.setattr(cs, "execute_market_order", lambda **k: sent.append(k) or replies.pop(0))
+    order = {**dict(user_id=42, network="mainnet", session_id=None, kind="close",
+                    reason="user_stop", size=1.0, held=1.0), **over}
+    return sent, row, lambda: cs._trade_row(5, row, **order)
+
+
+def test_an_unconfirmed_copy_add_is_not_repeated_past_the_budget(monkeypatch):
+    """unknownoutcomesiblings-09: a leader add whose reply was lost was sent again on every
+    poll, so the copy outgrew the budget the stop is a percentage of. Behaviour:
+    tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "size": 2.0, "error": "timeout"}
+    sent, row, add = _row_order(monkeypatch, cs, [lost], kind="add", size=2.0, price=100.0, target=3.0)
+    assert not add()["ok"] and not add()["ok"]
+    assert len(sent) == 1
+    assert cs._committed_margin(5, [row], 100.0) == pytest.approx(300.0), "it may have filled"
+
+
+def test_an_unconfirmed_copy_close_is_not_sent_twice(monkeypatch):
+    """unknownoutcomesiblings-10, -16: a trim or SL/TP close whose reply was lost was sent
+    again. Behaviour: tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "error": "timeout"}
+    sent, _row, close = _row_order(monkeypatch, cs, [lost])
+    assert not close()["ok"] and not close()["ok"]
+    assert len(sent) == 1 and sent[0]["reduce_only"] is True
+    # A refusal is an answer: the stop goes on at once.
+    sent, _row, close = _row_order(monkeypatch, cs, [{"success": False, "error": "rejected"}] * 2)
+    close(), close()
+    assert len(sent) == 2
+
+
+def test_an_unconfirmed_copy_add_does_not_block_the_exit(monkeypatch):
+    """unknownoutcomesiblings-09: the copy stop-loss, take-profit and leader close waited for
+    an add whose reply was lost, without limit while the account was unreadable. Behaviour:
+    tests/trading/test_copy_unconfirmed_orders.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import copy_service as cs
+
+    monkeypatch.setattr(cs, "_PENDING_MAKER_OPENS", {})
+    monkeypatch.setattr(cs, "update_mirror_accounting", lambda *_a, **_k: None)
+    monkeypatch.setattr(cs, "close_copy_position", lambda *_a, **_k: None)
+    lost = {"success": False, "outcome_unknown": True, "digest": "0xlost", "size": 2.0, "error": "timeout"}
+    done = {"success": True, "digest": "0xioc", "price": 50.0, "fee": 0.01, "fill_size": 1.0}
+    sent, row, add = _row_order(monkeypatch, cs, [lost, done], kind="add", size=2.0, price=100.0, target=3.0)
+    assert not add()["ok"]
+    res = cs._trade_row(5, row, user_id=42, network="mainnet", session_id=None, kind="close",
+                        reason="auto_stop_loss", size=1.0, held=None)
+    assert res["ok"] and res["rest"] == 0
+    assert (sent[1]["size"], sent[1]["reduce_only"]) == (1.0, True)
+    assert cs._PENDING_MAKER_OPENS[(5, 2)]["digest"] == "0xlost", "it may still fill: followed until known"
+
+
+def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
+    """sameproductcontention-6: the account's net short of a strategy lent its profit to a copied
+    long, so the copy stop slept through a loss and fired on a gain."""
+    pytest.importorskip("psycopg2")
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.nadobro.trading import copy_service as cs
+
+    row = {"id": 1, "product_id": 2, "side": "long", "size": 10.0, "entry_price": 100.0}
+    client = SimpleNamespace(get_market_price=lambda _p: {"mid": 80.0})
+    for net in ({"side": "SHORT", "amount": 10.0, "unrealized_pnl": 200.0},
+                {"side": "LONG", "amount": 4.0, "unrealized_pnl": -20.0}):
+        primary, _ = asyncio.run(cs._compute_open_upnl({2: row}, {2: net}, client))
+        assert primary == pytest.approx(-200.0)
+    own = {"side": "LONG", "amount": 10.0, "unrealized_pnl": -201.0}
+    assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)
+
+
+def _desk_stop(market="perp", refuse=(), held=None, finish_fails=0, others=None):
+    """Fill a 1 ETH Desk buy at 100 with a 5% stop, then trade at 94 for one tick
+    and at 99 after it. ``refuse``: what the next closes meet, an exception (an
+    unknown outcome lands first) or "empty" for a book with no bids. ``others``: what the
+    user's strategies hold of the net. Returns (sells as (size, reduce_only), statuses written)."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown, NadoOrder, OrderState
+    from src.nadobro.engine.controllers.desk import DeskController
+    from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    sells, finished = [], []
+    refuse, left = list(refuse), {"n": finish_fails}
+
+    class Venue(MockNadoAdapter):
+        async def place_order(self, pair, side, order_type, amount, price=None, leverage=1, reduce_only=False):
+            if side is TradeType.SELL:
+                bad = refuse.pop(0) if refuse else None
+                if bad == "empty":
+                    return NadoOrder("e", pair, side, order_type, amount, state=OrderState.CANCELLED)
+                if bad is not None and not isinstance(bad, AdapterOutcomeUnknown):
+                    raise bad
+                sells.append((amount, reduce_only))
+                if bad is not None:
+                    await super().place_order(pair, side, order_type, amount, price, leverage, reduce_only)
+                    raise bad
+            return await super().place_order(pair, side, order_type, amount, price, leverage, reduce_only)
+
+    async def body():
+        plan = ExecutionPlan(algo="market", market=market, product="ETH", side="buy", size_base=1.0,
+                             leverage=2 if market == "perp" else None, exits=ExitPlan(sl_pct=5.0))
+        rows = [{"plan": plan, "plan_id": plan.plan_id, "status": "awaiting_trigger", "state": {}}]
+
+        async def provider():
+            return list(rows)
+
+        async def claim(_pid):
+            rows[0]["status"] = "running"
+            return True
+
+        async def finish(_pid, status, _error):
+            if left["n"]:
+                left["n"] -= 1
+                raise RuntimeError("db down")
+            finished.append(status)
+            rows.clear()
+
+        async def checkpoint(_pid, state):
+            for row in rows:
+                row["state"] = dict(state)
+
+        venue = Venue(mid=MID, venue_held={plan.venue_pair(): others or 0} if held is not None else None)
+        orch = ExecutorOrchestrator()
+        desk = DeskController(
+            user_id=1, orchestrator=orch, adapter=venue, inventory=InventoryRepository(), controller_id="DESK",
+            configs={"trading_pair": "DESK", "plans_provider": provider, "claim_trigger": claim,
+                     "finish": finish, "checkpoint": checkpoint})
+        if others is not None:
+            async def others_base(_pair):
+                return others
+
+            desk._others_base = others_base
+        await orch.spawn_controller(desk)
+        for _ in range(3):
+            await orch.tick_controller(desk.id)
+        if held is not None:
+            venue.venue_held[plan.venue_pair()] = held
+        venue.set_mid(94)
+        await orch.tick_controller(desk.id)
+        venue.set_mid(99)
+        for _ in range(4 + 2 * len(refuse)):
+            for run in desk._runs.values():
+                run.next_exit_ts = 0.0
+            await orch.tick_controller(desk.id)
+
+    asyncio.run(body())
+    return sells, finished
+
+
+def test_a_desk_stop_that_was_throttled_still_fires():
+    """copydesk-09-desk-exit-abandoned-on-throttle: one throttled close ended the plan
+    as failed, and the position stayed open with no stop."""
+    from src.nadobro.engine.adapter.base import AdapterThrottled
+
+    assert _desk_stop(refuse=[AdapterThrottled("budget")]) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_stop_outlasts_an_empty_book():
+    """copydesk-09-desk-exit-abandoned-on-throttle: closes that found nothing to trade
+    against were counted like refusals, and after 20 the stop was gone for good."""
+    assert _desk_stop(refuse=["empty"] * 60) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_close_whose_reply_was_lost_does_not_sell_the_users_own_position():
+    """copydesk-09-desk-exit-abandoned-on-throttle: the user holds 5, 1 of them from the
+    plan. The close landed without a reply and was sent again."""
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown
+
+    assert _desk_stop(refuse=[AdapterOutcomeUnknown("lost")], held=Decimal(5)) == (
+        [(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_spot_exit_reduces():
+    """copydesk-10-desk-spot-exit-grown: sent as an opening order, the venue minimum
+    could grow the sell into the user's own tokens."""
+    assert _desk_stop("spot") == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_exit_is_not_repeated_when_its_result_could_not_be_written():
+    """copydesk-20-desk-double-exit-on-finish-error: the plan was re-armed and sold again."""
+    assert _desk_stop("spot", finish_fails=2) == ([(Decimal(1), True)], ["completed"])
+
+
+def test_a_desk_stop_does_not_close_a_position_it_does_not_own():
+    """sameproductcontention-7-desk-exit-sells-someone-elses-position: the user had
+    closed it, or is short by now."""
+    assert _desk_stop(held=Decimal(0)) == ([], ["cancelled"])
+    assert _desk_stop(held=Decimal("0.4"))[0] == [(Decimal("0.4"), True)]
+
+
+def test_a_desk_stop_survives_a_strategy_that_nets_the_market_to_zero():
+    """ownership-P3: the flat net passed for "closed outside the Desk" and the stop was
+    dropped. Behaviour: tests/engine/controllers/test_desk_shared_market.py."""
+    assert _desk_stop(held=Decimal(0), others=Decimal(-1)) == ([], [])
+    assert _desk_stop(held=Decimal("0.6"), others=Decimal("-0.4")) == ([(Decimal("0.6"), True)], [])
+
+
+def test_a_desk_stop_never_sells_a_strategys_position():
+    """ownership-P4: the user had closed the Desk's 1 by hand; the 1 left is the
+    strategy's. The fills behind it: tests/trading/test_desk_ownership_db.py."""
+    assert _desk_stop(held=Decimal(1), others=Decimal(1))[0] == []
+    assert _desk_stop(held=Decimal("1.3"), others=Decimal(1))[0] == [(Decimal("0.3"), True)]
+
+
+# --------------------------------------------------------------------------- #
+# PositionExecutor exits. In full: tests/engine/executors/test_position_executor_exits.py
+# --------------------------------------------------------------------------- #
+
+
+def _held_long(venue, **barriers):
+    from src.nadobro.engine.executors.order_executor import OrderExecutorConfig
+    from src.nadobro.engine.executors.position_executor import PositionExecutor, PositionExecutorConfig
+    from src.nadobro.engine.types import ExecutionStrategy, TradeType, TripleBarrierConfig
+
+    return PositionExecutor(
+        PositionExecutorConfig(OrderExecutorConfig("L", TradeType.BUY, Decimal(1), ExecutionStrategy.MARKET),
+                               TripleBarrierConfig(**barriers)),
+        user_id=1, controller_id="c", adapter=venue)
+
+
+def test_exits_in_several_orders_never_sell_more_than_was_bought():
+    """mmengine-position-exit-double-count: the counters of one exit order were used
+    for the next, so the last order was too large. A spot sell is not reduce-only."""
+    import asyncio
+
+    from tests.engine._late_venue import LateVenue
+
+    async def body():
+        v = LateVenue(mid=100)
+        ex = _held_long(v)
+        await ex.on_create()
+        await ex.reduce_position(Decimal("0.1"))
+        v.fills = [Decimal("0.5"), Decimal("0.5")]
+        await ex.on_stop()
+        for _ in range(5):
+            await ex.on_tick()
+        assert v.sold() == Decimal(1) and ex.exit_base == Decimal(1)
+
+    asyncio.run(body())
+
+
+def test_a_price_outage_does_not_end_a_leg_and_its_stop_still_fires():
+    """unknownoutcomesiblings-12: three failed price reads ended the leg as FAILED."""
+    import asyncio
+
+    from src.nadobro.engine.types import CloseType
+    from tests.engine._late_venue import LateVenue
+
+    async def body():
+        v = LateVenue(mid=100)
+        ex = _held_long(v, stop_loss=Decimal("0.05"))
+        await ex.on_create()
+        v.price_down = True
+        for _ in range(3):
+            await ex.on_tick()
+        assert not ex.is_terminated
+        v.price_down = False
+        v.set_mid(94)
+        await ex.on_tick()
+        assert ex.close_type is CloseType.STOP_LOSS
+
+    asyncio.run(body())
+
+
+# --------------------------------------------------------------------------- #
+# Desk TWAPs and exit prices. In full: tests/engine/controllers/test_desk_slices.py
+# --------------------------------------------------------------------------- #
+
+
+def _run_twap(venue, quote, n, mode="TAKER", during=None):
+    """Work ``quote`` USD in ``n`` slices, calling ``during(slot)`` before each."""
+    import asyncio
+
+    from src.nadobro.engine.executors.twap_executor import TWAPExecutor, TWAPExecutorConfig
+    from src.nadobro.engine.types import TradeType
+
+    async def body():
+        ex = TWAPExecutor(
+            TWAPExecutorConfig("ETH-PERP", TradeType.BUY, Decimal(quote), n * 20, 20, mode=mode),
+            user_id=1, controller_id="c", adapter=venue)
+        await ex.on_create()
+        for slot in range(1, n + 2):
+            if during is not None:
+                during(slot)
+            ex.start_ts -= 20
+            await ex.on_tick()
+        return ex
+
+    return asyncio.run(body())
+
+
+def test_a_twap_is_never_grown_past_the_confirmed_size():
+    """copydesk-01-twap-slice-min-notional: $500 in 120 slices sent 120 x the $100
+    minimum. Every order must clear the minimum, and all of them add up to $500."""
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100, min_notional=100)
+    _run_twap(v, 500, 120)
+    sent = [o.amount_base * 100 for o in v.placed]
+    assert sum(sent) == 500 and min(sent) >= 100
+
+
+def test_a_twap_books_fills_that_are_listed_late():
+    """copydesk-11-twap-taker-fills-lost / mmengine-twap-taker-fills-lost: a taker slice
+    was read once, at its placement. The stop then covered less than was bought."""
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100)
+    v.hide_next = 4
+    ex = _run_twap(v, 500, 5, during=lambda slot: slot == 5 and v.unlisted.clear())
+    assert v.bought() == Decimal(5) and ex.filled_base == Decimal(5)
+
+
+def test_a_twap_places_no_maker_slice_over_one_that_may_rest(monkeypatch):
+    """mmengine-twap-places-after-failed-cancel."""
+    from unittest.mock import AsyncMock
+
+    from src.nadobro.engine.adapter.base import AdapterError
+    from tests.engine._late_venue import LateVenue
+
+    v = LateVenue(mid=100)
+    monkeypatch.setattr(v, "cancel_order", AsyncMock(side_effect=AdapterError("cancel down")))
+    _run_twap(v, 500, 5, mode="MAKER")
+    assert len(v.placed) == 1
+
+
+def test_a_desk_stop_on_the_wrong_side_of_the_entry_is_refused():
+    """copydesk-21-desk-tpsl-side-unchecked: it closed the position as soon as it opened."""
+    from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan, validate_plan
+
+    def problems(side, **exits):
+        return validate_plan(
+            ExecutionPlan(algo="market", market="perp", product="ETH", side=side, size_base=1.0,
+                          exits=ExitPlan(**exits)),
+            perp_symbols={"ETH"}, spot_symbols=set(), mid_price=100.0)
+
+    assert problems("buy", sl_price=110.0) and problems("sell", sl_price=90.0)
+    assert problems("buy", tp_price=90.0) and problems("sell", tp_price=110.0)
+    assert not problems("buy", sl_price=90.0, tp_price=110.0)
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cleared_leverage_override_leaves_the_running_engine_too(strategy, monkeypatch):
+    """config-standard-preset-keeps-turbo-leverage: the merge only assigned keys that
+    were present, so Standard during a 50x Turbo run showed 5x and kept 50x live."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import bot_runtime
+    from src.nadobro.strategy.engine_runtime import _effective_leverage
+    from src.nadobro.strategy.strategy_registry import DEFAULT_MM_LEVERAGE, SETTINGS_STRATEGY_DEFAULTS
+    from src.nadobro.users import settings_service
+
+    saved = dict(SETTINGS_STRATEGY_DEFAULTS[strategy], mm_preset="standard")
+    monkeypatch.setattr(settings_service, "get_strategy_settings", lambda *_a: ("mainnet", saved))
+    state = {**saved, "strategy": strategy, "leverage": 50.0, "pair_max_leverage": 50.0,
+             "mm_leverage_override": 50, "mm_quote_mode": "touch", "max_net_exposure_pct": 100.0}
+    bot_runtime._merge_saved_settings(1, state)
+    assert _effective_leverage(state) == DEFAULT_MM_LEVERAGE
+    assert "mm_quote_mode" not in state and "max_net_exposure_pct" not in state
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_paced_run_never_orders_more_than_its_current_deployed_size(strategy):
+    """config-standard-preset-keeps-turbo-leverage: POV pacing freezes the cycle size
+    at start. When the leverage falls during the run, the per-order risk cap follows
+    it at once; the frozen size did not, so every new order was refused."""
+    settings = {"notional_usd": 100.0, "leverage": 5.0, "levels": 1, "mm_cycle_notional_usd": 5000.0}
+    cfg = map_strategy_config(strategy, settings, Decimal(100), product="BTC-PERP", leverage=5)
+    cap = map_risk_limits(settings, strategy, leverage=5).max_single_order_quote
+    assert cap == Decimal(500)
+    assert Decimal(str(cfg.get("total_amount_quote") or cfg["order_amount_quote"])) <= cap
+
+
+def _needs_the_handlers():
+    """Skip in the pytest-only CI job. psycopg2 alone does not tell: an earlier test in
+    this file may have put a stub of it in sys.modules. cryptography is never stubbed."""
+    pytest.importorskip("psycopg2")
+    pytest.importorskip("cryptography")
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
+    """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
+    a $3.75 stop while the card said 5% of $250."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
+    from src.nadobro.trading.live_session import _resolve_margin
+
+    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
+    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
+    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
+
+
+def test_a_ladder_card_names_the_spread_key_its_engine_reads():
+    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
+    the engine quoted ``dgrid_spread_bp``."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
+    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
+
+    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
+    for strategy, key in keys.items():
+        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
+        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
+
+
+def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
+    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
+    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
+    _needs_the_handlers()
+    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
+
+    for field in ("sl_pct", "tp_pct"):
+        assert _zero_turns_it_off("mid", field, 0.0)
+        assert not _zero_turns_it_off("mid", field, 0.01)
+        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
+    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
+    assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
+
+
+def test_a_stop_that_cannot_name_its_market_closes_nothing(monkeypatch):
+    """orders-unresolved-product-closes-all: a rail handing over a name the catalog could
+    not resolve market-closed the whole account. Behaviour of the other close paths:
+    tests/services/test_orders_close_paths.py."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading import trade_service as ts
+
+    class _NoTouch:
+        def __getattr__(self, name):
+            raise AssertionError(f"touched the venue: {name}")
+
+    monkeypatch.setattr(ts, "get_user", lambda _u: None)
+    monkeypatch.setattr(ts, "get_user_nado_client", lambda *a, **k: _NoTouch())
+    monkeypatch.setattr(ts, "get_product_id", lambda *a, **k: None)
+    for name in ("HYPE", ""):
+        assert ts.close_all_positions(1, "mainnet", only_product=name)["success"] is False
+
+
+def test_a_level_that_would_fire_at_once_is_refused():
+    """orders-tpsl-side-not-validated: a stop above a long's market price closed the new
+    position on the next scan, a take profit below it rested as an immediate close."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.trading.trade_service import _tp_sl_error
+
+    for is_long, tp, sl, ok in (
+        (True, 65.0, 55.0, True), (True, 55.0, None, False), (True, None, 65.0, False),
+        (False, 55.0, 65.0, True), (False, 65.0, None, False), (False, None, 55.0, False),
+        (True, None, 60.0, False), (True, None, None, True),
+    ):
+        assert (_tp_sl_error(is_long, 60.0, tp, sl) is None) is ok, (is_long, tp, sl)
+    assert _tp_sl_error(True, 0.0, None, 55.0) is not None      # an unread price judges nothing
+
+
+def _armed_stop(monkeypatch, *, live, side="LONG", network="mainnet", size=0.1):
+    """One bot-side stop at 59000 for ``size`` BTC; ``live`` = what is open on the rule's side."""
+    from src.nadobro.trading import stop_loss_service as sl
+    from src.nadobro.trading import trade_service as ts
+
+    rule = {"active": True, "rule_id": "r", "user_id": 1, "network": network, "product": "BTC-PERP", "side": side,
+            "size": size, "stop_price": 59_000.0, "wallet_address": "0xa", "created_at": "2026-01-01T00:00:00+00:00"}
+    closes, saved = [], []
+    p = monkeypatch.setattr
+    p(sl, "query_all", lambda *_a: [{"key": "stop_loss:1:mainnet:BTC-PERP:r", "value": rule}])
+    p(sl, "query_one", lambda *_a: None)
+    p(sl, "execute_returning", lambda _q, params: saved.append(params[0]) or {"key": params[2]})
+    p(sl, "_linked_wallet", lambda _u: "0xa")
+    p("src.nadobro.i18n.get_user_language", lambda _u: "en")
+    p(ts, "get_product_id", lambda *a, **k: 2)
+    p("src.nadobro.trading.live_session.run_on_market", lambda *_a: None, raising=False)
+    p(ts, "open_size_on_side", lambda *a, **k: live)
+    p(ts, "after_position_closed", lambda *a, **k: [])
+    p(ts, "close_position", lambda _u, _p, **k: closes.append(k) or {"success": True, "cancelled": k["size"]})
+    return sl, closes, saved
+
+
+def test_a_stop_is_judged_on_the_price_of_its_own_network(monkeypatch):
+    """orders-sl-wrong-network-price / copydesk-02 / infra-04: one price map, testnet by
+    default, judged every rule, so a testnet print closed a healthy mainnet position."""
+    pytest.importorskip("psycopg2")
+    sl, closes, _ = _armed_stop(monkeypatch, live=0.1)
+    book = {"testnet": {"BTC": {"mid": 57_000.0}}, "mainnet": {"BTC": {"mid": 60_000.0}}}
+    assert sl.process_stop_losses(book.get) == [] and closes == []
+    book["mainnet"] = {}                                      # unread: wait, never use the other one
+    assert sl.process_stop_losses(book.get) == [] and closes == []
+    book["mainnet"] = {"BTC": {"mid": 58_900.0}}
+    assert len(sl.process_stop_losses(book.get)) == 1 and len(closes) == 1
+
+
+@pytest.mark.parametrize("live,closed", [(0.0, None), (0.04, 0.04), (0.5, 0.1)])
+def test_a_stop_closes_only_the_position_it_was_set_for(monkeypatch, live, closed):
+    """orders-stale-sl-rule / copydesk-03 / infra-05: a leftover long stop bought back a
+    later short, whatever its size, and cancelled every order on the market."""
+    pytest.importorskip("psycopg2")
+    sl, closes, saved = _armed_stop(monkeypatch, live=live)
+    sl.process_stop_losses({"mainnet": {"BTC": {"mid": 58_900.0}}}.get)
+    assert [(c["size"], c["side"], c["cancel_open_orders"]) for c in closes] == (
+        [(closed, "LONG", False)] if closed else [])
+    assert '"active": false' in saved[-1]
+
+
+def test_a_moved_stop_replaces_the_old_one():
+    """orders-sl-move-not-replaced: both stayed armed, so the tighter, abandoned one fired.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    import inspect
+
+    from src.nadobro.trading import trade_service as ts
+
+    src = inspect.getsource(ts.apply_tp_sl_to_open_position)
+    assert src.index("_arm_stop_loss_rule(") < src.index("clear_stop_loss_rules(\n")   # never without a stop
+
+
+def test_two_small_stops_at_the_same_level_still_close(monkeypatch):
+    """infra-05 / orders-close-grown-to-min: each stop's own size had fallen under the
+    exchange's minimum, so both were refused on every scan while the price kept falling.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    import json
+
+    sl, closes, _ = _armed_stop(monkeypatch, live=0.0034)
+    base = {"active": True, "user_id": 1, "network": "mainnet", "product": "BTC-PERP", "side": "LONG", "size": 0.0017,
+            "stop_price": 59_000.0, "wallet_address": "0xa", "created_at": "2026-01-01T00:00:00+00:00"}
+    rows = {f"stop_loss:1:mainnet:BTC-PERP:{r}": json.dumps({**base, "rule_id": r}) for r in "ab"}
+
+    def _cas(_q, params):
+        if not json.loads(rows[params[2]])["active"]:
+            return None
+        rows[params[2]] = params[0]
+        return {"key": params[2]}
+
+    monkeypatch.setattr(sl, "query_all", lambda *_a: [{"key": k, "value": v} for k, v in rows.items()])
+    monkeypatch.setattr(sl, "execute_returning", _cas)
+    sl.process_stop_losses({"mainnet": {"BTC": {"mid": 58_800.0}}}.get)
+    assert [(c["size"], c["protective"]) for c in closes] == [(0.0034, True)]
+    assert not any(json.loads(v)["active"] for v in rows.values())
+
+
+def test_a_wallet_switch_does_not_end_a_stop():
+    """orders-stale-sl-rule: relinking the first wallet read its old position row as closed
+    and dropped the stop. Behaviour: tests/services/test_stop_loss_rules_db.py."""
+    pytest.importorskip("psycopg2")
+    import inspect
+
+    from src.nadobro.trading import stop_loss_service as sl
+    from src.nadobro.venue import nado_sync
+
+    assert "wallet_switch" in inspect.getsource(nado_sync._write_positions)
+    src = inspect.getsource(sl._position_closed_since)
+    assert "IS DISTINCT FROM 'wallet_switch'" in src and "c.subaccount" in src
+
+
+def test_a_lost_requote_reply_never_leaves_an_unowned_quote():
+    """unknownoutcomesiblings-05: Mid read a timed-out cancel_and_place as "nothing
+    happened" and placed again over a quote that had landed.
+    Behaviour: tests/engine/controllers/test_mm_cancel_and_place.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+
+    src = inspect.getsource(MM._replace_quote)
+    unknown = src.index("except AdapterOutcomeUnknown")
+    assert unknown < src.index("except Exception")
+    assert "return True" in src[unknown:src.index("except Exception")]
+
+
+def test_reweighting_the_ladder_never_pulls_a_quote_or_adds_size():
+    """midhlsignalpath-sr-shaping-cancels-quotes: a rung planned larger was judged
+    against the other rungs' old sizes and cancelled. It takes what is left instead,
+    and filled inventory over the cap still refuses it."""
+    from types import SimpleNamespace
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController as MM
+    from src.nadobro.engine.types import TradeType
+
+    def rung(inventory):
+        c = SimpleNamespace(
+            order_amount_quote=Decimal(500), trading_pair="P",
+            adapter=SimpleNamespace(min_notional=lambda _p: Decimal(10)),
+            _quoting_cap_quote=lambda _m: Decimal(500), _base_value=lambda _m: Decimal(inventory),
+            _resting_side_notional=lambda *_a: Decimal(250), _slot_order_live=lambda _s: True)
+        return MM._clamped_rung_quote(
+            c, TradeType.BUY, Decimal(100), Decimal(259), SimpleNamespace(size_quote=Decimal(250)), 0)
+
+    assert rung(0) == Decimal(250)
+    assert rung(400) == 0
+
+
+def test_a_rebuilt_mid_run_keeps_the_position_it_holds():
+    """mmengine-mid-rebuild-resets-exposure: the rebuild after a venue outage cleared
+    the run's inventory and Mid quoted a fresh full deployment on top of it.
+    Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import inspect
+
+    from src.nadobro.strategy import engine_runtime as er
+
+    start = inspect.getsource(er.EngineRuntime.start)
+    assert "if callable(clear_inv) and not keep_inventory:" in start
+    cycle = inspect.getsource(er._run_engine_cycle_locked)
+    assert 'keep_inventory=strategy == "mid" and int(_f(state, "runs", 0)) > 0' in cycle
+
+
+def test_mid_never_quotes_more_than_the_deployed_size_per_side():
+    """mmengine-mid-aggressive-over-cap: Aggressive maps 1.25x and only a live overlay
+    signal clamped it, so without one the risk engine refused every order."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    settings = {"notional_usd": 100.0, "cycle_notional_usd": 100.0, "mid_execution_mode": "aggressive"}
+    cfg = er.map_strategy_config("mid", settings, Decimal(100), product="BTC-PERP", leverage=5)
+    limits = er.map_risk_limits(settings, "mid", leverage=5)
+    er._cap_mid_order_to_deployment(cfg, limits)
+    assert cfg["order_amount_quote"] == limits.max_single_order_quote == Decimal("500.0")
+
+
+def test_a_live_edit_never_drops_mids_fee_floor():
+    """mmengine-mid-fee-floor-lost: re-applying the config put the half-spread floor
+    back to the unprofiled one, so a SPREAD session quoted inside its own fees."""
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.strategy import engine_runtime as er
+
+    cfg = er.map_strategy_config(
+        "mid", {"notional_usd": 100.0, "spread_bp": 1.0}, Decimal(100), product="BTC-PERP")
+    c = MarketMakingController(
+        user_id=1, orchestrator=ExecutorOrchestrator(), adapter=None,
+        inventory=InventoryRepository(), configs=dict(cfg))
+    c.profile = "spread"
+    c.apply_profile_floor()
+    floor = c.spread_floor_half_pct
+    er._apply_mid_controller_config(c, dict(cfg))
+    assert floor > Decimal(str(cfg["spread_floor_half_pct"]))
+    assert min(c.spread_floor_half_pct, c.spread_bid_pct, c.spread_ask_pct) >= floor
+
+
+def test_a_hedge_never_opens_over_an_account_it_could_not_read():
+    """unknownoutcomesiblings-11: a denied position read fell back to the book, which a
+    rebuild has just cleared, so a second hedge opened on top of the first.
+    Behaviour: tests/engine/controllers/test_dn_double_open.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
+
+    admission = inspect.getsource(DN._open_cycle)
+    assert admission.index("_wait_for_a_readable_account(_unread)") < admission.index("_spawn_leg(")
+    read = inspect.getsource(DN._account_net_base)
+    assert "if self.adapter.balance_not_listed(pair) else None" in read
+
+
+def test_an_edit_never_loosens_a_running_volume_stop():
+    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to a target and a
+    stop. An edit during the run may tighten them, never loosen them, and what the run
+    uses is what /status reads. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    state = {"target_volume_usd": 10_000.0, "sl_pct": 5.0}
+    er._hold_vol_run_terms(state)
+    for sl, target, want in ((10.0, 100_000.0, (5.0, 10_000.0)), (0.0, 0.0, (5.0, 0.0)),
+                             (2.0, 2_000.0, (2.0, 2_000.0)), (5.0, 10_000.0, (5.0, 10_000.0))):
+        state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
+        er._hold_vol_run_terms(state)
+        assert (state["sl_pct"], state["target_volume_usd"]) == want
+
+
+def test_mid_never_opens_against_a_position_the_user_already_closed():
+    """sameproductcontention-5-manual-close-desyncs-inventory: Mid knows only its own
+    fills, so after a hand close it rested ordinary asks against nothing and built a real
+    short up to twice its cap. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    import asyncio
+    import time
+
+    from src.nadobro.engine.controllers.market_making import MarketMakingController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter, hold = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False), InventoryRepository()
+    orch = ExecutorOrchestrator()
+    c = MarketMakingController(
+        controller_id="m", user_id=1, adapter=adapter, inventory=hold, orchestrator=orch,
+        configs={"trading_pair": "BTC-PERP", "order_amount_quote": "100", "spread_pct": "0.001"},
+    )
+
+    def asks():
+        return [o for o in adapter._orders.values()
+                if o.side is TradeType.SELL and not o.state.is_terminal]
+
+    async def go():
+        await orch.spawn_controller(c)
+        hold.apply_fill(1, "BTC-PERP", "m", TradeType.BUY, 1, 100)
+        await orch.tick_controller(c.id)
+        assert asks()
+        for i in range(2):
+            c.note_venue_base("0", time.time() + 60 + i)
+            await orch.tick_controller(c.id)
+        assert not asks()
+        # The run is flat and the user opened a long of their own: not ours to sell.
+        hold.apply_fill(1, "BTC-PERP", "m", TradeType.SELL, 1, 100)
+        await orch.tick_controller(c.id)
+        for i in range(3):
+            c.note_venue_base("3", time.time() + 120 + i)
+            await orch.tick_controller(c.id)
+        assert c._venue_offset == 3 and not asks()
+    asyncio.run(go())
+
+
+def _volume_bot(adapter, **cfg):
+    from src.nadobro.engine.controllers.volume_bot import VolumeBotController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+
+    orch = ExecutorOrchestrator()
+    return orch, VolumeBotController(
+        controller_id="v", user_id=1, adapter=adapter, inventory=InventoryRepository(),
+        orchestrator=orch, configs={
+            "trading_pair": "KBTC", "total_amount_quote": "100", "target_volume_usd": "1000",
+            **cfg})
+
+
+def test_a_volume_run_does_not_walk_away_from_what_it_bought():
+    """mmengine-vol-one-reject-ends-session: one refused sell ended the run with the
+    base still held. Behaviour: tests/engine/controllers/test_volume_bot_recovery.py."""
+    import asyncio
+
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
+    orch, c = _volume_bot(adapter)
+
+    async def go():
+        await orch.spawn_controller(c)
+        adapter.fill_order(adapter.placed[0].id)
+        adapter.fail_on, adapter.fail_remaining = {"place_order"}, 3
+        await orch.tick_controller(c.id)
+        assert not c.completed and c.volume_metrics()["vol_open_base"] > 0
+        c._retry_at = 0.0
+        await orch.tick_controller(c.id)
+        assert adapter.placed[-1].amount_base == c.entry_base
+    asyncio.run(go())
+
+
+def test_a_volume_leg_never_has_two_orders_out():
+    """mmengine-vol-cross-remainder-stall and the late-fill follow-up: a cancel that
+    failed, or whose fill is not listed yet, is not a free slot. The next order would
+    trade the same amount again."""
+    import asyncio
+
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=False)
+    adapter.fill_is_final = lambda _oid: False
+    orch, c = _volume_bot(adapter)
+
+    async def go():
+        await orch.spawn_controller(c)
+        for _ in range(3):
+            c.leg_quoted_ts = 1.0                              # long due for a requote
+            await orch.tick_controller(c.id)
+        assert len(adapter.placed) == 1
+        adapter.fill_is_final = lambda _oid: True
+        await orch.tick_controller(c.id)
+        assert len(adapter.placed) == 2
+    asyncio.run(go())
+
+
+def test_a_hedge_open_that_was_cut_short_is_always_served():
+    """Follow-up of the unknown-outcome work: no tick handled OPENING, so a leg whose
+    placement outlived its cycle stayed open alone.
+    Behaviour: tests/engine/controllers/test_dn_interrupted_open.py."""
+    import inspect
+
+    from src.nadobro.engine.controllers.delta_neutral import DeltaNeutralController as DN
+
+    assert "self.phase is DNPhase.OPENING" in inspect.getsource(DN.on_tick)
+    leg = inspect.getsource(DN._spawn_leg)
+    assert leg.index("self.long_id = ex.id") < leg.index("self.spawn_executor(")
+    assert leg.index("finish_when_interrupted = True") < leg.index("self.spawn_executor(")
+
+
+def test_the_markout_defence_reads_the_rows_that_were_written(monkeypatch):
+    """midhlsignalpath-markout-defense-dead: a session knows "BTC", its fills are stored
+    as "BTC-PERP", so Mid's protection against toxic fills never saw one. It may only
+    widen. Behaviour: tests/services/test_markout_defense.py."""
+    import inspect
+
+    from src.nadobro.strategy import engine_runtime as er
+    from src.nadobro.trading import markout_defense as md
+    from src.nadobro.venue import product_catalog
+
+    catalog = {"by_id": {2: "BTC"}, "perps": {"BTC": {"symbol": "BTC-PERP"}}}
+    monkeypatch.setattr(product_catalog, "get_catalog", lambda *a, **k: catalog)
+    assert md._stored_name("BTC", 2, "mainnet") == "BTC-PERP"
+    cycle = inspect.getsource(er)
+    call = cycle[cycle.index("markout_defense.widen_factor("):][:300]
+    assert "product_id=int(product_id)" in call
+    assert "strategy = 'mid'" in inspect.getsource(md._load_samples)
+    assert "max(1.0, min(float(MAX_FACTOR)" in inspect.getsource(md._refresh)
+
+
+@pytest.mark.parametrize("failure", ["throttled", "refused"])
+def test_a_filled_rung_is_never_left_without_an_owner_or_an_exit(failure):
+    """gridengine-2/-4/-5: a close that could not be placed was never tried again, or
+    ended the executor with the position open. Behaviour:
+    tests/engine/controllers/test_grid_close_leg.py, tests/strategy/test_grid_recovery.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError, AdapterThrottled
+    from src.nadobro.engine.executors.grid_executor import (
+        GridExecutor, GridExecutorConfig, GridLevelState,
+    )
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        broken = True
+
+        async def place_order(self, pair, side, *a, **k):
+            if side is TradeType.SELL and self.broken:
+                raise (AdapterThrottled if failure == "throttled" else AdapterError)("no")
+            return await super().place_order(pair, side, *a, **k)
+
+    async def run():
+        adapter = Adapter(mid=MID, auto_fill_market=False)
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        await ex.on_create()
+        level = ex.levels[-1]
+        adapter.fill_order(level.open_order_id)
+        await ex.on_tick()
+        assert ex.is_active and level.state is GridLevelState.OPEN_ORDER_FILLED
+        adapter.broken = False
+        await ex.on_tick()
+        assert level.state is GridLevelState.CLOSE_ORDER_PLACED and level.close_order_id
+
+    asyncio.run(run())
+
+
+def test_a_profit_tier_is_not_sold_twice_while_its_fill_is_unknown():
+    """gridengine-1: the venue's reply to a marketable limit does not say what it
+    filled. Read as "nothing", the tier sold the same slice again every tick until the
+    position was gone. Behaviour: tests/engine/controllers/test_dgrid_tier_settles.py."""
+    import asyncio
+
+    from src.nadobro.engine.executors.grid_executor import GridExecutor, GridExecutorConfig
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, auto_fill_market=False, fill_marketable_limits=False)
+        ex = GridExecutor(
+            GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                               Decimal(400), Decimal("0.02"), max_open_orders=1),
+            user_id=1, controller_id="G", adapter=adapter)
+        await ex.on_create()
+        adapter.fill_order(ex.levels[0].open_order_id)
+        await ex.on_tick()
+        before = len(adapter.placed)
+        assert await ex.reduce_position(Decimal(1)) == 0
+        assert ex.exit_pending and len(adapter.placed) == before + 1
+        assert await ex.reduce_position(Decimal(1)) == 0
+        assert len(adapter.placed) == before + 1, "the same slice was sent again"
+        adapter.fill_order(ex._exit_id)
+        await ex.on_tick()
+        assert ex.take_settled_exit() == Decimal(1) and not ex.exit_pending
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
+@pytest.mark.parametrize("levels", [2, 4, 10, 20])
+def test_every_rung_of_the_ladder_is_worth_the_venue_minimum(strategy, levels):
+    """gridengine-6 (DGRID-/GRID-MINNOTIONAL-CAP-LOST): the client grows a rung under
+    the venue minimum up to it, so rungs x minimum must stay within the approved size,
+    and a fresh map of the same settings must give the same ladder every cycle.
+    The real two-cycle run: tests/strategy/test_grid_level_cap.py."""
+    from src.nadobro.strategy import engine_runtime as er
+
+    def cycle():
+        settings = {"notional_usd": 100.0, "levels": levels, "mm_leverage_override": 3.0}
+        cfg = er.map_strategy_config(strategy, settings, Decimal(100), product="BTC", leverage=3)
+        er._cap_grid_levels(strategy, cfg, Decimal(100), Decimal(100))
+        return cfg, er.map_risk_limits(settings, strategy, leverage=3)
+
+    (cfg, limits), again = cycle(), cycle()
+    rungs = int(cfg["max_open_orders"])
+    assert rungs == cfg["levels_count"] == min(levels, 3)
+    assert rungs * 100 <= cfg["total_amount_quote"]
+    assert er._live_config_signature(cfg, limits) == er._live_config_signature(*again)
+
+
+def _reverse_grid_rig():
+    from src.nadobro.engine.controllers.reverse_grid import ReverseGridController
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    adapter = MockNadoAdapter(mid=MID, lot=Decimal("0.0001"), venue_held={PRODUCT: Decimal(0)})
+    return adapter, ReverseGridController(
+        user_id=1, orchestrator=object(), adapter=adapter, inventory=None,
+        configs={"trading_pair": PRODUCT, "levels": 2, "step_pct": Decimal("0.01"),
+                 "order_amount_quote": Decimal(100), "revgrid_chop_stand_down": False})
+
+
+def test_the_reverse_grid_never_stacks_a_ladder_over_one_it_could_not_cancel():
+    """gridengine-7, sameproductcontention-3: a rung whose cancel failed was forgotten and
+    a second ladder armed over it, so a breakout filled twice the size the user set.
+    Behaviour: tests/engine/test_reverse_grid_lost_cancels.py."""
+    import asyncio
+
+    async def run():
+        adapter, ctrl = _reverse_grid_rig()
+        await ctrl.on_tick()
+        first = set(adapter._triggers)
+        adapter.fail_on, adapter.fail_remaining = {"cancel_trigger_order"}, 10 ** 6
+        adapter.set_mid(MID * Decimal("1.03"))
+        await ctrl.on_tick()
+        assert set(adapter._triggers) == first
+        assert first <= set(ctrl.grid_metrics()["grid_trigger_digests"])
+
+    asyncio.run(run())
+
+
+def test_the_reverse_grid_never_stops_out_a_position_it_did_not_open():
+    """sameproductcontention-2: a position opened by hand mid-run got the run's tight
+    reduce-only stop. Behaviour: tests/engine/test_reverse_grid_foreign_fills.py."""
+    import asyncio
+
+    async def run():
+        adapter, ctrl = _reverse_grid_rig()
+        await ctrl.on_tick()
+        adapter.venue_held[PRODUCT] = Decimal(50)
+        for _ in range(3):
+            await ctrl.on_tick()
+        assert not [t for t in adapter._triggers.values() if t.get("kind") == "reduce"]
+        assert ctrl.gate_reason == "venue_foreign_position"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("manual", ["-50", "50"])
+def test_dgrid_never_closes_a_position_it_did_not_open(manual):
+    """sameproductcontention-4: at a phase change D-Grid market-closed whatever the venue
+    held beyond its baseline, the user's own mid-run trade included.
+    Behaviour: tests/engine/test_dgrid_phase_handoff.py."""
+    import asyncio
+
+    from src.nadobro.engine.controllers.dynamic_grid import DynamicGridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, venue_held={PRODUCT: Decimal(0)})
+        ctrl = DynamicGridController(
+            user_id=1, orchestrator=ExecutorOrchestrator(), adapter=adapter,
+            inventory=InventoryRepository(),
+            configs={"trading_pair": PRODUCT, "total_amount_quote": "100", "levels_count": 2,
+                     "dgrid_trend_follow": 1, "trend_uses_trigger": True})
+        assert await ctrl._capture_venue_baseline()
+        adapter.venue_held[PRODUCT] = Decimal(manual)
+        for phase in ("rgrid", "grid"):
+            assert await ctrl._spawn_phase(phase, MID) is False
+        assert adapter.placed == [] and adapter.venue_held[PRODUCT] == Decimal(manual)
+        assert ctrl.gate_reason == "venue_foreign_position"
+
+    asyncio.run(run())
+
+
+def test_the_orphan_sweep_reads_the_venues_real_rows():
+    """Handover (d), VENUE-STOP-ORPHAN: a trigger row nests its digest and never says it
+    is reduce-only, so a sweep keyed on either cancelled nothing. The tag written when the
+    stop is placed says it is ours. Behaviour: tests/services/test_venue_stop.py."""
+    import asyncio
+    from unittest import mock
+
+    from src.nadobro.core import async_utils
+    from src.nadobro.strategy import venue_stop
+
+    row = {"status": "waiting_price", "order": {
+        "product_id": 2, "digest": "0xLEFT", "trigger": {
+            "price_trigger": {"price_requirement": {"mid_price_below": "1"}}}}}
+    manual = {**row, "order": {**row["order"], "digest": "0xmanual"}}
+    client = mock.AsyncMock(network="mainnet")
+    client.get_trigger_orders.return_value = [row, manual]
+    client.cancel_trigger_orders.return_value = {"success": True}
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+
+    with mock.patch.dict("os.environ", {"NADO_VENUE_STOP_ENABLED": "1"}), \
+         mock.patch.object(async_utils, "run_blocking_db", inline), \
+         mock.patch.object(venue_stop, "_load_rail_stops", lambda _net, ds: {"0xleft"} & set(ds)):
+        assert asyncio.run(venue_stop.reconcile_venue_stops(client, 2)) == 1
+    client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xleft"])
+
+
+def test_grid_min_spread_raises_the_step_like_dgrids_does():
+    """config-grid-spread-band-dead: Grid's Min Spread button moved nothing, the ladder
+    ran at the fee floor. The overlay may not go under it either. A spread above the
+    saved Max is the user's own number and is never cut."""
+    from src.nadobro.quant.vol_fee_estimator import MIXED_ROUND_TRIP_RATE
+    from src.nadobro.strategy.overlay_actuator import apply_overrides_to_configs
+
+    base = {"notional_usd": 100, "leverage": 5, "levels": 4, "fill_anchored": 0}
+    cfg = map_strategy_config("grid", {**base, "spread_bp": 5.0, "min_spread_bp": 10.0}, MID, product=PRODUCT)
+    assert cfg["step_pct"] == cfg["min_spread_between_orders"] == cfg["step_floor_pct"] == Decimal("0.001")
+    apply_overrides_to_configs("grid", cfg, {"spread_factor": 0.75})
+    assert Decimal(str(cfg["min_spread_between_orders"])) >= Decimal("0.001")
+    # The shipped default (2bp) is under the fee floor: nobody else's step moves.
+    default = map_strategy_config("grid", {**base, "spread_bp": 5.0, "min_spread_bp": 2.0}, MID, product=PRODUCT)
+    assert default["step_pct"] == MIXED_ROUND_TRIP_RATE
+    wide = map_strategy_config("grid", {**base, "spread_bp": 50.0, "max_spread_bp": 10.0}, MID, product=PRODUCT)
+    assert wide["step_pct"] == Decimal("0.005")
+
+
+def test_no_trend_phase_where_the_exchange_takes_no_triggers(monkeypatch):
+    """Handover (a): the trend phase is a trigger ladder with a trigger stop. On an
+    isolated-margin-only market all of it is refused, so D-Grid sat in a phase that could
+    neither open nor protect anything. Starts: tests/strategy/test_isolated_only_triggers.py."""
+    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
+    settings = {"notional_usd": 100.0, "levels": 4, "dgrid_trend_follow": 1}
+    follow = lambda **kw: map_strategy_config(  # noqa: E731
+        "dgrid", {**settings, **kw}, MID, product=PRODUCT)["dgrid_trend_follow"]
+    assert follow(triggers_refused=True) is False
+    assert follow(triggers_refused=False) is True and follow() is True
+
+
+def test_a_grid_stop_out_ends_when_its_position_is_already_gone():
+    """gridengine-2/-4/-5 (review): a position closed by hand left the stop asking for a
+    reduce-only close for ever, and the next position the user opened was sold by it.
+    Behaviour: tests/engine/controllers/test_grid_closed_outside.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterError
+    from src.nadobro.engine.executors import grid_executor as ge
+    from src.nadobro.engine.types import TradeType
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    class Adapter(MockNadoAdapter):
+        held, closes = Decimal(0), 0
+
+        async def held_base(self, _pair):
+            return self.held
+
+        async def place_order(self, pair, side, *a, **k):
+            if side is TradeType.SELL:
+                self.closes += 1
+                if self.held <= 0:
+                    raise AdapterError("reduce only")
+            return await super().place_order(pair, side, *a, **k)
+
+    async def run():
+        adapter = Adapter(mid=MID, auto_fill_market=False)
+        ex = ge.GridExecutor(
+            ge.GridExecutorConfig(PRODUCT, TradeType.BUY, Decimal(95), Decimal(99), Decimal(0),
+                                  Decimal(400), Decimal("0.01"), max_open_orders=4),
+            user_id=1, controller_id="G", adapter=adapter)
+        ex.BASE_BACKOFF = 0.0
+        await ex.on_create()
+        adapter.fill_order(ex.levels[-1].open_order_id)
+        await ex.on_tick()                                  # the venue is flat: refused
+        ex.config.limit_price = MID
+        for _ in range(4):
+            if getattr(ex, "_missing", None) is not None:   # the two reads are seconds apart
+                ex._missing = (ex._missing[0] - 60, ex._missing[1])
+            try:
+                await ex.on_tick()
+            except ge.ExecutorFailed:
+                pass
+        assert ex.is_terminated and ex._net_base() == 0
+        sent, adapter.held = adapter.closes, Decimal(50)    # the user's next position
+        await ex.on_tick()
+        assert adapter.closes == sent
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["opened_after_a_flat_rebuild", "close_reply_lost"])
+def test_the_reverse_grid_never_closes_the_users_part(when):
+    """sameproductcontention-2 (review): a controller rebuilt while flat adopted the next
+    position the user opened, and a close whose reply was lost was sent a second time,
+    out of the user's position. Behaviour: tests/engine/test_reverse_grid_foreign_fills.py."""
+    import asyncio
+
+    from src.nadobro.engine.adapter.base import AdapterOutcomeUnknown
+    from tests.engine.test_reverse_grid_controller import PAIR, _adapter, _controller
+
+    async def run():
+        a = _adapter()
+        if when == "opened_after_a_flat_rebuild":
+            c = _controller(a, venue_baseline=Decimal(0))
+            await c.on_tick()
+        else:
+            c = _controller(a)
+            await c.on_tick()
+            a.set_mid(Decimal("101.5"))
+            a.cross_triggers(Decimal("101.5"))
+            await c.on_tick()
+        a.venue_held[PAIR] += Decimal(50)
+        for _ in range(2):
+            await c.on_tick()
+        real = a.place_order
+
+        async def lost(*args, **kw):
+            raise AdapterOutcomeUnknown("timeout", order=await real(*args, **kw))
+        a.place_order = lost
+        for _ in range(4):
+            if await c.flatten_now(Decimal("101.5")):
+                break
+        assert a.venue_held[PAIR] == 50 and c._pos_base == 0
+
+    asyncio.run(run())
+
+
+def test_a_retried_stop_never_cancels_the_stop_of_an_open_position():
+    """Handover (d), review: the rail's stop is tagged as the session's, so the retry of a
+    stop whose close had failed cancelled the position's last protection. Behaviour:
+    tests/strategy/test_stop_cancels_venue_stop.py, tests/strategy/test_venue_triggers.py."""
+    import asyncio
+    from unittest import mock
+
+    from src.nadobro.core import async_utils
+    from src.nadobro.strategy import venue_stop, venue_triggers
+
+    pytest.importorskip("psycopg2")
+    client = mock.AsyncMock(network="mainnet")
+    client.get_trigger_orders.return_value = [
+        {"status": "waiting_price", "order": {"digest": d}} for d in ("0xrung", "0xstop")]
+    client.cancel_trigger_orders.return_value = {"success": True}
+
+    async def inline(fn, *args, **kw):
+        return fn(*args, **kw)
+
+    with mock.patch.object(async_utils, "run_blocking_db", inline), \
+         mock.patch("src.nadobro.config.get_product_id", lambda *_a, **_k: 2), \
+         mock.patch("src.nadobro.models.database.get_bot_linked_digests", lambda _n, ds, **_k: set(ds)), \
+         mock.patch.object(venue_stop, "_load_rail_stops", lambda _n, ds: {"0xstop"} & set(ds)):
+        asyncio.run(venue_triggers.cancel_session_trigger_orders_for_state(
+            client, "mainnet", {"strategy": "grid", "product": "BTC"}, keep_protective=True))
+    client.cancel_trigger_orders.assert_awaited_once_with(product_id=2, digests=["0xrung"])
+
+
+@pytest.mark.parametrize("recorded,left", [("2", "0"), ("1", "2")])
+def test_a_rebuilt_dgrid_closes_its_own_late_fill_and_nothing_else(recorded, left):
+    """sameproductcontention-4, review: a fill between the last save and the rebuild was
+    held as somebody else's position, with no exit.
+    Behaviour: tests/strategy/test_dgrid_rebuild_own_size.py."""
+    import asyncio
+
+    from src.nadobro.engine.controllers.dynamic_grid import DynamicGridController
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    async def net_of_session(_pair):
+        return Decimal(recorded)
+
+    async def run():
+        adapter = MockNadoAdapter(mid=MID, venue_held={PRODUCT: Decimal(2)})
+        ctrl = DynamicGridController(
+            user_id=1, orchestrator=ExecutorOrchestrator(), adapter=adapter,
+            inventory=InventoryRepository(),
+            configs={"trading_pair": PRODUCT, "total_amount_quote": "100", "levels_count": 2,
+                     "venue_baseline": "0", "venue_own_base": "0",
+                     "session_fill_provider": net_of_session})
+        await ctrl._ensure_venue_flat_for_trend(MID)
+        assert adapter.venue_held[PRODUCT] == Decimal(left)
+
+    asyncio.run(run())
+
+
+class _SharedLadder:
+    """A filled Grid ladder whose account also holds ``user`` base of the user's own."""
+
+    def __init__(self, monkeypatch, user):
+        from src.nadobro.engine import order_lifecycle
+        from src.nadobro.engine.adapter import nado
+        from tests.engine.controllers.test_grid_close_leg import Rig
+
+        self.now, self.user = [1_800_000_000.0], Decimal(user)
+        monkeypatch.setattr(nado.time, "time", lambda: self.now[0])
+        monkeypatch.setattr(nado, "_OPEN_ORDERS_SNAP_TTL_S", 0.0)
+        order_lifecycle.clear()
+        self.rig = Rig(self.now)
+
+    async def fill(self):
+        await self.rig.start()
+        self.rig.v.move(98.9)
+        await self.rig.tick(2)
+        self.run = self.rig.v.pos
+        assert self.run > 0
+        self.rig.v.pos += self.user
+
+        async def own_part(read_held):
+            held = await read_held()
+            return held - self.user, held
+
+        self.rig.a.own_part = own_part
+
+
+def test_a_stop_beside_the_users_position_knows_what_its_close_filled(monkeypatch):
+    """ownership-P1: one stop pass never learned what its crossing close filled, so the
+    close that follows a stop sold the run's size again, out of the user's position.
+    Behaviour: tests/strategy/test_run_beside_user_position.py."""
+    import asyncio
+
+    from src.nadobro.strategy.engine_runtime import EngineRuntime
+
+    async def run():
+        m = _SharedLadder(monkeypatch, 50)
+        await m.fill()
+        runtime, key = EngineRuntime(), (1, "mainnet", "grid")
+        runtime._controllers[key], runtime._orchestrators[key] = m.rig.c, m.rig.orch
+        await runtime.stop(*key)
+        assert m.rig.v.pos == 50 and m.rig.net == 0
+        assert not runtime.close_unsettled(*key)
+
+    asyncio.run(run())
+
+
+def test_a_ladder_is_not_written_off_for_the_users_opposite_position(monkeypatch):
+    """ownership-P2: the account's net was read as "our position is gone"; the ladder was
+    written off and bought again, up to three times the configured size."""
+    import asyncio
+
+    async def run():
+        m = _SharedLadder(monkeypatch, -500)
+        await m.fill()
+        for _ in range(6):
+            for digest in [d for d, o in m.rig.v.orders.items() if o["ro"]]:
+                m.rig.v.orders.pop(digest)          # the venue drops what has nothing to reduce
+            await m.rig.tick()
+        assert m.rig.net == m.run and m.rig.v.pos == m.run - 500
+
+    asyncio.run(run())
+
+
+def test_a_stop_out_never_closes_more_than_the_runs_own_part(monkeypatch):
+    """ownership-P9: the run's position was closed by hand and the user opened a new one of
+    the same size. The stop sold that one."""
+    import asyncio
+
+    async def run():
+        m = _SharedLadder(monkeypatch, 0)
+        await m.fill()
+        m.user = m.run                      # the same account size, all of it the user's now
+        ladder = m.rig.orch.list(m.rig.c.id)[0]
+        m.rig.v.orders.clear()
+        for _ in range(3):
+            await m.rig.orch.stop(ladder.id)
+            m.now[0] += 30
+        assert m.rig.v.pos == m.run and ladder.is_terminated
+
+    asyncio.run(run())
+
+
+def test_a_phase_flip_does_not_sell_the_users_position():
+    """ownership-P6: D-Grid kept the ladder's size from before its stop-out, so up to that
+    much of the user's position passed for a leftover of its own and was sold."""
+    import asyncio
+
+    from src.nadobro.engine.types import OrderType
+    from tests.engine.test_dgrid_phase_handoff import PAIR, _rig
+
+    async def run():
+        adapter, orch, ctrl, phase = await _rig()
+        adapter.fill_marketable_limits = True
+        await orch.tick_controller(ctrl.id)
+        adapter.fill_order(adapter.placed[0].id)
+        await orch.tick_controller(ctrl.id)
+        user = Decimal("0.3")
+        adapter.venue_held[PAIR] += user
+
+        async def own_part(read_held):
+            held = await read_held()
+            return held - user, held
+
+        adapter.own_part = own_part
+        phase["want"] = "rgrid"
+        for _ in range(3):
+            await orch.tick_controller(ctrl.id)
+        assert adapter.venue_held[PAIR] == user
+        assert not [o for o in adapter.placed if o.order_type is OrderType.MARKET]
+
+    asyncio.run(run())
+
+
+def _stop_beside_run(monkeypatch, *, run, user, stop_size):
+    """An armed long stop while a run and the user hold these on one netted account."""
+    from datetime import datetime, timezone
+
+    from src.nadobro.trading import live_session as ls
+    from src.nadobro.trading import trade_service as ts
+
+    net = run + user
+    sl, closes, saved = _armed_stop(monkeypatch, live=max(net, 0.0), size=stop_size)
+    fill = {"order_digest": "0xuser", "source": "manual", "side": "long", "base": user, "price": 60_000.0,
+            "synced": True, "at": datetime(2025, 12, 31, tzinfo=timezone.utc)}
+    p = monkeypatch.setattr
+    p(ls, "run_on_market", lambda *_a: {"id": 5, "product_id": 2, "started_at": "x"}, raising=False)
+    p(ls, "_load_foreign_fills", lambda *_a: [fill] if user else [])
+    p(ls, "_load_own_base", lambda *_a: run)
+    p(ts, "open_sizes", lambda *_a: (max(net, 0.0), max(-net, 0.0)), raising=False)
+    notices = sl.process_stop_losses({"mainnet": {"BTC": {"mid": 58_900.0}}}.get)
+    return closes, saved, notices
+
+
+@pytest.mark.parametrize("user,sold", [(0.1, 0.0), (0.15, 0.05)])
+def test_a_stop_is_not_dropped_while_an_opposite_run_hides_the_position(monkeypatch, user, sold):
+    """ownership-P7: the size came from the account's net, so a run short as much as the
+    user was long removed the user's stop, or closed a third of it and removed it.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    closes, saved, notices = _stop_beside_run(monkeypatch, run=-0.1, user=user, stop_size=user)
+    assert [round(c["size"], 9) for c in closes] == ([sold] if sold else [])
+    assert '"active": true' in saved[-1] and "stays armed" in notices[0]["text"]
+
+
+@pytest.mark.parametrize("user", [0.0, 0.04, 0.1])
+def test_a_stop_never_sells_more_than_the_users_part_beside_a_run(monkeypatch, user):
+    """ownership-P8: the user closed their part by hand, the stop stayed armed because the
+    account was not flat, and then sold the run's position.
+    Behaviour: tests/services/test_stop_loss_rules.py."""
+    pytest.importorskip("psycopg2")
+    closes, _saved, _notices = _stop_beside_run(monkeypatch, run=0.1, user=user, stop_size=0.1)
+    assert [round(c["size"], 9) for c in closes] == ([user] if user else [])
+    assert all(c["never_grow"] for c in closes)

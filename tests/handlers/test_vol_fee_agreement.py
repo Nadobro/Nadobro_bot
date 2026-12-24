@@ -91,19 +91,15 @@ def test_margin_band_matches_between_button_input_and_chat_input():
 # --------------------------------------------------------------------------
 # Consent coverage: "starting the bot means agreeing to the charges" only
 # holds if EVERY start path shows the charges. There are exactly two ways to
-# start a strategy — the callback (gated by the card) and the managed AI
-# agent, which calls start_user_bot directly and cannot render the card.
+# start a strategy — the callback, gated by the card. The managed AI agent
+# cannot render the card, so it starts nothing.
 # --------------------------------------------------------------------------
-def test_managed_agent_cannot_start_vol_without_the_fee_card():
+def test_managed_agent_cannot_start_any_strategy():
+    """Chat shows the start card; the card's own buttons start the run."""
     import src.nadobro.llm.managed_agent_service as mas
 
-    src = open(mas.__file__).read()
-    guard = src.split("ok, msg = start_user_bot(")[0]
-    assert 'if strategy == "vol":' in guard, (
-        "the managed agent must refuse vol before reaching start_user_bot — "
-        "otherwise 'start volume bot' runs a taker session with no charges shown"
-    )
-    assert "strategy_start_needs_fee_ack" in guard
+    assert not hasattr(mas, "start_user_bot")
+    assert "start_user_bot" not in open(mas.__file__).read()
 
 
 def test_callback_start_is_gated_behind_startok():

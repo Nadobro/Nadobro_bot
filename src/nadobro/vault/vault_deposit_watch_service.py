@@ -115,6 +115,9 @@ def _check_watch_sync(row: dict, network: str) -> tuple[int, float, float] | Non
         return None
 
     pos = client.get_nlp_position() or {}
+    if not pos.get("position_known"):
+        # Throttled/failed position read: skip this tick, never "holds $0".
+        return None
     lp_value = float(pos.get("lp_value_usdt0") or 0.0)
     if not user_eligible_for_deposit_watch(lp_value):
         set_vault_deposit_watch(telegram_id, enabled=False, network=network)

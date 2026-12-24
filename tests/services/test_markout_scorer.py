@@ -150,6 +150,20 @@ def test_close_prices_are_stamped_at_the_bar_END_not_its_open(monkeypatch):
     assert sc._hl_close_series("BTC") == [(1_000_060.0, 100.0), (1_000_120.0, 101.0)]
 
 
+def test_the_bar_still_forming_is_no_reference(monkeypatch):
+    """midhlsignalpath-markout-300s-early: its price is the current one. Stamped with
+    the bar's future close it graded a 265 s old fill at "300 s", and grades are final."""
+    from src.nadobro.market_data import hl_client
+
+    now = datetime.now(timezone.utc).timestamp()
+    bars = [{"time": now - 265 + 60 * i, "close": 100.0 + i} for i in range(5)]
+    monkeypatch.setattr(hl_client, "get_candles_sync", lambda *a, **k: bars)
+    series = sc._hl_close_series("BTC")
+    assert [close for _ts, close in series] == [100.0, 101.0, 102.0, 103.0]
+    graded = sc.grade_fill(_row(ts_fill=now - 265), series)
+    assert [s.horizon_nominal_s for s in graded] == [60.0]
+
+
 # --- basis ------------------------------------------------------------------
 
 def test_every_sample_records_the_fill_s_displacement_from_the_reference():

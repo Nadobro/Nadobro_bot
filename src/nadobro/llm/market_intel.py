@@ -35,14 +35,15 @@ def parse_horizon(text: str, *, default: str = "4h") -> str:
 
 def parse_axes(text: str) -> tuple[bool, bool]:
     """(asks_event, asks_direction)."""
-    q = (text or "").lower()
-    asks_event = any(
-        s in q
-        for s in ("earnings", "beat", "miss", "eps", "guidance", "after hours", "after-hours", "after close")
+    from src.nadobro.llm.conversation_intent import mentions_any
+
+    asks_event = mentions_any(
+        text,
+        ("earnings", "beat", "miss", "eps", "guidance", "after hours", "after-hours", "after close"),
     )
-    asks_direction = any(
-        s in q
-        for s in ("up or down", "direction", "predict", "forecast", "going up", "going down", "rally", "selloff", "sell-off")
+    asks_direction = mentions_any(
+        text,
+        ("up or down", "direction", "predict", "forecast", "going up", "going down", "rally", "selloff", "sell-off"),
     )
     if not asks_event and not asks_direction:
         asks_direction = True
@@ -74,16 +75,35 @@ def _sr_from_candles(candles: list[dict]) -> dict[str, Any]:
     }
 
 
+def nado_volume_24h_usd(network: str, product_id: int) -> Optional[float]:
+    """Nado's own 24h dollar volume, or None when the archive cannot say."""
+    try:
+        from src.nadobro.venue.nado_archive import get_pair_24h_volume_usd
+
+        return get_pair_24h_volume_usd(network, int(product_id))
+    except Exception as exc:
+        logger.debug("nado 24h volume failed pid=%s: %s", product_id, exc)
+        return None
+
+
+def share_volume_usd(fmp_quote: dict[str, Any]) -> Optional[float]:
+    """Dollar volume of an FMP quote, whose ``volume`` counts shares."""
+    try:
+        return float(fmp_quote["volume"]) * float(fmp_quote["price"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def enrich_from_candles(stats: dict[str, Any], candles: list[dict]) -> dict[str, Any]:
-    """Fill missing 24h volume / range / change from hourly candles."""
+    """Fill missing 24h range / change from hourly candles.
+
+    Volume is deliberately left alone: candle volume is in coins, and Market Call
+    candles usually come from another venue. Use ``nado_volume_24h_usd``.
+    """
     out = dict(stats or {})
     last = candles[-24:] if candles else []
     if not last:
         return out
-    if out.get("volume_24h_usd") is None:
-        vol = sum(float(c.get("volume") or 0) for c in last)
-        if vol > 0:
-            out["volume_24h_usd"] = vol
     highs = [float(c.get("high") or 0) for c in last if c.get("high") is not None]
     lows = [float(c.get("low") or 0) for c in last if c.get("low") is not None]
     if out.get("high_24h") is None and highs:
@@ -343,6 +363,8 @@ def _nado_chart(asset, horizon: str, network: str) -> tuple[dict[str, Any], dict
     except Exception:
         stats = {}
     stats = enrich_from_candles(stats, candles_by_tf.get("1h") or [])
+    if stats.get("volume_24h_usd") is None:
+        stats["volume_24h_usd"] = nado_volume_24h_usd(network, int(pid))
     quote = {
         "venue": "nado",
         "mid": stats.get("mid"),
@@ -444,7 +466,7 @@ def _fmp_legs(symbol: str, *, want_event: bool) -> tuple[dict[str, Any], dict[st
                 "venue": "fmp",
                 "mid": q.get("price"),
                 "change_24h_pct": q.get("change_pct"),
-                "volume_24h_usd": q.get("volume"),
+                "volume_24h_usd": share_volume_usd(q),
                 "market_cap": q.get("market_cap"),
                 "pe": q.get("pe"),
                 "eps": q.get("eps"),

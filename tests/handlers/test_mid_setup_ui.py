@@ -46,6 +46,7 @@ def test_mid_setup_exposes_only_user_facing_controls():
         # the controls grid/dgrid/rgrid already expose.
         "strategy:set:mid:mm_duration_minutes:30",
         "strategy:set:mid:mm_duration_minutes:120",
+        "strategy:set:mid:mm_duration_minutes:0",      # until stopped
         "strategy:input:mid:mm_duration_minutes",
         "strategy:set:mid:interval_seconds:5",
         "strategy:set:mid:interval_seconds:8",

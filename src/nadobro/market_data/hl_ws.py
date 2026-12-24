@@ -78,6 +78,9 @@ _COIN_STREAMS = ("l2Book", "trades", "activeAssetCtx")
 _SUBSCRIBE_GAP_S = env_float("NADO_HL_SUBSCRIBE_GAP_SECONDS", 0.1)
 _DROP_ATTRIBUTION_S = env_float("NADO_HL_DROP_ATTRIBUTION_SECONDS", 1.0)
 _QUARANTINE_STRIKES = env_int("NADO_HL_QUARANTINE_STRIKES", 2)
+# A quarantined coin has no book, and Mid quotes it wider. The drops may have been
+# ordinary ones, so it is tried again after this long; one more drop puts it back.
+_QUARANTINE_S = env_float("NADO_HL_QUARANTINE_SECONDS", 6 * 3600.0)
 
 # HL closes idle connections; the official SDK pings on a 50s timer
 # (``Event.wait(50)`` — seconds). Protocol-level pings are configured too, but
@@ -107,6 +110,10 @@ _ctxs: dict[str, dict] = {}
 _mids: dict[str, dict] = {}
 # Our upper-cased key -> the symbol exactly as HL spells it ("KBONK" -> "kBONK").
 _hl_symbol: dict[str, str] = {}
+# HL lists the cheapest coins per thousand, with a lower-case k. Used until allMids has
+# told us, and in a process that does not run the socket.
+_K_COINS = {c.upper(): c for c in (
+    "kBONK", "kPEPE", "kSHIB", "kFLOKI", "kLUNC", "kNEIRO", "kDOGS")}
 _trades: dict[str, Deque[dict]] = {}
 _trade_keys: dict[str, Deque[tuple]] = {}
 _trade_key_set: dict[str, set] = {}
@@ -163,6 +170,12 @@ def _f(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return out
+
+
+def wire_name(coin: Any) -> str:
+    """The coin as HL spells it: its names are case-sensitive, our keys are upper-case."""
+    key = str(coin or "").strip().upper()
+    return _hl_symbol.get(key) or _K_COINS.get(key, key)
 
 
 # --- parsing ----------------------------------------------------------------
@@ -416,8 +429,9 @@ class HyperliquidWs:
         self._active: set = set()
         self._ws: Any = None
         # Subscribe-safety state (see the _SUBSCRIBE_GAP_S comment above).
-        self._quarantined: set = set()
+        self._quarantined: dict = {}            # coin -> monotonic time it ends
         self._strikes: dict = {}
+        self._subscribed_at: dict = {}          # on this connection
         self._recent_subs: list = []            # [(coin, monotonic)] of the last sends
         self._reconcile_lock: Optional[asyncio.Lock] = None
 
@@ -444,6 +458,10 @@ class HyperliquidWs:
     def covered(self) -> set:
         """Desired coins HL actually lists (empty until allMids arrives), minus
         any the venue has shown it rejects (``_quarantined``)."""
+        now = time.monotonic()
+        for coin in [c for c, until in self._quarantined.items() if now >= until]:
+            del self._quarantined[coin]
+            self._strikes[coin] = _QUARANTINE_STRIKES - 1
         return {c for c in self._desired if c in _mids and c not in self._quarantined}
 
     def _schedule_reconcile(self) -> None:
@@ -476,7 +494,7 @@ class HyperliquidWs:
         """A drop right after a subscription is HL rejecting that coin (an
         unlisted / mis-spelled name earns no error frame — the socket simply
         dies). Strike the coins sent within the attribution window; on the
-        ``_QUARANTINE_STRIKES``th strike quarantine them for the process."""
+        ``_QUARANTINE_STRIKES``th strike quarantine them for ``_QUARANTINE_S``."""
         now = time.monotonic()
         suspects = {c for c, ts in self._recent_subs if now - ts <= _DROP_ATTRIBUTION_S}
         self._recent_subs.clear()
@@ -484,12 +502,20 @@ class HyperliquidWs:
             n = self._strikes.get(coin, 0) + 1
             self._strikes[coin] = n
             if n >= _QUARANTINE_STRIKES and coin not in self._quarantined:
-                self._quarantined.add(coin)
+                self._quarantined[coin] = now + _QUARANTINE_S
                 self._active.discard(coin)
                 logger.warning(
                     "hl ws: quarantining %s — the socket dropped right after its subscription "
                     "%d times (HL does not list it under that name)", coin, n,
                 )
+
+    def _note_book(self, coin: str) -> None:
+        """A book arrived and the connection outlived the coin's subscription: HL takes
+        the coin, so its strikes were ordinary drops. Twice the attribution window,
+        because a rejected coin may still get a frame before the socket dies."""
+        since = self._subscribed_at.get(coin)
+        if since is not None and time.monotonic() - since > 2 * _DROP_ATTRIBUTION_S:
+            self._strikes.pop(coin, None)
 
     def start(self) -> None:
         if not enabled():
@@ -518,8 +544,9 @@ class HyperliquidWs:
         await ws.send(json.dumps(payload))
 
     async def _subscribe_coin(self, coin: str) -> None:
-        wire = _hl_symbol.get(coin, coin)         # HL's spelling, never ours
-        self._recent_subs.append((coin, time.monotonic()))
+        wire = wire_name(coin)                    # HL's spelling, never ours
+        self._subscribed_at[coin] = time.monotonic()
+        self._recent_subs.append((coin, self._subscribed_at[coin]))
         del self._recent_subs[:-64]
         try:
             for stream in _COIN_STREAMS:
@@ -557,13 +584,14 @@ class HyperliquidWs:
         ) as ws:
             self._ws = ws
             self._active = set()
+            self._subscribed_at = {}
             logger.info("hl ws connected desired=%s", sorted(self._desired))
             covered = self.covered()
             logger.info(
                 "hl ws coverage: desired=%d covered=%d quarantined=%s unlisted=%d %s",
                 len(self._desired), len(covered), sorted(self._quarantined),
-                len(self._desired - covered - self._quarantined),
-                sorted(self._desired - covered - self._quarantined)[:12],
+                len(self._desired - covered - set(self._quarantined)),
+                sorted(self._desired - covered - set(self._quarantined))[:12],
             )
             # allMids first: it tells us which desired coins HL actually lists,
             # and its arrival drives per-coin subscription via the reconcile
@@ -582,6 +610,8 @@ class HyperliquidWs:
                         continue
                     if isinstance(event, dict):
                         _dispatch(event)
+                        if event.get("channel") == "l2Book" and isinstance(event.get("data"), dict):
+                            self._note_book(str(event["data"].get("coin") or "").upper().strip())
             finally:
                 ping.cancel()
                 await asyncio.gather(ping, return_exceptions=True)

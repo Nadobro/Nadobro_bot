@@ -3,7 +3,7 @@ import re
 from typing import NotRequired, TypedDict
 
 from src.nadobro.config import get_perp_products
-from src.nadobro.strategy.bot_runtime import start_user_bot, stop_all_automation_for_user
+from src.nadobro.strategy.bot_runtime import stop_all_automation_for_user
 from src.nadobro.llm.conversation_intent import classify_conversation_intent, is_educational_request
 from src.nadobro.strategy.strategy_registry import infer_strategy_from_text
 from src.nadobro.llm.trading_bro_service import answer_trading_bro_question
@@ -21,6 +21,8 @@ class ManagedAgentResult(TypedDict):
     show_menu: bool
     route: str
     mode: NotRequired[str]
+    strategy: NotRequired[str]      # open this strategy's start card
+    product: NotRequired[str]
 
 
 def _normalize_strategy_id(text: str) -> str | None:
@@ -49,46 +51,31 @@ def _extract_leverage(text: str) -> float:
         return 0.0
 
 
-def _start_leverage(telegram_id: int, strategy: str, product: str, network: str, typed: float) -> float:
-    """Leverage for a chat start: what the user typed, else the same default the
-    start card shows (their saved choice, or 5x capped by the pair) — the chat
-    path used to run every bot at 3x while the cards said 5x."""
-    if typed > 0:
-        return typed
-    if strategy not in ("grid", "rgrid", "dgrid", "mid"):
-        return 3.0
-    try:
-        from src.nadobro.config import get_product_max_leverage
-        from src.nadobro.strategy.strategy_registry import resolve_mm_session_leverage
-        from src.nadobro.users.settings_service import get_strategy_settings
-
-        _net, conf = get_strategy_settings(telegram_id, strategy)
-        return float(resolve_mm_session_leverage(
-            conf, float(get_product_max_leverage(product, network=network) or 1.0)
-        ))
-    except Exception:  # noqa: BLE001  # policy: degrade-ok(conservative 3x when settings are unreadable)
-        logger.warning("chat start: leverage default unresolved", exc_info=True)
-        return 3.0
-
-
-def _extract_direction(text: str) -> str:
-    t = (text or "").lower()
-    if " short" in f" {t}":
-        return "short"
-    return "long"
+# Words people put in front of a request ("ok please start grid").
+_REQUEST_LEAD = (
+    r"(?:(?:hey|yo|ok|okay|bro|boss|please|pls|now|just|then|go ahead and|"
+    r"can you|could you|would you|i want to|i wanna|i'd like to|let's|lets)[\s,]+)*"
+)
+_START_REQUEST = re.compile(
+    rf"^\s*{_REQUEST_LEAD}(?:start|run|launch|activate|enable)\b.*"
+    r"\b(?:r-?grid|d-?grid|grid|delta neutral|volume|vol|mid|bro|alpha)\b", re.DOTALL)
+_ASKS_OR_REFUSES = re.compile(
+    r"^\s*(?:what|why|how|when|where|who|which|if|is|are|was|did|does|do i|do you|should|"
+    r"will|would it|explain|tell me)\b|\b(?:don'?t|dont|do not|never|not)\b")
 
 
 def _is_strategy_start_request(text: str) -> bool:
-    t = (text or "").lower()
-    if is_educational_request(t):
-        return False
-    trigger_words = ("start", "run", "launch", "activate", "enable")
-    strategy_words = ("grid", "rgrid", "r-grid", "reverse grid", "dynamic grid", "dgrid", "d-grid", "delta neutral", "volume", "vol", "bro", "alpha")
-    return any(w in t for w in trigger_words) and any(w in t for w in strategy_words)
+    """A request to start a strategy, not a sentence that has both words in it.
+
+    "Should I start grid on BTC?" and "don't start grid" used to count."""
+    t = (text or "").lower().replace("\u2019", "'")
+    return bool(_START_REQUEST.match(t)) and not _ASKS_OR_REFUSES.search(t) and not is_educational_request(t)
 
 
 def _is_strategy_stop_request(text: str) -> bool:
-    t = (text or "").lower()
+    t = (text or "").lower().replace("\u2019", "'")
+    if _ASKS_OR_REFUSES.search(t):
+        return False        # "what does stop all do?" closed every position
     return (
         "stop all" in t
         or "stop strategies" in t
@@ -124,10 +111,15 @@ async def handle_managed_agent_turn(
             "route": "casual",
         }
 
+    # Everything below reads the DB / product catalog or talks to the venue.
+    # Lazy import: llm/ has no module-level edge to core/
+    # (tests/lint/test_architecture_layers.py).
+    from src.nadobro.core.async_utils import run_blocking
+
     conversation_intent = classify_conversation_intent(prompt_text)
 
     if _is_strategy_stop_request(prompt_text):
-        ok, msg = stop_all_automation_for_user(telegram_id)
+        ok, msg = await run_blocking(stop_all_automation_for_user, telegram_id)
         prefix = "Done boss." if ok else "Quick heads-up."
         return {
             "handled": True,
@@ -137,7 +129,9 @@ async def handle_managed_agent_turn(
         }
 
     if _is_strategy_start_request(prompt_text):
-        readiness = check_trading_readiness(telegram_id, require_onboarding=False)
+        readiness = await run_blocking(
+            check_trading_readiness, telegram_id, require_onboarding=False,
+        )
         if not readiness.ok:
             route = "strategy_start_blocked_paused" if readiness.code == "trading_paused" else "strategy_start_blocked_wallet"
             response = (
@@ -164,54 +158,27 @@ async def handle_managed_agent_turn(
                 "route": "strategy_start_unmapped",
             }
 
-        product = "MULTI" if strategy == "bro" else _extract_product(prompt_text, telegram_id)
-        _user = get_user(telegram_id)
-        leverage = _start_leverage(
-            telegram_id, strategy, product,
-            _user.network_mode.value if _user else "mainnet",
-            _extract_leverage(prompt_text),
+        product = "MULTI" if strategy == "bro" else await run_blocking(
+            _extract_product, prompt_text, telegram_id,
         )
-        direction = _extract_direction(prompt_text)
-
+        # Nothing starts from chat. A sentence cannot show the size, the stop or
+        # (Volume) the fees the user would be agreeing to; the card's Start button does.
+        response = (
+            f"Here is the start card for {product}. Check the size, leverage and stop on it, "
+            "then press Start. Nothing is running yet."
+        )
         if strategy == "vol":
-            # VOL-FEE-AGREEMENT (2026-07-31): the spot Volume Bot trades TAKER
-            # on both legs, so a run carries a quantifiable fee the user must
-            # see and accept BEFORE any order is placed (the estimate depends
-            # on their margin + target, so it cannot be pre-agreed here).
-            # This chat path has no way to render and capture that consent, so
-            # it routes to the card that does rather than starting uninformed.
-            return {
-                "handled": True,
-                "response": (
-                    "Volume Bot charges a taker fee on every leg, so I need you to "
-                    "see the estimate before it runs. Open Strategies → Volume Bot: "
-                    "set your margin ($100-$500) and volume target, and the confirm "
-                    "screen shows the exact fee before you agree to it."
-                ),
-                "show_menu": True,
-                "route": "strategy_start_needs_fee_ack",
-            }
-
-        ok, msg = start_user_bot(
-            telegram_id,
-            strategy=strategy,
-            product=product,
-            leverage=leverage,
-            slippage_pct=1.0,
-            direction=direction,
-        )
-        if ok:
-            return {
-                "handled": True,
-                "response": f"Locked in, bro. Strategy is live. {msg}",
-                "show_menu": True,
-                "route": "strategy_start_ok",
-            }
+            response += " Volume Bot also shows its exact fee before you agree to it."
+        typed = _extract_leverage(prompt_text)
+        if typed > 0 and strategy != "vol":
+            response += f" You asked for {typed:g}x: set it on the card if it shows something else."
         return {
             "handled": True,
-            "response": f"Couldn't launch that yet: {msg}",
-            "show_menu": True,
-            "route": "strategy_start_failed",
+            "response": response,
+            "show_menu": False,
+            "route": "strategy_start_card",
+            "strategy": strategy,
+            "product": product,
         }
 
     try:

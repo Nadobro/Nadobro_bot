@@ -320,6 +320,7 @@ def test_leaving_the_trend_follower_flattens_before_the_range_ladder_arms():
         await orch.tick_controller(c.id)
         assert c._trend is not None
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))
+        adapter.venue_held["P"] = Decimal("1.0")
         box["data"] = _range()
         await orch.tick_controller(c.id)
         net = inv.get(1, "P", c.id).net_amount_base

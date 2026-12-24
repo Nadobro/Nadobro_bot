@@ -70,6 +70,8 @@ def _drive(strategy: str, *, engine_mapped: bool):
               return_value=None),
         patch.object(bot_runtime, "_finalize_session"),
         patch.object(bot_runtime, "_save_state"),
+        patch.object(bot_runtime, "_save_state_if_live", return_value=True),
+        patch.object(bot_runtime, "is_run_live", return_value=True),
         patch.object(bot_runtime, "_notify"),
     ]
     if not engine_mapped:

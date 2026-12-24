@@ -32,10 +32,13 @@ from src.nadobro.trading.desk_plans import (
     ExecutionPlan,
     daily_plan_cap,
     describe_trigger,
+    fit_interval,
+    min_slice_usd,
     resolve_catalogs,
     resolve_trigger,
     validate_plan,
 )
+from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.users.onboarding_service import get_resume_step
 from src.nadobro.users.user_service import (
     ensure_active_wallet_ready,
@@ -58,6 +61,52 @@ _CLARIFY_HINTS = {
 def _network_of(telegram_id: int) -> str:
     user = get_user(telegram_id)
     return user.network_mode.value if user else "mainnet"
+
+
+def _venue_size_rules(plan: ExecutionPlan, network: str) -> tuple[float, float]:
+    """(minimum order value in USD, size step) of the plan's market. The Desk
+    checked a flat $10 while Nado asks for $100, and the venue client then quietly
+    GREW the order. The step is 0 when the catalog cannot be read."""
+    floor = 10.0
+    if not plan.product:
+        return floor, 0.0
+    try:
+        from src.nadobro.venue import product_catalog as pc
+
+        if plan.market == "spot":
+            info = (pc.get_spot_catalog(network).get("spots") or {}).get(plan.product) or {}
+            venue_min = float(info.get("min_size_x18") or 0) / 1e18
+            lot = float(info.get("size_increment_x18") or 0) / 1e18
+        else:
+            venue_min = float(pc.get_product_min_quote_notional_usd(plan.product, network) or 0)
+            lot = float(pc.get_product_size_increment(plan.product, network) or 0)
+        return max(floor, venue_min), lot
+    except Exception:  # noqa: BLE001  # policy: degrade-ok(falls back to the flat floor)
+        logger.debug("desk: size rules unresolved for %s", plan.product, exc_info=True)
+        return floor, 0.0
+
+
+def _fit_slices(plan: ExecutionPlan, mid: Optional[float], venue_min: float, lot: float) -> str:
+    """Give a TWAP fewer, larger slices when its slices would be under the venue
+    minimum. The total stays as asked. Returns the line for the card, or ""."""
+    slices = plan.twap_slices()
+    if not slices or not mid or not plan.duration_minutes or not plan.interval_seconds:
+        return ""
+    notional = float(plan.size_quote or (plan.size_base or 0) * mid)
+    fitted = fit_interval(plan.duration_minutes * 60, plan.interval_seconds, notional,
+                          min_slice_usd(venue_min, lot, mid))
+    if notional <= 0 or fitted == plan.interval_seconds:
+        return ""
+    plan.interval_seconds = fitted
+    n = plan.twap_slices() or 1
+    lang = get_active_language()
+    if n == 1:
+        return localize_text(
+            "Nado's minimum order is ${minimum}, so this goes out as one order at the start. "
+            "The total stays the same.", lang).format(minimum=f"{venue_min:,.0f}")
+    return localize_text(
+        "Nado's minimum order is ${minimum}, so this uses {n} larger slices instead of {asked}. "
+        "The total stays the same.", lang).format(minimum=f"{venue_min:,.0f}", n=n, asked=slices)
 
 
 def _mid_for_plan(telegram_id: int, plan: ExecutionPlan, network: str) -> Optional[float]:
@@ -126,7 +175,13 @@ def _exits_line(plan: ExecutionPlan) -> str:
     return " / ".join(bits)
 
 
-def render_preview_card(plan: ExecutionPlan, mid: float, balance_note: str) -> str:
+def _every(seconds: float) -> str:
+    return f"{seconds:.0f}s" if seconds < 120 else f"{seconds / 60:.1f}".removesuffix(".0") + " min"
+
+
+def render_preview_card(
+    plan: ExecutionPlan, mid: float, balance_note: str, slice_note: str = "",
+) -> str:
     market_badge = "🟢 SPOT" if plan.market == "spot" else "🟣 PERP"
     side_txt = plan.side.upper() if plan.side else "?"
     if plan.market == "perp":
@@ -144,10 +199,11 @@ def render_preview_card(plan: ExecutionPlan, mid: float, balance_note: str) -> s
     if plan.algo == "twap":
         slices = plan.twap_slices() or 0
         mode = "maker" if plan.exec_mode == "maker" else "taker"
-        lines.append(esc(
-            f"TWAP over {plan.duration_minutes:g} min · {slices} slices "
-            f"every {plan.interval_seconds:g}s · {mode}"
-        ))
+        spread = (f"{slices} slices every {_every(plan.interval_seconds or 0)}"
+                  if slices > 1 else "1 order")
+        lines.append(esc(f"TWAP over {plan.duration_minutes:g} min · {spread} · {mode}"))
+        if slice_note:
+            lines.append(esc(f"ℹ️ {slice_note}"))
     elif plan.algo == "limit":
         lines.append(esc(f"Limit order at {_px(plan.limit_price)}"))
     else:
@@ -197,10 +253,14 @@ def render_desk_view(active: list[dict], recent: list[dict]) -> str:
         badge = _STATUS_BADGE.get(str(rec.get("status")), str(rec.get("status")))
         lines.append(f"{b(esc(plan.describe()))}")
         state = rec.get("state") or {}
-        filled_q = float(state.get("filled_quote") or 0)
-        target_q = float(state.get("target_quote") or 0)
-        if target_q > 0:
-            badge += f" · {min(100, int(filled_q / target_q * 100))}% filled"
+        # A size given in coins is worked in coins, so measure it in coins.
+        if plan.size_base:
+            filled, target = float(state.get("filled_base") or 0), float(plan.size_base)
+        else:
+            filled = float(state.get("filled_quote") or 0)
+            target = float(state.get("target_quote") or 0)
+        if state and target > 0:
+            badge += f" · {min(100, int(filled / target * 100))}% filled"
         lines.append(esc(badge))
         lines.append("")
     done = [r for r in recent if str(r.get("status")) not in (ST_AWAITING_TRIGGER, ST_RUNNING)]
@@ -296,9 +356,11 @@ async def handle_desk_text(update, context, telegram_id: int, text: str) -> bool
             max_lev = None
 
     mid = await run_blocking(_mid_for_plan, telegram_id, plan, network)
+    venue_min, lot = await run_blocking(_venue_size_rules, plan, network)
+    slice_note = _fit_slices(plan, mid, venue_min, lot)
     problems = validate_plan(
         plan, perp_symbols=perps, spot_symbols=spots,
-        max_leverage=max_lev, mid_price=mid,
+        max_leverage=max_lev, mid_price=mid, min_notional_usd=venue_min, lot=lot,
     )
     if mid is None:
         problems.append(f"Could not fetch a live price for {plan.product or 'that product'}.")
@@ -320,7 +382,7 @@ async def handle_desk_text(update, context, telegram_id: int, text: str) -> bool
         return True
 
     await update.message.reply_text(
-        render_preview_card(plan, mid, balance_note),
+        render_preview_card(plan, mid, balance_note, slice_note),
         parse_mode=ParseMode.HTML,
         reply_markup=_preview_kb(plan.plan_id),
     )
@@ -361,6 +423,13 @@ async def handle_desk_callback(query, data: str, telegram_id: int, context) -> N
         if time.time() - float(plan.created_ts or 0) > DRAFT_TTL_SECONDS:
             await _edit_loc(query, localize_text(
                 "This preview expired (prices moved). Send the instruction again.", lang))
+            return
+        if await run_blocking(is_trading_paused):
+            # The draft stays, so the same card can be confirmed after the pause.
+            await _edit_loc(query, localize_text(
+                "⏸ Trading is temporarily paused by admin. Nothing was armed. "
+                "Confirm again when trading resumes.", lang),
+                reply_markup=_preview_kb(plan_id))
             return
         cap = daily_plan_cap()
         used = await run_blocking(desk_store.count_confirmed_today, telegram_id, network)

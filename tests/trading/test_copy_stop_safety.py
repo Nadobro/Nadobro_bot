@@ -237,6 +237,7 @@ def test_stop_requested_mirror_retries_flatten_without_mirroring_new_opens():
             return fn(*args, **kwargs)
 
         with patch.object(copy_service, "run_blocking", side_effect=_inline), \
+             patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "_flatten_mirror_positions", return_value=(1, 4.0, 100.0, [])), \
              patch.object(copy_service, "stop_copy_mirror") as stop, \
              patch.object(copy_service, "_finalize_mirror_session") as finalize, \
@@ -326,7 +327,7 @@ def test_stop_landing_during_the_open_unwinds_the_just_opened_position():
 
         def _capture_market(**kwargs):
             closes.update(kwargs)
-            return {"success": True, "digest": "0xclose", "price": 101.0, "fee": 0.01}
+            return {"success": True, "digest": "0xclose", "price": 101.0, "fee": 0.01, "fill_size": 1.0}
 
         # Trustworthy venue read (empty, present) so the F-4 suspect-read guard
         # permits the open whose stop-race unwind this test exercises. Mid at
@@ -343,6 +344,8 @@ def test_stop_landing_during_the_open_unwinds_the_just_opened_position():
              patch.object(copy_service, "set_mirror_unrealized"), \
              patch.object(copy_service, "get_product_name", return_value="BTC-PERP"), \
              patch.object(copy_service, "get_product_max_leverage", return_value=5.0), \
+             patch.object(copy_service, "get_product_min_quote_notional_usd", return_value=10.0), \
+             patch.object(copy_service, "get_reentry_blocks", return_value=[]), \
              patch.object(copy_service, "get_copy_mirror", side_effect=live_then_stopped), \
              patch.object(copy_service, "_execute_maker_open",
                           return_value={"success": True, "digest": "0xopen", "price": 100.0,
@@ -381,7 +384,7 @@ def test_failed_unwind_rearms_the_stop_retry_poller():
              patch.object(copy_service, "request_copy_mirror_stop") as rearm, \
              patch.object(copy_service, "_notify_user", new_callable=AsyncMock):
             await copy_service._unwind_stop_raced_open(
-                mirror, cp, "BTC", 1.0, True, 3.0, "mainnet", None,
+                mirror, cp, "BTC", 1.0, 3.0, "mainnet", None,
             )
 
         rearm.assert_called_once_with(7)
@@ -463,6 +466,7 @@ def test_resume_copy_still_works_when_not_paused():
     paused_mirror = {"id": 7, "user_id": 4242, "active": True, "paused": True}
     with patch.object(copy_service, "get_copy_mirror", return_value=paused_mirror), \
          patch.object(copy_service, "is_trading_paused", return_value=False), \
+         patch.object(copy_service, "get_user", return_value=MagicMock(main_address=None)), \
          patch.object(copy_service, "resume_copy_mirror") as resume:
         ok, msg = copy_service.resume_copy(4242, 7)
 

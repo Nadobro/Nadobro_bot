@@ -73,6 +73,13 @@ def row_to_record(row: dict) -> dict[str, Any]:
     }
 
 
+# Why a plan ended, for the runner's message (see end_plans_for_closed_position).
+POSITION_CLOSED_NOTE = "the position was closed outside the Desk"
+
+# A limit entry is given up after 7 days, so nothing older can still rest.
+_LEFTOVER_DAYS = 8
+
+
 # -- writes -----------------------------------------------------------------
 
 def insert_draft(telegram_id: int, plan: ExecutionPlan, network: str) -> Optional[int]:
@@ -137,6 +144,35 @@ def cancel_plan(plan_id: str, telegram_id: int, network: str) -> bool:
     return bool(row)
 
 
+def end_plans_for_closed_position(telegram_id: int, network: str, products) -> int:
+    """The user (or a stop) flattened these perps: end the Desk plans that were
+    watching an exit on them. Left armed, their stop would later close whatever
+    position the user opens there next. Plans still entering are not touched, nor
+    one whose lot a running strategy or a copy may only have netted to zero."""
+    bases = {str(p or "").upper().removesuffix("-PERP") for p in products}
+    ended = 0
+    for rec in list_active_plans(telegram_id, network):
+        plan, state = rec["plan"], rec.get("state") or {}
+        if (plan.market == "perp" and str(plan.product or "").upper() in bases
+                and state.get("entry_done") and not _may_be_netted(telegram_id, network, plan)):
+            ended += finish_plan(plan.plan_id, network, ST_CANCELLED, error=POSITION_CLOSED_NOTE)
+    return ended
+
+
+def _may_be_netted(telegram_id: int, network: str, plan: ExecutionPlan) -> bool:
+    """Whether somebody else's position on the other side can be why the account is
+    flat. Also True when that cannot be read: the runner then judges it."""
+    from src.nadobro.config import get_product_id
+    from src.nadobro.trading.live_session import others_base
+
+    try:
+        others = others_base(telegram_id, network, int(get_product_id(plan.product, network=network)))
+    except Exception:  # noqa: BLE001 - unknown is not "gone"
+        logger.warning("desk: owners of %s unreadable user=%s", plan.product, telegram_id, exc_info=True)
+        return True
+    return others < 0 if plan.side == "buy" else others > 0
+
+
 def discard_draft(plan_id: str, telegram_id: int, network: str) -> bool:
     """Delete an unconfirmed draft (preview Cancel). Never touches active rows."""
     row = execute_returning(
@@ -183,6 +219,19 @@ def list_recent_plans(telegram_id: int, network: str, limit: int = 10) -> list[d
             WHERE user_id = %s AND status <> %s
             ORDER BY created_at DESC LIMIT %s""",
         (int(telegram_id), ST_DRAFT, int(limit)),
+    )
+    return [row_to_record(r) for r in rows or []]
+
+
+def list_plans_with_open_orders(network: str) -> list[dict]:
+    """Ended plans whose checkpoint still lists an order that was not confirmed
+    off the venue (see the controller's ``open_orders``)."""
+    rows = query_all(
+        f"""SELECT * FROM {_table(network)}
+            WHERE NOT (status = ANY(%s)) AND state_json LIKE %s
+              AND finished_at > now() - make_interval(days => %s)
+            ORDER BY finished_at""",
+        (list(ACTIVE_STATUSES), '%"open_orders": [{%', _LEFTOVER_DAYS),
     )
     return [row_to_record(r) for r in rows or []]
 

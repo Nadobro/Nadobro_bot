@@ -285,3 +285,51 @@ def test_failed_controller_is_rebuilt_not_ticked_dead(monkeypatch):
 
     asyncio.run(desk_runtime._ensure_session(7, "mainnet"))
     fake.start.assert_awaited_once()  # rebuilt, not skipped
+
+
+def test_a_waiting_plan_starts_nothing_while_trading_is_paused(monkeypatch):
+    """authz-desk-ignores-admin-pause: the real wiring under the real controller.
+    A met trigger waits out the pause and fires once it is lifted."""
+    from decimal import Decimal
+
+    from src.nadobro.engine.controllers.desk import DeskController
+    from src.nadobro.engine.desk_plan import ExecutionPlan
+    from src.nadobro.engine.inventory import InventoryRepository
+    from src.nadobro.engine.orchestrator import ExecutorOrchestrator
+    from src.nadobro.users import admin_service
+    from tests.engine._mock_nado import MockNadoAdapter
+
+    plan = ExecutionPlan(algo="market", market="spot", product="ETH", side="buy", size_base=1.0)
+    row = {"plan_id": plan.plan_id, "status": "awaiting_trigger", "plan": plan, "state": {}}
+    paused = {"on": True}
+
+    def _claim(plan_id, _network):
+        won = row["status"] == "awaiting_trigger"
+        row["status"] = "running"
+        return won
+
+    store = desk_runtime.desk_store
+    monkeypatch.setattr(admin_service, "is_trading_paused", lambda: paused["on"])
+    monkeypatch.setattr(store, "list_active_plans", lambda *_a: [dict(row)] if row["status"] != "completed" else [])
+    monkeypatch.setattr(store, "claim_trigger_fire", _claim)
+    monkeypatch.setattr(store, "update_state", lambda *_a: None)
+    monkeypatch.setattr(store, "finish_plan", lambda _pid, _net, status, **_k: row.update(status=status))
+    monkeypatch.setattr(desk_runtime, "_spot_market_open_sync", lambda *_a: True)
+
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal(100))
+        orch = ExecutorOrchestrator()
+        desk = DeskController(
+            user_id=1, orchestrator=orch, adapter=adapter, inventory=InventoryRepository(),
+            configs=desk_runtime._desk_configs(1, "mainnet"), controller_id="DESK",
+        )
+        await orch.spawn_controller(desk)
+        for _ in range(3):
+            await orch.tick_controller(desk.id)
+        assert adapter.placed == [] and row["status"] == "awaiting_trigger"
+        paused["on"] = False
+        for _ in range(3):
+            await orch.tick_controller(desk.id)
+        assert len(adapter.placed) == 1
+
+    asyncio.run(body())

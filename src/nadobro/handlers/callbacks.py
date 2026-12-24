@@ -38,7 +38,10 @@ from src.nadobro.handlers.home_card import (
     build_positions_view,
 )
 from src.nadobro.handlers.commands import build_status_dashboard_parts
-from src.nadobro.handlers.state_reset import clear_pending_user_state, clear_state_after_network_switch
+from src.nadobro.handlers.state_reset import (
+    clear_pending_user_state, clear_state_after_network_switch, leave_strategy_prompt,
+    leave_typed_confirms, leave_typed_prompts,
+)
 from src.nadobro.handlers.network_guard import active_network, network_of, refuse_query, same_network, unbind_cb
 from src.nadobro.users.user_service import (
     get_or_create_user, get_user_nado_client, get_user_readonly_client, get_user_wallet_info,
@@ -232,6 +235,9 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
         # The typing indicator is cosmetic and costs another round-trip: fire it
         # and move on. Awaiting it added ~1 RTT to every single tap.
         fire_and_forget(_send_typing(query))
+        leave_typed_prompts(context, data)
+        await leave_strategy_prompt(context, telegram_id)
+        await leave_typed_confirms(context, telegram_id, data)
 
         if data.startswith("onb:"):
             await _handle_onb_new(query, data, telegram_id, context)
@@ -782,7 +788,8 @@ async def _handle_leverage(query, data, telegram_id, context):
 async def _handle_exec_trade(query, data, telegram_id, context):
     # Confirm carries the network its preview card was priced on.
     data, card_network = unbind_cb(data)
-    pending = context.user_data.get("pending_trade")
+    # Taken before the first wait: a second tap must find nothing to place.
+    pending = context.user_data.pop("pending_trade", None)
     if not pending:
         await _edit_loc(query, 
             "⚠️ No pending trade found\\. Please start again\\.",
@@ -799,8 +806,8 @@ async def _handle_exec_trade(query, data, telegram_id, context):
     current_network = await active_network(telegram_id)
     slot_ok = same_network(built_network, current_network)
     if not (slot_ok and same_network(card_network, current_network)):
-        if not slot_ok:
-            context.user_data.pop("pending_trade", None)
+        if slot_ok:
+            context.user_data.setdefault("pending_trade", pending)
         await refuse_query(
             query,
             kind="exec_trade",
@@ -813,6 +820,7 @@ async def _handle_exec_trade(query, data, telegram_id, context):
         return
     readiness = await run_blocking(check_trading_readiness, telegram_id)
     if not readiness.ok:
+        context.user_data.setdefault("pending_trade", pending)
         await _show_trading_readiness_block(query, readiness)
         return
 
@@ -821,8 +829,6 @@ async def _handle_exec_trade(query, data, telegram_id, context):
     size = pending.get("size", 0)
     leverage = pending.get("leverage", 1)
     slippage_pct = pending.get("slippage_pct", _get_user_settings(telegram_id, context).get("slippage", 1))
-
-    context.user_data.pop("pending_trade", None)
 
     from src.nadobro.handlers.messages import execute_action_directly
     await execute_action_directly(query, context, telegram_id, {
@@ -924,6 +930,35 @@ async def _handle_positions(query, data, telegram_id, context):
             )
             return
         await execute_action_directly(query, context, telegram_id, {"type": "close_all", "network": built_network})
+
+    elif action == "confirm_text_close":
+        from src.nadobro.handlers.intent_handlers import (
+            PENDING_TEXT_CLOSE_KEY, execute_pending_text_close,
+        )
+
+        # Both the tapped button AND the stored request must belong to the
+        # network the user is on now (an older card may outlive a newer prompt).
+        pending = context.user_data.get(PENDING_TEXT_CLOSE_KEY)
+        current_network = await active_network(telegram_id)
+        stamped = pending.get("network") if isinstance(pending, dict) else built_network
+        if not same_network(built_network, current_network) or not same_network(stamped, current_network):
+            context.user_data.pop(PENDING_TEXT_CLOSE_KEY, None)
+            await refuse_query(
+                query, kind="text_close", built=built_network, current=current_network,
+                telegram_id=telegram_id, reply_markup=back_kb(),
+            )
+            return
+        _found, msg = await execute_pending_text_close(context, telegram_id)
+        await _edit_loc(query, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb())
+
+    elif action == "cancel_text_close":
+        from src.nadobro.handlers.intent_handlers import PENDING_TEXT_CLOSE_KEY
+
+        context.user_data.pop(PENDING_TEXT_CLOSE_KEY, None)
+        await _edit_loc(
+            query, "✖️ Close cancelled\\. Nothing was sent\\.",
+            parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb(),
+        )
 
 
 async def _handle_portfolio(query, data, telegram_id):
