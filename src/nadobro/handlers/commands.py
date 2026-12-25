@@ -71,11 +71,11 @@ async def build_status_dashboard_parts(
     return text, merged
 
 
-_GRID_FAMILY_STRATEGIES = ("grid", "rgrid", "dgrid")
+_GRID_FAMILY_STRATEGIES = ("grid", "rgrid", "dgrid", "mid")
 
 
 def _grid_family_live_session_figures(telegram_id: int, status: dict) -> dict:
-    """The running grid-family run's live session PnL / fees / volume for the
+    """The running grid-family or Mid run's live session PnL / fees / volume for the
     /status Cost/$1M line — the SAME per-run source as the SL/TP rail and the
     strategy dashboard (``live_session.get_live_session_snapshot``; PnL is gross
     of fees, the card subtracts them once). DB-only (``client=None``): a

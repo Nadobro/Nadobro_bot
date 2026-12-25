@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 _snapshot_cache: dict[tuple[int, str], dict[str, Any]] = {}
 _inflight: dict[tuple[int, str], asyncio.Lock] = {}
+# One writer of fills per user: a rail or a Stop also stores what it reads.
+_fill_locks: dict[int, threading.Lock] = {}
 
 # Backstop for the SDK-session timeouts in nado_client: even if a single SDK
 # call slips past its socket timeout, no one user may pin the portfolio_sync
@@ -1357,7 +1360,29 @@ def _write_open_orders(
         )
 
 
+def record_new_fills(client: Any, user_id: int, network: str, product_id: int) -> bool:
+    """Read one market's newest fills and store them now: the sync reads them every few
+    minutes, and until then nobody can tell whose a new part of the position is. False =
+    they could not be read. Blocking, for a worker thread only."""
+    try:
+        matches = asyncio.run(client.get_matches(product_ids=[int(product_id)], limit=100))
+        if matches is None:
+            return False
+        _write_matches(int(user_id), network, matches, subaccount=getattr(client, "subaccount_hex", None))
+        return True
+    except Exception:  # noqa: BLE001 - not read: the caller must not take it for "no new fills"
+        logger.warning("newest fills unreadable user=%s network=%s pid=%s", user_id, network, product_id, exc_info=True)
+        return False
+
+
 def _write_matches(
+    user_id: int, network: str, matches: list[dict[str, Any]], *, subaccount: str | None = None,
+) -> int:
+    with _fill_locks.setdefault(int(user_id), threading.Lock()):
+        return _store_matches(user_id, network, matches, subaccount=subaccount)
+
+
+def _store_matches(
     user_id: int, network: str, matches: list[dict[str, Any]], *, subaccount: str | None = None,
 ) -> int:
     inserted = 0
@@ -1484,6 +1509,7 @@ def _write_matches(
                 f"AND order_type = 'LIMIT_CLOSE' AND source = 'manual' LIMIT 1",
                 (digest, int(user_id)),
             ))
+        routed, outside = _routed_by_the_bot(match, network), _placed_outside(match, network)
         if int(product_id or 0) == 0 and intent_pid:
             # Close tags carry the product (link_digest_intent): the only
             # product source for an instantly-filled close that never rested
@@ -1507,7 +1533,7 @@ def _write_matches(
             # policy: degrade-ok(session-inherit lookup best-effort; fill stays unattributed, window fallback still runs)
             except Exception:  # noqa: BLE001 - recovery is best-effort
                 pass
-        if session_id is None and not intent_found and inherited_session is not None:
+        if session_id is None and not intent_found and inherited_session is not None and not outside:
             # No intent row at all (best-effort link lost), but the bot's own
             # recorder row for this digest knows the session. Inherit it and
             # label the fill 'strategy' so the session rollup counts it —
@@ -1529,9 +1555,18 @@ def _write_matches(
             session_id = _resolve_session_by_window(
                 user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
-            if session_id is not None and not _routed_by_the_bot(match, network) and _closes_what_others_hold(
+            if session_id is not None and (outside or _no_trigger_of_the_runs(match, network, session_id)):
+                session_id = _session_of_outside_order(
+                    match, session_id, user_id, network, product_id, digest, base_amount,
+                    _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
+                )
+            elif session_id is not None and not routed and _closes_what_others_hold(
                 session_id, user_id, network, product_id, base_amount, _timestamp_or_now(match.get("timestamp")),
             ):
+                # Tagged, or the ledger would still count what it closed as the user's.
+                from src.nadobro.trading.order_intents import link_digest_intent
+
+                link_digest_intent(digest, network, source="manual", product_id=int(product_id), outside=True)
                 session_id = None
             if session_id is not None:
                 # A window-recovered fill is an engine fill whose placement
@@ -1809,11 +1844,12 @@ def _write_matches(
                 session_id,
                 # A Desk trade is the user's own: History lists it with theirs.
                 "manual" if source == "desk" else source,
-                # Analytics attribution: this fill came from an order Nadobro
-                # placed iff its digest is registered in order_intents.
+                # Analytics attribution: Nadobro placed the order. Its builder id
+                # says so when known, else its digest in order_intents (where an
+                # order placed outside gets a tag too, saying whose it is).
                 # `source` cannot carry this — unlinked venue fills default to
                 # 'manual', conflating bot trades with Nado-UI trades.
-                bool(intent_found),
+                routed or (bool(intent_found) and not outside),
                 _timestamp_or_now(match.get("timestamp")),
                 # Venue routing signal (2026-09-16): the builder id from the
                 # order appendix and the venue builder fee. NULL when the match
@@ -1881,6 +1917,87 @@ def _routed_by_the_bot(match: dict[str, Any], network: str) -> bool:
 
     ours = our_builder_id(network)
     return ours is not None and _builder_id_of(match) == ours
+
+
+def _appendix_of(match: dict[str, Any]) -> int | None:
+    """The signed flags of the order behind a fill; None when missing or unreadable."""
+    try:
+        return int(str((match.get("order") or {})["appendix"]))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _placed_outside(match: dict[str, Any], network: str) -> bool:
+    """Whether an order is PROVEN not to be the bot's: it was signed without our builder id,
+    which ``NadoClient`` puts in every order but its price triggers. A price trigger
+    without one can be a ladder rung or a stop of a run, so it proves nothing; nor does a
+    missing appendix, or a network where we have no builder id (testnet)."""
+    from src.nadobro.quant.user_analytics import our_builder_id
+
+    ours, appendix = our_builder_id(network), _appendix_of(match)
+    if ours is None or appendix is None:
+        return False
+    builder, trigger = (appendix >> 48) & 0xFFFF, (appendix >> 12) & 3
+    return builder != ours and not (builder == 0 and trigger == 1)
+
+
+def _no_trigger_of_the_runs(match: dict[str, Any], network: str, session_id: int) -> bool:
+    """Whether an untagged price trigger is to be judged by what it closed, like any order
+    from the Nado site: it can only close (a take profit or stop the user set there for the
+    whole position), or the run beside it has no trigger ladder that could have opened it."""
+    appendix = _appendix_of(match)
+    if appendix is None or (appendix >> 12) & 3 != 1 or _routed_by_the_bot(match, network):
+        return False
+    if (appendix >> 11) & 1:
+        return True
+    run = query_one("SELECT strategy FROM strategy_sessions WHERE id = %s", (int(session_id),)) or {}
+    return str(run.get("strategy") or "rgrid").lower() not in ("rgrid", "dgrid")
+
+
+def _session_of_outside_order(
+    match: dict[str, Any], session_id: int, user_id: int, network: str, product_id: int, digest: str,
+    base: Decimal, ts: Any, *, subaccount: str | None,
+) -> int | None:
+    """Whose an order not known to be the bot's is, while a run trades its market: the run's
+    session when it closes what the run holds (that result is the run's), else None, the
+    user's own position. Decided on its first fill and kept as a tag, so that the ledger,
+    the result, Stop, every close and the later fills read one answer.
+
+    The size of the ORDER decides: the first part of a 0.5 sale beside a run of 0.08 can
+    be as small as a close of the run's."""
+    from src.nadobro.models.database import get_run_and_other_base_at
+    from src.nadobro.trading.order_intents import link_digest_intent
+
+    try:
+        run, other = get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=ts)
+    except Exception:  # policy: degrade-ok(unknown holding: counted in the run, and without a tag never sold)
+        logger.warning("holdings beside session %s unreadable", session_id, exc_info=True)
+        return session_id
+    order = base
+    try:
+        amount = from_x18(match["order"]["amount"])
+        order = amount if amount * base > 0 else base
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        pass
+    reduce_only, held = bool((_appendix_of(match) or 0) >> 11 & 1), run + other
+    if reduce_only and held * order < 0:
+        order = max(order, -held) if order < 0 else min(order, -held)      # it cannot do more
+    # Exactly the whole position: the run's part ends too, however small it is beside theirs.
+    ends_both = other * order < 0 and abs(order) > abs(other) and abs(order + held) <= abs(order) / 10 ** 6
+    # One that adds to the account's position closes nothing, whatever its size.
+    if not ends_both and held * order <= 0 and not (other * order < 0 and abs(order) <= abs(other) * Decimal("1.01")):
+        closed = _session_of_close(
+            user_id, network, product_id, digest, order_base=order, filled_base=base if reduce_only else None,
+            tagged_session=None, source="manual", intent_found=True, ts=ts, subaccount=subaccount,
+        )
+        if closed is not None:
+            return closed
+        # Larger than what the user holds: either it closes the run's part as well, or it
+        # turns the user's own position around.
+        ends_both = other * order < 0 and (reduce_only or abs(order + held) <= abs(order) / 100)
+    link_digest_intent(
+        digest, network, source="manual", product_id=int(product_id), reduce_only=ends_both, outside=True)
+    return None
 
 
 def _closes_what_others_hold(

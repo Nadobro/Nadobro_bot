@@ -15,6 +15,7 @@ from tests.engine._fake_client import FakeClient
 
 UID, NET, PID, PRODUCT = 990_556, "mainnet", 2, "BTC"
 WALLET = "0x" + "a6" * 20
+OURS = 77                           # our builder id
 _X18 = D(10) ** 18
 
 
@@ -24,6 +25,14 @@ class Venue(FakeClient):
         self.main_address, self.network, self.subaccount_hex = WALLET, NET, WALLET + "0" * 24
         self._n = itertools.count(int(time.time() * 1000) << 20)       # digests never repeat
         self.cost, self.log, self.triggers = D(0), [], {}
+        self.trigger_digests, self.site_digests = set(), set()
+
+    def _appendix(self, digest):
+        """The flags the order was signed with: the bot's builder id is in its plain orders,
+        not in its price triggers, and not in an order placed on the Nado site."""
+        if digest in self.trigger_digests:
+            return 1 | 1 << 12
+        return 1 if digest in self.site_digests else OURS << 48 | 1
 
     def _fill(self, digest, buy, size, price):
         if size <= 0:
@@ -40,7 +49,8 @@ class Venue(FakeClient):
             "digest": digest, "base_filled": str(int(signed * _X18)),
             "quote_filled": str(int(-signed * price * _X18)), "fee": "0", "product_id": PID,
             "product_name": "BTC-PERP", "submission_idx": str(int(time.time() * 1000) * 1000 + len(self.matches)),
-            "timestamp": int(time.time()), "isolated": False})
+            "timestamp": int(time.time()), "isolated": False,
+            "order": {"amount": str(int(signed * _X18)), "appendix": str(self._appendix(digest))}})
         self.log.append(("BUY" if buy else "SELL", float(size)))
 
     def get_all_positions(self, **_kw):
@@ -79,6 +89,7 @@ class Venue(FakeClient):
 
     def _trigger(self, buy, size, price, reduce_only):
         digest = "0x%064x" % next(self._n)
+        self.trigger_digests.add(digest)
         self.triggers[digest] = {"buy": buy, "size": round(float(size), 3), "px": float(price), "ro": reduce_only}
         return {"success": True, "digest": digest}
 
@@ -110,6 +121,7 @@ class SharedMarket:
         from src.nadobro.engine.adapter.nado import ProductMeta
         from src.nadobro.engine.executor_base import Executor
         from src.nadobro.strategy import bot_runtime as br, engine_runtime as er
+        from src.nadobro.quant import user_analytics
         from src.nadobro.strategy import strategy_lifecycle as sl, strategy_registry as reg
         from src.nadobro.trading import engine_persistence as ep, live_session as ls, trade_service as ts
         from src.nadobro.users import settings_service as ss, user_service as us
@@ -142,6 +154,8 @@ class SharedMarket:
         user = SimpleNamespace(network_mode=SimpleNamespace(value=NET), main_address=WALLET, language="en",
                                telegram_id=UID)
         monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
+        p(user_analytics, "our_builder_id", lambda *_a: OURS)
+        self.on_the_site = False
         p(er, "RUNTIME", er._default_runtime())
         p(er, "build_product_meta_from_catalog", lambda _c: {PRODUCT: meta, "BTC-PERP": meta})
         p(er, "_maybe_apply_overlay", none)
@@ -232,7 +246,13 @@ class SharedMarket:
         return self.pos
 
     def user_order(self, base):
-        """A market order of the user's, recorded the way the bot records one."""
+        """A market order of the user's, recorded the way the bot records one; one placed
+        ``on_the_site`` is only seen on the venue."""
+        if self.on_the_site:
+            digest = "0x%064x" % next(self.v._n)
+            self.v.site_digests.add(digest)
+            self.v._fill(digest, base > 0, abs(base), self.v.mid)
+            return self.sync()
         digest = self.v.place_market_order(PID, abs(base), base > 0)["digest"]
         self.execute("INSERT INTO order_intents (intent_id, status, value, order_digest) VALUES (%s,'filled',%s::jsonb,%s)",
                      (f"t:{digest}", json.dumps({"source": "manual", "product_id": PID}), digest))

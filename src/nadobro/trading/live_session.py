@@ -31,7 +31,10 @@ used only when the fills do not add up (a fill not recorded yet):
   which cannot be read from the venue. So the lower of it and of what the recorded
   fills say is used, and ``unrealized_estimated`` says so;
 * a position smaller than the recorded fills (or none) has a close that is not recorded
-  yet, and what that booked is unknown: also the lower of the two, and said.
+  yet, and what that booked is unknown: also the lower of the two, and said;
+* a position larger than the recorded fills, or on the other side (``beyond_fills``), holds
+  a new fill of the run's or something the user just opened. Whoever asks reads the newest
+  fills first; what those do not show is then not the run's (``fills_read``).
 
 * ``unrealized_pnl`` — the run's part of the position, price-only (see above).
 * ``realized_pnl`` — replayed from this run's fills at the real match price
@@ -361,9 +364,11 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
 
 
 def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: int) -> float:
-    """Signed base of the fills whose ORDER is tagged with this run. The row's own
-    session is no proof: the sync also gives a run the untagged fills that merely fell
-    into its time window, such as a close made on the Nado site. RAISES when unreadable."""
+    """Signed base of the fills whose ORDER is tagged with this run, or that the bot is
+    known to have placed for it although the tag was lost (``via_nadobro``: its own record
+    of the fill, or its builder id). The row's own session is no proof: the sync also gives
+    a run the untagged fills that merely fell into its time window, and a tag that says
+    somebody else's decides alone. RAISES when unreadable."""
     from src.nadobro.db import query_one
 
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
@@ -387,23 +392,30 @@ def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: 
                            AND (t.status IN ('filled', 'closed', 'partially_filled')
                                 OR t.submission_idx IS NOT NULL)
                            AND COALESCE(t.product_id, 0) IN (0, %s)
-                           AND EXISTS (
+                           -- Spares every rail pass a look at the user's whole history.
+                           AND COALESCE(t.filled_at, t.created_at) >= COALESCE(
+                                (SELECT started_at FROM strategy_sessions WHERE id = %s), '-infinity'::timestamptz)
+                           AND (EXISTS (
                                 SELECT 1 FROM order_intents oi
                                  WHERE oi.order_digest = t.order_digest
                                    AND oi.value->>'strategy_session_id' = %s)
+                                OR (t.strategy_session_id = %s AND t.via_nadobro
+                                    AND COALESCE(t.source, 'manual') NOT IN ('manual', 'copy', 'desk')
+                                    AND NOT EXISTS (SELECT 1 FROM order_intents oi
+                                                     WHERE oi.order_digest = t.order_digest)))
                        ) f
                  GROUP BY f.order_digest
                ) o
         """,
-        (int(telegram_id), int(product_id), str(session_id)),
+        (int(telegram_id), int(product_id), int(session_id), str(session_id), int(session_id)),
     )
     return _f((row or {}).get("base"))
 
 
-def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
+def _replay_foreign_fills(rows: list, taken_fills: Optional[list] = None) -> tuple[float, float, float]:
     """``(net, average entry, taken)`` of the tagged foreign position. A close only
     ever reduces it; what a hand close takes beyond it (``taken``, signed) came out
-    of the run's own position."""
+    of the run's own position (and goes into ``taken_fills`` as ``(base, price)``)."""
     orders: dict[str, dict] = {}
     for r in rows:
         o = orders.setdefault(str(r.get("order_digest")).lower(), {"fills": [], "closes": [], "close": False})
@@ -418,6 +430,8 @@ def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
             if net * signed >= 0:
                 if o["close"]:                              # nothing of theirs to close
                     taken += signed
+                    if taken_fills is not None:
+                        taken_fills.append((signed, price))
                 else:
                     net, cost = net + signed, cost + signed * price
                 continue
@@ -426,6 +440,8 @@ def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
                 net = left
             elif o["close"]:
                 taken, net = taken + left, 0.0
+                if taken_fills is not None:
+                    taken_fills.append((left, price))
             else:
                 net, entry = left, price
             cost = net * entry
@@ -438,23 +454,45 @@ def _same_base(a: float, b: float) -> bool:
     return abs(a - b) <= max(_BASE_EPS, 1e-6 * abs(b))
 
 
-def foreign_ledger(telegram_id: int, network: str, session: Optional[dict]) -> tuple[float, float, float]:
+def run_ledger(
+    telegram_id: int, network: str, session: Optional[dict], *, taken_fills: Optional[list] = None,
+) -> Optional[tuple[float, float, float]]:
     """What the order tags say about the run's product since it started: ``(net,
-    average entry)`` of what other owners hold there, and the run's own net. All zero
-    when nobody else holds any (or when the strategy sizes its close from its own fills
-    anyway). RAISES when unreadable."""
+    average entry)`` of what other owners hold there, and the run's own net. None when the
+    strategy sizes its close from its own fills anyway. ``taken_fills`` receives what a hand
+    close took from the run. RAISES when unreadable."""
     session = session or {}
     if (
         str(session.get("strategy") or "").lower() not in SINGLE_PERP_STRATEGIES
         or session.get("product_id") is None or not session.get("id") or not session.get("started_at")
     ):
-        return 0.0, 0.0, 0.0
+        return None
     sid, pid = int(session["id"]), int(session["product_id"])
     foreign, entry, taken = _replay_foreign_fills(
-        _load_foreign_fills(sid, telegram_id, network, pid, session["started_at"]))
-    if not foreign:
-        return 0.0, 0.0, 0.0
+        _load_foreign_fills(sid, telegram_id, network, pid, session["started_at"]), taken_fills)
     return foreign, entry, _load_own_base(sid, telegram_id, network, pid) + taken
+
+
+def foreign_ledger(
+    telegram_id: int, network: str, session: Optional[dict], *, taken_fills: Optional[list] = None,
+) -> tuple[float, float, float]:
+    """``run_ledger`` while somebody else holds a part of the market, else all zero.
+    RAISES when unreadable."""
+    ledger = run_ledger(telegram_id, network, session, taken_fills=taken_fills)
+    return ledger if ledger and ledger[0] else (0.0, 0.0, 0.0)
+
+
+def _beyond(size: float, own: float) -> bool:
+    """Whether ``size`` holds something that fills adding up to ``own`` do not explain: more
+    than that, or the other side. (Less is a close, and no more than ``own`` was at stake.)"""
+    return abs(size) > _BASE_EPS and not _same_base(size, own) and (size * own <= 0 or abs(size) > abs(own))
+
+
+def proven_part(net: float, ledger: tuple[float, float, float]) -> float:
+    """The signed part of the product's ``net`` venue position that the run may close: what
+    is not somebody else's, and never more than its own orders filled."""
+    part = net - foreign_part(net, ledger)
+    return ledger[2] if _beyond(part, ledger[2]) else part
 
 
 def foreign_base_before(
@@ -714,6 +752,7 @@ def get_live_session_snapshot(
     state: Optional[dict] = None,
     client=None,
     mark: Optional[float] = None,
+    fills_read: bool = False,
 ) -> dict:
     """Live figures for ``session`` (a ``strategy_sessions`` row), scoped to THIS
     run only. Read-only, best-effort, never raises. Blocking — call via
@@ -723,7 +762,8 @@ def get_live_session_snapshot(
     product (baseline-adjusted to exclude any pre-existing position), so the
     strategy SL/PnL agrees with Portfolio. Realized/fees come from this run's
     own tagged fills (per user + per session); volume is the real turnover on
-    the product since the run started.
+    the product since the run started. ``fills_read``: the newest fills were just asked for,
+    so a part of the position that the recorded ones do not show is not counted as the run's.
     """
     from src.nadobro.models.database import (
         FILL_TIME_SKEW_SECONDS,
@@ -778,10 +818,10 @@ def get_live_session_snapshot(
     # that step compares the row with the run's OWN fills, so another owner's size on
     # the product must not be taken for the run's.
     position_unknown = bool(pos.get("unknown"))
-    ledger = (0.0, 0.0, 0.0)
+    ledger, taken_fills = (0.0, 0.0, 0.0), []
     if not position_unknown:
         try:
-            ledger = foreign_ledger(telegram_id, network, session)
+            ledger = foreign_ledger(telegram_id, network, session, taken_fills=taken_fills)
         except Exception:  # noqa: BLE001 - unreadable ownership: judge nothing this pass
             logger.warning("foreign position unreadable session=%s", session_id, exc_info=True)
             position_unknown = True
@@ -796,7 +836,8 @@ def get_live_session_snapshot(
         try:
             missing = get_run_fills_missing_from_position(
                 session_id, int(telegram_id), network, int(product_id),
-                run_size=total_size - baseline_size - ledger[0], synced_ts=row_ts,
+                run_size=total_size - baseline_size - ledger[0] - sum(b for b, _p in taken_fills),
+                synced_ts=row_ts,
             )
         except Exception:  # noqa: BLE001 - keep the stored row: the stop stays armed
             logger.warning("fills since the stored position unreadable session=%s", session_id, exc_info=True)
@@ -842,9 +883,19 @@ def get_live_session_snapshot(
 
     unrealized_estimated = False
     own_base, own_cost = (metrics.get("own_lots") or {}).get(int(product_id or 0), (0.0, 0.0))
+    # One order of the user's that closed their position and the run's stays one trade of
+    # theirs, but the run's part ended at its price: it no longer moves with the market.
+    own_base += sum(base for base, _price in taken_fills)
+    own_cost += sum(base * price for base, price in taken_fills)
     by_fills = own_base * mark_f - own_cost if mark_f > 0 else None
+    beyond_fills = (
+        not position_unknown and bool(metrics) and not metrics.get("unreadable")
+        and _session_strategy(session, state) in SINGLE_PERP_STRATEGIES and _beyond(run_size, own_base)
+    )
     if position_unknown:
         pass
+    elif beyond_fills and fills_read and by_fills is not None:
+        run_size, unrealized, unrealized_estimated = own_base, by_fills, True
     elif by_fills is not None and _same_base(run_size, own_base):
         unrealized = by_fills
     elif not pos.get("price_only", True):
@@ -951,6 +1002,8 @@ def get_live_session_snapshot(
         # True: the size is a real read, but the PnL of it is the lower of two readings
         # (see the module docstring). Good enough for a stop, never for a profit.
         "unrealized_estimated": unrealized_estimated,
+        # True: the position holds something the recorded fills do not explain.
+        "beyond_fills": beyond_fills,
         # True: this run's own fills could not be read, so its realized PnL and fees
         # above are placeholders. The position and its liquidation price are good.
         "result_unknown": bool(session_id) and (not metrics or bool(metrics.get("unreadable"))),

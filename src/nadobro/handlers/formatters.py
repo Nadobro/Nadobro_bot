@@ -1846,7 +1846,7 @@ def fmt_status_overview(status: dict, onboarding: dict):
     session_pnl = float(status.get("session_analytics_pnl_usd") or 0.0)
     if strategy == "VOL":
         session_pnl = float(status.get("session_realized_pnl_usd") or session_pnl)
-    elif strategy in ("GRID", "RGRID", "DGRID"):
+    elif strategy in ("GRID", "RGRID", "DGRID", "MID"):
         # GRIDFAM Cost/$1M (audit 2026-09-27): the grid family used to read
         # ``rgrid_last_cycle_pnl_usd``, a key nothing writes, and fell back to the
         # per-row trade PnL above — NULL for engine fills — so the card showed

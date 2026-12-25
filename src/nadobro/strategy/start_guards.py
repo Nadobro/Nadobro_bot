@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Mapping, Optional
 
 from src.nadobro.strategy.market_maker_plan import Market, Plan, deployed_margin, needed_balance, plan
@@ -98,6 +99,26 @@ def _tight_stop_refusal(what: Plan, stop: float, margin: float) -> Optional[Refu
     return Refusal("tight_stop", {
         "stop_pct": stop, "margin": margin, "order": order, "first_fees": margin * fees_pct / 100,
         "works_from_pct": round(math.ceil(max(fees_pct, stop) * 10 + 1e-9) / 10 + 0.1, 1),
+    })
+
+
+def hedge_stop_refusal(state: Mapping, product: str, network: str) -> Optional[Refusal]:
+    """The same rule for Delta Neutral: its first order is both sides at once. They are sized
+    in dollars, so no price is needed."""
+    from src.nadobro.quant.sltp_overshoot import min_sl_pct_for_fees
+    from src.nadobro.strategy.engine_runtime import map_strategy_config
+    from src.nadobro.strategy.strategy_registry import session_margin_usd
+
+    stop, margin = _stop_pct("dn", state), float(session_margin_usd(state, "dn") or 0)
+    if stop <= 0 or margin <= 0:
+        return None
+    cfg = map_strategy_config("dn", dict(state), Decimal(1), product=product, leverage=1, network=network)
+    fees_pct = min_sl_pct_for_fees(_number(cfg["leg_amount_quote"]) * (1 + _number(cfg["hedge_ratio"])), margin)
+    if stop > fees_pct:
+        return None
+    return Refusal("tight_stop", {
+        "stop": margin * stop / 100, "first_fees": margin * fees_pct / 100,
+        "works_from": margin * (math.ceil(fees_pct * 10 + 1e-9) / 10 + 0.1) / 100,
     })
 
 

@@ -159,3 +159,19 @@ def test_the_finished_session_carries_the_funding(mirror, monkeypatch):
     _pay(2, 1.0, 10, 5)
     cs._finalize_mirror_session(db.get_copy_mirror(mirror), "user_stop")
     assert float(db.get_strategy_session_by_id(session)["total_funding_paid"]) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("side,account,paid,copys", [
+    ("long", -40.0, -4.0, 1.0),             # the account's short receives, the copied long pays
+    ("short", 40.0, 4.0, -1.0),
+    ("long", 40.0, 4.0, 1.0),
+    ("short", -40.0, 4.0, 1.0),             # the rate is below zero: shorts pay
+])
+def test_a_copy_against_the_users_bigger_position_pays_its_own_side(mirror, side, account, paid, copys):
+    from src.nadobro.db import execute
+
+    _row(mirror, 2, 10.0, side=side)
+    _pay(2, paid, account, 5)
+    execute("UPDATE funding_payments_mainnet SET rate_x18 = %s WHERE user_id = %s",
+            (int(1e15) if paid * account > 0 else int(-1e15), USER))
+    assert _paid(mirror) == pytest.approx(copys)
