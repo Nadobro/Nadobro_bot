@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from _stubs import install_test_stubs
 
 install_test_stubs()
@@ -37,9 +39,11 @@ def _dgrid_status(**extra) -> dict:
     return base
 
 
-def test_grid_family_cost_per_million_uses_the_live_session_pnl():
+@pytest.mark.parametrize("strategy", ["dgrid", "mid"])
+def test_grid_family_cost_per_million_uses_the_live_session_pnl(strategy):
     text = fmt_status_overview(
         _dgrid_status(
+            strategy=strategy,
             session_live_pnl_usd=3.74,      # realized + uPnL - funding, gross of fees
             session_live_fees_usd=2.0,
             session_live_volume_usd=10_000.0,
@@ -56,7 +60,8 @@ def test_grid_family_card_without_a_live_snapshot_keeps_the_old_fallback():
     assert "-$200\\.00" in text
 
 
-def test_status_dashboard_attaches_the_live_session_figures_for_the_grid_family(monkeypatch):
+@pytest.mark.parametrize("strategy", ["dgrid", "mid"])
+def test_status_dashboard_attaches_the_live_session_figures_for_the_grid_family(monkeypatch, strategy):
     from src.nadobro.handlers import commands
 
     snap = {"session_pnl": 3.74, "fees": 2.0, "volume": 10_000.0, "session_pnl_net": 1.74}
@@ -76,14 +81,14 @@ def test_status_dashboard_attaches_the_live_session_figures_for_the_grid_family(
     monkeypatch.setattr("src.nadobro.trading.live_session.get_live_session_snapshot", _snapshot)
 
     figures = commands._grid_family_live_session_figures(
-        7, {"running": True, "strategy": "dgrid", "network": "mainnet"},
+        7, {"running": True, "strategy": strategy, "network": "mainnet"},
     )
     assert figures == {
         "session_live_pnl_usd": 3.74,
         "session_live_fees_usd": 2.0,
         "session_live_volume_usd": 10_000.0,
     }
-    assert calls["resolve"] == (7, "mainnet", "dgrid")
+    assert calls["resolve"] == (7, "mainnet", strategy)
     # Tap-driven path: DB-only snapshot, never a live venue read.
     assert calls["client"] is None
 
@@ -95,7 +100,7 @@ def test_live_session_figures_are_only_attached_for_a_running_grid_family_strate
         raise AssertionError("must not read a snapshot")
 
     monkeypatch.setattr("src.nadobro.trading.live_session.get_live_session_snapshot", _boom)
-    assert commands._grid_family_live_session_figures(7, {"running": True, "strategy": "mid"}) == {}
+    assert commands._grid_family_live_session_figures(7, {"running": True, "strategy": "vol"}) == {}
     assert commands._grid_family_live_session_figures(7, {"running": False, "strategy": "grid"}) == {}
 
 
