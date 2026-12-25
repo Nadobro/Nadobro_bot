@@ -190,7 +190,7 @@ def _page(v: View, page: str, at: int = 0, run_margin: Optional[float] = None) -
         low, high = v.range("margin")
         return mm.margin(s, free=v.free, smallest=low, largest=high)
     if page == "leverage":
-        return mm.leverage(s, highest=v.range("leverage")[1])
+        return mm.leverage(s, highest=v.range("leverage")[1], saved=v.record.leverage)
     if page == "stop":
         return mm.stop_loss(s, lowest=SMALLEST_PERCENT, highest=LARGEST_PERCENT, running=running)
     if page == "adv":

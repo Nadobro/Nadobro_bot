@@ -62,7 +62,7 @@ def test_another_network_or_run_closes_nothing(left, button):
 def test_an_account_that_was_not_read_closes_nothing(left):
     left.sync_error = RuntimeError("429")
     text = words(left.tap(OK)[-1])
-    assert "🔴 Your BTC position may still be open" in text and "closed" not in text and not left.closed
+    assert text.startswith("Your BTC position may still be open\n") and "closed" not in text and not left.closed
 
 
 @pytest.mark.parametrize("gone, ok, does", [
@@ -105,5 +105,5 @@ def test_an_end_that_cannot_be_read_calls_nothing_done(left, monkeypatch):
 
     monkeypatch.setattr(results, "conclude", AsyncMock(side_effect=RuntimeError("no database")))
     text = words(left.tap(OK)[-1])
-    assert "🔴 Your BTC position may still be open" in text and "🔴 BTC orders may still be open" in text
+    assert text.startswith("Your BTC position may still be open\n") and "🔴 BTC orders may still be open" in text
     assert "closed" not in text and "cancelled" not in text

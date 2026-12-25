@@ -205,7 +205,8 @@ def test_unknown_positions_are_not_reported_as_none():
 
 def test_open_positions_are_counted():
     text = text_of(home(positions=2))
-    assert text == "**$1,240.50** free\nOpen positions: 2. No bot running."
+    # With positions open not all of the account is free, so it is not called that.
+    assert text == "**$1,240.50** in your account\nOpen positions: 2. No bot running."
     assert "USDT0" not in text_of(home(positions=2, balance=0))
 
 
@@ -220,7 +221,18 @@ def test_an_empty_account_is_told_what_to_do(network, words, url):
 
 
 def test_a_negative_account_keeps_its_sign():
-    assert text_of(home(balance=-12.4, positions=1)).startswith("**−$12.40** free")
+    assert text_of(home(balance=-12.4, positions=1)).startswith("**−$12.40** in your account\n")
+    assert text_of(home(balance=-12.4, positions=0)).startswith("**−$12.40** free\n")
+
+
+def test_the_account_is_called_free_only_when_no_position_is_open():
+    assert text_of(home(positions=0)).split("\n")[0] == "**$1,240.50** free"
+    for positions in (None, 1, 7):
+        first = text_of(home(positions=positions)).split("\n")[0]
+        assert first == "**$1,240.50** in your account" and "free" not in first
+    connected = text_of(home(positions=None, just_connected="0x" + "ab" * 20))
+    assert "\n**$1,240.50** in your account\n" in connected and " free" not in connected
+    assert text_of(home(balance=None, positions=3)).split("\n")[0] == "**Your account is loading**"
 
 
 def test_no_time_is_shown():

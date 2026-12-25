@@ -198,10 +198,11 @@ def _stop_loss_page(a: Account, action: str) -> Screen:
     page = market_maker.stop_loss(market_maker.Setup(
         network=a.network, coin=facts.coin, mode=strategy, margin=account.bot_runtime.run_margin(facts.state),
         leverage=None, stop_pct=percent, safety_pct=safety, orders=None, stop_limits_orders=False, count=None,
-        order_size=None, count_chosen=None, gap_pct=None, profit_pct=None, minutes=None, trigger_orders=True), lowest=SMALLEST_PERCENT, highest=LARGEST_PERCENT)
+        order_size=None, count_chosen=None, gap_pct=None, profit_pct=None, minutes=None, trigger_orders=True),
+        lowest=SMALLEST_PERCENT, highest=LARGEST_PERCENT, running=True)   # this page is only ever of the bot that runs
     return Screen(page.text, kit.keyboard(
         [kit.pick(kit.percent(c), f"{action}:{c}", chosen=percent == c) for c in (2, 5, 10)],
-        [kit.button("Turn stop loss off", f"{action}:0", chosen=not percent)],
+        [kit.button("No stop loss", f"{action}:0", chosen=not percent)],
         [kit.button("Back", kit.OPEN_BOT)],
     ))
 

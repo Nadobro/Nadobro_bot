@@ -246,8 +246,9 @@ def delta_neutral_result(*, coin: str, network: str, run: int, before_fees, fees
     result = _after_fees(before_fees, fees)
     head, bare = _headline(before_fees, fees)
     return _Caption(
-        block(head, test_note(network), _ended(ended, _run("dn", coin), stop_loss, take_profit),
-              say("Funding included  {amount}", amount=signed(funding))),
+        block(head, test_note(network),
+              say("{ended}, funding {amount}", ended=_ended(ended, _run("dn", coin), stop_loss, take_profit),
+                  amount=signed(funding))),
         _run_buttons("dn", run, result is not None and result < 0), bare=bare,
     )
 
@@ -401,10 +402,18 @@ def _cancel(network: str, run: int):
 
 
 def _orders_left(coin: str, cancelled: Optional[bool]) -> Optional[Html]:
+    """Without a dot: the caller makes it the headline or a red line."""
     if cancelled:
         return None
-    return _red(say("{coin} orders may still be open", coin=coin) if cancelled is None
-                else say("{coin} orders are still open", coin=coin))
+    return (say("{coin} orders may still be open", coin=coin) if cancelled is None
+            else say("{coin} orders are still open", coin=coin))
+
+
+def _open_first(network: str, ended: Html, *open_now: Optional[Html]) -> Html:
+    """The worst thing that is open or not confirmed is the news, in bold. Then what stopped, in plain
+    words, then every other open thing in red. A bot that stopped is never the headline over one."""
+    first, *rest = [line for line in open_now if line]
+    return block(_bold(first), test_note(network), ended, *map(_red, rest))
 
 
 def stop_unconfirmed(*, strategy: str, coin: str, network: str, run: int, size=None, closed: Optional[bool],
@@ -436,7 +445,7 @@ def stop_unconfirmed(*, strategy: str, coin: str, network: str, run: int, size=N
     only_orders = closed or (strategy == "vol" and cancelled is False)
     act = _cancel(network, run) if only_orders else _close(strategy, coin, network, run)
     return Screen(
-        page(block(_bold(head), test_note(network), _red(left), _orders_left(coin, cancelled)), estimate),
+        page(_open_first(network, head, left, _orders_left(coin, cancelled)), estimate),
         keyboard([_check(network, run) if unread else None], [act, open_nado(network)], [button("Home", HOME)]),
     )
 
@@ -448,23 +457,23 @@ def restart_notice(*, strategy: str, coin: str, network: str, run: int, position
     ``cancelled``: its orders are confirmed cancelled. ``side`` is needed when the position is open.
     ``stop_kept``: its stop order is still on Nado. None: that could not be read.
     ``sides`` (Delta Neutral only): both, bought or short, the ones still open. ``value`` is per side."""
-    head = block(_bold(_ended("restart", run_title(strategy, coin))), test_note(network))
+    ended = _ended("restart", run_title(strategy, coin))
     orders = _orders_left(coin, None if not cancelled else True)
     home = button("Home", HOME)
     check = _check(network, run)
     look = button("View position", position_action(network, coin))
-    no_stop = _red(say("Stop loss  none"))
+    no_stop = _red(say("No stop loss"))
 
     if position == "flat" and cancelled:
-        return Screen(block(head, say("No {coin} position is open", coin=coin)),
+        return Screen(block(_bold(ended), test_note(network), say("No {coin} position is open", coin=coin)),
                       keyboard([button("Set up again", _setup(strategy), BLUE), home]))
     if position == "flat":
-        return Screen(block(head, orders),
+        return Screen(_open_first(network, ended, orders),
                       keyboard([check], [_cancel(network, run), open_nado(network)], [home]))
     if position == "unknown":
         return Screen(
-            block(head, _red(say("Your {coin} position may still be open", coin=coin)),
-                  say("Stop loss  still on Nado") if stop_kept else None, orders),
+            block(_open_first(network, ended, say("Your {coin} position may still be open", coin=coin), orders),
+                  say("Stop loss  still on Nado") if stop_kept else None),
             keyboard([check], [_close(strategy, coin, network, run), open_nado(network)], [home]))
     if position != "open":
         raise ValueError(f"unknown position state {position!r}")
@@ -472,24 +481,26 @@ def restart_notice(*, strategy: str, coin: str, network: str, run: int, position
     again = None if cancelled else _check(network, run, None)
     if strategy == "vol":
         return Screen(
-            block(head, _red(say("You still hold {size}, worth {value}", size=coins(size, coin), value=worth(value))),
-                  orders),
+            _open_first(network, ended,
+                        say("You still hold {size}, worth {value}", size=coins(size, coin), value=worth(value)), orders),
             keyboard([open_nado(network, BLUE)], [again], [button("Portfolio", PORTFOLIO), home]))
     if strategy == "dn":
         lone = sides != "both"
         held = {
-            "both": say("Still open  {coin} bought and {coin} short, about {value} each", coin=coin, value=worth(value)),
-            "bought": say("Still open  {coin} bought, about {value}", coin=coin, value=worth(value)),
-            "short": say("Still open  {coin} short, about {value}", coin=coin, value=worth(value)),
+            "both": say("{coin} bought and {coin} short are still open, about {value} each", coin=coin,
+                        value=worth(value)),
+            "bought": say("{coin} bought is still open, about {value}", coin=coin, value=worth(value)),
+            "short": say("{coin} short is still open, about {value}", coin=coin, value=worth(value)),
         }[sides]
         close = button("Close position" if lone else "Close both sides", close_sides_action(network, run), RED)
         return Screen(
-            block(head, _red(held), say("The other side is closed.") if lone else None, no_stop, orders),
+            block(_open_first(network, ended, held, orders), say("The other side is closed.") if lone else None,
+                  no_stop),
             keyboard([close], [again], [button("Portfolio", PORTFOLIO), home]))
 
-    held_now = {"size": coins(size, coin), "worth": worth(value)}
-    held = (say("Still open  {size} long, {worth}", **held_now) if _is_long(side)
-            else say("Still open  {size} short, {worth}", **held_now))
+    held_now = {"size": coins(size, coin), "value": worth(value)}
+    held = (say("{size} long is still open, about {value}", **held_now) if _is_long(side)
+            else say("{size} short is still open, about {value}", **held_now))
     if stop_kept is None:
         stop = _red(say("Stop loss  not confirmed"))
     elif not stop_kept:
@@ -501,7 +512,7 @@ def restart_notice(*, strategy: str, coin: str, network: str, run: int, position
     close = _close(strategy, coin, network, run)
     rows = ([[close], [again], [look, home]] if stop_kept else
             [[button("Set a stop loss", exit_action(network, coin, "sl"), BLUE), close], [again], [look, home]])
-    return Screen(block(head, _red(held), stop, orders), keyboard(*rows))
+    return Screen(block(_open_first(network, ended, held, orders), stop), keyboard(*rows))
 
 
 # ── /stop_all ───────────────────────────────────────────────────

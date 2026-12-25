@@ -77,7 +77,6 @@ WORDS: dict[str, dict[str, str]] = {
     "Tap one, or type a price.": {"zh": "点选一个，或输入价格。", "fr": "Touchez un choix ou tapez un prix.", "ar": "اختر واحدًا أو اكتب سعرًا.", "ru": "Выберите вариант или введите цену.", "ko": "하나를 누르거나 가격을 입력하세요."},
     "Tap one, or type a price like {example}.": {"zh": "点选一个，或输入价格，例如 {example}。", "fr": "Touchez un choix ou tapez un prix comme {example}.", "ar": "اختر واحدًا أو اكتب سعرًا مثل {example}.", "ru": "Выберите вариант или введите цену, например {example}.", "ko": "하나를 누르거나 {example} 같은 가격을 입력하세요."},
     "At entry price": {"zh": "开仓价", "fr": "Au prix d'entrée", "ar": "عند سعر الدخول", "ru": "По цене входа", "ko": "진입가"},
-    "No take profit": {"zh": "不设止盈", "fr": "Sans take profit", "ar": "بلا جني أرباح", "ru": "Без тейк-профита", "ko": "익절 없음"},
     "Save {value}": {"zh": "保存 {value}", "fr": "Enregistrer {value}", "ar": "احفظ {value}", "ru": "Сохранить {value}", "ko": "{value} 저장"},
     "Save without stop loss": {"zh": "保存，不设止损", "fr": "Enregistrer sans stop loss", "ar": "احفظ بلا وقف خسارة", "ru": "Сохранить без стоп-лосса", "ko": "손절 없이 저장"},
     "Save without take profit": {"zh": "保存，不设止盈", "fr": "Enregistrer sans take profit", "ar": "احفظ بلا جني أرباح", "ru": "Сохранить без тейк-профита", "ko": "익절 없이 저장"},

@@ -9,8 +9,8 @@ from tests.screens.design import buttons_of, text_of
 
 
 def test_a_value_can_never_add_formatting():
-    text = kit.say("Updated {time}", time="<b>x</b> **y** {time} `z`")
-    assert text == "Updated &lt;b&gt;x&lt;/b&gt; **y** {time} `z`"
+    text = kit.say("Now  {price}", price="<b>x</b> **y** {price} `z`")
+    assert text == "Now  &lt;b&gt;x&lt;/b&gt; **y** {price} `z`"
 
 
 def test_an_unknown_figure_is_loading_never_zero():
@@ -62,7 +62,7 @@ def test_a_time_is_shown_in_the_readers_own_zone():
 
 def test_arabic_keeps_figures_left_to_right():
     with language_context("ar"):
-        assert "\u2068−$5.00\u2069" in kit.say("Free to use  **{amount}**", amount=kit.usd(-5))
+        assert "\u2068−$5.00\u2069" in kit.say("**{amount}** in your account", amount=kit.usd(-5))
         assert kit.stop_line(1, 5).startswith("\u2066")
 
 
@@ -81,9 +81,10 @@ def test_a_button_needs_an_action_telegram_accepts():
 
 
 def test_the_plain_fallback_keeps_every_word():
-    s = kit.Screen(kit.page(kit.block(kit.say("Free to use  **{amount}**", amount="A&B_1")), kit.updated(1798122720)))
-    assert s.plain == "Free to use  A&B_1\n\nUpdated 14:32 UTC"
-    assert text_of(s) == "Free to use  **A&B_1**\n\n_Updated 14:32_"
+    s = kit.Screen(kit.page(kit.block(kit.say("**{amount}** in your account", amount="A&B_1")),
+                            kit.say("🟡 Waiting for Nado, figures from {time}", time=kit.clock(1798122720))))
+    assert s.plain == "A&B_1 in your account\n\n🟡 Waiting for Nado, figures from 14:32 UTC"
+    assert text_of(s) == "**A&B_1** in your account\n\n🟡 Waiting for Nado, figures from 14:32"
 
 
 def test_colours_and_the_chosen_mark_reach_the_button():
@@ -95,7 +96,7 @@ def test_an_address_in_arabic_is_copied_without_invisible_marks():
     with language_context("ar"):
         line = kit.say("Account  `{wallet}`", wallet="0xabc")
         assert "<code>0xabc</code>" in line
-        assert "\u2068$1.00\u2069" in kit.say("Free to use  **{amount}**", amount="$1.00")
+        assert "\u2068$1.00\u2069" in kit.say("Free  {amount}", amount="$1.00")
 
 
 @pytest.mark.parametrize("value, shown", [(0.07 * 100, "7%"), (0.068, "0.068%"), (50, "50%"), (None, "loading")])
@@ -138,3 +139,10 @@ def test_chinese_sentences_have_no_space_between_them():
     assert kit.sentences("a.", None, "b.") == "a. b."
     with language_context("zh"):
         assert kit.sentences("a。", "b。") == "a。b。"
+
+
+def test_the_kit_has_no_calm_dot_and_no_line_that_no_screen_uses():
+    # A running or stopped bot is said in words, a fresh figure carries no time, real money is not labelled.
+    for name in ("RUNNING", "STOPPED", "updated", "money_kind"):
+        assert not hasattr(kit, name)
+    assert (kit.WAITING, kit.NEEDS_YOU) == ("🟡", "🔴")

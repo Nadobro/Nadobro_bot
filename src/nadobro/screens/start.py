@@ -242,8 +242,10 @@ def home_idle(*, network: str, balance, positions: Optional[int], updated_at: Op
     the address, only on the first Home after connecting. ``updated_at`` is no longer shown."""
     if balance is None:
         account = say("**Your account is loading**")
-    else:
+    elif positions == 0:
         account = say("**{amount}** free", amount=usd(balance))
+    else:  # with a position open, or while they are not read, not all of it is free
+        account = say("**{amount}** in your account", amount=usd(balance))
     if positions is None:
         open_now = say("Your positions are loading. No bot running.")
     elif positions:

@@ -214,7 +214,7 @@ def _stop_status(result, limit) -> tuple[Optional[Html], Optional[Html]]:
     if limit is None:
         return None, say("Stop loss  {limit}", limit=kit.loading())
     if not limit:
-        return None, say("Stop loss  not set")
+        return None, say("No stop loss")
     if result is None:
         return None, say("Stop loss  {limit}", limit=_loss(limit))
     reached = kit.left_to_stop(result, limit) <= 0
@@ -223,7 +223,7 @@ def _stop_status(result, limit) -> tuple[Optional[Html], Optional[Html]]:
 
 def _stop_fact(limit) -> Html:
     if limit is not None and not limit:
-        return say("Stop loss  not set")
+        return say("No stop loss")
     return say("Stop loss  {limit}", limit=_loss(limit))
 
 
@@ -236,7 +236,7 @@ def _holding(size, value, market: str) -> Html:
 
 
 def _choices(options: Sequence, chosen, low, high, show: Callable[[object], str], action: str,
-             off: str | None = None, off_label: str = "Without stop loss") -> list[list]:
+             off: str | None = None, off_label: str = "No stop loss") -> list[list]:
     """Two amounts to a row, only the ones that can be used now."""
     cells = [pick(show(o), f"{action}{plain(o)}", chosen=chosen is not None and Decimal(str(chosen)) == o)
              for o in options if (low is None or o >= low) and (high is None or o <= high)]
@@ -251,11 +251,16 @@ def _type_amount(low, high, show: Callable[[object], str] = kit.dollars) -> Html
     return say("Tap one, or type {low} to {high}.", low=show(low), high=show(high))
 
 
-def _stops_at(limit, key: str = "Stops at  {limit} after fees") -> Html:
+def _stops_at(limit, key: str = "Stops at  {limit} after fees", none: str = "No stop loss") -> Html:
     """The line of a stop loss or take profit page. ``limit`` is signed, 0 = none."""
     if limit is not None and not limit:
-        return say("Not set")
+        return say(none)
     return say(key, limit=kit.signed(limit))
+
+
+def _applies_now(live: bool) -> Optional[Html]:
+    """Under the figure of a stop loss or take profit page while a bot follows that setting."""
+    return say("Applies to your running bot now.") if live else None
 
 
 def _minus(limit):
@@ -269,12 +274,13 @@ def _value_page(title: Html, network: str, facts: Sequence[Optional[str]], ask: 
 
 
 def _profit_page(facts: list, back: str, *, network: str, limit, options: Sequence, low, high, action: str,
-                 key: str = "Stops at  {limit} after fees") -> Screen:
-    """The take profit of Volume, Delta Neutral or a copy."""
+                 key: str = "Stops at  {limit} after fees", live: bool = False) -> Screen:
+    """The take profit of Volume, Delta Neutral or a copy. ``live``: a bot follows it now."""
     return _value_page(
-        say("**Take profit**"), network, [_stops_at(limit, key), *facts], _type_amount(low, high),
+        say("**Take profit**"), network, [_stops_at(limit, key, "No take profit"), _applies_now(live), *facts],
+        _type_amount(low, high),
         _choices(options, limit, low, high, kit.dollars, f"{action}:", off=f"{action}:0",
-                 off_label="Without take profit"), back)
+                 off_label="No take profit"), back)
 
 
 # ── the list ────────────────────────────────────────────────────
@@ -424,7 +430,8 @@ def volume_stop_loss(setup: VolumeSetup, *, low, high, network: str, live: bool 
     """``live``: Volume runs now, and the dollars are of the margin it runs with."""
     return _value_page(
         say("**Stop loss**"), network,
-        [_stops_at(_minus(setup.stop_loss)), *(() if live else (_volume_price(setup), _stop_comes_first(setup)))],
+        [_stops_at(_minus(setup.stop_loss)), _applies_now(live),
+         *(() if live else (_volume_price(setup), _stop_comes_first(setup)))],
         _type_amount(low, high),
         _choices(VOLUME_STOPS, setup.stop_loss, low, high, kit.dollars, "x:vol:sl:"), OPEN_BOT if live else VOLUME)
 
@@ -432,7 +439,7 @@ def volume_stop_loss(setup: VolumeSetup, *, low, high, network: str, live: bool 
 def volume_take_profit(setup: VolumeSetup, *, low, high, network: str, live: bool = False) -> Screen:
     return _profit_page(
         [] if live else [_volume_price(setup)], OPEN_BOT if live else VOLUME, network=network,
-        limit=setup.take_profit, options=VOLUME_STOPS, low=low, high=high, action="x:vol:tp")
+        limit=setup.take_profit, options=VOLUME_STOPS, low=low, high=high, action="x:vol:tp", live=live)
 
 
 def volume_market(setup: VolumeSetup, markets: Sequence[tuple[str, str]], *, network: str) -> Screen:
@@ -478,7 +485,7 @@ def volume_waiting(*, market: str, traded, target, result, stop_loss, take_profi
         _top(say("**No live {market} price, so no orders now**", market=market), network,
              Html(f"{kit.WAITING} {waiting}")),
         kit.block(
-            say("Traded  {traded} of {target}", traded=kit.usd(traded, 0), target=kit.dollars(target)),
+            _traded(traded, target),
             say("Result  {result} after fees", result=kit.signed(result)),
             _stop_fact(stop_loss),
             _profit_fact(take_profit),
@@ -486,10 +493,17 @@ def volume_waiting(*, market: str, traded, target, result, stop_loss, take_profi
         ),
         # Unknown counts as holding: a stop loss that cannot act must not be a surprise.
         None if held is not None and not held else
-        say("Until prices are back it cannot sell what it holds, not even at the stop loss.")
+        say("Until prices are back the stop loss cannot sell what it holds.")
         if stop_loss is None or stop_loss else
         say("Until prices are back it cannot sell what it holds."),
     ), _run_buttons("vol", run_id, network, stop_loss, take_profit))
+
+
+def _traded(traded, target) -> Html:
+    """An unknown target is said as that, never as an amount."""
+    if target is None:
+        return say("Traded  {traded}, target loading", traded=kit.usd(traded, 0))
+    return say("Traded  {traded} of {target}", traded=kit.usd(traded, 0), target=kit.dollars(target))
 
 
 def _run_buttons(area: str, run_id: int, network: str, stop_loss, take_profit):
@@ -511,7 +525,7 @@ def volume_stop(*, market: str, held, held_value, traded, target, result, run_id
         kit.block(
             say("Cancels  its {market} orders", market=market),
             sells,
-            say("Traded  {traded} of {target}", traded=kit.usd(traded, 0), target=kit.dollars(target)),
+            _traded(traded, target),
             say("Ends at  about {result} after fees", result=kit.signed(result)),
         ),
     ), keyboard(
@@ -620,7 +634,7 @@ def dn_review(setup: DnSetup, *, free, network: str, updated_at: float | None, c
     elif s.stop_loss:
         risk = say("A fast market can pass the stop loss.")
     else:
-        risk = say("No stop loss is set.")
+        risk = say("No stop loss")
     return Screen(kit.page(
         _top(say("**Start Delta Neutral on {market}?**", market=s.market), network, _changed(changed)),
         kit.block(
@@ -628,7 +642,8 @@ def dn_review(setup: DnSetup, *, free, network: str, updated_at: float | None, c
             say("Shorts  {amount} of {market} at 1x", amount=kit.dollars(size), market=s.market),
             None if s.stop_loss == 0 else _stop_fact(s.stop_loss),
             _profit_fact(s.take_profit),
-            _dn_parts(s),
+            say("Funding  {funding}", funding=kit.signed(s.funding)),
+            say("Costs  {costs}", costs=_loss(s.costs)),
             say("Expected  about {result} after {time}", result=kit.signed(_dn_result(s)),
                 time=_hours(s.hold_seconds)),
             _dn_rounds(s),
@@ -690,7 +705,8 @@ def _per_side(s: DnSetup) -> Html:
 def dn_stop_loss(setup: DnSetup, *, low, high, network: str, live: bool = False) -> Screen:
     s = setup
     return _value_page(
-        say("**Stop loss**"), network, [_stops_at(_minus(s.stop_loss)), _per_side(s)], _type_amount(low, high),
+        say("**Stop loss**"), network, [_stops_at(_minus(s.stop_loss)), _applies_now(live), _per_side(s)],
+        _type_amount(low, high),
         _choices(_dn_exits(s), s.stop_loss, low, high, kit.dollars, "x:dn:sl:", off="x:dn:sl:0"),
         OPEN_BOT if live else DN)
 
@@ -699,7 +715,7 @@ def dn_take_profit(setup: DnSetup, *, low, high, network: str, live: bool = Fals
     s = setup
     return _profit_page(
         [_per_side(s)], OPEN_BOT if live else DN, network=network,
-        limit=s.take_profit, options=_dn_exits(s), low=low, high=high, action="x:dn:tp")
+        limit=s.take_profit, options=_dn_exits(s), low=low, high=high, action="x:dn:tp", live=live)
 
 
 def dn_market(setup: DnSetup, markets: Sequence[DnMarket], *, network: str) -> Screen:
@@ -911,7 +927,8 @@ def copy_setup(setup: CopySetup, *, network: str, changed: bool = False) -> Scre
     return Screen(kit.page(
         _top(say("**Copy {trader}?**", trader=kit.address(s.trader)), network, _changed(changed)),
         kit.block(*_copy_limits(s, stop=not bare)),
-        kit.block(say("It opens and closes trades without asking you."), _no_copy_stop() if bare else None),
+        say("It trades without asking you. No stop loss: it can lose your whole account.") if bare
+        else say("It opens and closes trades without asking you."),
     ), keyboard(
         [button("Total: {amount}", "x:copy:total", amount=kit.dollars(s.total)),
          button("Per trade: {amount}", "x:copy:trade", amount=kit.dollars(s.per_trade))],
@@ -1015,10 +1032,7 @@ def copy_settings(setup: CopySetup, *, copy_id: int, network: str, paused: bool 
     return Screen(kit.page(
         _top(say("**Your limits for {trader}**", trader=kit.address(setup.trader)), network),
         kit.block(*_copy_limits(setup)),
-        kit.block(
-            None if exits_work or not (setup.stop_loss or setup.take_profit) else _limits_wait(),
-            say("Only the stop loss and the take profit can change while it runs."),
-        ),
+        None if exits_work or not (setup.stop_loss or setup.take_profit) else _limits_wait(),
     ), keyboard(
         [_stop_button(setup.stop_loss, f"{exit_of}:sl"), _profit_button(setup.take_profit, f"{exit_of}:tp")],
         [None if paused else button("Pause copying", f"x:copy:pause:{net(network)}:{copy_id}")],
@@ -1045,7 +1059,7 @@ def copy_paused(*, trader: str, open_positions, stop_loss, take_profit, copy_id:
         notes = kit.block(say("The trader's closes are not followed while paused."),
                           None if bare or exits_work else _limits_wait())
     return Screen(kit.page(
-        _top(say("**Copying is paused**"), network, state),
+        _top(say("**Copying is paused**"), network, say("Paused by a restart.") if restarted else None, state),
         facts,
         notes,
     ), keyboard(

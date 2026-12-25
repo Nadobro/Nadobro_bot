@@ -122,9 +122,9 @@ def test_market_maker(app, monkeypatch, mode, setup):  # noqa: F811
         f"While the price runs one way {trend['levels']} of {kit.dollars(trend['order_amount_quote'])} each way"
         if trend and setup["orders"] else "",
         f"Stop loss {minus(e.stop)} after fees" if e.stop else
-        f"Stop loss off, safety limit about {minus(e.margin * OVERLAY_DRAWDOWN_CAP_PCT / 100)}",
+        f"No stop loss, safety limit about {minus(e.margin * OVERLAY_DRAWDOWN_CAP_PCT / 100)}",
         f"Take profit {kit.signed(e.profit)} after fees" if e.profit else "",
-        f"Time limit {kit.lasted(minutes * 60)}" if minutes else "",
+        f"Time limit {kit.lasted(minutes * 60)}, then it closes" if minutes else "",
         f"Order gap {kit.percent(gap)}" if setup["gap_pct"] else "",
         "Fees 0.02% to 0.04% per trade",      # Nado's rates with Nadobro's 0.01% in them, not a setting
     ) if f]
@@ -192,12 +192,13 @@ def test_delta_neutral(rig, monkeypatch, side, hold, rounds, stop, profit):  # n
         f"Buys {kit.dollars(leg)} of BTC", f"Shorts {kit.dollars(leg)} of BTC at 1x",
         f"Stop loss {minus(e.stop)}" if e.stop else "",
         f"Take profit {kit.signed(e.profit)}" if e.profit else "",
-        f"Funding {kit.signed(funding)}, costs {minus(costs)}",
+        f"Funding {kit.signed(funding)}",
+        f"Costs {minus(costs)}",
         f"Expected about {kit.signed(funding - costs)} after {hours}",
         f"Rounds {e.cfg['cycles']}, about {kit.signed((funding - costs) * rounds)} in all" if rounds > 1 else "",
     ) if f]
     # A run without a stop loss is said once, under the figures.
-    assert ("No stop loss is set." in e.page) == (not e.stop)
+    assert e.page.endswith("\nNo stop loss") == (not e.stop)
     assert ("A fast market can pass the stop loss." in e.page) == bool(e.stop)
 
 

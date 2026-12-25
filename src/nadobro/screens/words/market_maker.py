@@ -73,18 +73,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "الأوامر  حتى {orders}",
         "ru": "Ордера  до {orders}",
         "ko": "주문  최대 {orders}"},
-    "Stop loss  off": {
-        "zh": "止损  关闭",
-        "fr": "Stop loss  désactivé",
-        "ar": "وقف الخسارة  متوقف",
-        "ru": "Стоп-лосс  выключен",
-        "ko": "손절  꺼짐"},
-    "Stop loss  off, safety limit about {limit}": {
-        "zh": "止损  关闭，安全上限约 {limit}",
-        "fr": "Stop loss  désactivé, limite de sécurité vers {limit}",
-        "ar": "وقف الخسارة  متوقف، حد الأمان نحو {limit}",
-        "ru": "Стоп-лосс  выключен, защитный лимит около {limit}",
-        "ko": "손절  꺼짐, 안전 한도 약 {limit}"},
     "Stop loss  {loss} after fees": {
         "zh": "止损  扣除手续费后 {loss}",
         "fr": "Stop loss  {loss} après frais",
@@ -367,12 +355,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "\u2068Dynamic Grid\u2069  مثل \u2068Grid\u2069 فقط على {coin}",
         "ru": "Dynamic Grid  на {coin} только как Grid",
         "ko": "Dynamic Grid  {coin}에서는 Grid로만"},
-    "Off. The safety limit stops the bot at about {limit}": {
-        "zh": "已关闭。安全上限会在约 {limit} 时停止机器人",
-        "fr": "Désactivé. La limite de sécurité arrête le bot vers {limit}",
-        "ar": "متوقف. حد الأمان يوقف البوت عند نحو {limit}",
-        "ru": "Выключен. Защитный лимит остановит бота около {limit}",
-        "ko": "꺼짐. 안전 한도가 약 {limit}에서 봇을 중지합니다"},
     "**Your setup could not be read**": {
         "zh": "**无法读取你的设置**",
         "fr": "**Vos réglages n'ont pas pu être lus**",
@@ -451,36 +433,18 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "**{bot} يعمل بالفعل على {coin}**",
         "ru": "**{bot} уже работает на {coin}**",
         "ko": "**{bot} 봇이 이미 {coin}에서 실행 중입니다**"},
-    "Only one bot can run at a time.": {
-        "zh": "同一时间只能运行一个机器人。",
-        "fr": "Un seul bot peut tourner à la fois.",
-        "ar": "لا يعمل إلا بوت واحد في الوقت نفسه.",
-        "ru": "Одновременно работает только один бот.",
-        "ko": "봇은 한 번에 하나만 실행할 수 있습니다."},
     "**You already have a {coin} position**": {
         "zh": "**你已有 {coin} 仓位**",
         "fr": "**Vous avez déjà une position {coin}**",
         "ar": "**لديك مركز {coin} بالفعل**",
         "ru": "**У вас уже есть позиция {coin}**",
         "ko": "**이미 {coin} 포지션이 있습니다**"},
-    "The bot would trade with it.": {
-        "zh": "机器人会动用这个仓位。",
-        "fr": "Le bot traderait avec elle.",
-        "ar": "كان البوت سيتداول به.",
-        "ru": "Бот торговал бы ею.",
-        "ko": "봇이 이 포지션으로 거래하게 됩니다."},
     "**You have open {coin} orders**": {
         "zh": "**你有 {coin} 挂单**",
         "fr": "**Vous avez des ordres {coin} ouverts**",
         "ar": "**لديك أوامر {coin} مفتوحة**",
         "ru": "**У вас есть открытые ордера {coin}**",
         "ko": "**미체결 {coin} 주문이 있습니다**"},
-    "A fill would change what the bot holds.": {
-        "zh": "它们一旦成交，就会改变机器人的仓位。",
-        "fr": "Une exécution changerait ce que le bot détient.",
-        "ar": "تنفيذ أحدها يغيّر ما يحتفظ به البوت.",
-        "ru": "Исполнение изменило бы позицию бота.",
-        "ko": "체결되면 봇의 보유량이 바뀝니다."},
     "Nado could liquidate the position before the bot closes it.": {
         "zh": "Nado 可能在机器人平仓之前就强平。",
         "fr": "Nado pourrait liquider la position avant que le bot la ferme.",
@@ -553,18 +517,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "جارٍ تحميل حد {coin}.",
         "ru": "Предел для {coin} загружается.",
         "ko": "{coin} 한도를 불러오는 중입니다."},
-    "Off. Nothing stops the bot at a loss": {
-        "zh": "已关闭。亏损时不会自动停止",
-        "fr": "Désactivé. Rien n'arrête le bot en cas de perte",
-        "ar": "متوقف. لا شيء يوقف البوت عند الخسارة",
-        "ru": "Выключен. При убытке бота ничто не остановит",
-        "ko": "꺼짐. 손실이 나도 봇이 멈추지 않습니다"},
-    "Turn stop loss off": {
-        "zh": "关闭止损",
-        "fr": "Désactiver le stop loss",
-        "ar": "إيقاف وقف الخسارة",
-        "ru": "Выключить стоп-лосс",
-        "ko": "손절 끄기"},
     "**Advanced**": {
         "zh": "**高级**",
         "fr": "**Avancé**",
@@ -805,4 +757,9 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "**كم من رصيدك {free} يستخدم البوت؟**",
         "ru": "**Сколько из ваших {free} может использовать бот?**",
         "ko": "**{free} 중 봇이 얼마까지 쓸까요?**"},
+    "No stop loss, safety limit about {limit}": {"zh": "无止损，安全上限约 {limit}", "fr": "Sans stop loss, limite de sécurité vers {limit}", "ar": "بلا وقف خسارة، حد الأمان نحو {limit}", "ru": "Без стоп-лосса, защитный лимит около {limit}", "ko": "손절 없음, 안전 한도 약 {limit}"},
+    "Time limit  {limit}, then it closes": {"zh": "时限  {limit}，到时平仓", "fr": "Durée max  {limit}, puis il ferme", "ar": "الحد الزمني  {limit}، ثم يغلق", "ru": "Срок  {limit}, затем закрытие", "ko": "시간 제한  {limit}, 이후 포지션을 닫음"},
+    "{coin} allows up to {limit}. {limit} is used.": {"zh": "{coin} 最高 {limit}。实际使用 {limit}。", "fr": "{coin} autorise {limit} au plus. {limit} est utilisé.", "ar": "يسمح {coin} حتى {limit}. يُستخدم {limit}.", "ru": "{coin} допускает до {limit}. Используется {limit}.", "ko": "{coin}은 최대 {limit}입니다. {limit}가 적용됩니다."},
+    "No stop loss. The safety limit stops the bot at about {limit}": {"zh": "无止损。安全上限会在约 {limit} 时停止机器人", "fr": "Sans stop loss. La limite de sécurité arrête le bot vers {limit}", "ar": "بلا وقف خسارة. حد الأمان يوقف البوت عند نحو {limit}", "ru": "Без стоп-лосса. Защитный лимит остановит бота около {limit}", "ko": "손절 없음. 안전 한도가 약 {limit}에서 봇을 중지합니다"},
+    "No stop loss. Nothing stops the bot at a loss": {"zh": "无止损。亏损时不会自动停止", "fr": "Sans stop loss. Rien n'arrête le bot en cas de perte", "ar": "بلا وقف خسارة. لا شيء يوقف البوت عند الخسارة", "ru": "Без стоп-лосса. При убытке бота ничто не остановит", "ko": "손절 없음. 손실이 나도 봇이 멈추지 않습니다"},
 }

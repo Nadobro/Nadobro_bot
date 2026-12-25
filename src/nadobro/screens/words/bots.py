@@ -109,13 +109,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Цифры изменились. Ничего не запущено.",
         "ko": "수치가 바뀌었습니다. 아무것도 시작하지 않았습니다.",
     },
-    "Stop loss  not set": {
-        "zh": "止损  未设置",
-        "fr": "Stop loss  non défini",
-        "ar": "وقف الخسارة  غير محدد",
-        "ru": "Стоп-лосс  не задан",
-        "ko": "손절  설정 안 함",
-    },
     "Holding  {size}": {"zh": "持有  {size}", "fr": "Détient  {size}", "ar": "لديه  {size}", "ru": "Держит  {size}", "ko": "보유  {size}"},
     "The smallest amount is {low}. You can use {high} now.": {
         "zh": "最少需要 {low}，你目前可用 {high}。",
@@ -203,13 +196,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "إذا هبط {market} تخسر.",
         "ru": "Если {market} упадёт, вы потеряете деньги.",
         "ko": "{market} 가격이 내리면 손실이 납니다.",
-    },
-    "{size} short is still open, about {value}": {
-        "zh": "空单 {size} 仍未平仓，约 {value}",
-        "fr": "Le short de {size} reste ouvert, environ {value}",
-        "ar": "مركز بيع {size} ما زال مفتوحًا، نحو {value}",
-        "ru": "Шорт {size} ещё открыт, около {value}",
-        "ko": "숏 {size}이 아직 열려 있습니다, 약 {value}",
     },
     "If {market} rises, you lose money.": {
         "zh": "如果 {market} 上涨，你会亏损。",
@@ -341,14 +327,7 @@ WORDS: dict[str, dict[str, str]] = {
         "ko": "주문 하나  {amount}, 약 {rounds}회 반복",
     },
     "**Which coin?**": {"zh": "**哪种币？**", "fr": "**Quelle crypto ?**", "ar": "**أي عملة؟**", "ru": "**Какая монета?**", "ko": "**어떤 코인으로 할까요?**"},
-    "Sells  nothing": {"zh": "卖出  无", "fr": "Vend  rien", "ar": "يبيع  لا شيء", "ru": "Продаст  ничего", "ko": "매도  없음"},
-    "No stop loss is set.": {
-        "zh": "未设置止损。",
-        "fr": "Aucun stop loss n'est défini.",
-        "ar": "لم يُحدد وقف خسارة.",
-        "ru": "Стоп-лосс не задан.",
-        "ko": "손절이 설정되지 않았습니다.",
-    },
+    "Sells  nothing": {"zh": "卖出  无", "fr": "Vend  rien", "ar": "يبيع  لا شيء", "ru": "Ничего не продаст", "ko": "매도  없음"},
     "Each side  {side}, both need about {both}": {
         "zh": "每边  {side}，两边共需约 {both}",
         "fr": "Chaque côté  {side}, environ {both} pour les deux",
@@ -763,13 +742,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "**Ваши лимиты для {trader}**",
         "ko": "**{trader}에 대한 내 한도**",
     },
-    "Only the stop loss and the take profit can change while it runs.": {
-        "zh": "运行期间只能修改止损和止盈。",
-        "fr": "Seuls le stop loss et le take profit peuvent changer pendant la copie.",
-        "ar": "أثناء التشغيل لا يمكن تعديل غير وقف الخسارة وجني الأرباح.",
-        "ru": "Пока копирование идёт, менять можно только стоп-лосс и тейк-профит.",
-        "ko": "실행 중에는 손절과 익절만 바꿀 수 있습니다.",
-    },
     "1 copy is still open": {
         "zh": "仍有 1 个跟单未平仓",
         "fr": "1 copie est encore ouverte",
@@ -808,13 +780,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "حصة Nadobro  {amount}، مشمولة",
         "ru": "Доля Nadobro  {amount}, включена",
         "ko": "Nadobro 몫  {amount}, 포함",
-    },
-    "Until prices are back it cannot sell what it holds, not even at the stop loss.": {
-        "zh": "价格恢复之前，它无法卖出持有的币，触及止损也不行。",
-        "fr": "Tant que les prix ne sont pas revenus, il ne peut pas vendre ce qu'il détient, même au stop loss.",
-        "ar": "إلى أن تعود الأسعار لا يمكنه بيع ما لديه، ولا حتى عند وقف الخسارة.",
-        "ru": "Пока цены не вернутся, он не сможет продать то, что держит, даже по стоп-лоссу.",
-        "ko": "가격이 돌아올 때까지는 손절에 닿아도 보유분을 팔 수 없습니다.",
     },
     "Until prices are back it cannot sell what it holds.": {
         "zh": "价格恢复之前，它无法卖出持有的币。",
@@ -876,8 +841,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "{number}  {trader}  {roi}, активных дней {active}",
         "ko": "{number}  {trader}  {roi}, 거래일 {active}일",
     },
-    "Without stop loss": {"zh": "不设止损", "fr": "Sans stop loss", "ar": "بلا وقف خسارة", "ru": "Без стоп-лосса", "ko": "손절 없이"},
-    "Without take profit": {"zh": "不设止盈", "fr": "Sans take profit", "ar": "بلا جني أرباح", "ru": "Без тейк-профита", "ko": "익절 없이"},
     "Stops at  {limit} after fees": {
         "zh": "停止于  扣除手续费后 {limit}",
         "fr": "S'arrête à  {limit} après frais",
@@ -899,4 +862,10 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Вы сейчас в другой сети, поэтому копирование не возобновлено.",
         "ko": "지금 다른 네트워크에 있어 카피를 재개하지 않았습니다.",
     },
+    "Traded  {traded}, target loading": {"zh": "已成交  {traded}，目标加载中", "fr": "Échangé  {traded}, objectif en chargement", "ar": "تم تداول  {traded}، جارٍ تحميل الهدف", "ru": "Оборот  {traded}, цель загружается", "ko": "거래량  {traded}, 목표 불러오는 중"},
+    "Funding  {funding}": {"zh": "资金费  {funding}", "fr": "Funding  {funding}", "ar": "التمويل  {funding}", "ru": "Фандинг  {funding}", "ko": "펀딩비  {funding}"},
+    "Costs  {costs}": {"zh": "成本  {costs}", "fr": "Coûts  {costs}", "ar": "التكاليف  {costs}", "ru": "Расходы  {costs}", "ko": "비용  {costs}"},
+    "It trades without asking you. No stop loss: it can lose your whole account.": {"zh": "它交易时不会询问你。没有止损：可能亏掉整个账户。", "fr": "Il trade sans vous demander. Pas de stop loss : il peut perdre tout votre compte.", "ar": "يتداول دون أن يسألك. بلا وقف خسارة: قد يخسر حسابك كله.", "ru": "Он торгует, не спрашивая вас. Стоп-лосса нет: можно потерять весь счёт.", "ko": "묻지 않고 거래합니다. 손절 없음: 계정 전체를 잃을 수 있습니다."},
+    "Until prices are back the stop loss cannot sell what it holds.": {"zh": "价格恢复之前，止损无法卖出它持有的币。", "fr": "Tant que les prix ne sont pas revenus, le stop loss ne peut pas vendre ce qu'il détient.", "ar": "إلى أن تعود الأسعار لا يستطيع وقف الخسارة بيع ما لديه.", "ru": "Пока цены не вернутся, стоп-лосс не сможет продать то, что он держит.", "ko": "가격이 돌아올 때까지는 손절도 보유분을 팔 수 없습니다."},
+    "Paused by a restart.": {"zh": "因重启而暂停。", "fr": "Mise en pause par un redémarrage.", "ar": "توقف مؤقتًا بسبب إعادة تشغيل.", "ru": "Поставлено на паузу перезапуском.", "ko": "재시작으로 일시 중지됐습니다."},
 }

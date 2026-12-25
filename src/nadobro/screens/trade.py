@@ -420,7 +420,7 @@ def not_enough(order: Order, *, ticket_id: str, need, free, fits=None, fits_posi
     It is offered on the button; ``fits_position`` is no longer written out."""
     fits = None if fits is None else kit.cents(fits, ROUND_DOWN)
     return Screen(
-        page(_head(say("**Not enough free for this trade**"), order.network),
+        page(_head(say("**Not enough free for this trade**"), order.network, say("Nothing was sent.")),
              block(say("Needs  {need}, fees included", need=kit.dollars(need)),
                    say("Free  {amount}", amount=kit.usd(free))),
              say("Add USDT0 to your Nado account.") if fits is None else None),
@@ -433,7 +433,7 @@ def not_enough_coins(order: Order, *, ticket_id: str, held, fits=None) -> Screen
     """A spot sale of more than the account has. ``fits``: the dollar amount that sells all of it."""
     fits = None if fits is None else kit.cents(fits, ROUND_DOWN)
     return Screen(
-        page(_head(say("**You have less {coin} than that**", coin=order.coin), order.network),
+        page(_head(say("**You have less {coin} than that**", coin=order.coin), order.network, say("Nothing was sent.")),
              block(say("Your order  {amount}", amount=kit.coins(order.size, order.coin)),
                    say("You have  {size}", size=kit.coins(held, order.coin)))),
         keyboard([_use(order, ticket_id, fits) if fits is not None else _another_amount(order, ticket_id)],
@@ -453,7 +453,7 @@ def too_small(order: Order, *, ticket_id: str, smallest, fits=None, fits_positio
     fits = None if fits is None else kit.cents(fits, ROUND_UP)
     fix = _another_amount(order, ticket_id) if fits is None else _use(order, ticket_id, fits)
     return Screen(
-        page(_head(say("**Too small for {coin}**", coin=order.coin), order.network),
+        page(_head(say("**Too small for {coin}**", coin=order.coin), order.network, say("Nothing was sent.")),
              block(say("Your order  {amount}", amount=kit.usd(order.position)),
                    say("Smallest order  {amount}", amount=kit.usd(smallest)))),
         keyboard([fix], [_back(ticket_id)]),
@@ -606,7 +606,7 @@ def order_unknown(*, network: str, coin: str, long: bool, size, ref: str, stop_w
     return Screen(
         page(_head(say("**Your {coin} order may have gone through**" if spot
                        else "**Your {coin} order may have opened**", coin=coin), network, _check_first()),
-             block(asked, say("Stop loss  not set yet") if stop_wanted and not spot else None)),
+             block(asked, None if spot else say("Stop loss  not set yet") if stop_wanted else say("No stop loss"))),
         keyboard([button("Check again", f"x:tr:check:{_net(network)}:{kit.short_digest(ref)}", BLUE)],
                  [button("Portfolio", PORTFOLIO), open_nado(network)]),
     )

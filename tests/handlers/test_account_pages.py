@@ -118,7 +118,7 @@ def test_the_wallet_page(w, key, shows):
     w.on_nado = key
     w.synced(free=812.5)
     w.tap("wallet:view")
-    assert shows in w.last.text and "$812.50 free" in w.last.text
+    assert shows in w.last.text and "Free  $812.50" in w.last.text
 
 
 def test_unknown_free_money_is_not_zero(w):

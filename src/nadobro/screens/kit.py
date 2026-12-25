@@ -18,7 +18,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from src.nadobro import i18n
 from src.nadobro.screens.words import WORDS
 
-RUNNING, WAITING, NEEDS_YOU, STOPPED = "🟢", "🟡", "🔴", "⚪"
+WAITING, NEEDS_YOU = "🟡", "🔴"
 MINUS = "−"
 BLUE, GREEN, RED = "primary", "success", "danger"
 CALLBACK_LIMIT = 64  # bytes, Telegram's own limit
@@ -334,10 +334,6 @@ def clock(ts: float | None) -> Html:
     return Html(f'<tg-time unix="{int(ts)}" format="t">{utc} UTC</tg-time>')
 
 
-def updated(ts: float | None) -> Optional[Html]:
-    return None if ts is None else Html(f"<i>{say('Updated {time}', time=clock(ts))}</i>")
-
-
 def _known(network: str) -> str:
     """An unknown network is never drawn as test money, and never becomes a button."""
     name = str(network).strip().lower()
@@ -358,11 +354,6 @@ def test_note(network: str) -> Optional[Html]:
 
 def is_real(network: str) -> bool:
     return _known(network) == "mainnet"
-
-
-def money_kind(network: str) -> str:
-    """Goes in the ``{money}`` slot of a review: real money or test money."""
-    return word("Real money" if is_real(network) else "Test money")
 
 
 def left_to_stop(result, limit) -> Decimal:

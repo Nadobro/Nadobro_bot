@@ -214,11 +214,11 @@ def running(run: Run, *, network: str, updated_at: Optional[float], now: float) 
 
 
 def _nado_silent(run: Run, network: str, updated_at: Optional[float]) -> Screen:
+    """The figures are old, so the distance to the stop loss is not drawn from them: only its amount."""
     return Screen(
         kit.page(
             kit.block(_result_line(run), kit.test_note(network), _as_is(_name(run)), _old_line(updated_at)),
-            _stop_part(run),
-            kit.quote(_holding(run), _open_orders(run)),
+            kit.quote(_stop_part(run, drawn=False), _holding(run), _open_orders(run)),
         ),
         _run_buttons(run, network),
     )
@@ -351,7 +351,7 @@ def stop_all_unread() -> Screen:
     """/stop_all ran, but Nadobro could not read its records to say what it did."""
     return Screen(
         kit.block(say("**It is not confirmed that your bots have stopped**"),
-                  say("🔴 Check your positions, or send /stop_all again.")),
+                  say("🔴 Check your positions on Mainnet and Testnet, or send /stop_all again.")),
         kit.keyboard([button("Portfolio", PORTFOLIO), button("Home", HOME)]),
     )
 
@@ -374,8 +374,12 @@ def stop_review(run: Run, *, network: str, end_result: Optional[float], others: 
     stays = None
     if own_size:
         size = kit.coins(own_size, coin)
-        stays = (say("Stays open  your {size} long", size=size) if own_size > 0 else
-                 say("Stays open  your {size} short", size=size))
+        if yours_too:  # its stop order is one of the orders that go
+            stays = (say("Stays open  your {size} long, without its stop order", size=size) if own_size > 0 else
+                     say("Stays open  your {size} short, without its stop order", size=size))
+        else:
+            stays = (say("Stays open  your {size} long", size=size) if own_size > 0 else
+                     say("Stays open  your {size} short", size=size))
     keyboard = kit.keyboard(
         [button("Stop and close", stop_now(network, run), kit.RED)],
         [button("Keep running", BOT)],
@@ -411,7 +415,7 @@ def stopping(run: Run, *, network: str) -> Screen:
     """Right after the red button, until Nado confirms."""
     if run.size is None:
         head = say("**Stopping {bot}**", bot=run.bot)
-        what = say("🟡 Its orders are cancelled, then any position it holds is closed")
+        what = say("🟡 Cancelling its orders, then closing any position it holds")
     elif run.size:
         head = say("**Closing {size}**", size=kit.coins(run.size, run.coin))
         what = say("🟡 {name} is stopping", name=_name(run))
@@ -458,8 +462,9 @@ def _home_alert(alert: Alert) -> Html:
         copies = kit.loading() if alert.copies is None else alert.copies
         return kit.block(
             say("🔴 Copy trading is paused"),
-            say("Open copies  {copies}, no stop loss", copies=copies) if alert.has_stop is False else
-            say("Open copies  {copies}", copies=copies))
+            say("Open copies  {copies}, no stop loss, not following the trader's closes", copies=copies)
+            if alert.has_stop is False else
+            say("Open copies  {copies}, not following the trader's closes", copies=copies))
     if alert.kind == UNWATCHED:
         head = say("🔴 No bot is watching your {coin}", coin=alert.coin)
     else:

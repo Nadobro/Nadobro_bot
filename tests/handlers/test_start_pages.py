@@ -94,7 +94,7 @@ def test_connecting_from_the_first_message_to_home(w):
     w.press("I have saved it")
     assert [(a, sealed) for a, _signer, sealed in w.saved] == [(WALLET, b"sealed:" + secret.encode())]
     assert w.last.text.startswith("<b>Connected: 0x7a3f…91c2</b>")
-    assert "<b>$1,240.50</b> free" in w.last.text and "Open positions: 1." in w.last.text
+    assert "<b>$1,240.50</b> in your account" in w.last.text and "Open positions: 1." in w.last.text
     assert not w.shows(secret) and w.waiting() is None
 
 

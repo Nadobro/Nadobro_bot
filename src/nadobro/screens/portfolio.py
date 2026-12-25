@@ -183,8 +183,7 @@ def _and(names: Sequence[str]) -> Union[Html, str]:
 
 
 def _waiting(since: Optional[float]) -> Optional[Html]:
-    return None if since is None else say(
-        "🟡 Nado is not answering. Figures from {moment}.", moment=kit.clock(since))
+    return None if since is None else say("🟡 Waiting for Nado, figures from {time}", time=kit.clock(since))
 
 
 def _pages(older: Optional[str], newer: Optional[str]) -> list:
@@ -238,8 +237,7 @@ def portfolio(*, network: str, total: Optional[Number], free: Optional[Number],
 
     title = (say("**{account_total}**", account_total=kit.usd(total)) if total is not None else
              say("**Account  {state}**", state=kit.loading()))
-    free_line = (say("{free_part} free", free_part=kit.usd(free)) if free is not None else
-                 say("Free  {state}", state=kit.loading()))
+    free_line = say("Free  {amount}", amount=kit.usd(free))
 
     unknown = positions is None or bots is None
     if unknown or shown or bots:
@@ -567,8 +565,7 @@ def wallet(*, network: str, address: str, free: Optional[Number], key_ok: Option
         text_page(
             _top(title, network, say("🔴 Disconnect, then connect again to get a new key.") if refused else None),
             block(say("Account  `{wallet}`", wallet=address),
-                  say("{free_part} free", free_part=kit.usd(free)) if free is not None else
-                  say("Free  {state}", state=kit.loading())),
+                  say("Free  {amount}", amount=kit.usd(free))),
         ),
         keyboard(
             [button("Check again", WALLET, BLUE if refused else None)] if not key_ok else [],
@@ -661,8 +658,7 @@ def price_limit(*, current: Optional[Number]) -> Screen:
 
 def result_cards(*, every_card: bool) -> Screen:
     return Screen(
-        say("**You get a card for every result**") if every_card else
-        block(say("**You get a card only when you ask**"), say("Open one from History.")),
+        say("**You get a card for every result**") if every_card else say("**You get a card only when you ask**"),
         keyboard([button("Every result", f"{CARDS}:all", chosen=every_card),
                   button("Only when I ask", f"{CARDS}:ask", chosen=not every_card)],
                  [button("Back", MORE)]),

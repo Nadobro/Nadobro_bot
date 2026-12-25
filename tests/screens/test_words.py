@@ -60,3 +60,22 @@ def test_no_sentence_uses_a_banned_word_or_an_extra_emoji():
     assert not [k for k in WORDS if set(emoji.findall(k)) - allowed]
     banned = re.compile(r"\b(seamless|unlock|empower|elevate|supercharge|oops|awesome|simply|robust|leverage your)\b", re.I)
     assert not [k for k in WORDS if banned.search(k)]
+
+
+@pytest.mark.parametrize("key, said", [
+    ("Closes  nothing", "Ничего не закроет"), ("Holding  nothing", "Ничего не держит"),
+    ("Sells  nothing", "Ничего не продаст"),
+    ("Closes  nothing, it holds no position", "Ничего не закроет, позиции у него нет"),
+])
+def test_russian_says_nothing_with_its_double_negative(key, said):
+    # "Закроет  ничего" is not Russian: a verb with "ничего" needs "не".
+    assert WORDS[key]["ru"] == said
+
+
+def test_every_translated_sentence_is_used_by_a_screen():
+    written = set()
+    for path in (*SCREENS.glob("*.py"), *(SCREENS.parent / "handlers").rglob("*.py")):
+        written |= {n.value for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    assert not sorted(set(WORDS) - written)
+

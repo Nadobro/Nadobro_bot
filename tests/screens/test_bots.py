@@ -72,10 +72,11 @@ Funding +$1.50, costs −$1.15""",
 
 Buys  $500 of ETH
 Shorts  $500 of ETH at 1x
-Funding +$1.50, costs −$1.15
+Funding  +$1.50
+Costs  −$1.15
 Expected  about +$0.35 after 24h
 
-No stop loss is set.""",
+No stop loss""",
                   ["Start with real money {green}", "Change"]),
     "copy_who": ("""**Whose trades do you want to copy?**
 Pick a trader, or send a Nado wallet address.""",
@@ -119,7 +120,7 @@ ETH Delta Neutral, running 3h 12m
 Bought  0.125 ETH, $500.00
 Shorted  0.125 ETH, $500.50
 Funding so far  +$0.31
-Stop loss  not set
+No stop loss
 Closes in  20h 48m""",
                    ["Stop loss: Off|Take profit: Off", "Trades", "Stop bot {red}", "Refresh|Home"]),
     "dn_one_side": ("""**Only one side of ETH Delta Neutral is open**
@@ -139,7 +140,7 @@ If ETH falls, you lose money.""",
     ("copy", lambda: bots.copy_setup(COPY, network="mainnet")),
     ("copy_running", lambda: bots.copy_running(**COPY_RUN)),
     ("copy_paused", lambda: bots.copy_paused(trader=TRADER, open_positions=2, stop_loss=100, take_profit=50,
-                                             copy_id=9, network="mainnet")),
+                                             copy_id=9, network="mainnet", restarted=False)),
     ("volume_running", lambda: bots.volume_running(**VOL_RUN)),
     ("dn_running", lambda: bots.dn_running(**DN_RUN)),
     ("dn_one_side", lambda: bots.dn_one_side(market="ETH", side="long", size=0.125, value=500, run_id=7,
@@ -154,10 +155,24 @@ def test_the_main_screens(sid, screen):
 def test_the_two_owner_examples_are_reproduced_exactly():
     assert bots.dn(DN, network="mainnet").text == (
         "<b>ETH Delta Neutral</b>\nExpected after 24h  about <b>+$0.35</b>\nFunding +$1.50, costs −$1.15")
+    # The owner's example is the copy the user paused. One that a restart paused says so (see below).
     assert bots.copy_paused(trader=TRADER, open_positions=2, stop_loss=100, take_profit=50, copy_id=9,
-                            network="mainnet").text == (
+                            network="mainnet", restarted=False).text == (
         "<b>Copying is paused</b>\n🔴 2 copies are still open\n\nStop loss  −$100.00\nTake profit  +$50.00\n\n"
         "The trader's closes are not followed while paused.")
+
+
+def test_a_copy_that_a_restart_paused_says_so():
+    args = dict(trader=TRADER, stop_loss=100, take_profit=50, copy_id=9, network="mainnet")
+    by_restart = text_of(bots.copy_paused(open_positions=2, restarted=True, **args))
+    assert by_restart.startswith("**Copying is paused**\nPaused by a restart.\n🔴 2 copies are still open\n")
+    assert text_of(bots.copy_paused(open_positions=0, restarted=True, **args)) == (
+        "**Copying is paused**\nPaused by a restart.\nNothing is open.")
+    assert "restart" not in text_of(bots.copy_paused(open_positions=2, restarted=False, **args))
+    # Not told who paused it, the page does not say the user did.
+    assert "Paused by a restart." in text_of(bots.copy_paused(open_positions=2, **args))
+    on_testnet = text_of(bots.copy_paused(open_positions=2, **{**args, "network": "testnet"}))
+    assert on_testnet.split("\n")[:3] == ["**Copying is paused**", "Testnet", "Paused by a restart."]
 
 
 def test_testnet_is_the_line_under_the_first_line():
@@ -211,7 +226,7 @@ def test_volume_says_when_the_costs_reach_the_stop_loss_before_the_target():
 
 def test_volume_without_a_stop_loss_never_shows_a_zero_limit():
     page = bots.volume(replace(VOL, stop_loss=0), free=1, network="mainnet")
-    assert "\nStop loss  not set" in text_of(page) and "Stop loss: Off|Take profit: Off" in buttons_of(page)
+    assert "\nNo stop loss\n" in text_of(page) and "Stop loss: Off|Take profit: Off" in buttons_of(page)
     assert "$0" not in text_of(page).split("Free")[0].split("costs")[1].split("\n", 1)[1]
     assert not green(bots.volume_consent(replace(VOL, stop_loss=None), nadobro_part=1, network="mainnet",
                                          updated_at=None))
@@ -243,9 +258,10 @@ def test_volume_waiting_says_what_the_stop_loss_cannot_do():
     text = text_of(bots.volume_waiting(**WAIT_RUN))
     assert text.startswith("**No live BTC price, so no orders now**\n🟡 BTC Volume, waiting 1h 5m\n")
     assert "\nTraded  $4,600 of $10,000\nResult  −$3.12 after fees\nStop loss  −$10.00\n" in text
-    assert "not even at the stop loss" in text
-    assert "not even at the stop loss" in text_of(bots.volume_waiting(**{**WAIT_RUN, "held": None}))
-    assert "not even at the stop loss" not in text_of(bots.volume_waiting(**{**WAIT_RUN, "held": 0}))
+    line = "Until prices are back the stop loss cannot sell what it holds."
+    assert text.endswith("\n\n" + line)
+    assert line in text_of(bots.volume_waiting(**{**WAIT_RUN, "held": None}))
+    assert "cannot sell" not in text_of(bots.volume_waiting(**{**WAIT_RUN, "held": 0}))
 
 
 @pytest.mark.parametrize("held, line", [
@@ -269,12 +285,12 @@ def test_delta_neutral_expected_to_lose_says_so():
 
 def test_delta_neutral_that_pays_funding_says_so():
     text = text_of(bots.dn_review(replace(DN, funding=-0.8), free=1240.5, network="mainnet", updated_at=None))
-    assert "Funding −$0.80, costs −$1.15" in text and "Expected  about −$1.95 after 24h" in text
+    assert "\nFunding  −$0.80\nCosts  −$1.15\nExpected  about −$1.95 after 24h\n" in text
     assert text.count("At today's rate this is expected to lose money.") == 1
 
 
 def test_a_start_review_has_one_risk_line():
-    risks = ("A fast market can pass the stop loss.", "No stop loss is set.")
+    risks = ("A fast market can pass the stop loss.", "No stop loss")
     for setup, risk in ((replace(DN, stop_loss=25), risks[0]), (DN, risks[1])):
         text = text_of(bots.dn_review(setup, free=1240.5, network="mainnet", updated_at=AT_1120))
         assert text.endswith(risk) and sum(text.count(r) for r in risks) == 1
@@ -339,9 +355,12 @@ def test_stop_delta_neutral_sells_one_side_and_buys_back_the_other():
 def test_copy_without_a_stop_loss_says_what_can_be_lost():
     screen = bots.copy_setup(replace(COPY, stop_loss=0), network="mainnet")
     text = text_of(screen)
-    assert text.endswith("It opens and closes trades without asking you.\n"
-                         "No stop loss: it can lose your whole account.")
-    assert "whole account" not in text_of(bots.copy_setup(COPY, network="mainnet"))
+    # Exactly one closing line, with or without a stop loss.
+    assert text.endswith("10x at most\n\nIt trades without asking you. No stop loss: it can lose your whole account.")
+    assert text.count("without asking you") == 1 and "opens and closes" not in text
+    with_stop = text_of(bots.copy_setup(COPY, network="mainnet"))
+    assert with_stop.endswith("Stop loss  −$100.00\n\nIt opens and closes trades without asking you.")
+    assert "whole account" not in with_stop and with_stop.count("without asking you") == 1
     assert "Leverage: 10x|Stop loss: Off" in buttons_of(screen)
     assert "x:copy:sl:0" in actions(bots.copy_stop_loss(COPY, low=5, high=500, network="mainnet")).values()
 
@@ -357,7 +376,7 @@ def test_copy_running_at_a_loss_and_without_a_stop_loss():
     loss = text_of(bots.copy_running(**{**COPY_RUN, "result": -40}))
     assert loss.startswith("**−$40.00** after fees") and "−$100.00 ─────●────┼" in loss
     bare = text_of(bots.copy_running(**{**COPY_RUN, "stop_loss": 0}))
-    assert "Stop loss  not set" in bare and "┼" not in bare and "$0" not in bare
+    assert "\nNo stop loss\n" in bare and "┼" not in bare and "$0" not in bare
     unknown = text_of(bots.copy_running(**{**COPY_RUN, "result": None, "open_positions": None}))
     assert "**loading** after fees" in unknown and "Stop loss  −$100.00\n" in unknown and "┼" not in unknown
     assert "\nOpen positions  loading" in unknown and "$0" not in unknown
@@ -369,17 +388,18 @@ def test_copy_paused_without_a_stop_loss():
                                         take_profit=take_profit, copy_id=9, network="mainnet"))
 
     bare = page(0, 0)
-    assert "🔴 2 copies are still open" in bare and "\nStop loss  not set\n" in bare and "$0" not in bare
+    assert "🔴 2 copies are still open" in bare and "\nNo stop loss\n" in bare and "$0" not in bare
     assert "The trader's closes are not followed while paused." in bare
     only_profit = page(0, 50)
-    assert "Stop loss  not set\nTake profit  +$50.00" in only_profit
+    assert "No stop loss\nTake profit  +$50.00" in only_profit
     assert "🔴 Copies may still be open" in page(0, 0, None)
     assert "🔴 1 copy is still open" in page(100, 0, 1)
 
 
 def test_copy_paused_only_claims_what_is_known():
     limits = dict(stop_loss=100, take_profit=0)
-    empty = text_of(bots.copy_paused(trader=TRADER, open_positions=0, copy_id=9, network="mainnet", **limits))
+    empty = text_of(bots.copy_paused(trader=TRADER, open_positions=0, copy_id=9, network="mainnet", restarted=False,
+                                     **limits))
     assert empty == "**Copying is paused**\nNothing is open."
     unknown = text_of(bots.copy_paused(trader=TRADER, open_positions=None, copy_id=9, network="mainnet", **limits))
     assert "Copies may still be open" in unknown and "Nothing is open" not in unknown and "0 copies" not in unknown
@@ -662,7 +682,7 @@ def test_every_function_of_the_module_is_rendered_above():
 
 def test_volume_waiting_without_a_stop_loss_does_not_name_one():
     text = text_of(bots.volume_waiting(**{**WAIT_RUN, "stop_loss": 0}))
-    assert "\nResult  −$3.12 after fees\nStop loss  not set\n" in text and "$0.00" not in text
+    assert "\nResult  −$3.12 after fees\nNo stop loss\n" in text and "$0.00" not in text
     assert "Until prices are back it cannot sell what it holds." in text and "at the stop loss" not in text
 
 
@@ -695,12 +715,14 @@ def test_the_exits_of_a_running_copy_can_be_changed_from_its_settings():
     screen = bots.copy_settings(replace(COPY, take_profit=50), copy_id=9, network="mainnet")
     assert buttons_of(screen) == ["Stop loss: $100|Take profit: $50", "Pause copying", "Back"]
     assert actions(screen)["Stop loss: $100"] == "x:copy:exit:m:9:sl"
-    assert "Only the stop loss and the take profit can change while it runs." in text_of(screen)
+    assert text_of(screen) == ("**Your limits for 0x4b1d…77e0**\n\nTotal  up to $500\n"
+                               "Per trade  up to $50 margin, 10x at most\nStop loss  −$100.00\nTake profit  +$50.00")
     page = bots.copy_stop_loss(COPY, copy_id=9, low=0.25, high=500, network="mainnet")
-    assert actions(page)["Without stop loss"] == "x:copy:exit:m:9:sl:0"
+    assert actions(page)["No stop loss"] == "x:copy:exit:m:9:sl:0"
     assert actions(page)["✓ $100"] == "x:copy:exit:m:9:sl:100" and actions(page)["Back"] == "x:copy:set:9"
     off = bots.copy_take_profit(COPY, copy_id=9, low=0.25, high=1000, network="testnet")
-    assert actions(off)["✓ Without take profit"] == "x:copy:exit:t:9:tp:0"
+    assert actions(off)["✓ No take profit"] == "x:copy:exit:t:9:tp:0"
+    assert "\nNo take profit\n" in text_of(off)
 
 
 def test_an_order_below_the_minimum_says_what_will_be_traded():
@@ -720,10 +742,55 @@ def test_delta_neutral_says_no_stop_loss_only_while_there_is_none():
                    bots.dn_running(**{**DN_RUN, "stop_loss": 25})):
         assert "No stop loss" not in text_of(screen) and "not set" not in text_of(screen)
         assert "−$25.00" in text_of(screen)
-    assert "Stop loss  not set" in text_of(bots.dn_running(**DN_RUN))
-    assert "No stop loss is set." in text_of(bots.dn_review(DN, free=1, network="mainnet", updated_at=None))
+    assert "\nNo stop loss\n" in text_of(bots.dn_running(**DN_RUN))
+    assert text_of(bots.dn_review(DN, free=1, network="mainnet", updated_at=None)).endswith("\nNo stop loss")
     page = bots.dn_stop_loss(with_stop, low=0.25, high=500, network="mainnet")
-    assert buttons_of(page) == ["$10|✓ $25", "$50|$100", "Without stop loss", "Back"]
+    assert buttons_of(page) == ["$10|✓ $25", "$50|$100", "No stop loss", "Back"]
+    assert text_of(bots.dn_stop_loss(DN, low=0.25, high=500, network="mainnet")).split("\n")[1] == "No stop loss"
+
+
+@pytest.mark.parametrize("words", ["Stop loss  off", "Stop loss  not set", "Stop loss  none", "is set.", "Not set",
+                                   "Take profit  off", "Without stop loss", "Without take profit"])
+def test_a_missing_stop_loss_or_take_profit_has_one_wording(words):
+    net, value = "mainnet", dict(low=0.25, high=500, network="mainnet")
+    bare_vol, bare_dn, bare_copy = replace(VOL, stop_loss=0), DN, replace(COPY, stop_loss=0)
+    for screen in (
+        bots.volume(bare_vol, free=1, network=net), bots.volume_consent(bare_vol, nadobro_part=1, network=net, updated_at=None),
+        bots.volume_stop_loss(bare_vol, **value), bots.volume_take_profit(bare_vol, **value),
+        bots.volume_running(**{**VOL_RUN, "stop_loss": 0}), bots.volume_waiting(**{**WAIT_RUN, "stop_loss": 0}),
+        bots.dn(bare_dn, network=net), bots.dn_review(bare_dn, free=1, network=net, updated_at=None),
+        bots.dn_stop_loss(bare_dn, **value), bots.dn_take_profit(bare_dn, **value), bots.dn_running(**DN_RUN),
+        bots.copy_setup(bare_copy, network=net), bots.copy_stop_loss(bare_copy, **value),
+        bots.copy_take_profit(bare_copy, **value), bots.copy_running(**{**COPY_RUN, "stop_loss": 0}),
+        bots.copy_settings(bare_copy, copy_id=9, network=net),
+        bots.copy_paused(trader=TRADER, open_positions=2, stop_loss=0, take_profit=0, copy_id=9, network=net),
+    ):
+        assert words not in text_of(screen) and words not in " ".join(buttons_of(screen))
+
+
+def test_a_stop_loss_or_take_profit_changed_while_the_bot_runs_says_it_applies_now():
+    line, value = "Applies to your running bot now.", dict(low=0.25, high=500, network="mainnet")
+    pages = ((bots.volume_stop_loss, VOL), (bots.volume_take_profit, replace(VOL, take_profit=20)),
+             (bots.dn_stop_loss, replace(DN, stop_loss=25)), (bots.dn_take_profit, replace(DN, take_profit=25)),
+             (bots.dn_stop_loss, DN), (bots.dn_take_profit, DN))
+    for page, setup in pages:
+        live = text_of(page(setup, live=True, **value)).split("\n")
+        # Directly under the figure it is about, and only once.
+        assert live[2] == line and live.count(line) == 1, live
+        assert line not in text_of(page(setup, **value))
+        assert actions(page(setup, live=True, **value))["Back"] == bots.OPEN_BOT
+    assert text_of(bots.volume_stop_loss(VOL, live=True, **value)) == (
+        "**Stop loss**\nStops at  −$10.00 after fees\nApplies to your running bot now.\n\nTap one, or type $0.25 to $500.")
+    on_testnet = text_of(bots.dn_stop_loss(replace(DN, stop_loss=25), live=True, **{**value, "network": "testnet"}))
+    assert on_testnet.split("\n")[:4] == ["**Stop loss**", "Testnet", "Stops at  −$25.00 after fees", line]
+
+
+def test_an_unknown_target_is_called_loading():
+    waiting = text_of(bots.volume_waiting(**{**WAIT_RUN, "target": None}))
+    assert "\nTraded  $4,600, target loading\n" in waiting and "of loading" not in waiting
+    review = text_of(bots.volume_stop(market="BTC", held=0.0012, held_value=120, traded=0, target=None, result=-3.12,
+                                      run_id=7, network="mainnet", updated_at=None))
+    assert "\nTraded  $0, target loading\n" in review and "of loading" not in review
 
 
 def test_copies_start_at_one_hundred_dollars_a_trade():

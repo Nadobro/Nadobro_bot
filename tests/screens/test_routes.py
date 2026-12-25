@@ -61,7 +61,7 @@ def test_an_unknown_network_is_never_drawn_as_test_money(network):
         lambda: market_maker.review(setup, fee_low=1, fee_high=1, nadobro_fee=0, smallest_gap=1, updated_at=1),
         lambda: results.stop_unconfirmed(strategy="grid", coin="BTC", network=network, run=1, closed=None, cancelled=True),
         lambda: start.welcome(network=network),
-        lambda: kit.money_kind(network), lambda: kit.network_name(network), lambda: kit.open_nado(network),
+        lambda: kit.test_note(network), lambda: kit.network_name(network), lambda: kit.open_nado(network),
     ):
         with pytest.raises(ValueError):
             build()

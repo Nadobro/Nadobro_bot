@@ -78,8 +78,7 @@ Open orders  4""", RUN_BUTTONS),
 BTC Grid
 🟡 Waiting for Nado, figures from 14:28
 
-−$5.00 ──────────┼──●
-
+Stop loss  −$5.00
 Holding  0.0012 BTC long
 Open orders  4""", RUN_BUTTONS),
     "waiting": ("""**$0.00** after fees
@@ -105,7 +104,7 @@ The stop failed. Nothing was cancelled or closed.""", ["Stop bot {red}", "Refres
     "not_read": ("""**Your account could not be read**
 Nothing was changed. A bot may still be running.""", ["Refresh"]),
     "stop_all_unread": ("""**It is not confirmed that your bots have stopped**
-🔴 Check your positions, or send /stop_all again.""", ["Portfolio|Home"]),
+🔴 Check your positions on Mainnet and Testnet, or send /stop_all again.""", ["Portfolio|Home"]),
 }
 
 
@@ -351,15 +350,21 @@ def test_a_bot_that_holds_nothing_closes_nothing():
 
 def test_the_users_own_part_on_the_same_market_stays_open():
     text = text_of(review(own_size=0.01))
-    assert "\nCancels  all BTC orders, yours too\n" in text and "\nStays open  your 0.01 BTC long\n" in text
-    assert "\nStays open  your 0.01 BTC short\n" in text_of(review(own_size=-0.01))
-    assert "Stays open" in text_of(review(own_size=0.01, updated_at=None))
+    # Its orders go with the bot's, so the position is left without its stop order, and the review says so.
+    assert "\nCancels  all BTC orders, yours too\n" in text
+    assert "\nStays open  your 0.01 BTC long, without its stop order\n" in text
+    assert "\nStays open  your 0.01 BTC short, without its stop order\n" in text_of(review(own_size=-0.01))
+    assert "Stays open  your 0.01 BTC long, without its stop order" in text_of(review(own_size=0.01, updated_at=None))
+    assert "\nStays open  your 0.01 BTC long, without its stop order\n" in text_of(review(own_size=0.01, own_orders=True))
 
 
 def test_a_bot_that_cancels_only_its_own_orders_does_not_say_yours_too():
     text = text_of(review(own_size=0.01, own_orders=False))
     assert "\nCancels  all its BTC orders\n" in text and "yours too" not in text
-    assert "yours too" in text_of(review(own_orders=True))
+    # Its own orders are left alone, so nothing is said about its stop order.
+    assert "\nStays open  your 0.01 BTC long\n" in text and "stop order" not in text
+    assert "\nStays open  your 0.01 BTC short\n" in text_of(review(own_size=-0.01, own_orders=False))
+    assert "yours too" in text_of(review(own_orders=True)) and "stop order" not in text_of(review(own_orders=True))
 
 
 @pytest.mark.parametrize("others", [(), ("ETH",), ("ETH", "SOL", "XRP")])
@@ -371,7 +376,9 @@ def test_the_review_says_only_what_the_stop_touches(others):
 def test_stopping_says_only_what_is_known():
     assert text_of(daily.stopping(replace(GRID, size=0), **M)) == "**Cancelling its BTC orders**\n🟡 BTC Grid is stopping"
     unknown = text_of(daily.stopping(replace(GRID, size=None), **T))
-    assert unknown.startswith("**Stopping Market Maker**\nTestnet\n🟡 ") and "any position it holds" in unknown
+    # In progress, so in the present tense: nothing is called cancelled or closed before Nado confirms it.
+    assert unknown == "**Stopping Market Maker**\nTestnet\n🟡 Cancelling its orders, then closing any position it holds"
+    assert "are cancelled" not in unknown and "is closed" not in unknown
     assert "$" not in unknown and "BTC" not in unknown
 
 
@@ -450,11 +457,11 @@ def test_a_position_says_what_is_known_about_its_stop_loss():
     (Alert("restart", "Market Maker", "BTC", 0.0012, -120),
      "🔴 No bot is watching your BTC\nStill open  0.0012 BTC long, $120.00"),
     (Alert("copy", copies=2, has_stop=False),
-     "🔴 Copy trading is paused\nOpen copies  2, no stop loss"),
+     "🔴 Copy trading is paused\nOpen copies  2, no stop loss, not following the trader's closes"),
     (Alert("copy", copies=2, has_stop=True),
-     "🔴 Copy trading is paused\nOpen copies  2"),
+     "🔴 Copy trading is paused\nOpen copies  2, not following the trader's closes"),
     (Alert("copy"),
-     "🔴 Copy trading is paused\nOpen copies  loading"),
+     "🔴 Copy trading is paused\nOpen copies  loading, not following the trader's closes"),
 ])
 def test_what_needs_the_user_comes_first_on_home(alert, said):
     s = home(bot=None, alerts=(alert,))
@@ -531,6 +538,8 @@ ALL = {
     "stop": (lambda n: review(**n), ("Market Maker", "BTC", "0.0012 BTC", "$120.00", "+$1.37")),
     "stop own": (lambda n: review(own_size=-0.01, others=("ETH", "SOL", "XRP"), **n), ("0.01 BTC", "+$1.37")),
     "stop own long": (lambda n: review(own_size=0.01, **n), ("0.01 BTC",)),
+    "stop own long kept": (lambda n: review(own_size=0.01, own_orders=False, **n), ("0.01 BTC",)),
+    "stop own short kept": (lambda n: review(own_size=-0.01, own_orders=False, **n), ("0.01 BTC",)),
     "stop old": (lambda n: review(updated_at=AT - 240, now=AT, **n), ("14:28", "+$1.37")),
     "stop blind": (lambda n: review(updated_at=None, others=("ETH",), **n), ("Market Maker", "BTC", "Nado")),
     "stop flat": (lambda n: review(replace(GRID, size=0), **n), ("+$1.37",)),
@@ -571,6 +580,7 @@ ALL = {
 }
 BANNED = ("·", "|", "<blockquote", "🟢", "⚪", "Mainnet")
 NO_NETWORK = ("not read", "stop all unread")  # they are not about one network
+BOTH_NETWORKS = ("stop all unread",)  # /stop_all stops the bots of both, so what is left to check is on both
 
 
 def _missing(lang, monkeypatch):
@@ -603,8 +613,10 @@ def test_no_screen_has_a_separator_a_quote_block_a_calm_dot_or_the_word_mainnet(
             s = make({"network": network})
         labels = [b.text for row in s.keyboard.inline_keyboard for b in row]
         for where in (s.text, s.plain, *labels):
-            assert not [bad for bad in BANNED if bad in where], where
-        if name in NO_NETWORK:
+            assert not [bad for bad in BANNED if bad in where and name not in BOTH_NETWORKS], where
+        if name in BOTH_NETWORKS:
+            assert s.text.count("Mainnet") == s.text.count("Testnet") == 1 and not [x for x in BANNED[:-1] if x in s.text]
+        elif name in NO_NETWORK:
             assert "Testnet" not in s.text
         elif network == "testnet":
             assert s.plain.split("\n")[1] == "Testnet" and s.text.count("Testnet") == 1, s.plain
@@ -645,7 +657,7 @@ def test_every_translation_keeps_the_slots_the_bold_and_the_dot_of_its_sentence(
         assert sorted(re.findall(r"\{\w+\}", said)) == sorted(re.findall(r"\{\w+\}", key)), key
         assert said.count("**") == key.count("**"), key
         assert said[0] == key[0] or key[0] not in "🔴🟡", key
-        assert not [bad for bad in BANNED if bad in said], key
+        assert not [bad for bad in BANNED if bad in said and bad not in key], key
 
 
 def test_a_short_with_a_negative_value_is_worth_a_plain_amount():
@@ -661,3 +673,27 @@ def test_exactly_at_the_stop_loss_is_reached():
 
 def test_market_maker_on_home_opens_its_start_card():
     assert actions(home(bot=None))["Set up Market Maker"] == "x:mm"
+
+
+def test_old_figures_never_draw_the_distance_to_the_stop_loss():
+    # The drawing would place the dot from a result that may be minutes old. Only the amount is known.
+    for old in (running(updated_at=AT - 240, now=AT), waiting(replace(REVERSE, size=1, result=-4), updated_at=AT - 240, now=AT),
+                running(updated_at=None)):
+        text = text_of(old)
+        assert "\n\nStop loss  −$5.00\nHolding  " in text and "┼" not in text and "●" not in text
+        assert "Stop loss reached" not in text
+    past = text_of(running(replace(GRID, result=-9), updated_at=AT - 240, now=AT))
+    assert "Stop loss reached" not in past and "\nStop loss  −$5.00\n" in past
+    assert "\nNo stop loss\n" in text_of(running(replace(GRID, stop_loss=0), updated_at=AT - 240, now=AT))
+    assert "┼" in text_of(running())
+
+
+def test_stop_all_that_could_not_be_read_names_both_networks():
+    assert text_of(daily.stop_all_unread()).endswith(
+        "\n🔴 Check your positions on Mainnet and Testnet, or send /stop_all again.")
+
+
+def test_paused_copies_on_home_say_that_the_traders_closes_are_not_followed():
+    for alert in (Alert("copy", copies=2, has_stop=False), Alert("copy", copies=2, has_stop=True), Alert("copy")):
+        line = text_of(home(bot=None, alerts=(alert,))).split("\n\n")[1].split("\n")[1]
+        assert line.startswith("Open copies  ") and line.endswith(", not following the trader's closes")

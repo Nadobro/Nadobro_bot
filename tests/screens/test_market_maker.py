@@ -64,8 +64,8 @@ EXPECTED = {
     "leverage": ("**How much leverage on BTC?**\n$100 at 5x trades as $500\n\nTap one, or type 1 to 50.",
                  ["1x|2x|3x|✓ 5x", "10x|20x|50x", "Back"]),
     "mm_sl": ("**Stop loss**\n5% of your $100 margin is −$5.00\n\nTap one, or type 1 to 100.",
-              ["2%|✓ 5%|10%", "Turn stop loss off", "Back"]),
-    "advanced": ("**Advanced**\n\nOrders  automatic, 2 of $250\nOrder gap  automatic, 0.068% or wider\nTake profit  off\n"
+              ["2%|✓ 5%|10%", "No stop loss", "Back"]),
+    "advanced": ("**Advanced**\n\nOrders  automatic, 2 of $250\nOrder gap  automatic, 0.068% or wider\nNo take profit\n"
                  "Time limit  off\nStops adding at  about $150\nIf every order fills first  up to $500",
                  ["Orders: Auto|Order gap: Auto", "Take profit: Off|Time limit: Off", "Back"]),
     "orders": ("**How many orders should the bot place?**\nOrders  automatic, 2 of $250\n\nTap one, or type 1 to 5.",
@@ -73,7 +73,7 @@ EXPECTED = {
     "gap": ("**How far apart should the orders be?**\nOrder gap  automatic, 0.15% or wider\n\nTap one, or type 0.15 to 2.",
             ["✓ Auto", "0.2%|0.5%|1%", "Back"]),
     "profit": ("**Take profit**\n20% of your $100 margin is +$20.00\n\nTap one, or type 0.1 to 100.",
-               ["Off", "5%|10%|✓ 20%|50%", "Back"]),
+               ["No take profit", "5%|10%|✓ 20%|50%", "Back"]),
     "time": ("**How long may the bot run?**\nTime limit  4h\nAt the limit it closes its position at the market price.\n\n"
              "Tap one, or type the hours, up to 240.",
              ["Off", "1h|✓ 4h|12h|1d", "Back"]),
@@ -81,13 +81,13 @@ EXPECTED = {
                "Fees  0.02% to 0.04% per trade\n\nA fast market can pass the stop loss.",
                ["Start with real money {green}", "Change"]),
     "starting": ("🟡 **Starting Grid on BTC**", ["Home"]),
-    "refusal": ("**Not enough free for this setup**\n\nNeeds  $132\nFree  $60.00\n\n"
+    "refusal": ("**Not enough free for this setup**\nNothing was started.\n\nNeeds  $132\nFree  $60.00\n\n"
                 "With $45 margin: up to $225 in orders, stop loss −$2.25",
                 ["Use $45 margin {blue}", "Add funds on Nado", "Back"]),
 }
 BUILD = {
     "mm": card, "mode": lambda: mm.modes(SETUP), "margin": margin, "leverage": lambda: mm.leverage(SETUP, highest=50),
-    "mm_sl": lambda: mm.stop_loss(SETUP, lowest=1, running=True), "advanced": advanced,
+    "mm_sl": lambda: mm.stop_loss(SETUP, lowest=1), "advanced": advanced,
     "orders": lambda: mm.order_count(SETUP, most=5), "gap": lambda: mm.order_gap(SETUP, smallest=0.15),
     "profit": lambda: mm.take_profit(replace(SETUP, profit_pct=20)),
     "time": lambda: mm.time_limit(replace(SETUP, minutes=240)), "review": review,
@@ -103,7 +103,11 @@ def test_the_screens_come_out_word_for_word(sid):
 
 def test_the_owners_short_examples_are_met_to_the_letter():
     assert card().text == "<b>BTC Grid</b>\n$500 in orders, stop loss −$5.00\nUses $132 of your $1,240.50"
-    assert BUILD["mm_sl"]().text == "<b>Stop loss</b>\n5% of your $100 margin is −$5.00\n\nTap one, or type 1 to 100."
+    # The stop loss example is the page of a setup. For a bot that runs, one line more says that it applies now.
+    example = "<b>Stop loss</b>\n5% of your $100 margin is −$5.00\n\nTap one, or type 1 to 100."
+    assert BUILD["mm_sl"]().text == mm.stop_loss(SETUP, lowest=1, running=False).text == example
+    assert mm.stop_loss(SETUP, lowest=1, running=True).text == example.replace(
+        "\n\n", "\nApplies to your running bot now.\n\n")
     assert review().text == ("<b>Start Grid on BTC?</b>\n\nMargin  $100 at 5x\nOrders  up to $500\n"
                              "Stop loss  −$5.00 after fees\nFees  0.02% to 0.04% per trade\n\n"
                              "A fast market can pass the stop loss.")
@@ -253,23 +257,39 @@ def test_leverage():
     assert text_of(unknown).endswith("The limit for BTC is loading.") and "10x" not in buttons_of(unknown)[0]
 
 
+def test_a_saved_leverage_above_the_limit_says_which_figure_is_used():
+    line = "\nBTC allows up to 20x. 20x is used.\n"
+    # The handler passes the leverage that runs (the limit) and the one that was saved.
+    capped = mm.leverage(replace(SETUP, leverage=20), highest=20, saved=50)
+    assert text_of(capped) == ("**How much leverage on BTC?**\n$100 at 20x trades as $2,000\nBTC allows up to 20x. 20x is used."
+                               "\n\nTap one, or type 1 to 20.")
+    assert buttons_of(capped) == ["1x|2x|3x|5x", "10x|✓ 20x", "Back"]
+    # A setup that still carries the saved figure never shows it as the one that trades.
+    raw = text_of(mm.leverage(replace(SETUP, leverage=50), highest=20))
+    assert line in raw and "\n$100 at 20x trades as $2,000\n" in raw and "50x" not in raw
+    for fits in (mm.leverage(SETUP, highest=20), mm.leverage(SETUP, highest=20, saved=5),
+                 mm.leverage(replace(SETUP, leverage=20), highest=20, saved=20), mm.leverage(SETUP, highest=None, saved=50)):
+        assert "allows up to" not in text_of(fits) and "is used" not in text_of(fits)
+
+
 def test_stop_loss():
     screen = mm.stop_loss(SETUP)
     assert text_of(screen) == "**Stop loss**\n5% of your $100 margin is −$5.00\n\nTap one, or type 0.1 to 100."
-    assert buttons_of(screen) == ["2%|✓ 5%|10%", "Turn stop loss off", "Back"]
+    assert buttons_of(screen) == ["2%|✓ 5%|10%", "No stop loss", "Back"]
+    assert actions(screen)["No stop loss"] == "x:mm:stop:0"
 
 
 def test_a_stop_loss_that_is_off_names_the_safety_limit():
     screen = mm.stop_loss(replace(SETUP, stop_pct=0))
     text = text_of(screen)
-    assert text.split("\n")[1] == "Off. The safety limit stops the bot at about −$10.00"
-    assert "✓ Turn stop loss off" in buttons_of(screen)
+    assert text.split("\n")[1] == "No stop loss. The safety limit stops the bot at about −$10.00"
+    assert "✓ No stop loss" in buttons_of(screen)
     bare = text_of(mm.stop_loss(replace(SETUP, stop_pct=0, safety_pct=0)))
-    assert "safety limit" not in bare and bare.split("\n")[1] == "Off. Nothing stops the bot at a loss"
+    assert "safety limit" not in bare and bare.split("\n")[1] == "No stop loss. Nothing stops the bot at a loss"
     assert bare.endswith("to 100.")
     for unknown in (replace(SETUP, stop_pct=None), replace(SETUP, margin=None), replace(SETUP, safety_pct=None)):
         text = text_of(mm.stop_loss(unknown))
-        assert text.split("\n")[1] == "loading" and "$0" not in text and "Off" not in text
+        assert text.split("\n")[1] == "loading" and "$0" not in text and "No stop loss." not in text
 
 
 # ── Advanced ────────────────────────────────────────────────────
@@ -363,8 +383,20 @@ def test_the_page_of_a_running_bot_shows_the_figure_of_its_own_margin(page):
     # The handler passes the margin the run started with, so the dollar figure is the one that applies.
     started_with = replace(SETUP, margin=200, profit_pct=5)
     text = text_of(page(started_with, running=True))
-    assert text == text_of(page(started_with)) and "5% of your $200 margin is" in text
-    assert ("−$10.00" if page is mm.stop_loss else "+$10.00") in text and "running" not in text
+    assert "5% of your $200 margin is" in text and ("−$10.00" if page is mm.stop_loss else "+$10.00") in text
+    # A change made here reaches the bot at once, and the page says so under the figure. A setup page does not.
+    line = "Applies to your running bot now."
+    assert text.split("\n")[2] == line and text.count(line) == 1
+    assert text.replace(f"\n{line}", "") == text_of(page(started_with)) and line not in text_of(page(started_with))
+
+
+@pytest.mark.parametrize("page", [mm.stop_loss, mm.take_profit])
+def test_a_running_bot_without_the_limit_still_says_a_change_applies_now(page):
+    off = replace(SETUP, stop_pct=0, profit_pct=0)
+    lines = text_of(page(off, running=True)).split("\n")
+    assert lines[2] == "Applies to your running bot now." and lines[1].startswith(("No stop loss.", "No take profit"))
+    on_testnet = text_of(page(replace(SETUP, network="testnet", profit_pct=5), running=True)).split("\n")
+    assert on_testnet[1] == "Testnet" and on_testnet[3] == "Applies to your running bot now."
 
 
 def test_advanced_with_unknown_figures():
@@ -394,8 +426,10 @@ def test_the_pages_behind_advanced():
     assert buttons_of(gap) == ["✓ Auto", "0.2%|0.5%|1%", "Back"] and text_of(gap).endswith("type 0.15 to 2.")
     assert text_of(mm.order_gap(SETUP, smallest=None)).endswith("Order gap  loading\n\nTap one, or type a number.")
     profit = mm.take_profit(replace(SETUP, profit_pct=20))
-    assert buttons_of(profit) == ["Off", "5%|10%|✓ 20%|50%", "Back"] and "is +$20.00\n" in text_of(profit)
-    assert text_of(mm.take_profit(SETUP)).split("\n")[1] == "Not set"
+    assert buttons_of(profit) == ["No take profit", "5%|10%|✓ 20%|50%", "Back"] and "is +$20.00\n" in text_of(profit)
+    assert actions(profit)["No take profit"] == "x:mm:profit:0"
+    assert text_of(mm.take_profit(SETUP)).split("\n")[1] == "No take profit"
+    assert buttons_of(mm.take_profit(SETUP))[0] == "✓ No take profit"
     for unknown in (replace(SETUP, profit_pct=None), replace(SETUP, profit_pct=5, margin=None)):
         assert text_of(mm.take_profit(unknown)).split("\n")[1] == "loading"
     limit = mm.time_limit(replace(SETUP, minutes=240))
@@ -425,7 +459,8 @@ def test_the_review_of_the_other_modes(s, title, orders):
 
 def test_the_review_shows_every_choice_that_is_on():
     text = text_of(review(replace(MID, gap_pct=0.2, profit_pct=3, minutes=120, count_chosen=2)))
-    for line in ("Orders  2 of $250 each way", "Order gap  0.2%", "Take profit  +$3.00 after fees", "Time limit  2h"):
+    for line in ("Orders  2 of $250 each way", "Order gap  0.2%", "Take profit  +$3.00 after fees",
+                 "Time limit  2h, then it closes"):
         assert line in text.split("\n")
     # A chosen number of orders stands for the money in orders, and still says what limits it.
     limited = text_of(review(replace(REVERSE, count_chosen=4))).split("\n")
@@ -439,10 +474,10 @@ def test_the_review_shows_every_choice_that_is_on():
 
 def test_the_review_without_a_stop_loss():
     off = text_of(review(replace(SETUP, stop_pct=0)))
-    assert "\nStop loss  off, safety limit about −$10.00\n" in off
+    assert "\nNo stop loss, safety limit about −$10.00\n" in off
     assert off.endswith("\n\nA fast market can pass the safety limit.") and "pass the stop loss" not in off
     bare = text_of(review(replace(SETUP, stop_pct=0, safety_pct=0)))
-    assert "\nStop loss  off\n" in bare and bare.endswith("\n\nWithout a stop loss you can lose more than your $100 margin.")
+    assert "\nNo stop loss\n" in bare and bare.endswith("\n\nWithout a stop loss you can lose more than your $100 margin.")
 
 
 @pytest.mark.parametrize("s", [SETUP, MID, REVERSE, DYNAMIC, replace(SETUP, stop_pct=0), replace(SETUP, stop_pct=0, safety_pct=0),
@@ -509,15 +544,16 @@ def test_funds_are_added_on_the_right_network():
 def test_a_position_refusal_follows_the_side():
     long = text_of(mm.refuse_position(SETUP, is_long=True, size=0.01, value=1000))
     short = text_of(mm.refuse_position(SETUP, is_long=False, size=-0.01, value=-1000))
-    assert "\nOpen now  0.01 BTC long, $1,000.00\n" in long and "\nOpen now  0.01 BTC short, $1,000.00\n" in short
-    assert "\nOpen now  loading short, loading\n" in text_of(mm.refuse_position(SETUP, is_long=False, size=None, value=None))
+    assert long.endswith("\n\nOpen now  0.01 BTC long, $1,000.00") and short.endswith("\n\nOpen now  0.01 BTC short, $1,000.00")
+    assert text_of(mm.refuse_position(SETUP, is_long=False, size=None, value=None)).endswith(
+        "\n\nOpen now  loading short, loading")
 
 
 def test_a_running_bot_and_one_that_is_still_stopping():
     running = mm.refuse_running(network="mainnet", bot="Volume", coin="BTC")
     stopping = mm.refuse_running(network="mainnet", bot="Volume", coin="BTC", stopping=True)
-    assert text_of(running) == "**Volume is already running on BTC**\n\nOnly one bot can run at a time."
-    assert text_of(stopping) == "**Volume on BTC is still stopping**"
+    assert text_of(running) == "**Volume is already running on BTC**\nNothing was started."
+    assert text_of(stopping) == "**Volume on BTC is still stopping**\nNothing was started."
     assert buttons_of(running)[0] == "Open bot {blue}" and buttons_of(stopping)[0] == "Check again {blue}"
 
 
@@ -533,20 +569,45 @@ def test_the_other_refusals_offer_a_fix():
 @pytest.mark.parametrize("build, reason, figures", [
     (lambda: mm.refuse_small_margin(SETUP, smallest=120, smallest_order=100), None,
      "Smallest margin at 5x  $120\nSmallest order on Nado  $100"),
-    (lambda: mm.refuse_position(SETUP, is_long=True, size=0.01, value=1000), "The bot would trade with it.",
-     "Open now  0.01 BTC long, $1,000.00"),
-    (lambda: mm.refuse_orders(SETUP, count=3), "A fill would change what the bot holds.", "Orders on Nado  3"),
+    (lambda: mm.refuse_position(SETUP, is_long=True, size=0.01, value=1000), None, "Open now  0.01 BTC long, $1,000.00"),
+    (lambda: mm.refuse_orders(SETUP, count=3), None, "Orders on Nado  3"),
     (lambda: mm.refuse_leverage(SETUP, safe_leverage=3, safe_stop_pct=2.5),
      "Nado could liquidate the position before the bot closes it.", "Works at  3x or less\nOr with a stop loss of  2.5% or less"),
     (lambda: mm.refuse_tight_stop(SETUP, first_fees=6, works_from_pct=7), None,
      "Your stop loss  −$5.00\nFees of the first order, in and out  about $6.00"),
     (lambda: mm.refuse_reverse_grid(SETUP), "Nado takes no trigger orders on this market.", None),
-    (lambda: mm.refuse_unread(SETUP), "Nothing was started.", None),
+    (lambda: mm.refuse_unread(SETUP), None, None),
+    (lambda: mm.refuse_balance(SETUP, needs=132, free=60, fits=None), "The smallest setup on BTC does not fit either.",
+     "Needs  $132\nFree  $60.00"),
+    (lambda: mm.refuse_running(network="mainnet", bot="Volume", coin="BTC"), None, None),
+    (lambda: mm.refuse_running(network="mainnet", bot="Volume", coin="BTC", stopping=True), None, None),
 ])
 def test_a_refusal_is_its_reason_in_one_line_and_its_figures(build, reason, figures):
     title, *blocks = text_of(build()).split("\n\n")
-    assert title.startswith("**") and title.endswith("**") and "\n" not in title
+    headline, *under = title.split("\n")
+    assert headline.startswith("**") and headline.endswith("**")
+    # Every refusal says that nothing runs: in its headline, or in the one line under it.
+    assert under == ([] if "cannot run" in headline else ["Nothing was started."])
     assert blocks == [b for b in (figures, reason) if b]
+    assert text_of(build()).count("Nothing was started.") == len(under)
+
+
+def test_a_refusal_on_testnet_keeps_the_testnet_line_under_the_headline():
+    test = replace(SETUP, network="testnet")
+    assert text_of(mm.refuse_orders(test, count=3)).split("\n")[:3] == [
+        "**You have open BTC orders**", "Testnet", "Nothing was started."]
+    assert text_of(mm.refuse_reverse_grid(test)).split("\n")[:2] == ["**Reverse Grid cannot run on BTC**", "Testnet"]
+
+
+def test_the_explainers_of_the_refusals_are_gone_and_each_keeps_its_fixing_button():
+    position = mm.refuse_position(SETUP, is_long=True, size=0.01, value=1000)
+    orders = mm.refuse_orders(SETUP, count=3)
+    running = mm.refuse_running(network="mainnet", bot="Volume", coin="BTC")
+    for screen in (position, orders, running):
+        assert not [x for x in ("would trade with it", "A fill would", "Only one bot") if x in text_of(screen)]
+    assert buttons_of(position) == ["Pick another market {blue}", "View position|Back"]
+    assert buttons_of(orders) == ["Pick another market {blue}", "See my orders|Back"]
+    assert buttons_of(running) == ["Open bot {blue}", "Back"]
 
 
 # ── every function, every language ──────────────────────────────
@@ -719,4 +780,5 @@ def test_view_position_opens_the_market_and_network_of_the_refusal():
 def test_a_time_limit_is_shown_exactly(minutes, shown):
     assert f"Time limit: {shown}" in " ".join(buttons_of(advanced(replace(MID, minutes=minutes))))
     assert f"Time limit  {shown}" in text_of(advanced(replace(MID, minutes=minutes))).split("\n")
-    assert f"Time limit  {shown}" in text_of(review(replace(MID, minutes=minutes))).split("\n")
+    # On the review, where it is agreed to, the limit says what it does.
+    assert f"Time limit  {shown}, then it closes" in text_of(review(replace(MID, minutes=minutes))).split("\n")

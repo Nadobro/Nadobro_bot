@@ -18,7 +18,7 @@ from tests.screens.design import buttons_of, text_of
 # The exact screens, in the notation of tests/screens/design.py: (text, button rows).
 EXPECTED = {
     "portfolio": ("""**$1,247.32**
-$1,023.32 free
+Free  $1,023.32
 
 Market Maker  +$1.42 after fees
 ETH long  +$10.00, stop loss $3,920
@@ -29,7 +29,7 @@ Closed in 24 hours  +$16.19 after $2.11 in fees""",
                    "Refresh|Home"]),
     "portfolio_testnet": ("""**$1,247.32**
 Testnet
-$1,023.32 free
+Free  $1,023.32
 
 No positions. No bot running.
 
@@ -198,7 +198,8 @@ def test_a_stop_price_keeps_its_cents():
 
 def test_old_figures_say_so_and_fresh_ones_show_no_time():
     text = text_of(_portfolio(stale_since=AT - 240))
-    assert "\n🟡 Nado is not answering. Figures from 14:28.\n" in text and "Updated" not in text
+    # The same warning as on Home and on the bot card.
+    assert "\n🟡 Waiting for Nado, figures from 14:28\n" in text and "Updated" not in text
     fresh = text_of(_portfolio())
     assert "Updated" not in fresh and "14:32" not in fresh and "🟡" not in fresh
 
@@ -321,7 +322,7 @@ def test_close_all_without_a_list_still_closes_and_says_so():
     s = _close_all(positions=None, bots=None, stale_since=AT - 240)
     assert ("🟡 This list may not be complete. Every bot is stopped and every position is closed, "
             "also those not listed.") in text_of(s)
-    assert "🟡 Nado is not answering. Figures from 14:28." in text_of(s) and "Cancels  all open orders" in text_of(s)
+    assert "\n🟡 Waiting for Nado, figures from 14:28\n" in text_of(s) and "Cancels  all open orders" in text_of(s)
     assert action(s, "Close all now") == "x:pf:closeall:m:unknown"
 
 
@@ -409,7 +410,7 @@ def test_more_without_an_account_or_a_limit():
 
 def test_the_wallet_page():
     s = _wallet()
-    assert text_of(s) == f"**Nado accepts the trading key**\n\nAccount  `{WALLET}`\n$1,240.50 free"
+    assert text_of(s) == f"**Nado accepts the trading key**\n\nAccount  `{WALLET}`\nFree  $1,240.50"
     assert buttons_of(s) == ["Copy address|Open Nado", "Disconnect {red}", "Back"]
     assert s.keyboard.inline_keyboard[0][0].copy_text.text == WALLET
 
@@ -460,7 +461,7 @@ def test_the_result_card_choice():
     assert text_of(every) == "**You get a card for every result**"
     assert buttons_of(every) == ["✓ Every result|Only when I ask", "Back"]
     asked = pf.result_cards(every_card=False)
-    assert text_of(asked) == "**You get a card only when you ask**\nOpen one from History."
+    assert text_of(asked) == "**You get a card only when you ask**"
     assert buttons_of(asked)[0] == "Every result|✓ Only when I ask"
 
 

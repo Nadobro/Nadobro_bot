@@ -239,6 +239,7 @@ Fee  about $0.04"""
 def test_not_enough_free_offers_what_fits():
     s = trade.not_enough(LONG, ticket_id=ID, need=101.2, free=60, fits=55, fits_position=550)
     assert text_of(s) == """**Not enough free for this trade**
+Nothing was sent.
 
 Needs  $101.20, fees included
 Free  $60.00"""
@@ -257,7 +258,7 @@ def test_not_enough_on_spot():
     assert buttons_of(s)[0] == "Trade with $59 {blue}"
     assert actions(s)["Trade with $59"] == f"x:tr:set:{ID}:amount:59"
     s = trade.not_enough_coins(replace(SPOT, long=False), ticket_id=ID, held=0.01, fits=40)
-    assert text_of(s) == "**You have less ETH than that**\n\nYour order  0.025 ETH\nYou have  0.01 ETH"
+    assert text_of(s) == "**You have less ETH than that**\nNothing was sent.\n\nYour order  0.025 ETH\nYou have  0.01 ETH"
     assert buttons_of(s) == ["Trade with $40 {blue}", "Back"]
 
 
@@ -265,6 +266,7 @@ def test_too_small_names_the_smallest_order():
     small = replace(LONG, position=5, margin=1, leverage=5)
     s = trade.too_small(small, ticket_id=ID, smallest=10, fits=2, fits_position=10)
     assert text_of(s) == """**Too small for ETH**
+Nothing was sent.
 
 Your order  $5.00
 Smallest order  $10.00"""
@@ -353,8 +355,11 @@ def test_a_spot_fill_has_no_position_and_no_stop():
 
 def test_an_unconfirmed_order():
     s = trade.order_unknown(**{**UNKNOWN, "network": "testnet", "long": False}, stop_wanted=False)
+    # Asked for without a stop loss: if it opened, it has none, and the screen says so.
     assert text_of(s) == ("**Your ETH order may have opened**\nTestnet\n🔴 Check before sending it again.\n\n"
-                          "Asked for  0.25 ETH short")
+                          "Asked for  0.25 ETH short\nNo stop loss")
+    wanted = text_of(trade.order_unknown(**UNKNOWN))
+    assert wanted.endswith("\nAsked for  0.25 ETH long\nStop loss  not set yet") and "No stop loss" not in wanted
     assert actions(s)["Check again"] == f"x:tr:check:t:{ID}"
     spot = trade.order_unknown(**UNKNOWN, spot=True)
     assert text_of(spot).endswith("🔴 Check before sending it again.\n\nAsked to buy  0.25 ETH")
@@ -828,3 +833,19 @@ def test_a_waiting_order_says_nothing_about_the_stop_loss_of_a_position_that_is_
     alone, added = (trade.review(order, ticket_id="1a2b3c4d", held=held).text for held in (None, "0.05"))
     assert "no stop loss" not in added.lower()
     assert "set it after the order fills" in alone and "set it after the order fills" in added
+
+
+def test_a_refusal_before_sending_says_that_nothing_was_sent():
+    small = replace(LONG, position=5, margin=1, leverage=5)
+    for refusal in (trade.not_enough(LONG, ticket_id=ID, need=101.2, free=60, fits=55),
+                    trade.not_enough(LONG, ticket_id=ID, need=101.2, free=0),
+                    trade.not_enough(replace(LONG, network="testnet"), ticket_id=ID, need=101.2, free=60),
+                    trade.not_enough_coins(replace(SPOT, long=False), ticket_id=ID, held=0.01, fits=40),
+                    trade.too_small(small, ticket_id=ID, smallest=10, fits=2), trade.outdated()):
+        head = text_of(refusal).split("\n\n")[0].split("\n")
+        assert head[-1] == "Nothing was sent." and text_of(refusal).count("Nothing was sent.") == 1
+    # These say it in their headline or their one line, so the sentence is not repeated.
+    said = (trade.price_moved(LONG, ticket_id=ID), trade.shared(network="mainnet", coin="ETH", bot="Market Maker", ticket_id=ID),
+            trade.not_sent("mainnet", ticket_id=ID))
+    for refusal, words in zip(said, ("so nothing was bought", "so it was not sent", "did not go through")):
+        assert words in text_of(refusal) and "Nothing was sent." not in text_of(refusal)

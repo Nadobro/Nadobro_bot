@@ -108,7 +108,7 @@ def test_what_keeps_a_new_run_from_starting(monkeypatch, state, stopping, want):
     monkeypatch.setattr(br, "_load_state", lambda *_a: state)
     monkeypatch.setattr(br, "is_stop_in_progress", lambda *_a: stopping)
     found = br.run_in_the_way(1, "mainnet")
-    assert (found and tuple(found.values())) == want
+    assert (found and (found["strategy"], found["product"], found["stopping"])) == want
 
 
 def test_an_unread_run_state_is_not_taken_for_nothing_running(monkeypatch):

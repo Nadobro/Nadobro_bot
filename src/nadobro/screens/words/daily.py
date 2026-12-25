@@ -1,13 +1,6 @@
 """Words of the daily screens: Home, the running bot, stopping it."""
 
 WORDS: dict[str, dict[str, str]] = {
-    "🟡 Waiting for Nado, figures from {time}": {
-        "zh": "🟡 正在等待 Nado，数据截至 {time}",
-        "fr": "🟡 En attente de Nado, chiffres de {time}",
-        "ar": "🟡 بانتظار Nado، الأرقام من الساعة {time}",
-        "ru": "🟡 Ждём Nado, данные на {time}",
-        "ko": "🟡 Nado 응답 대기 중, {time} 기준 수치",
-    },
     "🟡 Waiting for Nado, no figures yet": {
         "zh": "🟡 正在等待 Nado，暂无数据",
         "fr": "🟡 En attente de Nado, pas encore de chiffres",
@@ -309,13 +302,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "**Остановка ваших ботов не подтверждена**",
         "ko": "**봇이 중지되었는지 확인되지 않았습니다**",
     },
-    "🔴 Check your positions, or send /stop_all again.": {
-        "zh": "🔴 请检查你的仓位，或再次发送 /stop_all。",
-        "fr": "🔴 Vérifiez vos positions, ou envoyez à nouveau /stop_all.",
-        "ar": "🔴 تحقّق من مراكزك، أو أرسل /stop_all مرة أخرى.",
-        "ru": "🔴 Проверьте позиции или отправьте /stop_all ещё раз.",
-        "ko": "🔴 포지션을 확인하거나 /stop_all을 다시 보내세요.",
-    },
     "**Stop {bot}?**": {
         "zh": "**停止 {bot}？**",
         "fr": "**Arrêter {bot} ?**",
@@ -428,13 +414,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "🟡 {name} останавливается",
         "ko": "🟡 {name} 중지 중",
     },
-    "🟡 Its orders are cancelled, then any position it holds is closed": {
-        "zh": "🟡 先撤销它的订单，再平掉它可能持有的仓位",
-        "fr": "🟡 Ses ordres sont annulés, puis sa position, s'il en a une, est fermée",
-        "ar": "🟡 تُلغى أوامره، ثم يُغلق أي مركز لديه",
-        "ru": "🟡 Его ордера отменяются, затем закрывается позиция, если она есть",
-        "ko": "🟡 봇의 주문을 취소한 뒤, 보유한 포지션이 있으면 닫습니다",
-    },
     "**{balance}**": {
         "zh": "**{balance}**",
         "fr": "**{balance}**",
@@ -532,20 +511,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "🔴 نسخ التداول متوقف مؤقتًا",
         "ru": "🔴 Копитрейдинг на паузе",
         "ko": "🔴 카피 트레이딩 일시 중지됨",
-    },
-    "Open copies  {copies}, no stop loss": {
-        "zh": "未平仓跟单  {copies}，没有止损",
-        "fr": "Copies ouvertes  {copies}, sans stop loss",
-        "ar": "النسخ المفتوحة  {copies}، بلا وقف خسارة",
-        "ru": "Открытые копии  {copies}, без стоп-лосса",
-        "ko": "열린 카피 포지션  {copies}, 손절 없음",
-    },
-    "Open copies  {copies}": {
-        "zh": "未平仓跟单  {copies}",
-        "fr": "Copies ouvertes  {copies}",
-        "ar": "النسخ المفتوحة  {copies}",
-        "ru": "Открытые копии  {copies}",
-        "ko": "열린 카피 포지션  {copies}",
     },
     "🔴 No bot is watching your {coin}": {
         "zh": "🔴 没有机器人在看管你的 {coin}",
@@ -708,4 +673,10 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Настроить Market Maker",
         "ko": "Market Maker 설정",
     },
+    "🟡 Cancelling its orders, then closing any position it holds": {"zh": "🟡 正在撤销它的订单，随后平掉它持有的仓位", "fr": "🟡 Annulation de ses ordres, puis fermeture de sa position s'il en a une", "ar": "🟡 جارٍ إلغاء أوامره، ثم إغلاق أي مركز لديه", "ru": "🟡 Отменяем его ордера, затем закрываем позицию, если она есть", "ko": "🟡 봇의 주문을 취소하는 중이며, 이어서 보유 포지션을 닫습니다"},
+    "🔴 Check your positions on Mainnet and Testnet, or send /stop_all again.": {"zh": "🔴 请检查你在 Mainnet 和 Testnet 上的仓位，或再次发送 /stop_all。", "fr": "🔴 Vérifiez vos positions sur Mainnet et Testnet, ou envoyez à nouveau /stop_all.", "ar": "🔴 تحقّق من مراكزك على Mainnet و Testnet، أو أرسل /stop_all مرة أخرى.", "ru": "🔴 Проверьте позиции в Mainnet и Testnet или отправьте /stop_all ещё раз.", "ko": "🔴 Mainnet과 Testnet의 포지션을 확인하거나 /stop_all을 다시 보내세요."},
+    "Stays open  your {size} long, without its stop order": {"zh": "保留  你的 {size} 多单，但其止损单会被撤销", "fr": "Reste ouvert  votre {size} long, sans son ordre stop", "ar": "يبقى مفتوحًا  مركز الشراء الخاص بك {size}، دون أمر الوقف الخاص به", "ru": "Останется  ваш лонг {size}, без его стоп-ордера", "ko": "유지  내 {size} 롱, 손절 주문은 취소됨"},
+    "Stays open  your {size} short, without its stop order": {"zh": "保留  你的 {size} 空单，但其止损单会被撤销", "fr": "Reste ouvert  votre {size} short, sans son ordre stop", "ar": "يبقى مفتوحًا  مركز البيع الخاص بك {size}، دون أمر الوقف الخاص به", "ru": "Останется  ваш шорт {size}, без его стоп-ордера", "ko": "유지  내 {size} 숏, 손절 주문은 취소됨"},
+    "Open copies  {copies}, no stop loss, not following the trader's closes": {"zh": "未平仓跟单  {copies}，没有止损，不跟随交易者平仓", "fr": "Copies ouvertes  {copies}, sans stop loss, sans suivre les fermetures du trader", "ar": "النسخ المفتوحة  {copies}، بلا وقف خسارة، ولا تتبع إغلاقات المتداول", "ru": "Открытые копии  {copies}, без стоп-лосса, закрытия трейдера не повторяются", "ko": "열린 카피 포지션  {copies}, 손절 없음, 트레이더의 청산을 따라가지 않음"},
+    "Open copies  {copies}, not following the trader's closes": {"zh": "未平仓跟单  {copies}，不跟随交易者平仓", "fr": "Copies ouvertes  {copies}, sans suivre les fermetures du trader", "ar": "النسخ المفتوحة  {copies}، لا تتبع إغلاقات المتداول", "ru": "Открытые копии  {copies}, закрытия трейдера не повторяются", "ko": "열린 카피 포지션  {copies}, 트레이더의 청산을 따라가지 않음"},
 }

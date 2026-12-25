@@ -27,7 +27,7 @@ EXPECTED = {
     "r_trade": ("**+$9.14** after fees\nETH long closed", ["History|Trade", "Home"]),
     "r_copy": ("**+$6.10** after fees\n0x4b1d…77e0 closed SOL, so yours closed too.", ["Copy trading|History", "Home"]),
     "r_volume": ("**$10,080 traded for $3.12**\nBTC spot reached its target", RUN_BUTTONS),
-    "r_dn": ("**+$0.35** after fees\nSOL Delta Neutral reached its time limit\nFunding included  +$1.50", RUN_BUTTONS),
+    "r_dn": ("**+$0.35** after fees\nSOL Delta Neutral reached its time limit, funding +$1.50", RUN_BUTTONS),
     "r_history": ("**−$2.41** after fees\nBTC short, 08:53 to 09:41", ["Newer|Older", "Close this card"]),
     "r_run": ("**−$5.08** after fees\nBTC Grid stopped at your stop loss, 08:53 to 09:41", ["Trades", "Close this card"]),
     "r_test": ("**+$9.14** after fees\nTestnet\nETH long closed", ["History|Trade", "Home"]),
@@ -39,9 +39,9 @@ EXPECTED = {
                    "Closes the short of  2.4 SOL, about $480.00\n\nBoth close at the market price.",
                    ["Close both now {red}", "Check again", "Home"]),
     "closing_both": ("**Closing both sides of your SOL Delta Neutral**", ["Home"]),
-    "n_restart": ("**BTC Grid stopped by a restart**\n🔴 Still open  0.0012 BTC long, $120.00\n🔴 Stop loss  none",
+    "n_restart": ("**0.0012 BTC long is still open, about $120.00**\nBTC Grid stopped by a restart\n🔴 No stop loss",
                   ["Set a stop loss {blue}|Close position {red}", "View position|Home"]),
-    "stop_open": ("**BTC Grid stopped by you**\n🔴 0.0012 BTC may still be open",
+    "stop_open": ("**0.0012 BTC may still be open**\nBTC Grid stopped by you",
                   ["Check again {blue}", "Close position {red}|Open Nado", "Home"]),
     "stopping_all": ("**Stopping all bots on Mainnet and Testnet**", ["Home"]),
     "all_ok": ("**All bots stopped**\nMarket Maker, Mainnet  stopped, position closed\n"
@@ -156,28 +156,28 @@ def _states(s):
         **{f"open_{e}": (lambda e=e: r.stop_unconfirmed(**{**s.OPEN, "cancelled": None}, ended=e, result=-5.08),
                          ["−$5.08", "0.0012 BTC", "BTC Grid", "🔴"])
            for e in ("stop_loss", "take_profit", "time_limit", "near_liquidation", "target")},
-        **{f"open_after_{e}": (lambda e=e: r.stop_unconfirmed(**s.OPEN, ended=e), ["0.0012 BTC", "BTC Grid", "🔴"])
+        **{f"open_after_{e}": (lambda e=e: r.stop_unconfirmed(**s.OPEN, ended=e), ["0.0012 BTC", "BTC Grid"])
            for e in (*ENDINGS, "a reason without words")},
         "open_sl_known": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": False}, ended="stop_loss", result=-5.08),
                           ["0.0012 BTC", "−$5.08"]),
-        "open_known": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": False}), ["0.0012 BTC", "🔴"]),
-        "open_known_no_size": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": False, "size": None}), ["BTC", "🔴"]),
-        "open_no_size": (lambda: r.stop_unconfirmed(**{**s.OPEN, "size": None}), ["BTC", "🔴"]),
-        "open_orders": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": True, "cancelled": None}), ["BTC", "🔴"]),
-        "open_orders_known": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": True, "cancelled": False}), ["BTC", "🔴"]),
-        "open_vol": (lambda: r.stop_unconfirmed(**{**s.OPEN, "strategy": "vol"}), ["0.0012 BTC", "🔴"]),
-        "open_dn": (lambda: r.stop_unconfirmed(**{**s.OPEN, "strategy": "dn", "size": None}), ["BTC Delta Neutral", "🔴"]),
+        "open_known": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": False}), ["0.0012 BTC"]),
+        "open_known_no_size": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": False, "size": None}), ["BTC"]),
+        "open_no_size": (lambda: r.stop_unconfirmed(**{**s.OPEN, "size": None}), ["BTC"]),
+        "open_orders": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": True, "cancelled": None}), ["BTC"]),
+        "open_orders_known": (lambda: r.stop_unconfirmed(**{**s.OPEN, "closed": True, "cancelled": False}), ["BTC"]),
+        "open_vol": (lambda: r.stop_unconfirmed(**{**s.OPEN, "strategy": "vol"}), ["0.0012 BTC"]),
+        "open_dn": (lambda: r.stop_unconfirmed(**{**s.OPEN, "strategy": "dn", "size": None}), ["BTC Delta Neutral"]),
         "restart_short": (lambda: r.restart_notice(**{**s.RESTART, "side": "short"}), ["0.0012 BTC", "$120.00", "🔴"]),
         "restart_orders": (lambda: r.restart_notice(**{**s.RESTART, "cancelled": False}), ["0.0012 BTC", "$120.00"]),
         "restart_kept": (lambda: r.restart_notice(**s.RESTART, stop_kept=True), ["0.0012 BTC", "$120.00"]),
         "restart_kept_price": (lambda: r.restart_notice(**s.RESTART, stop_kept=True, stop_price=95833),
                                ["0.0012 BTC", "$120.00", "$95,833.00"]),
         "restart_stop_unread": (lambda: r.restart_notice(**s.RESTART, stop_kept=None), ["0.0012 BTC", "$120.00"]),
-        "restart_unknown": (lambda: r.restart_notice(**{**s.RESTART, "position": "unknown"}, stop_kept=True), ["BTC", "🔴"]),
+        "restart_unknown": (lambda: r.restart_notice(**{**s.RESTART, "position": "unknown"}, stop_kept=True), ["BTC"]),
         "restart_flat": (lambda: r.restart_notice(**{**s.RESTART, "position": "flat"}), ["BTC Grid"]),
         "restart_flat_orders": (lambda: r.restart_notice(**{**s.RESTART, "position": "flat", "cancelled": False}),
-                                ["BTC", "🔴"]),
-        "restart_vol": (lambda: r.restart_notice(**{**s.RESTART, "strategy": "vol"}), ["0.0012 BTC", "$120.00", "🔴"]),
+                                ["BTC"]),
+        "restart_vol": (lambda: r.restart_notice(**{**s.RESTART, "strategy": "vol"}), ["0.0012 BTC", "$120.00"]),
         **{f"restart_dn_{side}": (lambda side=side: r.restart_notice(
             **{**s.RESTART, "strategy": "dn", "coin": "SOL", "value": 500}, sides=side), ["SOL", "$500.00", "🔴"])
            for side in ("both", "bought", "short")},
@@ -319,9 +319,9 @@ def test_an_unknown_result_is_loading_and_never_zero():
                    r.card_on_tap(r.bot_result(**{**BOT, "before_fees": None}), run=7)):
         assert "loading" in text_of(screen).split("\n")[0] and "$0.00" not in text_of(screen)
     assert text_of(r.volume_result(**{**VOL, "fees": None})).startswith("**$10,080 traded, cost loading**\nBTC spot")
-    assert "\nFunding included  loading" in text_of(r.delta_neutral_result(**{**DN, "funding": None}))
+    assert text_of(r.delta_neutral_result(**{**DN, "funding": None})).endswith("time limit, funding loading")
     assert text_of(r.stop_unconfirmed(**OPEN, ended="stop_loss")).endswith("\n\nResult  loading")
-    assert "long, loading" in text_of(r.restart_notice(**{**RESTART, "value": None}))
+    assert "long is still open, about loading**" in text_of(r.restart_notice(**{**RESTART, "value": None}))
     assert "BTC short, loading to 09:41" in text_of(r.history_card(**{**OLD, "opened_at": None}))
 
 
@@ -331,7 +331,7 @@ def test_a_result_of_exactly_zero_has_no_sign():
 
 def test_a_small_coin_keeps_its_decimals():
     text = text_of(r.restart_notice(**{**RESTART, "coin": "kPEPE", "size": 1250000.5}, stop_kept=True, stop_price=0.00001234))
-    assert "Still open  1,250,000.5 kPEPE long" in text and "\nStop loss  $0.00001234, still on Nado" in text
+    assert text.startswith("**1,250,000.5 kPEPE long is still open") and "\nStop loss  $0.00001234, still on Nado" in text
 
 
 def test_a_small_profit_can_be_a_loss_after_fees():
@@ -395,7 +395,8 @@ def test_a_position_nobody_can_place_is_not_called_the_users(held):
 
 def test_a_short_is_called_a_short():
     assert "ETH short closed" in text_of(r.trade_result(**{**TRADE, "side": "short"}))
-    assert "\n🔴 Still open  0.0012 BTC short, $120.00" in text_of(r.restart_notice(**{**RESTART, "side": "short"}))
+    assert text_of(r.restart_notice(**{**RESTART, "side": "short"})).startswith(
+        "**0.0012 BTC short is still open, about $120.00**\nBTC Grid stopped by a restart\n")
     with pytest.raises(KeyError):
         r.trade_result(**{**TRADE, "side": "sell"})
 
@@ -474,8 +475,8 @@ def test_nothing_traded_shows_no_figure():
 
 def test_a_stop_loss_that_is_not_confirmed_never_says_closed():
     screen = r.stop_unconfirmed(**{**OPEN, "cancelled": None}, ended="stop_loss", result=-5.08)
-    assert text_of(screen) == """**BTC Grid stopped at your stop loss**
-🔴 0.0012 BTC may still be open
+    assert text_of(screen) == """**0.0012 BTC may still be open**
+BTC Grid stopped at your stop loss
 🔴 BTC orders may still be open
 
 Result  about −$5.08 after fees"""
@@ -488,11 +489,15 @@ def test_a_close_that_is_not_confirmed_is_never_called_closed(ended, closed):
     for strategy in ("grid", "vol", "dn"):
         text = text_of(r.stop_unconfirmed(**{**OPEN, "strategy": strategy, "closed": closed}, ended=ended, result=-5.08))
         assert "closed" not in text and "sold" not in text
-        assert ("\n🔴 0.0012 BTC may still be open" if closed is None else "\n🔴 0.0012 BTC is still open") in text
+        # What is open is the news. That the bot stopped comes after it, in plain words.
+        first, second = text.split("\n")[:2]
+        assert first == ("**0.0012 BTC may still be open**" if closed is None else "**0.0012 BTC is still open**")
+        assert second.startswith("BTC ") and "**" not in second and "🔴" not in second
 
 
 def test_a_stop_for_a_reason_without_words_still_says_the_bot_stopped():
-    assert text_of(r.stop_unconfirmed(**OPEN, ended="a reason without words")).startswith("**BTC Grid has stopped**\n")
+    assert text_of(r.stop_unconfirmed(**OPEN, ended="a reason without words")) == (
+        "**0.0012 BTC may still be open**\nBTC Grid has stopped")
 
 
 def test_the_estimate_is_shown_only_when_the_bot_stopped_by_itself():
@@ -502,15 +507,15 @@ def test_the_estimate_is_shown_only_when_the_bot_stopped_by_itself():
 
 def test_a_position_known_to_be_open_is_not_called_unconfirmed():
     screen = r.stop_unconfirmed(**{**OPEN, "closed": False})
-    assert text_of(screen) == "**BTC Grid stopped by you**\n🔴 0.0012 BTC is still open"
+    assert text_of(screen) == "**0.0012 BTC is still open**\nBTC Grid stopped by you"
     assert buttons_of(screen) == ["Close position {red}|Open Nado", "Home"]
     no_size = r.stop_unconfirmed(**{**OPEN, "closed": False, "size": None, "cancelled": False})
-    assert text_of(no_size) == "**BTC Grid stopped by you**\n🔴 Your BTC position is still open\n🔴 BTC orders are still open"
+    assert text_of(no_size) == "**Your BTC position is still open**\nBTC Grid stopped by you\n🔴 BTC orders are still open"
 
 
 def test_leftover_orders_get_a_cancel_and_no_close():
     screen = r.stop_unconfirmed(**{**OPEN, "closed": True, "cancelled": None})
-    assert text_of(screen) == "**BTC Grid stopped by you**\n🔴 BTC orders may still be open"
+    assert text_of(screen) == "**BTC orders may still be open**\nBTC Grid stopped by you"
     assert buttons_of(screen) == ["Check again {blue}", "Cancel its orders {red}|Open Nado", "Home"]
 
 
@@ -526,14 +531,14 @@ def test_volume_is_never_offered_a_position_close():
 
 
 def test_a_restart_notice_says_what_is_open_and_whether_a_stop_loss_protects_it():
-    head = "**BTC Grid stopped by a restart**\n🔴 Still open  0.0012 BTC long, $120.00\n"
-    assert text_of(r.restart_notice(**RESTART)) == head + "🔴 Stop loss  none"
+    head = "**0.0012 BTC long is still open, about $120.00**\nBTC Grid stopped by a restart\n"
+    assert text_of(r.restart_notice(**RESTART)) == head + "🔴 No stop loss"
     assert text_of(r.restart_notice(**RESTART, stop_kept=None)) == head + "🔴 Stop loss  not confirmed"
     assert text_of(r.restart_notice(**RESTART, stop_kept=True)) == head + "Stop loss  still on Nado"
     assert text_of(r.restart_notice(**RESTART, stop_kept=True, stop_price=95833)) == (
         head + "Stop loss  $95,833.00, still on Nado")
     assert text_of(r.restart_notice(**{**RESTART, "strategy": "vol"})) == (
-        "**BTC spot stopped by a restart**\n🔴 You still hold 0.0012 BTC, worth $120.00")
+        "**You still hold 0.0012 BTC, worth $120.00**\nBTC spot stopped by a restart")
 
 
 def test_no_restart_notice_explains_what_a_restart_does():
@@ -544,13 +549,14 @@ def test_no_restart_notice_explains_what_a_restart_does():
 
 def test_a_kept_stop_order_is_not_called_none():
     screen = r.restart_notice(**RESTART, stop_kept=True)
-    assert "\nStop loss  still on Nado" in text_of(screen) and "none" not in text_of(screen)
+    assert "\nStop loss  still on Nado" in text_of(screen) and "No stop loss" not in text_of(screen)
     assert buttons_of(screen) == ["Close position {red}", "View position|Home"]
 
 
 def test_restart_orders_that_are_not_confirmed_can_be_checked():
     screen = r.restart_notice(**{**RESTART, "cancelled": False})
-    assert text_of(screen).endswith("\n🔴 BTC orders may still be open")
+    assert text_of(screen) == ("**0.0012 BTC long is still open, about $120.00**\nBTC Grid stopped by a restart\n"
+                               "🔴 BTC orders may still be open\n🔴 No stop loss")
     assert buttons_of(screen) == ["Set a stop loss {blue}|Close position {red}", "Check again", "View position|Home"]
     assert "orders" not in text_of(r.restart_notice(**RESTART))
 
@@ -558,11 +564,11 @@ def test_restart_orders_that_are_not_confirmed_can_be_checked():
 def test_a_restart_nado_did_not_answer_claims_nothing():
     screen = r.restart_notice(**{**RESTART, "position": "unknown", "cancelled": False})
     text = text_of(screen)
-    assert text == ("**BTC Grid stopped by a restart**\n🔴 Your BTC position may still be open\n"
+    assert text == ("**Your BTC position may still be open**\nBTC Grid stopped by a restart\n"
                     "🔴 BTC orders may still be open")
     assert "Set up again" not in " ".join(buttons_of(screen))
     kept = text_of(r.restart_notice(**{**RESTART, "position": "unknown"}, stop_kept=True))
-    assert kept.endswith("\nStop loss  still on Nado") and "none" not in kept
+    assert kept.endswith("\nStop loss  still on Nado") and "No stop loss" not in kept
 
 
 def test_set_up_again_after_a_restart_only_when_nothing_is_open():
@@ -570,7 +576,7 @@ def test_set_up_again_after_a_restart_only_when_nothing_is_open():
     assert text_of(flat) == "**BTC Grid stopped by a restart**\nNo BTC position is open"
     assert buttons_of(flat) == ["Set up again {blue}|Home"]
     orders = r.restart_notice(**{**RESTART, "position": "flat", "cancelled": False})
-    assert text_of(orders) == "**BTC Grid stopped by a restart**\n🔴 BTC orders may still be open"
+    assert text_of(orders) == "**BTC orders may still be open**\nBTC Grid stopped by a restart"
     assert buttons_of(orders) == ["Check again {blue}", "Cancel its orders {red}|Open Nado", "Home"]
     with pytest.raises(ValueError):
         r.restart_notice(**{**RESTART, "position": ""})
@@ -579,11 +585,11 @@ def test_set_up_again_after_a_restart_only_when_nothing_is_open():
 def test_delta_neutral_after_a_restart():
     args = {**RESTART, "strategy": "dn", "coin": "SOL", "value": 500}
     both, lone = r.restart_notice(**args), r.restart_notice(**args, sides="short")
-    assert text_of(both) == ("**SOL Delta Neutral stopped by a restart**\n"
-                             "🔴 Still open  SOL bought and SOL short, about $500.00 each\n🔴 Stop loss  none")
+    assert text_of(both) == ("**SOL bought and SOL short are still open, about $500.00 each**\n"
+                             "SOL Delta Neutral stopped by a restart\n🔴 No stop loss")
     assert buttons_of(both) == ["Close both sides {red}", "Portfolio|Home"]
-    assert text_of(lone) == ("**SOL Delta Neutral stopped by a restart**\n🔴 Still open  SOL short, about $500.00\n"
-                             "The other side is closed.\n🔴 Stop loss  none")
+    assert text_of(lone) == ("**SOL short is still open, about $500.00**\nSOL Delta Neutral stopped by a restart\n"
+                             "The other side is closed.\n🔴 No stop loss")
     assert buttons_of(lone)[0] == "Close position {red}"
 
 
@@ -690,7 +696,7 @@ def test_a_bot_that_held_nothing_is_not_said_to_have_closed_a_position(ended, li
 
 def test_a_short_that_comes_with_a_minus_is_worth_a_plain_amount():
     text = text_of(r.restart_notice(**{**RESTART, "side": "short", "size": -0.0012, "value": -120}))
-    assert "Still open  0.0012 BTC short, $120.00" in text
+    assert "**0.0012 BTC short is still open, about $120.00**" in text
 
 
 def test_volume_orders_that_are_still_open_can_be_cancelled():

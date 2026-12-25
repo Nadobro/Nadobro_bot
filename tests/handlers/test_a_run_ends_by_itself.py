@@ -131,8 +131,9 @@ def test_a_close_that_nado_did_not_confirm_is_said_with_the_estimate(daily, bot)
     daily.venue.positions_error = daily.sync_error = RuntimeError("429")
     asyncio.run(_cycle(daily))
     ((how, text, keys),) = bot.sent
-    assert how == "text" and text.startswith("BTC Grid stopped at your stop loss\n")
-    assert "🔴 Your BTC position may still be open" in text and "Result  about −$6.00 after fees" in text
+    # What may still be open is the first line. How the run ended comes under it.
+    assert how == "text" and text.startswith("Your BTC position may still be open\nBTC Grid stopped at your stop loss\n")
+    assert "Result  about −$6.00 after fees" in text
     assert "closed" not in text
     assert keys["Check again"] == "x:res:check:m:1"
 
@@ -186,7 +187,7 @@ def test_a_run_of_another_wallet_says_that_nothing_was_closed(daily, bot):  # no
     assert how == "text" and "its wallet is no longer linked" in text and daily.venue.pos
 
 
-@pytest.mark.parametrize("stop_left, line", [(True, "still on Nado"), (False, "Stop loss  none")])
+@pytest.mark.parametrize("stop_left, line", [(True, "Stop loss  still on Nado"), (False, "🔴 No stop loss")])
 def test_a_restart_says_what_is_open_and_whether_a_stop_is_left(daily, bot, stop_left, line):  # noqa: F811
     daily.bot()
     daily.holds(0.5)
@@ -200,8 +201,8 @@ def test_a_restart_says_what_is_open_and_whether_a_stop_is_left(daily, bot, stop
     daily.kv[f"strategy_bot:{UID}:{NET}"] = json.dumps({**state, "running": False})
     assert asyncio.run(endings.report(bot, ending)) is True
     ((_how, text, _keys),) = bot.sent
-    assert text.startswith("BTC Grid stopped by a restart\n🔴 Still open  0.5 BTC long, $50.00\n") and line in text
-    assert ("🔴 Stop loss  none" in text) is not stop_left
+    assert text.split("\n")[:3] == ["0.5 BTC long is still open, about $50.00", "BTC Grid stopped by a restart", line]
+    assert ("🔴 No stop loss" in text) is not stop_left
 
 
 def test_a_liquidation_or_safety_close_never_brings_the_picture_by_itself(monkeypatch):

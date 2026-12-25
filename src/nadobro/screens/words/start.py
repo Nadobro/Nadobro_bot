@@ -272,8 +272,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ko": "거래하려면 Nado faucet에서 테스트 USDT0를 받으세요.",
     },
     "Market Maker": {"zh": "Market Maker", "fr": "Market Maker", "ar": "Market Maker", "ru": "Market Maker", "ko": "Market Maker"},
-    "Other bots": {"zh": "其他机器人", "fr": "Autres bots", "ar": "بوتات أخرى", "ru": "Другие боты", "ko": "다른 봇"},
-    "More": {"zh": "更多", "fr": "Plus", "ar": "المزيد", "ru": "Ещё", "ko": "더보기"},
     "**Your Nado account is not connected yet**": {
         "zh": "**你的 Nado 账户尚未连接**",
         "fr": "**Votre compte Nado n'est pas encore connecté**",
@@ -373,4 +371,5 @@ WORDS: dict[str, dict[str, str]] = {
         "ko": "묻지 않고 모든 봇을 즉시 중지",
     },
     "How to trade and how to stop": {"zh": "如何交易，如何停止", "fr": "Comment trader et comment arrêter", "ar": "كيف تتداول وكيف توقف", "ru": "Как торговать и как остановить", "ko": "거래하는 방법과 중지하는 방법"},
+    "**{amount}** in your account": {"zh": "账户内 **{amount}**", "fr": "**{amount}** sur votre compte", "ar": "**{amount}** في حسابك", "ru": "**{amount}** на счёте", "ko": "계정 잔액 **{amount}**"},
 }

@@ -309,7 +309,10 @@ def test_only_a_number_is_an_answer_and_only_a_possible_one_is_saved(daily):  # 
 @pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
 def test_the_stop_loss_can_be_turned_off(daily, strategy):  # noqa: F811
     daily.bot(strategy)
-    assert buttons(daily.tap("x:run:sl:m:1")[-1][2])["Turn stop loss off"] == "x:run:sl:m:1:0"
+    page = daily.tap("x:run:sl:m:1")[-1]
+    assert buttons(page[2])["No stop loss"] == "x:run:sl:m:1:0"
+    # The bot runs, so the page says that a change reaches it at once.
+    assert "\nApplies to your running bot now.\n" in words(page)
     daily.tap("x:run:sl:m:1:0")
     # The bot's own limit still ends it, so the card names that one.
     assert daily.sets == {"stop_pct": 0} and "−$10.00 " in words(daily.log[-1]) and "No stop loss" not in words(daily.log[-1])
@@ -507,7 +510,7 @@ def test_a_run_that_something_else_ended_first_is_not_called_closed(daily, monke
     daily.sync_error = RuntimeError("429")
     shown = daily.tap(STOP)
     text = words(shown[-1])
-    assert "BTC Grid stopped at your stop loss" in text and "🔴 Your BTC position may still be open" in text
+    assert text.startswith("Your BTC position may still be open\nBTC Grid stopped at your stop loss")
     assert "Result  loading" in text and "closed" not in text and "photo" not in [how for how, *_ in shown]
 
 
@@ -517,7 +520,7 @@ def test_a_stop_that_nado_did_not_confirm_is_never_called_done(daily):  # noqa: 
     daily.venue.positions_error = daily.sync_error = RuntimeError("429")
     shown = daily.tap(STOP)
     text = words(shown[-1])
-    assert "🔴 Your BTC position may still be open" in text and "🔴 BTC orders may still be open" in text
+    assert text.startswith("Your BTC position may still be open\n") and "🔴 BTC orders may still be open" in text
     assert "closed" not in text and "cancelled" not in text and "photo" not in [how for how, *_ in shown]
     assert buttons(shown[-1][2])["Check again"] == "x:res:check:m:1"
 
@@ -559,7 +562,7 @@ def test_delta_neutral_is_stopped_from_its_own_check(daily, monkeypatch):  # noq
     assert "Stop Delta Neutral?" in words(daily.tap("x:dn:stop:m:1")[-1])
     text = words(next(s for s in daily.tap("x:dn:stopok:m:1") if s[0] == "photo"))
     # The card of this bot prints the result after fees.
-    assert text == "+$2.06 after fees\nBTC Delta Neutral stopped early\nFunding included  +$0.50"
+    assert text == "+$2.06 after fees\nBTC Delta Neutral stopped early, funding +$0.50"
 
 
 # ── a stop that is not confirmed ────────────────────────────────
@@ -664,8 +667,8 @@ def test_a_position_that_a_restart_left_is_on_home(daily):  # noqa: F811
     daily.holds(0.5)
     assert "0.5 BTC" in words(daily.tap("nav:main")[-1])
     text = words(daily.tap("x:home:issue:m")[-1])
-    assert "BTC Grid stopped by a restart" in text and "🔴 Still open  0.5 BTC long, $50.00" in text
-    assert "🔴 Stop loss  none" in text
+    assert text.startswith("0.5 BTC long is still open, about $50.00\nBTC Grid stopped by a restart\n")
+    assert "🔴 No stop loss" in text
     daily.venue.pos = {}      # closed since, whatever the fills say
     daily.read_at(30)
     daily.tap("nav:refresh")

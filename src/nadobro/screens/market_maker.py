@@ -136,9 +136,9 @@ def _top(first: Html, network: str) -> Html:
 def _stop_line(s: Setup, after_fees: bool = False) -> Html:
     by = _stops_by(s)
     if by == "nothing":
-        return say("Stop loss  off")
+        return say("No stop loss")
     if by == "safety":
-        return say("Stop loss  off, safety limit about {limit}", limit=_minus(_loss(s)))
+        return say("No stop loss, safety limit about {limit}", limit=_minus(_loss(s)))
     if by == "stop" and after_fees:
         return say("Stop loss  {loss} after fees", loss=_minus(_loss(s)))
     return say("Stop loss  {loss}", loss=_minus(_loss(s)))
@@ -147,7 +147,7 @@ def _stop_line(s: Setup, after_fees: bool = False) -> Html:
 def _profit_line(s: Setup) -> Html:
     if s.profit_pct:
         return say("Take profit  {profit} after fees", profit=kit.signed(_of_margin(s, s.profit_pct)))
-    return say("Take profit  {profit}", profit=kit.loading() if s.profit_pct is None else word("off"))
+    return say("Take profit  {profit}", profit=kit.loading()) if s.profit_pct is None else say("No take profit")
 
 
 def _duration(minutes) -> str:
@@ -157,10 +157,18 @@ def _duration(minutes) -> str:
     return kit.lasted(None if minutes is None else minutes * 60)
 
 
-def _time_line(s: Setup) -> Html:
+def _time_line(s: Setup, closes: bool = False) -> Html:
+    """``closes``: on the review, where the limit is about to be agreed to, it says what happens then."""
     if not s.minutes:
         return say("Time limit  {limit}", limit=kit.loading() if s.minutes is None else word("off"))
+    if closes:
+        return say("Time limit  {limit}, then it closes", limit=_duration(s.minutes))
     return say("Time limit  {limit}", limit=_duration(s.minutes))
+
+
+def _applies_now(running: bool) -> Optional[Html]:
+    """Under the figure of a stop loss or take profit page while a bot follows that setting."""
+    return say("Applies to your running bot now.") if running else None
 
 
 def _count_line(s: Setup, total: bool = False) -> Html:
@@ -366,45 +374,51 @@ def margin(s: Setup, *, free, smallest, largest, choices: Sequence[float] = (50,
     )
 
 
-def leverage(s: Setup, *, highest, choices: Sequence[int] = (1, 2, 3, 5, 10, 20, 50)) -> Screen:
-    """``highest``: the most Nado allows on this market."""
-    size = None if s.margin is None or s.leverage is None else kit._dec(s.margin) * kit._dec(s.leverage)
+def leverage(s: Setup, *, highest, saved=None, choices: Sequence[int] = (1, 2, 3, 5, 10, 20, 50)) -> Screen:
+    """``highest``: the most Nado allows on this market. ``saved``: the leverage the user saved, when
+    ``s.leverage`` is already the one that runs. Above ``highest`` the page says which figure is used."""
+    asked = max((v for v in (saved, s.leverage) if v is not None), default=None)
+    over = highest is not None and asked is not None and asked > highest
+    used = highest if over else s.leverage
+    size = None if s.margin is None or used is None else kit._dec(s.margin) * kit._dec(used)
     if _each_way(s) and s.stop_limits_orders:
         effect = say("Orders stay at {orders} each way, limited by your stop loss", orders=kit.dollars(s.orders))
     else:
-        effect = say("{margin} at {leverage} trades as {size}", leverage=times(s.leverage),
+        effect = say("{margin} at {leverage} trades as {size}", leverage=times(used),
                      margin=kit.dollars(s.margin), size=kit.dollars(size))
+    limited = say("{coin} allows up to {limit}. {limit} is used.", coin=s.coin, limit=times(highest)) if over else None
     room = highest if highest is not None else (s.leverage or 1)
     shown = sorted({c for c in choices if c <= room} | ({highest} if highest is not None else set()))
     return Screen(
         page(
-            block(_top(say("**How much leverage on {coin}?**", coin=s.coin), s.network), effect),
+            block(_top(say("**How much leverage on {coin}?**", coin=s.coin), s.network), effect, limited),
             say("The limit for {coin} is loading.", coin=s.coin) if highest is None else _range(1, plain(highest)),
         ),
-        keyboard(*rows([pick(times(c), f"{LEVERAGE}:{plain(c)}", chosen=_same(c, s.leverage)) for c in shown], 4),
+        keyboard(*rows([pick(times(c), f"{LEVERAGE}:{plain(c)}", chosen=_same(c, used)) for c in shown], 4),
                  [button("Back", CARD)]),
     )
 
 
 def stop_loss(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (2, 5, 10),
               running: bool = False) -> Screen:
-    """``running``: a Market Maker runs now, and it follows this setting. The page reads the same:
-    ``s.margin`` is then the margin that run started with, so the figure is the one that applies."""
+    """``running``: a Market Maker runs now, and it follows this setting. The page says so under the
+    figure; ``s.margin`` is then the margin that run started with, so the figure is the one that applies."""
     by = _stops_by(s)
     if by == "stop":
         now = say("{percent} of your {margin} margin is {loss}", percent=kit.percent(s.stop_pct),
                   margin=kit.dollars(s.margin), loss=_minus(_loss(s)))
     elif by == "safety":
-        now = say("Off. The safety limit stops the bot at about {limit}", limit=_minus(_loss(s)))
+        now = say("No stop loss. The safety limit stops the bot at about {limit}", limit=_minus(_loss(s)))
     elif by == "nothing":
-        now = say("Off. Nothing stops the bot at a loss")
+        now = say("No stop loss. Nothing stops the bot at a loss")
     else:
         now = Html(kit.loading())
     return Screen(
-        page(block(_top(say("**Stop loss**"), s.network), now), _range(plain(lowest), plain(highest))),
+        page(block(_top(say("**Stop loss**"), s.network), now, _applies_now(running)),
+             _range(plain(lowest), plain(highest))),
         keyboard(
             [pick(kit.percent(c), f"{STOP}:{plain(c)}", chosen=_same(c, s.stop_pct)) for c in choices],
-            [button("Turn stop loss off", f"{STOP}:0", chosen=_same(s.stop_pct, 0))],
+            [button("No stop loss", f"{STOP}:0", chosen=_same(s.stop_pct, 0))],
             [button("Back", CARD)],
         ),
     )
@@ -497,14 +511,15 @@ def take_profit(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] =
     if s.profit_pct is None or (s.profit_pct and profit is None):
         now = Html(kit.loading())
     elif not s.profit_pct:
-        now = say("Not set")
+        now = say("No take profit")
     else:
         now = say("{percent} of your {margin} margin is {profit}", percent=kit.percent(s.profit_pct),
                   margin=kit.dollars(s.margin), profit=kit.signed(profit))
     return Screen(
-        _part_of_advanced(s, say("**Take profit**"), now, _range(plain(lowest), plain(highest))),
+        _part_of_advanced(s, say("**Take profit**"), block(now, _applies_now(running)),
+                          _range(plain(lowest), plain(highest))),
         keyboard(
-            [pick(word("Off"), f"{PROFIT}:0", chosen=_same(s.profit_pct, 0))],
+            [button("No take profit", f"{PROFIT}:0", chosen=_same(s.profit_pct, 0))],
             *rows([pick(kit.percent(c), f"{PROFIT}:{plain(c)}", chosen=_same(c, s.profit_pct)) for c in choices], 4),
             [button("Back", ADVANCED)],
         ),
@@ -587,7 +602,7 @@ def review(s: Setup, *, fee_low, fee_high, nadobro_fee, smallest_gap, updated_at
                   *((_count_line(s, total=True), _trend_orders_line(s)) if s.count_chosen else (_up_to_line(s),)),
                   _stop_line(s, after_fees=True),
                   _profit_line(s) if s.profit_pct or s.profit_pct is None else None,
-                  _time_line(s) if s.minutes else None,
+                  _time_line(s, closes=True) if s.minutes else None,
                   _gap_line(s, smallest_gap) if s.gap_pct else None,
                   _fees_line(fee_low, fee_high, nadobro_fee)),
             risk,
@@ -606,8 +621,9 @@ def starting(s: Setup) -> Screen:
 
 # ── refusals: nothing was started, and the button that fixes it ─
 
-def _refusal(headline: Html, network: str, *blocks) -> str:
-    return page(_top(headline, network), *blocks)
+def _refusal(headline: Html, network: str, *blocks, said: bool = False) -> str:
+    """``said``: the headline itself says that nothing runs, so the line under it is left out."""
+    return page(block(_top(headline, network), None if said else say("Nothing was started.")), *blocks)
 
 
 def refuse_balance(s: Setup, *, needs, free, fits: Optional[Fit]) -> Screen:
@@ -668,8 +684,7 @@ def refuse_running(*, network: str, bot: str, coin: str, stopping: bool = False)
             keyboard([button("Check again", REVIEW, BLUE)], [button("Open bot", OPEN_BOT), button("Back", CARD)]),
         )
     return Screen(
-        _refusal(say("**{bot} is already running on {coin}**", **values), network,
-                 say("Only one bot can run at a time.")),
+        _refusal(say("**{bot} is already running on {coin}**", **values), network),
         keyboard([button("Open bot", OPEN_BOT, BLUE)], [button("Back", CARD)]),
     )
 
@@ -682,7 +697,6 @@ def refuse_position(s: Setup, *, is_long: bool, size, value) -> Screen:
             say("**You already have a {coin} position**", coin=s.coin), s.network,
             quote(say("Open now  {size} long, {value}", **held) if is_long
                   else say("Open now  {size} short, {value}", **held)),
-            say("The bot would trade with it."),
         ),
         keyboard([button("Pick another market", MARKET, BLUE)],
                  [button("View position", kit.position_action(s.network, s.coin)), button("Back", CARD)]),
@@ -694,7 +708,6 @@ def refuse_orders(s: Setup, *, count=None) -> Screen:
         _refusal(
             say("**You have open {coin} orders**", coin=s.coin), s.network,
             None if count is None else quote(say("Orders on Nado  {count}", count=count)),
-            say("A fill would change what the bot holds."),
         ),
         keyboard([button("Pick another market", MARKET, BLUE)],
                  [button("See my orders", ORDERS), button("Back", CARD)]),
@@ -743,7 +756,7 @@ def refuse_reverse_grid(s: Setup) -> Screen:
     return Screen(
         _refusal(
             say("**Reverse Grid cannot run on {coin}**", coin=s.coin), s.network,
-            say("Nado takes no trigger orders on this market."),
+            say("Nado takes no trigger orders on this market."), said=True,
         ),
         keyboard([button("Pick another market", MARKET, BLUE)],
                  [button("Use Grid", f"x:mm:use:mode:{GRID}"), button("Back", CARD)]),
@@ -753,6 +766,6 @@ def refuse_reverse_grid(s: Setup) -> Screen:
 def refuse_unread(s: Setup) -> Screen:
     """A figure the start rule needs could not be read. Unknown is not "nothing there"."""
     return Screen(
-        _refusal(say("**Your account could not be read**"), s.network, say("Nothing was started.")),
+        _refusal(say("**Your account could not be read**"), s.network),
         keyboard([button("Check again", REVIEW, BLUE)], [button("Back", CARD)]),
     )
