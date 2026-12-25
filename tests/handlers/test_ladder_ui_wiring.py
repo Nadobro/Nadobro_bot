@@ -395,6 +395,15 @@ def test_the_spread_band_shows_what_runs(strategy, section, key, spread_key):
     ("strategy:set:grid:max_spread_bp:30", "Spread"),
     ("strategy:input:dgrid:dgrid_max_spread_bp", "Regime"),
     ("strategy:set:dgrid:dgrid_max_spread_bp:30", "Regime"),
+    # Settings no engine reads any more, from cards sent long ago.
+    ("strategy:set:grid:threshold_bp:12", "GRID"),
+    ("strategy:input:grid:close_offset_bp", "GRID"),
+    ("strategy:set_text:grid:reference_mode:ema_fast", "GRID"),
+    ("strategy:input:grid:quote_ttl_seconds", "GRID"),
+    ("strategy:set:mid:vol_sensitivity:0.02", "MID"),
+    ("strategy:input:rgrid:min_range_pct", "GRID"),
+    ("strategy:set:rgrid:rgrid_reset_timeout_seconds:120", "GRID"),
+    ("strategy:set:dgrid:grid_reset_timeout_seconds:120", "GRID"),
 ])
 def test_a_removed_button_on_an_old_card_redraws_it_and_changes_nothing(monkeypatch, data, title):
     import asyncio
@@ -417,4 +426,4 @@ def test_a_removed_button_on_an_old_card_redraws_it_and_changes_nothing(monkeypa
     ctx = SimpleNamespace(user_data={})
     asyncio.run(sh._handle_strategy(SimpleNamespace(), data, ctx, 1))
     assert "pending_strategy_input" not in ctx.user_data
-    assert len(drawn) == 1 and title in drawn[0][0]
+    assert len(drawn) == 1 and title.lower() in drawn[0][0].lower()

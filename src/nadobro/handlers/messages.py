@@ -1846,20 +1846,20 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     supported = ("grid", "rgrid", "dgrid", "mid", "dn", "vol")
     supported_fields = (
         "notional_usd", "spread_bp", "interval_seconds", "tp_pct", "sl_pct",
-        "levels", "min_range_pct", "max_range_pct", "threshold_bp", "close_offset_bp",
+        "levels",
         "cycle_notional_usd", "session_notional_cap_usd", "inventory_soft_limit_usd",
         # Mid Risk custom inputs. Without the hard limit and budget here, the
         # "Custom Hard" / "Custom Budget" buttons opened a pending input whose
         # typed reply was rejected, the pending state cleared, and the number
         # fell through to the LOWIQPTS points relay (same class of bug as DN).
         "inventory_hard_limit_usd", "expected_budget_usd",
-        "quote_ttl_seconds", "min_spread_bp", "max_spread_bp", "vol_sensitivity",
+        "min_spread_bp", "max_spread_bp",
         "dgrid_trend_on_variance_ratio", "dgrid_range_on_variance_ratio",
-        "dgrid_spread_bp", "dgrid_min_spread_bp", "dgrid_max_spread_bp",
+        "dgrid_spread_bp", "dgrid_min_spread_bp",
         "dgrid_short_window_points", "dgrid_long_window_points",
-        "grid_reset_threshold_pct", "grid_reset_timeout_seconds",
+        "grid_reset_threshold_pct",
         "rgrid_spread_bp", "rgrid_stop_loss_pct", "rgrid_take_profit_pct",
-        "rgrid_reset_threshold_pct", "rgrid_reset_timeout_seconds", "rgrid_discretion",
+        "rgrid_reset_threshold_pct", "rgrid_discretion",
         # Trigger Reverse Grid exits (percent of price; 0 = auto = 2 x step) and the
         # D-Grid regime knobs the engine reads live (drift %, flip confirm ticks).
         "rgrid_stop_pct", "rgrid_trail_pct",
@@ -1924,10 +1924,6 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         "tp_pct": TP_LIMITS,
         "sl_pct": SL_LIMITS,
         "levels": (1, 20),
-        "min_range_pct": (0.1, 20),
-        "max_range_pct": (0.1, 40),
-        "threshold_bp": (0, 500),
-        "close_offset_bp": (1, 1000),
         "cycle_notional_usd": (1, 1000000),
         "session_notional_cap_usd": (0, 10000000),
         "inventory_soft_limit_usd": (0, 1000000),
@@ -1936,26 +1932,21 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         # tapped paths agree.
         "inventory_hard_limit_usd": (0, 1000000),
         "expected_budget_usd": (0, 1000000),
-        "quote_ttl_seconds": (5, 86400),
         "min_spread_bp": (0.1, 200),
         "max_spread_bp": (0.1, 500),
-        "vol_sensitivity": (0.0, 1.0),
         # Soft-reset drift band: grid re-anchors on small drifts (1% ceiling);
         # rgrid follows trends and needs a far wider band. Must match the
         # button path in strategy_handler.py or the two disagree.
         "grid_reset_threshold_pct": (0.05, 1.0),
-        "grid_reset_timeout_seconds": (15, 86400),
         "rgrid_spread_bp": (0.1, 200),
         "rgrid_stop_loss_pct": SL_LIMITS,
         "rgrid_take_profit_pct": TP_LIMITS,
         "rgrid_reset_threshold_pct": (0.1, 10.0),
-        "rgrid_reset_timeout_seconds": (15, 86400),
         "rgrid_discretion": (0.01, 0.5),
         "dgrid_trend_on_variance_ratio": (1.0, 5.0),
         "dgrid_range_on_variance_ratio": (0.1, 2.0),
         "dgrid_spread_bp": (0.1, 200.0),
         "dgrid_min_spread_bp": (0.0, 50.0),
-        "dgrid_max_spread_bp": (1.0, 200.0),
         "dgrid_short_window_points": (2, 50),
         "dgrid_long_window_points": (4, 200),
         # Trigger Reverse Grid exits: 0 = auto (2 x step); else % of price.
@@ -2036,8 +2027,8 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         strategies = s.setdefault("strategies", {})
         cfg = strategies.setdefault(strategy, {})
         int_fields = {
-            "interval_seconds", "levels", "quote_ttl_seconds", "rgrid_reset_timeout_seconds",
-            "grid_reset_timeout_seconds", "dgrid_short_window_points", "dgrid_long_window_points",
+            "interval_seconds", "levels",
+            "dgrid_short_window_points", "dgrid_long_window_points",
             "dn_hold_seconds", "dn_cycles", "mm_leverage_override", "dgrid_flip_confirm_ticks",
         }
         if field in int_fields:

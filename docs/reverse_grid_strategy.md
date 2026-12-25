@@ -102,9 +102,9 @@ When the budget wants less than the venue minimum the rung is **floored** at it
   (`stop_budget_too_tight`) until the user raises the stop or adds margin.
   D-Grid's trend phase mirrors either hold onto its own card.
 
-Retired: the maker-only `RGridController` keys `rgrid_discretion`,
-`rgrid_reset_threshold_pct`, `rgrid_reset_timeout_seconds` are not read by the
-trigger engine and are no longer offered on the card.
+Retired: the maker-only `RGridController` keys `rgrid_discretion` and
+`rgrid_reset_threshold_pct` are not read by the trigger engine and are no longer
+offered on the card.
 
 ## Cleanup guarantees
 

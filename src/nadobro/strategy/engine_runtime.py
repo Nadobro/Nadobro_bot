@@ -2658,12 +2658,9 @@ def map_strategy_config(
         # Financial overlay: below this confidence its read is not worth an extra
         # confirm tick on a flip (see DynamicGridController._required_confirm_ticks).
         cfg["dgrid_signal_min_confidence"] = _f(settings, "dgrid_signal_min_confidence", 0.45)
-        # Dynamic Grid's own min/max per-side spread bounds drive the auto-spread
-        # clamp (previously dead — _quote_defense_defaults hardcoded the band).
-        _dg_floor = Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 2.0)))) / Decimal(10000)
-        _dg_cap = Decimal(str(_f(settings, "dgrid_max_spread_bp", 50.0))) / Decimal(10000)
-        cfg["spread_floor_half_pct"] = _dg_floor
-        cfg["spread_cap_half_pct"] = max(_dg_cap, _dg_floor)
+        cfg["spread_floor_half_pct"] = (
+            Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 2.0)))) / Decimal(10000)
+        )
         # Trend phase is R-Grid (add with the move, flip when it turns), not a
         # mirrored short ladder. Map the rgrid keys the delegate reads; dgrid
         # spread fills in when the user never set rgrid_spread_bp.

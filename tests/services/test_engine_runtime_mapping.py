@@ -687,12 +687,11 @@ def test_min_max_spread_bp_drive_auto_spread_bounds():
     assert m["spread_cap_half_pct"] == Decimal("20.0") / Decimal(10000)
 
     dg = map_strategy_config(
-        "dgrid", {"notional_usd": 100.0, "levels": 4, "dgrid_min_spread_bp": 5.0,
-                  "dgrid_max_spread_bp": 30.0},
+        "dgrid", {"notional_usd": 100.0, "levels": 4, "dgrid_min_spread_bp": 5.0},
         mid, product="BTC-PERP",
     )
     assert dg["spread_floor_half_pct"] == Decimal("5.0") / Decimal(10000)
-    assert dg["spread_cap_half_pct"] == Decimal("30.0") / Decimal(10000)
+    assert dg["spread_cap_half_pct"] == Decimal("50.0") / Decimal(10000)
 
     # min > max can't invert the band — cap is held at the floor.
     inv = map_strategy_config(

@@ -272,29 +272,19 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
     "grid": {
         "notional_usd": 75.0, "spread_bp": 4.0, "interval_seconds": 45, "tp_pct": 0.0,
         "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
-        "levels": 2, "threshold_bp": 0.0, "close_offset_bp": 24.0,
-        "reference_mode": "ema_fast",
-        "ema_fast_alpha": 0.45,
-        "ema_slow_alpha": 0.20,
-        "vol_window_points": 12,
-        "vol_sensitivity": 0.02,
+        "levels": 2,
         "min_spread_bp": 2.0,
-        "max_spread_bp": 20.0,
-        "quote_ttl_seconds": 90,
         "directional_bias": "neutral",
         "cycle_notional_usd": 75.0,
         "session_notional_cap_usd": 0.0,
         "grid_reset_threshold_pct": 0.2,
-        "grid_reset_timeout_seconds": 120,
     },
     "rgrid": {
         "notional_usd": 100.0, "spread_bp": 10.0, "rgrid_spread_bp": 10.0, "interval_seconds": 60,
         "tp_pct": 0.0, "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
         "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT, "rgrid_take_profit_pct": 0.0,
         "levels": 4, "rgrid_discretion": 0.06,
-        "rgrid_reset_threshold_pct": 0.2, "rgrid_reset_timeout_seconds": 120,
-        # Legacy keys kept for one migration cycle.
-        "min_range_pct": 1.0, "max_range_pct": 1.0,
+        "rgrid_reset_threshold_pct": 0.2,
     },
     "dgrid": {
         "notional_usd": 100.0, "cycle_notional_usd": 100.0, "spread_bp": 8.0,
@@ -303,7 +293,6 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "dgrid_range_on_variance_ratio": 1.15,
         "dgrid_spread_bp": 8.0,
         "dgrid_min_spread_bp": 2.0,
-        "dgrid_max_spread_bp": 50.0,
         "dgrid_short_window_points": 4,
         "dgrid_long_window_points": 12,
         "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT,
@@ -311,8 +300,6 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "rgrid_discretion": 0.06,
         "grid_reset_threshold_pct": 0.2,
         "rgrid_reset_threshold_pct": 0.2,
-        "grid_reset_timeout_seconds": 120,
-        "rgrid_reset_timeout_seconds": 120,
     },
     "mid": {
         # Tread Mid Mode parity: pure mid ± spread×level pricing, no anchor logic,
@@ -326,12 +313,6 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "levels": 2,
         "min_spread_bp": -10.0,
         "max_spread_bp": 100.0,
-        "reference_mode": "mid",
-        "ema_fast_alpha": 0.45,
-        "ema_slow_alpha": 0.20,
-        "vol_window_points": 12,
-        "vol_sensitivity": 0.0,
-        "quote_ttl_seconds": 90,
         # Mid Mode accepts directional_bias as a float in [-1.0, +1.0] (Tread spec).
         # 0.0 == neutral; ±1.0 maxes the side tilt and triggers the +20% margin uplift.
         "directional_bias": 0.0,
@@ -424,8 +405,6 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         # generic 0.5% whenever a path skipped the settings merge.
         "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
         "tp_pct": 0.0,
-        "threshold_bp": 12.0,
-        "close_offset_bp": 24.0,
     },
     "rgrid": {
         "notional_usd": 100.0,
@@ -437,10 +416,6 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "rgrid_take_profit_pct": 0.0,
         "rgrid_discretion": 0.06,
         "rgrid_reset_threshold_pct": 0.2,
-        "rgrid_reset_timeout_seconds": 120,
-        # Legacy fallback (read-only compatibility).
-        "min_range_pct": 1.0,
-        "max_range_pct": 1.0,
     },
     "dgrid": {
         "notional_usd": 100.0,
@@ -454,7 +429,6 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "dgrid_range_on_variance_ratio": 1.15,
         "dgrid_spread_bp": 8.0,
         "dgrid_min_spread_bp": 2.0,
-        "dgrid_max_spread_bp": 50.0,
         "dgrid_short_window_points": 4,
         "dgrid_long_window_points": 12,
         "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT,
@@ -462,8 +436,6 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "rgrid_discretion": 0.06,
         "grid_reset_threshold_pct": 0.2,
         "rgrid_reset_threshold_pct": 0.2,
-        "grid_reset_timeout_seconds": 120,
-        "rgrid_reset_timeout_seconds": 120,
     },
     "mid": {
         "notional_usd": 100.0,
@@ -475,12 +447,6 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "sl_pct": MID_DEFAULT_SL_PCT,
         "min_spread_bp": -10.0,
         "max_spread_bp": 100.0,
-        "reference_mode": "mid",
-        "ema_fast_alpha": 0.45,
-        "ema_slow_alpha": 0.20,
-        "vol_window_points": 12,
-        "vol_sensitivity": 0.0,
-        "quote_ttl_seconds": 90,
         "directional_bias": 0.0,
         # MID-FIXED-DOLLAR-LIMITS (2026-12-23): 0 = AUTO. These were fixed
         # dollars ($60 / $75 / $10) regardless of size, so a $500 quote filled

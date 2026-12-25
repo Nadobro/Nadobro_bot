@@ -2324,7 +2324,6 @@ _STRATEGY_SETTINGS = {
     "min_spread_bp": ("Minimum spread", "bp"),
     "max_spread_bp": ("Maximum spread", "bp"),
     "dgrid_min_spread_bp": ("Minimum spread", "bp"),
-    "dgrid_max_spread_bp": ("Maximum spread", "bp"),
     "tp_pct": ("TP", "pct_off"),
     "sl_pct": ("SL", "pct_off"),
     "rgrid_take_profit_pct": ("TP", "pct_off"),

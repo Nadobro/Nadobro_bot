@@ -1204,7 +1204,7 @@ def _create_session(telegram_id: int, strategy: str, product: str, network: str,
                     "rgrid_spread_bp", "rgrid_stop_loss_pct", "rgrid_take_profit_pct",
                     "rgrid_discretion", "rgrid_reset_threshold_pct",
                     "dgrid_trend_on_variance_ratio", "dgrid_range_on_variance_ratio",
-                    "dgrid_spread_bp", "dgrid_min_spread_bp", "dgrid_max_spread_bp",
+                    "dgrid_spread_bp", "dgrid_min_spread_bp",
                     "dgrid_short_window_points", "dgrid_long_window_points",
                     "target_volume_usd", "funding_entry_mode", "fixed_margin_usd", "vol_direction",
                     # Delta Neutral (engine v2) settings.
@@ -3484,7 +3484,6 @@ def get_user_bot_status(telegram_id: int) -> dict:
         "rgrid_stop_loss_pct": state.get("rgrid_stop_loss_pct") or state.get("grid_stop_loss_pct") or state.get("sl_pct"),
         "rgrid_take_profit_pct": state.get("rgrid_take_profit_pct") or state.get("grid_take_profit_pct") or state.get("tp_pct"),
         "rgrid_reset_threshold_pct": state.get("rgrid_reset_threshold_pct") or state.get("grid_reset_threshold_pct"),
-        "rgrid_reset_timeout_seconds": state.get("rgrid_reset_timeout_seconds") or state.get("grid_reset_timeout_seconds"),
         "rgrid_discretion": state.get("rgrid_discretion") or state.get("grid_discretion"),
         # Trigger Reverse Grid ladder telemetry (rgrid standalone; dgrid's trend
         # phase emits the same grid_* keys while its delegate runs).

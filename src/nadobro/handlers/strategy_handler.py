@@ -33,6 +33,7 @@ from src.nadobro.users.settings_service import (
     get_user_settings,
     update_user_settings,
 )
+from src.nadobro.strategy.market_maker_plan import needed_balance
 from src.nadobro.strategy.strategy_pending_input import persist_strategy_pending_input
 from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS, sl_tp_field
 from src.nadobro.users.user_service import get_user_readonly_client, get_user_wallet_info, get_user, ensure_active_wallet_ready
@@ -1083,20 +1084,19 @@ async def _handle_strategy(query, data, context, telegram_id):
             return
         if strategy_id == "vol" and field not in {"tp_pct", "sl_pct", "session_margin_usd", "target_volume_usd"}:
             return
-        if (strategy_id, field) in _REMOVED_FIELDS:
+        if (_tab := _removed_field_tab(strategy_id, field)):
             await _handle_strategy(
-                query, f"strategy:config_section:{strategy_id}:{_REMOVED_FIELDS[strategy_id, field]}",
-                context, telegram_id)
+                query, f"strategy:config_section:{strategy_id}:{_tab}", context, telegram_id)
             return
         allowed_numeric_fields = {
             "notional_usd", "spread_bp", "interval_seconds", "tp_pct", "sl_pct",
-            "levels", "min_range_pct", "max_range_pct", "threshold_bp", "close_offset_bp",
+            "levels",
             "cycle_notional_usd", "session_notional_cap_usd", "inventory_soft_limit_usd",
             "inventory_hard_limit_usd", "expected_budget_usd",
-            "quote_ttl_seconds", "min_spread_bp", "max_spread_bp", "vol_sensitivity",
-            "grid_reset_threshold_pct", "grid_reset_timeout_seconds",
+            "min_spread_bp", "max_spread_bp",
+            "grid_reset_threshold_pct",
             "rgrid_spread_bp", "rgrid_stop_loss_pct", "rgrid_take_profit_pct",
-            "rgrid_reset_threshold_pct", "rgrid_reset_timeout_seconds", "rgrid_discretion",
+            "rgrid_reset_threshold_pct", "rgrid_discretion",
             # Reverse Grid chop protection (1 = stand down until a trend confirms —
             # the default; 0 = quote in every regime, at the user's own risk). The
             # engine reads it live (engine_runtime maps rgrid_chop_stand_down ->
@@ -1108,7 +1108,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             # (rgrid standalone AND D-Grid's trend phase) and re-read live.
             "rgrid_stop_pct", "rgrid_trail_pct",
             "dgrid_trend_on_variance_ratio", "dgrid_range_on_variance_ratio",
-            "dgrid_spread_bp", "dgrid_min_spread_bp", "dgrid_max_spread_bp",
+            "dgrid_spread_bp", "dgrid_min_spread_bp",
             "dgrid_short_window_points", "dgrid_long_window_points",
             # D-Grid regime knobs the engine already reads (and refreshes live via
             # _apply_dgrid_controller_config): sustained-drift trend filter (% over
@@ -1172,36 +1172,27 @@ async def _handle_strategy(query, data, context, telegram_id):
             "session_margin_usd": (100, 500),
             "target_volume_usd": (100, 100000000),
             "levels": (1, 20),
-            "min_range_pct": (0.1, 20),
-            "max_range_pct": (0.1, 40),
-            "threshold_bp": (0, 500),
-            "close_offset_bp": (1, 1000),
             "cycle_notional_usd": (1, 1000000),
             "session_notional_cap_usd": (0, 10000000),
             "inventory_soft_limit_usd": (0, 1000000),
             "inventory_hard_limit_usd": (0, 1000000),
             "expected_budget_usd": (0, 1000000),
-            "quote_ttl_seconds": (5, 86400),
             "min_spread_bp": (0.1, 200),
             "max_spread_bp": (0.1, 500),
-            "vol_sensitivity": (0.0, 1.0),
             # Soft-reset drift band. Grid re-anchors on SMALL drifts (it is a
             # spread-capture book that must stay near the last fill), so 1% is
             # the ceiling; RGrid follows trends and needs a much wider band.
             "grid_reset_threshold_pct": (0.05, 1.0),
-            "grid_reset_timeout_seconds": (15, 86400),
             "rgrid_spread_bp": (0.1, 200),
             "rgrid_stop_loss_pct": SL_LIMITS,
             "rgrid_take_profit_pct": TP_LIMITS,
             "rgrid_reset_threshold_pct": (0.1, 10.0),
-            "rgrid_reset_timeout_seconds": (15, 86400),
             "rgrid_discretion": (0.01, 0.5),
             "rgrid_chop_stand_down": (0, 1),
             "dgrid_trend_on_variance_ratio": (1.0, 5.0),
             "dgrid_range_on_variance_ratio": (0.1, 2.0),
             "dgrid_spread_bp": (0.1, 200.0),
             "dgrid_min_spread_bp": (0.0, 50.0),
-            "dgrid_max_spread_bp": (1.0, 200.0),
             "dgrid_short_window_points": (2, 50),
             "dgrid_long_window_points": (4, 200),
             "dgrid_trend_follow": (0, 1),
@@ -1250,7 +1241,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             return      # neither "until stopped" nor a whole minute
         int_fields = {
             "interval_seconds", "levels", "max_open_orders",
-            "auto_close_on_maintenance", "is_long_bias", "rgrid_reset_timeout_seconds",
+            "auto_close_on_maintenance", "is_long_bias",
             "dn_hold_seconds", "dn_cycles", "dn_cycle_gap_seconds", "mm_leverage_override",
             "fill_anchored", "mm_duration_minutes", "twap_pause_move_bp",
             "rgrid_chop_stand_down", "dgrid_trend_follow", "dgrid_flip_confirm_ticks",
@@ -1285,8 +1276,11 @@ async def _handle_strategy(query, data, context, telegram_id):
         raw_value = parts[4]
         if strategy_id not in supported:
             return
+        if (_tab := _removed_field_tab(strategy_id, field)):
+            await _handle_strategy(
+                query, f"strategy:config_section:{strategy_id}:{_tab}", context, telegram_id)
+            return
         allowed_text = {
-            "reference_mode": {"mid", "ema_fast", "ema_slow"},
             "directional_bias": {"neutral", "long_bias", "short_bias"},
             "vol_direction": {"long", "short"},
             "funding_entry_mode": {"wait", "enter_anyway"},
@@ -1337,18 +1331,18 @@ async def _handle_strategy(query, data, context, telegram_id):
             return
         allowed_inputs = (
             "notional_usd", "spread_bp", "interval_seconds", "tp_pct", "sl_pct",
-            "levels", "min_range_pct", "max_range_pct", "threshold_bp", "close_offset_bp",
+            "levels",
             "cycle_notional_usd", "inventory_soft_limit_usd",
             "inventory_hard_limit_usd", "expected_budget_usd",
-            "quote_ttl_seconds", "min_spread_bp", "max_spread_bp", "vol_sensitivity",
+            "min_spread_bp", "max_spread_bp",
             "rgrid_spread_bp", "rgrid_stop_loss_pct", "rgrid_take_profit_pct",
-            "rgrid_reset_threshold_pct", "rgrid_reset_timeout_seconds", "rgrid_discretion",
+            "rgrid_reset_threshold_pct", "rgrid_discretion",
             "rgrid_stop_pct", "rgrid_trail_pct",
             "dgrid_trend_on_variance_ratio", "dgrid_range_on_variance_ratio",
-            "dgrid_spread_bp", "dgrid_min_spread_bp", "dgrid_max_spread_bp",
+            "dgrid_spread_bp", "dgrid_min_spread_bp",
             "dgrid_short_window_points", "dgrid_long_window_points",
             "dgrid_trend_drift_pct", "dgrid_flip_confirm_ticks",
-            "grid_reset_threshold_pct", "grid_reset_timeout_seconds",
+            "grid_reset_threshold_pct",
             "directional_bias", "mm_leverage_override", "mm_duration_minutes",
             "twap_pause_move_bp",
             # Volume Bot (spot) custom inputs.
@@ -1358,10 +1352,9 @@ async def _handle_strategy(query, data, context, telegram_id):
         )
         if strategy_id == "vol" and field not in {"tp_pct", "sl_pct", "session_margin_usd", "target_volume_usd"}:
             return
-        if field == "session_notional_cap_usd" or (strategy_id, field) in _REMOVED_FIELDS:
+        if (_tab := "risk" if field == "session_notional_cap_usd" else _removed_field_tab(strategy_id, field)):
             # config-grid-session-cap-inert: a card sent before the button went away.
             # Nothing enforced the number, so redraw the card without the button.
-            _tab = _REMOVED_FIELDS.get((strategy_id, field), "risk")
             await _handle_strategy(
                 query, f"strategy:config_section:{strategy_id}:{_tab}", context, telegram_id)
             return
@@ -1386,31 +1379,22 @@ async def _handle_strategy(query, data, context, telegram_id):
             "tp_pct": "Enter take profit % \\(example: `1\\.2`\\)",
             "sl_pct": "Enter stop loss % \\(example: `0\\.7`\\)",
             "levels": "Enter grid levels \\(example: `4`\\)",
-            "min_range_pct": "Enter min range % \\(example: `1\\.0`\\)",
-            "max_range_pct": "Enter max range % \\(example: `2\\.0`\\)",
-            "threshold_bp": "Enter threshold in bps \\(example: `0` to disable, or `12`\\)",
-            "close_offset_bp": "Enter close offset in bps \\(example: `25`\\)",
             "cycle_notional_usd": "Enter per\\-cycle budget in USD \\(usually same as margin\\)",
             "inventory_soft_limit_usd": "Enter inventory soft limit in USD \\(example: `45`\\)",
             "inventory_hard_limit_usd": "Enter inventory hard limit in USD \\(example: `60`\\)",
             "expected_budget_usd": "Enter expected loss\\-and\\-cost budget in USD \\(example: `10`, or `0` to disable\\)",
-            "quote_ttl_seconds": "Enter quote TTL seconds \\(example: `90`\\)",
             "min_spread_bp": "Enter minimum spread in bps \\(example: `2`\\)",
             "max_spread_bp": "Enter maximum spread in bps \\(example: `20`\\)",
-            "vol_sensitivity": "Enter volatility sensitivity \\(example: `0\\.02`\\)",
             "grid_reset_threshold_pct": "Enter GRID reset threshold % \\(example: `0\\.8`\\)",
-            "grid_reset_timeout_seconds": "Enter GRID reset timeout seconds \\(example: `120`\\)",
             "rgrid_spread_bp": "Enter RGRID spread in bps \\(example: `10`\\)",
             "rgrid_stop_loss_pct": "Enter RGRID PnL stop loss % of margin \\(example: `0\\.8`\\)",
             "rgrid_take_profit_pct": "Enter RGRID PnL take profit % of margin \\(example: `1\\.2`\\)",
             "rgrid_reset_threshold_pct": "Enter RGRID reset threshold % \\(example: `1\\.0`\\)",
-            "rgrid_reset_timeout_seconds": "Enter RGRID reset timeout seconds \\(example: `120`\\)",
             "rgrid_discretion": "Enter RGRID discretion \\(example: `0\\.06`\\)",
             "dgrid_trend_on_variance_ratio": "Enter DGRID trend switch variance ratio \\(example: `1\\.25`\\)",
             "dgrid_range_on_variance_ratio": "Enter DGRID range switch variance ratio \\(example: `1\\.15`\\)",
             "dgrid_spread_bp": "Enter DGRID spread in bps \\(example: `8`\\)",
             "dgrid_min_spread_bp": "Enter DGRID minimum spread in bps \\(example: `2`\\)",
-            "dgrid_max_spread_bp": "Enter DGRID maximum spread in bps \\(example: `50`\\)",
             "dgrid_short_window_points": "Enter DGRID short volatility window points \\(example: `4`\\)",
             "dgrid_long_window_points": "Enter DGRID long volatility window points \\(example: `12`\\)",
             "rgrid_stop_pct": "Enter RGRID stop distance % of price \\(`0` \\= auto, 2 × step; example: `0\\.5`\\)",
@@ -1782,8 +1766,6 @@ def _fmt_strategy_config_text(strategy: str, conf: dict, network: str) -> str:
 
     notional = float(conf.get("notional_usd", 100.0))
     spread_bp = float(conf.get("spread_bp", 5.0))
-    if strategy == "rgrid":
-        spread_bp = float(conf.get("rgrid_spread_bp", conf.get("grid_spread_bp", spread_bp)))
     interval_seconds = int(conf.get("interval_seconds", 60))
     tp_pct = float(conf.get("tp_pct", 1.0))
     sl_pct = float(conf.get("sl_pct", _default_sl_pct(strategy)))
@@ -1793,50 +1775,9 @@ def _fmt_strategy_config_text(strategy: str, conf: dict, network: str) -> str:
         f"Margin: *{escape_md(f'${notional:,.2f}')}* · Spread: *{escape_md(f'{spread_bp:.1f} bp')}*\n"
         f"Interval: *{escape_md(f'{interval_seconds}s')}*"
     )
-    if strategy != "rgrid":
-        base += f" · TP/SL: *{escape_md(f'{tp_pct:.2f}%/{sl_pct:.2f}%')}*"
-    base += "\n\n"
+    base += f" · TP/SL: *{escape_md(f'{tp_pct:.2f}%/{sl_pct:.2f}%')}*\n\n"
     extra = ""
-    if strategy == "rgrid":
-        grid_sl = float(conf.get("rgrid_stop_loss_pct", conf.get("grid_stop_loss_pct", sl_pct)))
-        grid_tp = float(conf.get("rgrid_take_profit_pct", conf.get("grid_take_profit_pct", tp_pct)))
-        grid_discretion = float(conf.get("rgrid_discretion", conf.get("grid_discretion", 0.06)))
-        reset_threshold = float(conf.get("rgrid_reset_threshold_pct", conf.get("grid_reset_threshold_pct", 0.2)))
-        reset_timeout = int(conf.get("rgrid_reset_timeout_seconds", conf.get("grid_reset_timeout_seconds", 120)))
-        spread_hint = "Reverse breakout width"
-        extra = (
-            f"Reverse Levels: *{escape_md(str(int(conf.get('levels', 4))))}* \\| "
-            f"Spread mode: *{escape_md(spread_hint)}*\n"
-            f"PnL SL/TP: *{escape_md(f'{grid_sl:.2f}% / {grid_tp:.2f}%')}* \\| "
-            f"Reset: *{escape_md(f'{reset_threshold:.2f}% / {reset_timeout}s')}*\n"
-            f"Discretion: *{escape_md(f'{grid_discretion:.2f}')}*\n\n"
-        )
-    elif strategy == "dgrid":
-        trend_on = float(conf.get("dgrid_trend_on_variance_ratio", 1.25))
-        range_on = float(conf.get("dgrid_range_on_variance_ratio", 1.15))
-        dgrid_spread = float(conf.get("dgrid_spread_bp", conf.get("spread_bp", 8.0)))
-        extra = (
-            f"Auto phase: *GRID ⇄ RGRID* \\| Variance: *{escape_md(f'{range_on:.2f} / {trend_on:.2f}')}*\n"
-            f"Spread: *{escape_md(f'{dgrid_spread:.1f} bp')}*\n\n"
-        )
-    elif strategy == "grid":
-        threshold = f"{float(conf.get('threshold_bp', 12.0)):.1f} bp"
-        close_offset = f"{float(conf.get('close_offset_bp', 24.0)):.1f} bp"
-        ref_mode = str(conf.get("reference_mode", "ema_fast")).upper()
-        bias = str(conf.get("directional_bias", "neutral")).upper()
-        cycle_notional = float(conf.get("cycle_notional_usd", notional))
-        inv_soft = float(conf.get("inventory_soft_limit_usd", notional * 0.6))
-        quote_ttl = int(conf.get("quote_ttl_seconds", 90))
-        min_spread = float(conf.get("min_spread_bp", 2.0))
-        vol_sensitivity = float(conf.get("vol_sensitivity", 0.02))
-        extra = (
-            f"Move to quote: *{escape_md(threshold)}* · Close offset: *{escape_md(close_offset)}*\n"
-            f"Ref: *{escape_md(ref_mode)}* · Bias: *{escape_md(bias)}*\n"
-            f"Per\\-cycle budget: *{escape_md(f'${cycle_notional:,.0f}')}*\n"
-            f"Inventory limit: *{escape_md(f'${inv_soft:,.0f}')}* · Quote TTL: *{escape_md(f'{quote_ttl}s')}*\n"
-            f"Min spread: *{escape_md(f'{min_spread:.1f} bp')}* · Vol: *{escape_md(f'{vol_sensitivity:.3f}')}*\n\n"
-        )
-    elif strategy == "dn":
+    if strategy == "dn":
         auto_close = "ON" if float(conf.get("auto_close_on_maintenance", 1) or 0) >= 0.5 else "OFF"
         leg_size = float(conf.get("fixed_margin_usd", conf.get("notional_usd", 100.0)) or 100.0)
         hold_s = int(conf.get("dn_hold_seconds", 3600) or 3600)
@@ -1856,9 +1797,21 @@ def _strategy_config_default_section(strategy: str) -> str:
     return "risk" if strategy == "vol" else "setup"
 
 
-# Buttons an old card may still carry -> the tab to redraw. The Max Spread bounded an
-# auto-spread no Grid or D-Grid run can reach (config-grid-spread-band-dead).
-_REMOVED_FIELDS = {("grid", "max_spread_bp"): "execution", ("dgrid", "dgrid_max_spread_bp"): "regime"}
+# Settings that no engine reads. A card sent long ago may still carry their buttons.
+_REMOVED_FIELDS = frozenset({
+    "threshold_bp", "close_offset_bp", "reference_mode", "vol_sensitivity", "quote_ttl_seconds",
+    "min_range_pct", "max_range_pct", "grid_reset_timeout_seconds", "rgrid_reset_timeout_seconds",
+})
+
+
+def _removed_field_tab(strategy: str, field: str) -> str | None:
+    """The tab to redraw for the button of a setting that is gone, or None. The Max Spread
+    bounded an automatic spread no Grid or D-Grid run can reach (config-grid-spread-band-dead)."""
+    if (strategy, field) == ("grid", "max_spread_bp"):
+        return "execution"
+    if (strategy, field) == ("dgrid", "dgrid_max_spread_bp"):
+        return "regime"
+    return _strategy_config_default_section(strategy) if field in _REMOVED_FIELDS else None
 
 
 _NO_TREND_NOTE = (
@@ -1915,8 +1868,7 @@ def _strategy_section_for_field(strategy: str, field: str) -> str:
             return "risk"
         return "setup"
     if strategy == "rgrid":
-        if field in {"rgrid_stop_pct", "rgrid_trail_pct",
-                     "rgrid_reset_threshold_pct", "rgrid_reset_timeout_seconds", "rgrid_discretion"}:
+        if field in {"rgrid_stop_pct", "rgrid_trail_pct", "rgrid_reset_threshold_pct", "rgrid_discretion"}:
             return "exits"
         if field in {"rgrid_stop_loss_pct", "rgrid_take_profit_pct"}:
             return "risk"
@@ -2522,11 +2474,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
     sl_pct = float(conf.get("sl_pct", _default_sl_pct(strategy)))
 
     if strategy == "grid":
-        # Fill-anchored Grid reads NONE of threshold_bp / close_offset_bp /
-        # reference_mode / quote_ttl_seconds / inventory_soft_limit_usd /
-        # cycle_notional_usd — yet all of them were rendered here, and the
-        # Execution tab's text described knobs its own keyboard had already
-        # replaced with the spread band. Only live values appear now.
+        # Only values the engine reads appear here.
         from src.nadobro.quant.mm_quote_math import _resolve_directional_bias_value
 
         try:
@@ -3785,10 +3733,8 @@ def _build_strategy_preview_text(
         # margin itself (ui-dgrid-required-margin-understated).
         # tests/handlers/test_start_card_margin_and_markup.py holds the two together.
         required_margin = margin_usd if margin_usd > 0 else cycle_notional_cfg / max(1.0, leverage)
-        inventory_soft_limit = float(conf.get("inventory_soft_limit_usd") or margin_usd * 0.6)
-        recommended_available = (
-            required_margin + inventory_soft_limit / max(leverage, 1.0) + max(5.0, required_margin * 0.20)
-        )
+        recommended_available = needed_balance(
+            required_margin, leverage, float(conf.get("inventory_soft_limit_usd") or 0.0))
         if not wallet_ready:
             warning = "⚠️ Open Wallet to link your 1CT signer and fund this mode\\."
         elif available_margin + 1e-9 < recommended_available:
@@ -3974,7 +3920,6 @@ def _build_strategy_preview_text(
         levels = int(conf.get("levels", 2) or 2)
         _step_txt = f"{_running_step_bp('grid', conf):.1f}bp"
         reset_threshold = float(conf.get("grid_reset_threshold_pct", 0.8))
-        reset_timeout = int(conf.get("grid_reset_timeout_seconds", 120))
         if _stats_owner and not _snapshot_applied:
             session_volume = float(bot_status.get("session_notional_done_usd") or session_volume)
         return (
@@ -3994,7 +3939,7 @@ def _build_strategy_preview_text(
             f"• Spread: *{escape_md(_ladder_spread_text('grid', run_conf))}*\n"
             f"• Timing: *{escape_md(_interval_text(strategy_id, interval_seconds))}*\n"
             f"• Leverage: *{escape_md(f'MAX ({leverage:.0f}x per-asset)')}*\n"
-            f"• Reset: *{escape_md(f'{reset_threshold:.2f}% / {reset_timeout}s')}*\n"
+            f"• Reset: *{escape_md(f'{reset_threshold:.2f}%')}*\n"
             f"• TP/SL: *{escape_md(f'{tp_pct:.1f}% / {sl_pct:.1f}%')}*\n\n"
             "📊 *Statistics*\n"
             f"• Total Volume: *{escape_md(_fmt_usd(session_volume))}*\n"
