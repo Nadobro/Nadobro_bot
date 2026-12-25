@@ -22,6 +22,7 @@ _TRANSIENT_USER_DATA_KEYS = (
     "pending_bro_input",
     "pending_copy_wallet",
     "pending_admin_copy_wallet",
+    "pending_copy_exit",
     "pending_referral_claim",
     "wallet_flow",
     "wallet_linked_signer_pk",
@@ -120,7 +121,7 @@ def pause_trade_card_input(context: CallbackContext | None, paused: bool = True)
 # Agent's budget, and a typed trade became a wallet address.
 _TYPED_PROMPT_KEYS = (
     "pending_alert", "pending_question", "pending_bro_input", "pending_copy_wallet",
-    "pending_admin_copy_wallet", "vault_pending_amount",
+    "pending_admin_copy_wallet", "pending_copy_exit", "vault_pending_amount",
 )
 
 

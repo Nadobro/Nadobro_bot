@@ -555,6 +555,9 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
         return
 
+    if await _handle_pending_copy_exit(update, context, telegram_id, text):
+        return
+
     relay_result = await relay_user_reply_to_lowiqpts(context, update.effective_chat.id, text)
     if relay_result.get("handled"):
         if relay_result.get("cancelled"):
@@ -2535,6 +2538,43 @@ async def _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
         f"{prefix} {escape_md(msg)}",
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=persistent_menu_kb(),
+    )
+    return True
+
+
+async def _handle_pending_copy_exit(update, context, telegram_id, text):
+    """A typed SL or TP percentage for one running copy (armed by copy:exits)."""
+    pending = context.user_data.get("pending_copy_exit")
+    if not pending:
+        return False
+    try:
+        pct = float(text.strip().removesuffix("%"))
+    except ValueError:
+        if await run_blocking(_is_chat_command, text, "mainnet"):
+            context.user_data.pop("pending_copy_exit", None)
+            return False
+        await _reply_loc(update.message,
+            "⚠️ Invalid value\\. Please enter a number\\. Example: `1\\.2`",
+            parse_mode=ParseMode.MARKDOWN_V2,
+        )
+        return True
+
+    from src.nadobro.handlers.copy_handler import copy_exits_text
+    from src.nadobro.handlers.keyboards import copy_dashboard_kb, copy_exits_kb
+    from src.nadobro.trading.copy_service import get_user_copies, set_copy_exit
+
+    mirror_id = pending["mirror_id"]
+    ok, msg = await run_blocking(set_copy_exit, telegram_id, mirror_id, pending["field"], pct)
+    mirrors = await run_blocking(get_user_copies, telegram_id)
+    copy = next((m for m in mirrors if m["mirror_id"] == mirror_id and not m["stop_requested"]), None)
+    if ok or copy is None:       # a wrong number may be typed again
+        context.user_data.pop("pending_copy_exit", None)
+    note = f"{'✅' if ok else '⚠️'} {escape_md(msg)}"
+    await _reply_loc(update.message,
+        f"{note}\n\n{copy_exits_text(copy)}" if ok and copy else note,
+        parse_mode=ParseMode.MARKDOWN_V2,
+        reply_markup=copy_exits_kb(copy) if ok and copy else (
+            None if copy else copy_dashboard_kb(mirrors, lang=get_active_language())),
     )
     return True
 

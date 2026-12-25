@@ -10,7 +10,7 @@ import logging
 import secrets
 
 from src.nadobro.handlers.formatters import escape_md
-from src.nadobro.handlers.keyboards import back_kb, copy_hub_kb, copy_trader_preview_kb, copy_budget_kb, copy_risk_kb, copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_admin_menu_kb, copy_leaderboard_kb, copy_lb_trader_kb, copy_clear_selections_kb
+from src.nadobro.handlers.keyboards import back_kb, copy_hub_kb, copy_trader_preview_kb, copy_budget_kb, copy_risk_kb, copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_exits_kb, copy_admin_menu_kb, copy_leaderboard_kb, copy_lb_trader_kb, copy_clear_selections_kb
 from src.nadobro.i18n import localize_text, get_active_language
 from src.nadobro.users.admin_service import is_admin
 from src.nadobro.core.async_utils import run_blocking
@@ -87,10 +87,39 @@ def _leader_snapshot_line(trader: dict) -> str | None:
     return "  Leader 30d: " + " \\| ".join(parts)
 
 
+def _exit_text(copy: dict, field: str) -> str:
+    """The SL or TP of a copy in MarkdownV2: "5% (-$10.00)" or "off"."""
+    from src.nadobro.trading.copy_service import exit_value
+
+    pct = copy["cumulative_stop_loss_pct" if field == "sl" else "cumulative_take_profit_pct"]
+    return escape_md(exit_value(field, float(pct or 0.0), float(copy["budget_usd"])) or localize_text("off"))
+
+
+def copy_exits_text(copy: dict) -> str:
+    """The SL / TP card of one running or paused copy, localized MarkdownV2."""
+    budget, net = float(copy["budget_usd"]), float(copy["net_pnl"])
+    pct = f" ({net / budget * 100.0:+.1f}%)" if budget > 0 else ""
+    text = localize_text(
+        "🛡 *Stop loss and take profit*\n\nTrader: *{trader}*\nBudget: *{budget}*\nResult so far: *{net}*\n"
+        "Stop loss: *{sl}*\nTake profit: *{tp}*\n\n"
+        "Both are a percentage of the budget of this copy\\. The result is the profit or loss of its open and "
+        "closed positions, minus fees and funding\\. A new number applies from the next check, in about "
+        "30 seconds\\. If the copy is already past it, its positions are closed then\\."
+    ).format(
+        trader=escape_md(copy["trader_label"]), budget=escape_md(f"${budget:,.0f}"),
+        net=escape_md(f"{'-' if net < 0 else '+'}${abs(net):,.2f}{pct}"),
+        sl=_exit_text(copy, "sl"), tp=_exit_text(copy, "tp"),
+    )
+    if copy["paused"]:
+        text += "\n\n" + localize_text(
+            "⏸ This copy is paused: neither of them is checked until you resume it\\.")
+    return text
+
+
 async def _handle_copy(query, data, context, telegram_id):
     from src.nadobro.trading.copy_service import (
         get_available_traders, get_user_copies, start_copy, stop_copy,
-        pause_copy, resume_copy, get_trader_stats, get_trader_preview,
+        pause_copy, resume_copy, set_copy_exit, get_trader_stats, get_trader_preview,
         clear_saved_copy_traders,
     )
     from src.nadobro.users.admin_service import (
@@ -583,6 +612,39 @@ async def _handle_copy(query, data, context, telegram_id):
             reply_markup=copy_dashboard_kb(mirrors, lang=get_active_language()),
         )
 
+    elif action == "exits" and len(parts) >= 3:
+        # copy:exits:{mirror_id}[:{sl|tp}[:{pct}]] - the card, a typed value, a tapped value
+        mirror_id = int(parts[2])
+        field = parts[3] if len(parts) >= 4 and parts[3] in ("sl", "tp") else None
+        note = ""
+        if field and len(parts) >= 5:
+            ok, msg = await run_blocking(set_copy_exit, telegram_id, mirror_id, field, float(parts[4]))
+            note = f"{'✅' if ok else '⚠️'} {escape_md(msg)}\n\n"
+        mirrors = await run_blocking(get_user_copies, telegram_id)
+        copy = next((m for m in mirrors if m["mirror_id"] == mirror_id and not m["stop_requested"]), None)
+        if copy is None:
+            await _edit_loc(query,
+                "⚠️ This copy has stopped or is closing its positions\\. Nothing was changed\\.",
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=copy_dashboard_kb(mirrors, lang=get_active_language()),
+            )
+            return
+        if field and len(parts) == 4:
+            context.user_data["pending_copy_exit"] = {"mirror_id": mirror_id, "field": field}
+            await _edit_loc(query,
+                "✏️ Send the stop loss for *{trader}* in % of its {budget} budget, for example `7\\.5`\\. "
+                "Send `0` to switch it off\\.\n\nNow: *{now}*" if field == "sl" else
+                "✏️ Send the take profit for *{trader}* in % of its {budget} budget, for example `50`\\. "
+                "Send `0` to switch it off\\.\n\nNow: *{now}*",
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=back_kb(f"copy:exits:{mirror_id}"),
+                trader=escape_md(copy["trader_label"]), now=_exit_text(copy, field),
+                budget=escape_md(f"${float(copy['budget_usd']):,.0f}"),
+            )
+            return
+        await _edit_loc(query, note + copy_exits_text(copy),
+                        parse_mode=ParseMode.MARKDOWN_V2, reply_markup=copy_exits_kb(copy))
+
     elif action == "dashboard":
         mirrors = await run_blocking(get_user_copies, telegram_id)
         lang = get_active_language()
@@ -611,7 +673,8 @@ async def _handle_copy(query, data, context, telegram_id):
                     f"  {l_alloc}: ${float(m.get('total_allocated_usd', 0) or 0):.0f} \\| "
                     f"{l_margin}: ${float(m.get('margin_per_trade', 0) or 0):.0f} \\| {l_lev}: {float(m.get('max_leverage', 0) or 0):.0f}x\n"
                     f"  {l_positions}: {int(m.get('open_positions', 0) or 0)}\n"
-                    f"  {l_pnl}: *{pnl_str}*"
+                    f"  {l_pnl}: *{pnl_str}*\n"
+                    f"  {localize_text('SL', lang)}: {_exit_text(m, 'sl')} \\| {localize_text('TP', lang)}: {_exit_text(m, 'tp')}"
                 )
         else:
             lines = [localize_text("📋 *My Copy Trades*\n", lang), localize_text("You have no active copy mirrors\\.", lang)]
