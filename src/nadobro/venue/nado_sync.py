@@ -1555,7 +1555,7 @@ def _store_matches(
             session_id = _resolve_session_by_window(
                 user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
-            if session_id is not None and outside:
+            if session_id is not None and (outside or _no_trigger_of_the_runs(match, network, session_id)):
                 session_id = _session_of_outside_order(
                     match, session_id, user_id, network, product_id, digest, base_amount,
                     _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
@@ -1563,6 +1563,10 @@ def _store_matches(
             elif session_id is not None and not routed and _closes_what_others_hold(
                 session_id, user_id, network, product_id, base_amount, _timestamp_or_now(match.get("timestamp")),
             ):
+                # Tagged, or the ledger would still count what it closed as the user's.
+                from src.nadobro.trading.order_intents import link_digest_intent
+
+                link_digest_intent(digest, network, source="manual", product_id=int(product_id), outside=True)
                 session_id = None
             if session_id is not None:
                 # A window-recovered fill is an engine fill whose placement
@@ -1937,11 +1941,24 @@ def _placed_outside(match: dict[str, Any], network: str) -> bool:
     return builder != ours and not (builder == 0 and trigger == 1)
 
 
+def _no_trigger_of_the_runs(match: dict[str, Any], network: str, session_id: int) -> bool:
+    """Whether an untagged price trigger is to be judged by what it closed, like any order
+    from the Nado site: it can only close (a take profit or stop the user set there for the
+    whole position), or the run beside it has no trigger ladder that could have opened it."""
+    appendix = _appendix_of(match)
+    if appendix is None or (appendix >> 12) & 3 != 1 or _routed_by_the_bot(match, network):
+        return False
+    if (appendix >> 11) & 1:
+        return True
+    run = query_one("SELECT strategy FROM strategy_sessions WHERE id = %s", (int(session_id),)) or {}
+    return str(run.get("strategy") or "rgrid").lower() not in ("rgrid", "dgrid")
+
+
 def _session_of_outside_order(
     match: dict[str, Any], session_id: int, user_id: int, network: str, product_id: int, digest: str,
     base: Decimal, ts: Any, *, subaccount: str | None,
 ) -> int | None:
-    """Whose an order placed outside Nadobro is, while a run trades its market: the run's
+    """Whose an order not known to be the bot's is, while a run trades its market: the run's
     session when it closes what the run holds (that result is the run's), else None, the
     user's own position. Decided on its first fill and kept as a tag, so that the ledger,
     the result, Stop, every close and the later fills read one answer.
@@ -1965,8 +1982,10 @@ def _session_of_outside_order(
     reduce_only, held = bool((_appendix_of(match) or 0) >> 11 & 1), run + other
     if reduce_only and held * order < 0:
         order = max(order, -held) if order < 0 else min(order, -held)      # it cannot do more
-    ends_both = False
-    if not (other * order < 0 and abs(order) <= abs(other) * Decimal("1.01")):
+    # Exactly the whole position: the run's part ends too, however small it is beside theirs.
+    ends_both = other * order < 0 and abs(order) > abs(other) and abs(order + held) <= abs(order) / 10 ** 6
+    # One that adds to the account's position closes nothing, whatever its size.
+    if not ends_both and held * order <= 0 and not (other * order < 0 and abs(order) <= abs(other) * Decimal("1.01")):
         closed = _session_of_close(
             user_id, network, product_id, digest, order_base=order, filled_base=base if reduce_only else None,
             tagged_session=None, source="manual", intent_found=True, ts=ts, subaccount=subaccount,

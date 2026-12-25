@@ -108,9 +108,15 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
     product_id = get_product_id(product, network=network)
     if not session_id or product_id is None:
         return None
+
+    def _ledger() -> tuple[float, float, float] | None:
+        ledger = live_session.run_ledger(telegram_id, network, session)
+        # What stood on the market before the run started is not the run's either.
+        return ledger and (ledger[0] + live_session._session_baseline(session)[0], *ledger[1:])
+
     try:
         session = get_strategy_session_by_id(session_id) or {}
-        ledger = live_session.run_ledger(telegram_id, network, session)
+        ledger = _ledger()
         if ledger is None:
             return None
     except Exception:  # noqa: BLE001 - whose position it is cannot be told: nothing is closed, and it can be retried
@@ -147,7 +153,7 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
         try:
             confirmed = _record_unseen_fills(
                 telegram_id, network, session_id, may_rest=True, off_book=bool(orders.get("success")))
-            ledger = live_session.run_ledger(telegram_id, network, session)
+            ledger = _ledger()
         except Exception:  # noqa: BLE001 - unknown: nothing more is closed, and the user is told
             logger.warning("close: last fills unreadable session=%s", session_id, exc_info=True)
             confirmed = False
@@ -164,7 +170,7 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
             # A fill of the run's that is not recorded yet, or something the user just
             # opened? The archive says, a moment after the fill.
             record_new_fills(client, telegram_id, network, int(product_id))
-            ledger = live_session.run_ledger(telegram_id, network, session)
+            ledger = _ledger()
             start = net = _net()
             if time.monotonic() >= deadline:
                 break

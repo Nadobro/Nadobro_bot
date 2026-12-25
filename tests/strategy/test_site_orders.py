@@ -156,6 +156,15 @@ def test_an_opposite_position_opened_on_the_site_is_the_users(run, site, monkeyp
     assert _stop(run, monkeypatch)["success"] and run.venue.pos == pytest.approx(-0.42)
 
 
+def test_adding_to_an_opposite_position_closes_nothing(run, site):  # noqa: F811
+    """The account is short 0.42. Selling 0.08 more has exactly the size of the run."""
+    run.fill(SIZE, ENTRY, FEE)
+    site("short", -0.5)
+    site("more", -SIZE, minutes=190)
+    assert _rows("more")[0]["sid"] is None
+    assert ls.run_ledger(UID, NET, run.session())[2] == pytest.approx(SIZE)
+
+
 # -- closing --------------------------------------------------------------------------
 @pytest.mark.parametrize("base,appendix", [(-SIZE, 1), (-SIZE, 1 | REDUCE_ONLY), (-5.0, 1 | REDUCE_ONLY)])
 def test_closing_the_runs_position_on_the_site_is_the_runs_result(run, site, base, appendix):  # noqa: F811
@@ -190,7 +199,9 @@ def test_an_order_of_the_runs_that_lost_its_tag_is_still_closed(run, site, monke
 
 @pytest.mark.parametrize("appendix", [None, 1 | PRICE_TRIGGER])
 def test_unknown_counts_in_the_result_but_is_never_sold(run, site, monkeypatch, appendix):  # noqa: F811
-    """No appendix, or a price trigger: the bot's own triggers carry no builder id."""
+    """No appendix, or a price trigger beside a run with a trigger ladder: the bot's own
+    triggers carry no builder id."""
+    run.execute("UPDATE strategy_sessions SET strategy = 'rgrid' WHERE id = %s", (run.sid,))
     run.fill(SIZE, ENTRY, FEE)
     site("what", 0.5, appendix=appendix)
     _arrange(run, "live", ENTRY - 50)
@@ -206,6 +217,100 @@ def test_a_twap_is_never_the_bots(run, site):  # noqa: F811
     assert _ledger(run)[0] == pytest.approx(0.5)
 
 
+# -- take profits, stops and trigger orders the user set on the site ------------------
+def test_a_trigger_order_beside_a_run_without_a_ladder_is_the_users(run, site, monkeypatch):  # noqa: F811
+    run.fill(SIZE, ENTRY, FEE)
+    site("entry", 0.5, appendix=1 | PRICE_TRIGGER)
+    _arrange(run, "live", ENTRY - 30)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-2.4 - FEE)
+    assert run.rail() is None
+    assert _stop(run, monkeypatch)["success"] and run.venue.pos == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("appendix", [1 | REDUCE_ONLY | PRICE_TRIGGER, None])
+def test_the_users_position_ends_with_a_close_nobody_tagged(run, site, appendix):  # noqa: F811
+    """Its take profit fired, or its flags are unreadable. The ledger went on counting the
+    0.5, so a short opened later was the run's, and its volume held the close."""
+    run.fill(SIZE, ENTRY, FEE)
+    site("buy", 0.5)
+    site("tp", -0.5, ENTRY + 100, minutes=190, parts=(-0.2, -0.3), appendix=appendix)
+    assert ls.run_ledger(UID, NET, run.session())[0] == 0
+    site("short", -0.5, minutes=160)
+    _arrange(run, "live", ENTRY + 100)                  # the short loses $50
+    snap = run.snap()
+    assert snap["foreign_size"] == pytest.approx(-0.5)
+    assert snap["session_pnl_net"] == pytest.approx(8.0 - FEE)
+    assert snap["volume"] == pytest.approx(SIZE * ENTRY, abs=2 * FEE)
+
+
+def test_closing_everything_ends_a_run_that_is_small_beside_the_user(run, site):  # noqa: F811
+    run.fill(SIZE, ENTRY, FEE)
+    site("buy", 10.0)
+    site("all", -10.08, ENTRY - 10, minutes=150)
+    assert ls.run_ledger(UID, NET, run.session()) == (0.0, 0.0, pytest.approx(0.0))
+    _arrange(run, "live", ENTRY - 1000)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-0.8 - FEE) and run.rail() is None
+
+
+@pytest.mark.parametrize("strategy", ["grid", "rgrid"])
+@pytest.mark.parametrize("trigger", [0, PRICE_TRIGGER])
+def test_what_one_order_of_the_users_closed_stays_closed(run, site, strategy, trigger):  # noqa: F811
+    """The site shows one position of 0.58, and closing it ends both parts. The run's $0.80
+    loss is final: it went on moving with the price and stopped the run at any drop."""
+    run.execute("UPDATE strategy_sessions SET strategy = %s WHERE id = %s", (strategy, run.sid))
+    run.fill(SIZE, ENTRY, FEE)
+    site("buy", 0.5)
+    site("all", -0.58, ENTRY - 10, minutes=150, parts=(-0.3, -0.28), appendix=1 | REDUCE_ONLY | trigger)
+    for mid in (ENTRY - 1000, ENTRY + 2000):
+        _arrange(run, "live", mid)
+        snap = run.snap()
+        assert not snap["has_position"] and not snap["unrealized_estimated"]
+        assert snap["session_pnl_net"] == pytest.approx(-0.8 - FEE)
+        assert run.rail() is None
+    run.fill(SIZE, ENTRY - 20, FEE, minutes=100)        # and the run goes on
+    for source in ("live", "cross"):
+        _arrange(run, source, ENTRY - 120)
+        assert run.snap()["session_pnl_net"] == pytest.approx(-0.8 - 8.0 - 2 * FEE)
+
+
+# -- tags that came late or not at all ------------------------------------------------
+@pytest.mark.parametrize("source", ("desk", "copy"))
+def test_a_position_the_bot_knows_is_not_the_runs_is_never_sold(run, site, monkeypatch, source):  # noqa: F811
+    """The sync saw the fill before its tag, or only the copy's own record names it. It has
+    our builder id, and the time window gave it to the run."""
+    import json
+
+    run.fill(SIZE, ENTRY, FEE)
+    if source == "copy":
+        run.execute(
+            "INSERT INTO trades_mainnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+            "fill_price, status, order_digest, source) VALUES (%s, 2, 'BTC-PERP', 'MARKET', 'long', 0.5, 0.5, %s, %s, "
+            "'filled', '0xresult_other', 'copy')", (UID, ENTRY, ENTRY))
+    site("other", 0.5, appendix=ROUTED)
+    if source == "desk":
+        run.execute("INSERT INTO order_intents (intent_id, status, value, order_digest) VALUES (%s,'filled',%s::jsonb,%s)",
+                    ("t:0xresult_other", json.dumps({"source": "desk", "product_id": PID}), "0xresult_other"))
+    assert _stop(run, monkeypatch)["success"] and run.venue.pos == pytest.approx(0.5)
+
+
+# -- a position from before the run ---------------------------------------------------
+def test_a_position_from_before_the_run_is_left_at_once(run, monkeypatch):  # noqa: F811
+    """No fill since the start explains it, but the session says it was there: a stop has
+    nothing to wait for, and the user is told that it is theirs."""
+    import json
+
+    from src.nadobro.strategy import strategy_lifecycle as sl
+
+    run.execute("UPDATE strategy_sessions SET config_snapshot = %s::jsonb WHERE id = %s",
+                (json.dumps({"baseline_size": 0.5, "baseline_entry": ENTRY}), run.sid))
+    run.venue.pos, run.venue.balance = 0.5, -0.5 * ENTRY
+    run.fill(SIZE, ENTRY, FEE)
+    monkeypatch.setattr("src.nadobro.venue.nado_sync.record_new_fills", lambda *_a: pytest.fail("waited"))
+    monkeypatch.setattr(sl.time, "sleep", lambda *_a: pytest.fail("waited"))
+    res = _stop(run, monkeypatch)
+    assert res["left_open"] == pytest.approx(0.5) and not res["left_unsure"]
+
+
 # -- a fill the sync has not stored yet (it reads them every five minutes) ------------
 @pytest.mark.parametrize("base", (0.5, -0.5))
 def test_a_position_just_opened_on_the_site_does_not_stop_the_run(run, site, base):  # noqa: F811
@@ -216,14 +321,16 @@ def test_a_position_just_opened_on_the_site_does_not_stop_the_run(run, site, bas
     assert [r["sid"] for r in _rows("new")] == [None]
 
 
-def test_the_archive_can_be_a_moment_behind(run, site, monkeypatch):  # noqa: F811
-    """It answers without the fill: the run is judged on its own fills for a minute. If the
-    fill is still missing then, the size counts, so a loss is not hidden for good."""
+@pytest.mark.parametrize("answer", [[], None])
+def test_the_archive_can_be_a_moment_behind(run, site, monkeypatch, answer):  # noqa: F811
+    """It answers without the fill, or the read is refused: the run is judged on its own
+    fills for a minute. If the fill is still missing then, the size counts, so a loss is
+    not hidden for good."""
     import time
 
     run.fill(SIZE, ENTRY, FEE)
     site("new", 0.5, seen=False)
-    run.unseen.clear()
+    run.unseen = answer
     _arrange(run, "live", ENTRY - 30)
     assert run.rail() is None
     real = time.time

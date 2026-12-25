@@ -4564,15 +4564,14 @@ async def _evaluate_session_pnl_rail(
         _beyond_since.pop(sess.get("id"), None)
     elif time.time() - _beyond_since.setdefault(sess.get("id"), time.time()) < _FILL_LISTED_SECONDS:
         # A fill of the run's, or a position the user just opened on the Nado site? The
-        # newest fills say. When they show neither, the archive is a moment behind: until
-        # it must have caught up, the run is judged on what is known to be its own.
+        # newest fills say. When they show neither, the archive is a moment behind or was
+        # not read: until it must have caught up, the run is judged on what is known to be
+        # its own.
         from src.nadobro.venue.nado_sync import record_new_fills
 
-        if await run_blocking(record_new_fills, client, telegram_id, network, int(snap["product_id"])):
-            snap = await run_blocking(
-                get_live_session_snapshot, telegram_id, network, sess, state=state, client=client,
-                fills_read=True,
-            )
+        await run_blocking(record_new_fills, client, telegram_id, network, int(snap["product_id"]))
+        snap = await run_blocking(
+            get_live_session_snapshot, telegram_id, network, sess, state=state, client=client, fills_read=True)
     from src.nadobro.strategy.engine_runtime import note_run_venue_position
     note_run_venue_position(telegram_id, network, strategy, snap)
     if float(snap.get("margin") or 0.0) <= 0:
