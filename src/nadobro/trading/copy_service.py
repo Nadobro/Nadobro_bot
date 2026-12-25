@@ -1078,20 +1078,24 @@ async def _finish_boot_stand_down() -> Optional[int]:
             from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
             lines = [await run_blocking(_user_text, user_id, text) for text in (
-                "⏸ Copy trading paused (bot redeploy)",
-                "Redeploys never auto-resume trading. Your copy mirror(s) are paused until you resume them:",
+                "Copy trading is paused",
+                "Nadobro restarted and never starts copying again by itself. No new trades are copied until you resume:",
             )]
             rows = []
             for m in user_mirrors:
                 wallet = str(m.get("wallet_address") or "")
-                label = m.get("label") or (f"{wallet[:6]}...{wallet[-4:]}" if len(wallet) >= 10 else wallet)
+                label = str(m.get("label") or "")
+                if not label or wallet.startswith(label):       # the name a copy gets by itself
+                    label = f"{wallet[:6]}…{wallet[-4:]}"
                 still_open = await run_blocking(_paused_with_open, m)
                 lines.append(
-                    f"• {label} ({str(m.get('network', 'mainnet')).upper()})" + (still_open and f": {still_open}")
+                    f"• {label} ({str(m.get('network', 'mainnet')).capitalize()})" + (still_open and f": {still_open}")
                 )
+                resume, stop = [await run_blocking(_user_text, user_id, text, trader=label)
+                                for text in ("Resume {trader}", "Stop {trader}")]
                 rows.append([
-                    InlineKeyboardButton(f"▶ Resume {label}"[:60], callback_data=f"copy:resume:{m['id']}"),
-                    InlineKeyboardButton("🛑 Stop", callback_data=f"copy:stop:{m['id']}"),
+                    InlineKeyboardButton(resume[:60], callback_data=f"copy:resume:{m['id']}"),
+                    InlineKeyboardButton(stop[:60], callback_data=f"copy:stop:{m['id']}"),
                 ])
             await _notify_user(user_id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
         except Exception:  # noqa: BLE001 - notify is best-effort; the stand-down already happened

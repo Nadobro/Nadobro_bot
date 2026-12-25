@@ -43,6 +43,7 @@ WORDS: dict[str, dict[str, str]] = {
     "Holding  nothing": {"zh": "持有  无", "fr": "Détient  rien", "ar": "لديه  لا شيء", "ru": "Ничего не держит", "ko": "보유  없음"},
     "Closes  nothing": {"zh": "平仓  无", "fr": "Ferme  rien", "ar": "يغلق  لا شيء", "ru": "Ничего не закроет", "ko": "닫음  없음"},
     "Take profit  {profit}": {"zh": "止盈  {profit}", "fr": "Take profit  {profit}", "ar": "جني الأرباح  {profit}", "ru": "Тейк-профит  {profit}", "ko": "익절  {profit}"},
+    "Time limit  {limit}": {"zh": "时限  {limit}", "fr": "Durée max  {limit}", "ar": "الحد الزمني  {limit}", "ru": "Срок  {limit}", "ko": "시간 제한  {limit}"},
     "A fast market can pass the stop loss.": {"zh": "行情剧烈时，亏损可能超过止损。", "fr": "Un marché rapide peut dépasser le stop loss.", "ar": "في سوق سريع قد تتجاوز الخسارة وقف الخسارة.", "ru": "На быстром рынке убыток может превысить стоп-лосс.", "ko": "시장이 급변하면 손절을 넘어설 수 있습니다."},
     "**Take profit**": {"zh": "**止盈**", "fr": "**Take profit**", "ar": "**جني الأرباح**", "ru": "**Тейк-профит**", "ko": "**익절**"},
     "**Stop loss**": {"zh": "**止损**", "fr": "**Stop loss**", "ar": "**وقف الخسارة**", "ru": "**Стоп-лосс**", "ko": "**손절**"},

@@ -392,9 +392,11 @@ def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: 
                            AND (t.status IN ('filled', 'closed', 'partially_filled')
                                 OR t.submission_idx IS NOT NULL)
                            AND COALESCE(t.product_id, 0) IN (0, %s)
-                           -- Spares every rail pass a look at the user's whole history.
+                           -- Spares every rail pass a look at the user's whole history. Nado
+                           -- gives the time of a fill in whole seconds.
                            AND COALESCE(t.filled_at, t.created_at) >= COALESCE(
-                                (SELECT started_at FROM strategy_sessions WHERE id = %s), '-infinity'::timestamptz)
+                                (SELECT date_trunc('second', started_at) FROM strategy_sessions WHERE id = %s),
+                                '-infinity'::timestamptz)
                            AND (EXISTS (
                                 SELECT 1 FROM order_intents oi
                                  WHERE oi.order_digest = t.order_digest

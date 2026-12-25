@@ -540,6 +540,13 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Часть ордеров {coin}, возможно, ещё открыта",
         "ko": "일부 {coin} 주문이 아직 열려 있을 수 있음",
     },
+    "Still open  {size} bought": {
+        "zh": "仍未平仓  现货 {size}",
+        "fr": "Encore ouvert  {size} achetés",
+        "ar": "ما زال مفتوحًا  شراء {size}",
+        "ru": "Ещё открыто  покупка {size}",
+        "ko": "아직 열림  매수분 {size}",
+    },
     "Still open  {size} long, {value}": {
         "zh": "仍未平仓  {size} 多单，{value}",
         "fr": "Encore ouvert  {size} long, {value}",

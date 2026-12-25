@@ -7,12 +7,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "وقف الخسارة  {loss}",
         "ru": "Стоп-лосс  {loss}",
         "ko": "손절  {loss}"},
-    "Time limit  {limit}": {
-        "zh": "时限  {limit}",
-        "fr": "Durée max  {limit}",
-        "ar": "الحد الزمني  {limit}",
-        "ru": "Срок  {limit}",
-        "ko": "시간 제한  {limit}"},
     "While the price runs one way  {count} of {size} each way": {
         "zh": "单边行情时  买卖各 {count} 个，每个 {size}",
         "fr": "Quand le prix part dans un seul sens  {count} de {size} de chaque côté",

@@ -456,6 +456,8 @@ def test_a_position_says_what_is_known_about_its_stop_loss():
      "🔴 No bot is watching your BTC\nStill open  0.0012 BTC short, $120.00"),
     (Alert("restart", "Market Maker", "BTC", 0.0012, -120),
      "🔴 No bot is watching your BTC\nStill open  0.0012 BTC long, $120.00"),
+    (Alert("restart", "Volume", "BTC", 0.002),
+     "🔴 No bot is watching your BTC\nStill open  0.002 BTC bought"),
     (Alert("copy", copies=2, has_stop=False),
      "🔴 Copy trading is paused\nOpen copies  2, no stop loss, not following the trader's closes"),
     (Alert("copy", copies=2, has_stop=True),
@@ -467,6 +469,16 @@ def test_what_needs_the_user_comes_first_on_home(alert, said):
     s = home(bot=None, alerts=(alert,))
     assert text_of(s).split("\n\n")[1] == said
     assert buttons_of(s)[0] == "See what is open {blue}" and "Set up Market Maker" not in actions(s)
+
+
+def test_a_take_profit_and_a_time_limit_are_plain_lines_only_when_set():
+    ends = "Take profit  +$100.00\nTime limit  2h\nHolding"
+    run = replace(GRID, take_profit=100, time_limit=7200)
+    assert ends in text_of(running(run)) and ends in text_of(running(run, updated_at=AT - 240, now=AT))
+    assert ends in text_of(waiting(replace(REVERSE, take_profit=100, time_limit=7200)))
+    assert "<b>" not in running(run).text.split("\n\n")[-1]
+    for none in (running(), waiting(), running(replace(GRID, take_profit=0, time_limit=0))):
+        assert "Take profit" not in text_of(none) and "Time limit" not in text_of(none)
 
 
 def test_several_problems_have_one_button_and_each_its_own_line():
@@ -565,8 +577,10 @@ ALL = {
     "home alerts": (lambda n: home(bot=None, alerts=(
         Alert("stop", "Market Maker", "BTC", 0.0012, 120), Alert("stop", "Volume", "SOL"), Alert("stop", "Volume", "XRP", 0),
         Alert("restart", "Market Maker", "ETH", 0.25, 1010), Alert("restart", "Market Maker", "LINK", -7, 90),
-        Alert("copy", copies=2), Alert("copy", copies=3, has_stop=False)), **n),
-        ("0.0012 BTC", "Volume", "SOL", "XRP", "0.25 ETH", "$1,010.00", "7 LINK", "$90.00", "2", "3")),
+        Alert("restart", "Volume", "BNB", 0.5), Alert("copy", copies=2), Alert("copy", copies=3, has_stop=False)), **n),
+        ("0.0012 BTC", "Volume", "SOL", "XRP", "0.25 ETH", "$1,010.00", "7 LINK", "$90.00", "0.5 BNB", "2", "3")),
+    "running with ends": (lambda n: running(replace(GRID, take_profit=100, time_limit=7200), **n), ("+$100.00", "2")),
+    "waiting with ends": (lambda n: waiting(replace(REVERSE, take_profit=100, time_limit=7200), **n), ("+$100.00", "2")),
     **{f"wait {r}": (lambda n, r=r: waiting(reason=r, **n), ("$0.00", "−$5.00", "BTC Reverse Grid", "24m")) for r in REASONS},
     "wait dynamic": (lambda n: waiting(replace(REVERSE, mode="Dynamic Grid", stop_loss=0, seconds=None), **n),
                      ("BTC Dynamic Grid",)),

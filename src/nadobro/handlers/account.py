@@ -319,7 +319,7 @@ def _delta_neutral_figures(facts: Facts, client) -> Figures:
     if both is None:
         return Figures(run_id=facts.run_id)
     (bought, bought_value), (short, short_value) = both["legs"]
-    opened, hold = epoch(both["last_fill_at"]), _number(facts.state.get("dn_hold_seconds"))
+    opened, hold = epoch(both["last_fill_at"]), _number(facts.state.get("dn_hold_seconds")) or 3600      # not chosen: an hour
     result = both["session_pnl_net"]
     return Figures(
         run_id=facts.run_id, at=time.time(), result=result, end_result=result - _closing_fee(both["position_value"]),
@@ -447,9 +447,12 @@ def _bot(facts: Facts, figures: Optional[Figures], now: float) -> Optional[Run]:
     elif strategy in MODES and beat and now - beat > max(90, 2 * _interval(strategy, state)):
         at, since = WAITING, beat      # its cycles fail or do not come, so it places nothing
     f = figures or Figures(facts.run_id)
+    stop_loss, take_profit = limits(facts)
+    minutes = bot_runtime._resolve_mm_run_duration_minutes(state) if strategy in MODES else 0
     return Run(
         bot=bot_name(strategy), coin=facts.coin, mode=MODES.get(strategy, ""), run_id=facts.run_id, state=at,
-        result=f.result, stop_loss=limits(facts)[0], stop_pct=stop_percent(facts) or None,
+        take_profit=take_profit, time_limit=minutes * 60,
+        result=f.result, stop_loss=stop_loss, stop_pct=stop_percent(facts) or None,
         size=f.size, value=f.value, orders=f.orders, volume=f.volume, fees=f.fees,
         seconds=None if since is None else max(0.0, now - since),
     )

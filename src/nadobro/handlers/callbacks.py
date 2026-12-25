@@ -31,6 +31,7 @@ from src.nadobro.users.referral_service import (
 from src.nadobro.core.async_utils import (
     fire_and_forget,
     run_blocking,
+    run_blocking_db,
 )
 from src.nadobro.core.perf import log_slow
 
@@ -243,7 +244,7 @@ async def _show_dashboard(query, telegram_id):
 async def _handle_nav(query, data, telegram_id, context=None):
     target = data.split(":", 1)[1] if ":" in data else "main"
 
-    clear_pending_user_state(context, telegram_id)
+    await run_blocking_db(clear_pending_user_state, context, telegram_id)
 
     if target == "strategy_hub":
         await bots.other_bots(Tap(telegram_id, context, "vol", query=query, message=query.message))

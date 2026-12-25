@@ -672,6 +672,7 @@ def every_screen(network="mainnet", coin="ETH"):
     yield trade.no_position(network, coin)
     yield trade.not_read(network, coin)
     yield trade.not_sent(network, ticket_id=ID, reason="Below $10")
+    yield trade.not_sent(network, ticket_id=ID, reason=trade.too_soon(4))
     yield trade.not_sent(network)
     yield trade.not_checked(network, coin, ticket_id=ID)
     yield trade.not_checked(network, coin, ticket_id=ID, bots=True)
