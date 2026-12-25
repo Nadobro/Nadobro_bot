@@ -30,6 +30,7 @@ from src.nadobro.handlers.keyboards import (
     copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_admin_menu_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
+from src.nadobro.handlers.taps.router import route
 from src.nadobro.handlers.trade_card import handle_trade_card_callback, open_trade_card_from_callback
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.wallet_view import build_wallet_view_payload
@@ -239,7 +240,9 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
         await leave_strategy_prompt(context, telegram_id)
         await leave_typed_confirms(context, telegram_id, data)
 
-        if data.startswith("onb:"):
+        if data.startswith("x:") and await route(update, context, query, data, telegram_id):
+            pass
+        elif data.startswith("onb:"):
             await _handle_onb_new(query, data, telegram_id, context)
         elif data.startswith("vault:"):
             from src.nadobro.handlers.vault_handler import handle_vault_callback

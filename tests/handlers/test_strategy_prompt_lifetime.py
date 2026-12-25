@@ -166,6 +166,20 @@ def test_a_mistyped_number_is_asked_for_again(chat, text):
     assert _margin(chat) == margin and json.loads(chat.cards.kv[KEY])["field"] == "notional_usd"
 
 
+@pytest.mark.parametrize("text", ["150", "150%", "150 %"])
+def test_a_percentage_may_be_typed_with_its_sign(chat, text):
+    chat.tap("strategy:input:grid:tp_pct")
+    chat.say(text)
+    assert chat.cards.conf("grid")["tp_pct"] == 150.0
+
+
+@pytest.mark.parametrize("strategy", ["rgrid", "dgrid"])
+def test_a_plain_stop_for_the_grid_family_reaches_the_key_it_runs_on(chat, strategy):
+    """RG-6: it was saved as ``sl_pct``, which these two never read."""
+    chat.tap(f"strategy:set:{strategy}:sl_pct:20")
+    assert chat.cards.conf(strategy)["rgrid_stop_loss_pct"] == 20.0
+
+
 DESK_ORDERS = [
     "twap buy 1 btc over 2h", "sell 0.5 eth at 3000", "long 0.01 btc if btc drops below 90000",
     "Accumulate 5 ETH over 24h", "long btc 100 usdc at 5x", "please buy $50 of eth",

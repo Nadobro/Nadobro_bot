@@ -323,39 +323,18 @@ def test_classic_ladder_does_not_turn_a_margin_percent_into_a_level_barrier():
 #     the user's number on NET; the "stopped at $3.56" was a DISPLAY artifact —    #
 #     the message showed GROSS price PnL, not the -10.90% NET that tripped it. The #
 #     message now shows NET so the displayed loss matches the SL.                  #
-#   * EXACT buffer: the overshoot buffer reserves ONLY the move projected during   #
-#     the flatten (velocity term). A CALM market reserves ~0, so the stop fires at #
-#     the user's exact number; a fast move reserves just enough to land the        #
-#     realized loss ON the number. NO leverage-only floor (it stopped calm #253 at #
-#     half its budget — reserving for an overshoot that was not happening).        #
+#   * Nothing moves the number: a reserve for a fast market used to fire it at as  #
+#     little as half (removed 2026-12-24, owner rule). Only the closing fee counts.#
 # --------------------------------------------------------------------------- #
 
 
-def test_sltp_overshoot_buffer_only_ever_tightens_the_stop():
-    """The effective SL trigger is <= the user's sl_pct at every leverage (fires
-    at/before the user's number, never after), equals it EXACTLY when the market is
-    calm (no early reserve), and equals it when disarmed."""
-    from src.nadobro.quant.sltp_overshoot import effective_sl_trigger
+def test_the_stop_is_the_users_number_less_only_the_closing_fee():
+    """Behaviour through the real rail: tests/strategy/test_sltp_rule_perp.py."""
+    from src.nadobro.quant.sltp_overshoot import sl_trigger_pct
 
-    for lev in (1, 5, 10, 20, 50, 100):
-        eff = effective_sl_trigger(10.0, float(lev))  # calm (no recent move)
-        assert eff == pytest.approx(10.0), (lev, eff)  # calm -> fires at the exact number
-    assert effective_sl_trigger(0.0, 50.0) == 0.0     # disarmed stays disarmed
-
-
-def test_sltp_buffer_is_zero_when_calm_but_reserves_on_a_fast_move():
-    """SLTP-EXACT: with NO live volatility (recent_move_bp=0) the buffer is ZERO —
-    the stop fires at the user's exact number at ANY leverage (it is NOT stopped at
-    half its number in a calm market, the #253 defect). A genuinely fast per-poll
-    move reserves proportionally, up to the cap, to land the realized loss ON the
-    number."""
-    from src.nadobro.quant.sltp_overshoot import effective_sl_trigger
-
-    calm = effective_sl_trigger(10.0, 50.0, 0.0)      # 49-50x, no recent move
-    assert calm == pytest.approx(10.0), calm          # exact number when calm
-    fast = effective_sl_trigger(10.0, 50.0, 50.0)     # a 50 bp move this poll
-    assert fast < calm and fast <= 6.0, (calm, fast)  # overshoot risk reserves more
-    assert effective_sl_trigger(10.0, 2.0, 0.0) >= 9.5  # low leverage ~ the user's number
+    assert sl_trigger_pct(10.0) == 10.0
+    assert sl_trigger_pct(10.0, 2.0) == pytest.approx(8.0)
+    assert sl_trigger_pct(0.0, 2.0) == 0.0            # disarmed stays disarmed
 
 
 def test_sl_and_tp_judge_the_users_net_total_loss():
@@ -467,13 +446,13 @@ def test_venue_stop_is_gated_off_and_wired_as_a_reduce_only_backstop():
     assert "sync_session_venue_stop(" in br
     assert "cancel_session_venue_stop(" in br
     # Lifecycle hardening (self-review 2026-08-25):
-    #  - prices off effective leverage (rail margin basis) so a venue-stop fire
+    #  - prices off the run's own result (rail margin basis) so a venue-stop fire
     #    lands where the rail also stands down (VENUE-STOP-REENTRY);
     #  - reconciles orphaned reduce-only stops by product (VENUE-STOP-ORPHAN);
     #  - min-reprice interval bounds churn (VENUE-STOP-CHURN);
     #  - cancelled on the fired + duration-cap + stale-session exits, which all
     #    end through _stop_session_steps -> _clear_stopped_run_triggers.
-    assert "_effective_leverage(" in vs
+    assert "_stop_price(snap" in vs
     assert "reconcile_venue_stops(" in vs
     assert "NADO_VENUE_STOP_MIN_REPRICE_SECONDS" in vs
     steps = br[br.index("async def _stop_session_steps("):]
@@ -673,11 +652,10 @@ def test_overlay_cannot_touch_the_executor_barrier_at_all():
     """OVERLAY-BARRIER-UNITS. The overlay's sl_pct/tp_pct are % of MARGIN; the
     executor barrier is a PRICE-return fraction. The overlay used to convert one
     into the other with a bare /100, which both mixed units (off by ``leverage``)
-    and overwrote the user's configured barrier. It must leave the barrier alone —
-    its regime-adjusted numbers belong to the %-of-margin session rail."""
+    and overwrote the user's configured barrier. It must leave the barrier alone."""
     from src.nadobro.llm.signal_engine import Signal
     from src.nadobro.strategy.overlay_actuator import (
-        apply_overrides_to_configs, compute_overrides, rail_barriers,
+        apply_overrides_to_configs, compute_overrides,
     )
 
     from src.nadobro.engine.types import TripleBarrierConfig
@@ -695,10 +673,6 @@ def test_overlay_cannot_touch_the_executor_barrier_at_all():
     cfg["triple_barrier_config"] = before
     apply_overrides_to_configs("dgrid", cfg, compute_overrides("dgrid", chop))
     assert cfg["triple_barrier_config"] is before, "the overlay rewrote the barrier"
-
-    # And on the rail the user's TP is still the floor (widen-only).
-    _, rail_tp = rail_barriers(user_sl_pct, user_tp_pct, chop)
-    assert rail_tp >= user_tp_pct
 
 
 def test_no_engine_strategy_emits_a_session_sltp_as_a_price_barrier():
@@ -1669,7 +1643,6 @@ def _run_rail_once(snap, *, sl, tp):
     state = {"sl_pct": sl, "tp_pct": tp, "strategy": "rgrid",
              "strategy_session_id": 77, "running": True}
     sess = {"id": 77, "product_id": 2, "status": "running", "started_at": None, "stopped_at": None}
-    bot_runtime._SLTP_MARK_CACHE.pop(77, None)
     with patch.object(bot_runtime, "run_blocking", _inline), \
          patch("src.nadobro.models.database.get_strategy_session_by_id", return_value=sess), \
          patch("src.nadobro.models.database.get_active_strategy_session_for_strategy"), \
@@ -1683,13 +1656,11 @@ def _run_rail_once(snap, *, sl, tp):
         res = asyncio.run(bot_runtime._evaluate_session_pnl_rail(
             42, "mainnet", state, "rgrid", "BTC", client=None, close_coro=close_coro,
         ))
-    bot_runtime._SLTP_MARK_CACHE.pop(77, None)
     reason = fin.call_args.kwargs.get("stop_reason") if fin.called else None
     return res, reason
 
 
 def _calm_snap(pct_net, *, position_value=4900.0, margin=100.0):
-    # A calm market: first poll (no prior mark) => the velocity buffer is 0.
     return {"session_pnl": pct_net, "session_pnl_pct": pct_net,
             "session_pnl_net": pct_net, "session_pnl_pct_net": pct_net,
             "margin": margin, "leverage": position_value / margin,
@@ -1722,12 +1693,12 @@ def test_the_take_profit_clears_the_target_after_paying_the_close_fee():
 
 
 def test_the_close_fee_reserve_never_turns_a_stop_into_a_hair_trigger():
-    """The close-fee reserve shares the buffer's max_fraction cap: a 2% SL at 49x
+    """The close-fee reserve is at most half of the stop: a 2% SL at 49x
     (close fee ~2.1% > the whole SL) still fires no earlier than half its SL, and a
     flat session (no open notional) reserves nothing. The rate mirrors the measured
     all-in taker fee the rest of the codebase prices with."""
     from src.nadobro.quant.sltp_overshoot import (
-        DEFAULT_CLOSE_FEE_BP, close_cost_pct, effective_sl_trigger,
+        DEFAULT_CLOSE_FEE_BP, close_cost_pct, sl_trigger_pct,
     )
     from src.nadobro.quant.vol_fee_estimator import (
         DEFAULT_BUILDER_FEE_RATE, DEFAULT_SPOT_TAKER_FEE_RATE,
@@ -1736,9 +1707,9 @@ def test_the_close_fee_reserve_never_turns_a_stop_into_a_hair_trigger():
     assert Decimal(str(DEFAULT_CLOSE_FEE_BP)) / Decimal(10000) == (
         DEFAULT_SPOT_TAKER_FEE_RATE + DEFAULT_BUILDER_FEE_RATE)
     assert close_cost_pct(0.0, 100.0) == 0.0
-    tight = effective_sl_trigger(2.0, 49.0, 0.0, close_cost_pct=close_cost_pct(4900.0, 100.0))
+    tight = sl_trigger_pct(2.0, close_cost_pct(4900.0, 100.0))
     assert tight == pytest.approx(1.0)
-    calm = effective_sl_trigger(10.0, 49.0, 0.0, close_cost_pct=close_cost_pct(4900.0, 100.0))
+    calm = sl_trigger_pct(10.0, close_cost_pct(4900.0, 100.0))
     assert calm + close_cost_pct(4900.0, 100.0) == pytest.approx(10.0)
 
 
@@ -1984,7 +1955,7 @@ def _snapshot_with_denied_positions(monkeypatch, *, rows, mark, session=None, me
     from src.nadobro.trading import live_session
 
     monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a, **_k: rows)
-    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: metrics or {})
+    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: metrics or {"fills": 0})
     monkeypatch.setattr(dbm, "get_session_turnover", lambda *_a, **_k: {})
     monkeypatch.setattr(dbm, "count_open_orders_for_product", lambda *_a, **_k: 1)
     return live_session.get_live_session_snapshot(
