@@ -212,6 +212,14 @@ def test_a_first_cycle_that_cannot_read_the_fills_places_nothing(rebuilt, monkey
     assert rebuilt.cycle(runs=0)["success"] is False and rebuilt.venue.placed == []
 
 
+def test_an_order_only_its_tag_is_left_of_is_not_placed_twice(rebuilt):
+    """The process ended during the first cycle: the buy filled, nothing recorded it."""
+    rebuilt.tag("0xlate_first")
+    rebuilt.indexed("0xlate_first", 2.0)
+    assert rebuilt.cycle(runs=0)["success"]
+    assert [(o.side, o.amount_base) for o in rebuilt.venue.placed] == [(TradeType.SELL, 2)]
+
+
 def test_a_new_run_starts_by_buying(rebuilt):
     assert rebuilt.cycle(runs=0)["success"]
     assert [o.side for o in rebuilt.venue.placed] == [TradeType.BUY]

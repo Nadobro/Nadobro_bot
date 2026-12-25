@@ -305,16 +305,20 @@ def volume_run_so_far(
     the wallet, which also holds the user's own coins). The orders of the controller that
     is gone are taken off the book first. ``None`` = not known for certain now, ``{}`` = a
     run that starts now."""
+    from src.nadobro.db import query_all
     from src.nadobro.models.database import get_session_live_metrics
 
     session_id = int(state["strategy_session_id"])
-    if not int(state.get("runs") or 0):
-        run = get_session_live_metrics(session_id, network, user_id=telegram_id)
-        if not run:
-            return None                       # unreadable is not "no fills"
-        if not run["fills"]:
-            return {}
     try:
+        if not int(state.get("runs") or 0):
+            run = get_session_live_metrics(session_id, network, user_id=telegram_id)
+            if not run:
+                return None                   # unreadable is not "no fills"
+            # An order that was sent is tagged before any fill of it is recorded.
+            if not run["fills"] and not query_all(
+                    "SELECT 1 FROM order_intents WHERE updated_at > now() - interval '10 minutes' "
+                    "AND value->>'strategy_session_id' = %s LIMIT 1", (str(session_id),)):
+                return {}
         cleared = cancel_resting_orders_for_user(
             telegram_id, network, only_pid=spot_pid, only_session_id=session_id)
         if not cleared.get("success") or not _record_unseen_fills(
