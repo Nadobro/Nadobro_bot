@@ -1529,6 +1529,10 @@ def _write_matches(
             session_id = _resolve_session_by_window(
                 user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
+            if session_id is not None and _closes_what_others_hold(
+                session_id, user_id, network, product_id, base_amount, _timestamp_or_now(match.get("timestamp")),
+            ):
+                session_id = None
             if session_id is not None:
                 # A window-recovered fill is an engine fill whose placement
                 # link was lost (this fallback's documented purpose). Label it
@@ -1869,6 +1873,22 @@ def _store_fill(sql: str, params: tuple) -> bool:
             raise
         logger.warning("fill not stored, a unique index already holds it: %s", exc)
         return False
+
+
+def _closes_what_others_hold(
+    session_id: int, user_id: int, network: str, product_id: int, base: Decimal, ts: Any,
+) -> bool:
+    """Whether a fill of an order the bot knows nothing about takes down the position the
+    account holds beside a run: the user closing their own one on the Nado site. Booked to
+    the run it was a profit or an opposite position the run never had, and its SL was blind."""
+    from src.nadobro.models.database import get_run_and_other_base_at
+
+    try:
+        other = get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=ts)[1]
+    except Exception:  # policy: degrade-ok(unknown holding: attributed by its time, as before)
+        logger.warning("holdings beside session %s unreadable", session_id, exc_info=True)
+        return False
+    return other * base < 0 and abs(base) <= abs(other) * Decimal("1.01")
 
 
 def _is_first_fill_of_reduce_only(table: str, user_id: int, digest: str) -> bool:

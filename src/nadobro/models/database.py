@@ -2651,7 +2651,7 @@ def _run_funding(session_id: int, user_id: int, network: str, product_id: int, s
     for r in rows:
         amount, run, other = (Decimal(str(r[k])) for k in ("amount", "run", "other"))
         charged = abs(Decimal(str(r["charged"] or 0)))
-        if abs(other) <= Decimal("1e-9"):
+        if abs(other) <= Decimal("1e-9") and (amount > 0 or charged <= abs(run) * Decimal("1.01")):
             total += amount                     # nobody else held any
         elif charged and abs(abs(run + other) - charged) <= Decimal("0.01") * charged:
             total += amount * run / (run + other)

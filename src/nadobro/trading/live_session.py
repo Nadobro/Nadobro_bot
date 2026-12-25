@@ -18,16 +18,18 @@ reflects only what THIS run did. This is the fix for the SL that failed to fire 
 reconstructing the position from recorded fills undercounted it badly (0.008 vs 0.08
 on Nado), so the session PnL read ~0 while the real position was past the stop.
 
-**The unrealized PnL is price-only**, because fees and funding are subtracted once, here:
+**The unrealized PnL is price-only**, because fees and funding are subtracted once, here.
+It is priced from the run's own fills at the current mark whenever they add up to exactly
+the size the venue shows. The venue's own figures cover the ACCOUNT's position, and are
+used only when the fills do not add up (a fill not recorded yet):
 
-* a stored cross row carries the indexer's ``est_pnl`` = size x oracle - entry cost;
+* a stored cross row carries the indexer's ``est_pnl`` = size x oracle - entry cost, as of
+  its sync, with the entry blended or netted with whatever else the account holds there;
 * ``v_quote_balance`` (every live read, ``unsettled``) is the account's whole running
   balance on the market: entry cost, fees, settled funding, and PnL already realized
   that the venue has not moved out of it yet, also from before the run. What part is
-  which cannot be read from the venue. So a position known only through it is priced
-  from the run's own fills, when they add up to exactly the size the venue shows;
-* when they do not (a fill not recorded yet), the lower of the two readings is used and
-  ``unrealized_estimated`` says so.
+  which cannot be read from the venue. So the lower of it and of what the recorded
+  fills say is used, and ``unrealized_estimated`` says so.
 
 * ``unrealized_pnl`` — the run's part of the position, price-only (see above).
 * ``realized_pnl`` — replayed from this run's fills at the real match price
@@ -133,6 +135,16 @@ def _is_price_only(row: dict, signed: float, entry: float) -> bool:
     return abs(_f(row.get("est_pnl")) - at_oracle) <= 0.01 + 1e-6 * notional
 
 
+def _mid(quote: Optional[dict]) -> float:
+    """The mid of a quote; 0 (unknown) when a side of the book is missing: the SDK then
+    halves the price that is left, or averages it with a placeholder."""
+    quote = quote or {}
+    sides = [_f(quote[k]) for k in ("bid", "ask") if quote.get(k) is not None]
+    if sides and not 0 < max(sides) <= 2 * min(sides):
+        return 0.0
+    return _f(quote.get("mid"))
+
+
 def _aggregate_position_rows(rows: list) -> dict:
     """Net an open product's cross + isolated ``positions`` rows into a single
     venue view (signed size, blended entry from the dominant lot, summed uPnL)."""
@@ -176,6 +188,7 @@ def _aggregate_position_rows(rows: list) -> dict:
         "size_signed": net_signed,
         # An entry that does not explain the row's PnL says nothing about its cost or mark.
         "entry": _f(dominant.get("avg_entry_price")) if dominant and price_only else 0.0,
+        "mark": _f(dominant.get("notional_value")) / dominant_abs if dominant and dominant_abs > 0 else 0.0,
         "liq": _f(dominant.get("est_liq_price")) if dominant else 0.0,
         "leverage": _f(dominant.get("leverage")) if dominant else 0.0,
         "margin_used": margin_used,
@@ -211,7 +224,7 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
     mark = None
     try:
         quote = client.get_market_price(int(product_id)) or {}
-        mark = quote.get("mid") or quote.get("mark") or quote.get("price")
+        mark = _mid(quote) or quote.get("mark") or quote.get("price")
     except Exception:  # noqa: BLE001 - guard path must never raise
         logger.debug("mark price read failed pid=%s", product_id, exc_info=True)
     for p in positions:
@@ -651,8 +664,7 @@ def get_live_session_snapshot(
     mark_f = _f(mark, 0.0)
     if mark_f <= 0 and client is not None and product_id is not None:
         try:
-            mp = client.get_market_price(int(product_id)) or {}
-            mark_f = _f(mp.get("mid"), 0.0)
+            mark_f = _mid(client.get_market_price(int(product_id)))
         except Exception:  # noqa: BLE001 - display/guard path must never raise
             logger.debug("live mark read failed pid=%s", product_id, exc_info=True)
     # Whose position is it? Read before the stored row is brought up to date below:
@@ -685,6 +697,8 @@ def get_live_session_snapshot(
         # The venue position could not be read but the price could: value the last
         # known size/entry at the live mark instead of trusting a frozen uPnL.
         total_upnl = total_size * mark_f - _f(pos.get("entry_cost"))
+    if mark_f <= 0:
+        mark_f = _f(pos.get("mark"))        # the oracle price the stored row was valued at
     if mark_f <= 0 and abs(total_size) > 1e-12 and _f(pos.get("entry")) > 0:
         # Derive mark from the venue position: uPnL = size*(mark - entry).
         mark_f = _f(pos.get("entry")) + total_upnl / total_size
@@ -720,20 +734,22 @@ def get_live_session_snapshot(
             position_unknown = True
 
     unrealized_estimated = False
-    if not pos.get("price_only", True) and not position_unknown:
-        own_base, own_cost = (metrics.get("own_lots") or {}).get(int(product_id), (0.0, 0.0))
-        by_fills = own_base * mark_f - own_cost if mark_f > 0 else None
-        if by_fills is not None and _same_base(run_size, own_base):
-            unrealized = by_fills
-        else:
-            # The balance as it stands is the run's whole result: take out what is added
-            # and subtracted below. What the recorded fills say is the other reading;
-            # neither may hide a loss that the other one shows.
-            unrealized -= realized - fees - funding_paid
-            unrealized = unrealized if by_fills is None else min(unrealized, by_fills)
-            unrealized_estimated = True
-            logger.warning(
-                "unrealized PnL estimated session=%s: venue size %s, own fills %s", session_id, run_size, own_base)
+    own_base, own_cost = (metrics.get("own_lots") or {}).get(int(product_id or 0), (0.0, 0.0))
+    by_fills = own_base * mark_f - own_cost if mark_f > 0 else None
+    if position_unknown:
+        pass
+    elif by_fills is not None and _same_base(run_size, own_base):
+        unrealized = by_fills
+    elif not pos.get("price_only", True):
+        # The balance as it stands is the run's whole result: take out what is added
+        # and subtracted below (the ``missing`` fills' part is out already). What the
+        # recorded fills say is the other reading; neither may hide a loss that the
+        # other one shows.
+        unrealized -= realized - (missing["realized"] if missing else 0.0) - fees - funding_paid
+        unrealized = unrealized if by_fills is None else min(unrealized, by_fills)
+        unrealized_estimated = True
+        logger.warning(
+            "unrealized PnL estimated session=%s: venue size %s, own fills %s", session_id, run_size, own_base)
 
     session_pnl = realized + unrealized - funding_paid
     margin = _resolve_margin(state, session)
