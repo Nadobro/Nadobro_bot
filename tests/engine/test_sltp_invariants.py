@@ -3145,14 +3145,15 @@ def test_a_hedge_never_opens_over_an_account_it_could_not_read():
 
 
 def test_an_edit_never_loosens_a_running_volume_stop():
-    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to a target and a
-    stop. An edit during the run may tighten them, never loosen them, and what the run
-    uses is what /status reads. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to the fees of a
+    volume target, so an edit during the run may lower it, never raise it. The stop loss
+    is the user's own number at any time, higher or lower (owner rule 2026-12-24), and
+    no edit but the user's moves it. Behaviour: tests/strategy/test_mm_run_continuity.py."""
     from src.nadobro.strategy import engine_runtime as er
 
     state = {"target_volume_usd": 10_000.0, "sl_pct": 5.0}
     er._hold_vol_run_terms(state)
-    for sl, target, want in ((10.0, 100_000.0, (5.0, 10_000.0)), (0.0, 0.0, (5.0, 0.0)),
+    for sl, target, want in ((10.0, 100_000.0, (10.0, 10_000.0)), (10.0, 0.0, (10.0, 0.0)),
                              (2.0, 2_000.0, (2.0, 2_000.0)), (5.0, 10_000.0, (5.0, 10_000.0))):
         state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
         er._hold_vol_run_terms(state)

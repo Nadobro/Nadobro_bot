@@ -139,9 +139,7 @@ def test_session_loss_limit_disabled_when_zero():
         adapter = SpreadAdapter(mid=Decimal(100), auto_fill_market=False)
         orch = ExecutorOrchestrator()
         c = _vb(adapter, orch, vol_session_loss_limit_usd="0")
-        assert c._session_loss_breached() is False
-        c.session_realized_pnl_usd = Decimal("-9999")
-        assert c._session_loss_breached() is False, "0 disables the limit"
+        assert c._limit_hit(Decimal("-9999")) == "", "0 disables the limit"
 
     asyncio.run(body())
 
@@ -264,7 +262,7 @@ def test_F4_unsold_inventory_stops_instead_of_buying_on_top():
 
         assert c.completed is True
         assert c.stop_reason == "unsold_inventory"
-        assert c.entry_base == held, "the bag must stay visible, not be zeroed"
+        assert c._held_base() == held, "the bag must stay visible, not be zeroed"
 
     asyncio.run(body())
 
@@ -437,10 +435,10 @@ def test_rebuilt_controller_resumes_the_loss_budget():
     assert c.cycles_completed == 37
     assert c.session_volume_usd == Decimal("7400.0")
     # Still inside the budget...
-    assert c._session_loss_breached() is False
+    assert c._limit_hit(c._run_result(Decimal(100))) == ""
     # ...and one more losing cycle trips it, instead of getting a fresh $5.
     c.session_realized_pnl_usd = Decimal("-5.01")
-    assert c._session_loss_breached() is True
+    assert c._limit_hit(c._run_result(Decimal(100))) == "session_loss_limit"
 
 
 def test_fresh_controller_starts_from_zero():
@@ -479,7 +477,6 @@ def test_flat_bot_authorises_no_sweep_at_all():
 
         assert c.entry_base - c.sold_base == 0, "precondition: the bot is flat"
         state = dict(c.volume_metrics())
-        assert state["vol_entry_size"] > 0, "the stale key is still populated"
         assert _volume_spot_managed_size(state) == 0.0, (
             "a flat bot must authorise NO sweep — otherwise min(wallet, cap) "
             "sells the user's own pre-existing spot balance"

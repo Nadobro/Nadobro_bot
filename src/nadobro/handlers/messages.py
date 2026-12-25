@@ -2001,7 +2001,8 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         lo = 1
     from src.nadobro.strategy.engine_runtime import running_terms
     from src.nadobro.handlers.strategy_handler import (
-        _align_session_size, _conf_for_card, _next_start_note, _zero_turns_it_off,
+        _align_session_size, _conf_for_card, _next_start_note, _vol_exits_usd, _vol_run_margin_usd,
+        _zero_turns_it_off,
     )
 
     # A typed 0.5 is neither "until stopped" (0) nor a whole minute: it used to be
@@ -2046,6 +2047,8 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         continue_callback = f"strategy:config_section:{strategy}:{section}"
     await _reply_loc(update.message, 
         fmt_strategy_update(strategy, network, conf, field)
+        + (("\n\n" + _vol_exits_usd(_vol_run_margin_usd(conf), conf["sl_pct"], conf.get("tp_pct") or 0.0))
+           if strategy == "vol" and field in ("sl_pct", "tp_pct") else "")
         + _next_start_note(field, value, await run_blocking(running_terms, telegram_id, network, strategy)),
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=InlineKeyboardMarkup([

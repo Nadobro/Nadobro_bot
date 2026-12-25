@@ -387,8 +387,9 @@ def test_partial_sell_replaces_remainder_and_books_cycle_once():
         assert c.stop_reason == "round_trip_complete"
         assert c.cycles_completed == 1
         # Volume/PnL book BOTH sell legs exactly once.
-        assert c.sold_base == c.entry_base
-        assert c.session_volume_usd == c.entry_quote + c.sold_quote
+        assert c._held_base() == 0
+        assert c.session_volume_usd == sum(
+            o.filled_quote for o in (buy.order, first_sell.order, second_sell.order))
         assert c.session_realized_pnl_usd == c.sold_quote - c.entry_quote
 
     asyncio.run(body())

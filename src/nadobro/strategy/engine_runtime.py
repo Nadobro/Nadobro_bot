@@ -967,6 +967,7 @@ def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object
     if strategy == "vol" and isinstance(controller, VolumeBotController):
         controller.target_volume_usd = _dec(configs["target_volume_usd"])
         controller.session_loss_limit_usd = _dec(configs["vol_session_loss_limit_usd"])
+        controller.profit_target_usd = _dec(configs["vol_profit_target_usd"])
     elif strategy == "dn" and isinstance(controller, DeltaNeutralController):
         controller.update_run_terms(configs)
 
@@ -2118,15 +2119,16 @@ def map_strategy_config(
             "vol_taker_fill_timeout_seconds": _f(
                 settings, "vol_taker_fill_timeout_seconds", 10.0
             ),
-            # SESSION LOSS LIMIT (user directive 2026-07-31): stop and flatten
-            # once cumulative realized PnL NET OF FEES reaches -sl_pct% of
-            # margin — 5% of a $100 margin is -$5. Enforced in the CONTROLLER
-            # off its own fill accounting, because the live-session rail is
-            # structurally blind to spot (session product_id is perp-only, so
-            # it is NULL for a spot session). Absolute USD so the controller
-            # needs no margin context.
+            # The user's stop loss and take profit in dollars of the run's margin: 5% of
+            # a $200 margin is -$10, 50% is +$100. The controller judges them on the
+            # whole run (realized plus the coins held, after fees) because it knows its
+            # own fills first; the session rail judges the same two numbers off the
+            # recorded fills, also while the controller does not tick.
             "vol_session_loss_limit_usd": Decimal(str(
                 vol_notional * max(0.0, _f(settings, "sl_pct", 5.0)) / 100.0
+            )),
+            "vol_profit_target_usd": Decimal(str(
+                vol_notional * max(0.0, _f(settings, "tp_pct", 0.0)) / 100.0
             )),
         }
     # grid / rgrid / dgrid family.
@@ -3725,19 +3727,30 @@ async def _run_engine_cycle_locked(
                                 )
                 except Exception:  # noqa: BLE001 - restore is best-effort, never block start
                     logger.debug("dn progress restore skipped", exc_info=True)
-        # VOL-STOP-RESET (self-review 2026-07-31): the 5%-of-margin session loss
-        # limit is enforced against the CONTROLLER's own cumulative PnL, which
-        # lives in memory. A rebuild (recovery / worker handoff) reset it to 0
-        # and restarted the whole loss budget — and the max_cycles cap with it,
-        # so a run could bleed several multiples of the user's stop. Restore
-        # both from the state the worker already persists each cycle. Same
-        # runs>0 guard as DN: a fresh start must never inherit a prior run.
-        if strategy == "vol" and int(_f(state, "runs", 0)) > 0:
-            configs["restore_session_realized_pnl_usd"] = _f(
-                state, "session_realized_pnl_usd", 0.0
-            )
+        # VOL-STOP-RESET (self-review 2026-07-31): the controller's result, volume and
+        # coins live in memory. A rebuild (recovery / worker handoff) that forgets them
+        # restarts the user's stop loss from zero, buys on top of what is held and never
+        # sells it. The run's recorded fills say what it did, up to the last order. They
+        # are its session's own, so a fresh start never inherits a prior run.
+        if strategy == "vol":
             configs["restore_cycles_completed"] = int(_f(state, "vol_cycles_completed", 0.0))
-            configs["restore_session_volume_usd"] = _f(state, "volume_done_usd", 0.0)
+            if state.get("strategy_session_id"):
+                from src.nadobro.core.async_utils import run_blocking
+                from src.nadobro.strategy.strategy_lifecycle import volume_run_so_far
+
+                so_far = await run_blocking(
+                    volume_run_so_far, telegram_id, network, state, int(product_id))
+                if so_far is None:
+                    # Not known is not "nothing": placing an order now could buy twice.
+                    return {
+                        "success": False, "action": "engine_rebuild_waiting", "strategy": strategy,
+                        "error": "Could not read what this run has traded so far, so no new order is "
+                                 "placed. The bot tries again in a few seconds.",
+                    }
+                configs.update(so_far)
+            elif int(_f(state, "runs", 0)) > 0:
+                configs["restore_session_realized_pnl_usd"] = _f(state, "session_realized_pnl_usd", 0.0)
+                configs["restore_session_volume_usd"] = _f(state, "volume_done_usd", 0.0)
         # VENUE BASELINE RESTORE (2026-09-16): the trigger Reverse Grid and D-Grid
         # capture the run's venue baseline (always 0 — a foreign position blocks
         # arming) on their first read and persist it as telemetry every cycle. A

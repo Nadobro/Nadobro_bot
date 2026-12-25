@@ -68,21 +68,29 @@ Measured defaults (KBTC, 3.5 bp venue + 1 bp builder, $100 margin, 5% stop):
 The agreement card states the stop in dollars and warns when the configured
 target is unreachable before it trips.
 
-### Session stop: 5% of margin, net of fees
+### Session stop and take profit: % of the run's margin, net of fees
 
-The bot **stops and closes everything** once cumulative realized PnL net of
-fees reaches `-sl_pct%` of margin — the default 5% is `-$5` on a $100 margin.
+The bot **stops and closes everything** once the result of the run reaches
+`-sl_pct%` of the margin it started with (default 5%, `-$5` on $100), or
+`+tp_pct%` when the user set a take profit (default 0 = none). The result is
+realized PnL plus what the held coins would fetch at the bid, after all fees,
+the closing one included. An edit of either number counts for the live run.
 
-It is enforced **in the controller**, off its own fill accounting
-(`session_realized_pnl_usd` = `sold_quote − entry_quote − entry_fee −
-sold_fee`, already net of both legs' fees), because the live-session SL rail
-is structurally blind to spot: `strategy_sessions.product_id` is resolved by
-the perp-only `get_product_id`, so it is NULL for a spot session and
-unrealized PnL short-circuits to 0. The controller knows exactly what it
-bought and sold, so its book is the authoritative stop for this strategy.
+It is judged twice, off the same two numbers:
 
-The check runs in `_after_cycle`, i.e. **after a completed round trip**, so
-the book is flat when it fires — nothing is left to close.
+- by the **controller**, off its own fills, on every tick and in every phase
+  that holds coins. It takes off its order, sells what it holds and ends the run;
+- by the **session rail**, off the run's recorded fills and the live bid
+  (`live_session._spot_run_position`), every cycle and also during an admin
+  pause, when the controller does not tick. It leaves a running exit to the
+  controller for a minute, then does it itself.
+
+A bid or a fill that cannot be read is unknown: that pass judges nothing.
+
+A rebuilt controller takes the run's result and held coins from its recorded
+fills (`strategy_lifecycle.volume_run_so_far`) and sells before it buys. While
+those cannot be confirmed it places nothing. The wallet balance is never used:
+it also holds the user's own coins.
 
 ### Nothing left exposed
 
@@ -209,6 +217,7 @@ audit (`vol_fee_ack_*`).
 | `vol_taker_mode` | `1` | 1 = taker both legs (v4.1); 0 = v3 maker path |
 | `vol_taker_slippage_bp` | `15.0` | Price bound on the marketable-limit legs |
 | `sl_pct` | `5.0` | Session stop, % of margin, net of fees (-$5 on $100) |
+| `tp_pct` | `0.0` | Take profit, % of margin, net of fees (0 = none) |
 | `vol_max_cycle_loss_bp` | `20.0` | v3-only (maker sell floor); unused in taker mode |
 | `session_margin_usd` | `100` | Per-cycle size; **band 100–500** |
 | `target_volume_usd` | `10000` | Cumulative both-leg volume target |

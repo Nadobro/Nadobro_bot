@@ -297,6 +297,40 @@ def _volume_size_still_held(
     return min(size, max(0.0, float(held[spot_pid])))
 
 
+def volume_run_so_far(
+    telegram_id: int, network: str, state: dict[str, Any], spot_pid: int,
+) -> dict[str, float] | None:
+    """What a rebuilt Volume controller goes on from: the run's result, its volume, and
+    the coins it still holds with their cost, all from its own recorded fills (never from
+    the wallet, which also holds the user's own coins). The orders of the controller that
+    is gone are taken off the book first. ``None`` = not known for certain now, ``{}`` = a
+    run that starts now."""
+    from src.nadobro.models.database import get_session_live_metrics
+
+    session_id = int(state["strategy_session_id"])
+    if not int(state.get("runs") or 0) and not get_session_live_metrics(
+            session_id, network, user_id=telegram_id).get("fills"):
+        return {}
+    try:
+        cleared = cancel_resting_orders_for_user(
+            telegram_id, network, only_pid=spot_pid, only_session_id=session_id)
+        if not cleared.get("success") or not _record_unseen_fills(
+                telegram_id, network, session_id, may_rest=True, off_book=True):
+            return None
+        run = get_session_live_metrics(session_id, network, user_id=telegram_id)
+    except Exception:  # noqa: BLE001 - unknown: the caller places nothing and asks again
+        logger.warning("volume rebuild: fills unreadable session=%s", session_id, exc_info=True)
+        return None
+    if not run or run["unreadable"] or (not run["fills"] and _volume_spot_managed_size(state) > 0):
+        return None
+    return {
+        "restore_session_realized_pnl_usd": run["realized_pnl"] - run["fees"],
+        "restore_session_volume_usd": run["volume"],
+        "restore_open_base": max(0.0, run["net_base"]),
+        "restore_open_cost": run["open_cost"],
+    }
+
+
 def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, Any]) -> dict[str, Any]:
     """Close or clean up positions according to the active strategy shape."""
     strategy = normalize_strategy_id(str(state.get("strategy") or ""))

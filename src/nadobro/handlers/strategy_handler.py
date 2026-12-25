@@ -408,7 +408,30 @@ def _vol_fee_estimate(telegram_id: int, product: str, network: str):
     )
 
 
-def _vol_fee_quote_key(est, sl_pct: float, *, network: str) -> tuple:
+def _vol_run_margin_usd(conf: dict | None) -> float:
+    """The margin a Volume run starts with: what its stop and target are a percentage of."""
+    from src.nadobro.quant.vol_fee_estimator import clamp_margin_usd
+
+    conf = conf or {}
+    return float(clamp_margin_usd(conf.get("session_margin_usd") or conf.get("notional_usd") or 100.0))
+
+
+def _pct_text(value: float) -> str:
+    return f"{round(float(value), 2):g}%"
+
+
+def _vol_exits_usd(margin: float, sl_pct: float, tp_pct: float) -> str:
+    """A Volume run's stop and target in dollars, for a MarkdownV2 card."""
+    stop = f"-${margin * sl_pct / 100.0:,.2f} ({_pct_text(sl_pct)})"
+    if tp_pct <= 0:
+        return _loc_fmt("Stop at *{stop}*, no take profit\\.", stop=stop)
+    return _loc_fmt("Stop at *{stop}*, take profit at *{target}*\\.", stop=stop,
+                    target=f"+${margin * tp_pct / 100.0:,.2f} ({_pct_text(tp_pct)})")
+
+
+def _vol_fee_quote_key(
+    est, sl_pct: float, *, network: str, margin_usd: float | None = None, tp_pct: float = 0.0,
+) -> tuple:
     """Identity of the charges a fee card quoted.
 
     Compared at ack time so consent can only start a run on the numbers the
@@ -422,12 +445,23 @@ def _vol_fee_quote_key(est, sl_pct: float, *, network: str) -> tuple:
         str(est.target_volume_usd),
         str(est.total_rate),
         f"{float(sl_pct):.4f}",
+        f"{float(tp_pct):.4f}",
+        str(margin_usd),
     )
 
 
-def _vol_fee_agreement_text(est, product: str, network: str, sl_pct: float = 0.0) -> str:
-    """The charges the user is agreeing to. Every number here is quoted from
-    the same estimate object that gets persisted on consent."""
+def _vol_fee_agreement_text(
+    est, product: str, network: str, sl_pct: float = 0.0, *,
+    margin_usd: float | None = None, tp_pct: float = 0.0,
+) -> str:
+    """The charges the user is agreeing to. Every charge here is quoted from
+    the same estimate object that gets persisted on consent.
+
+    ``margin_usd`` is the user's own margin. ``est`` is quoted on the order size, which
+    is larger when the venue minimum asks for it; the stop and target never are."""
+    order_usd = float(est.margin_usd)
+    margin = order_usd if margin_usd is None else float(margin_usd)
+    fee_pct = float(est.estimated_fee_usd) / margin * 100.0
     basis = (
         "venue rate" if est.rate_source == "venue"
         else "measured avg (venue does not publish this pair's rate)"
@@ -437,21 +471,19 @@ def _vol_fee_agreement_text(est, product: str, network: str, sl_pct: float = 0.0
     # before the target can complete. Say so here rather than let the user
     # consent to a run that provably cannot finish.
     warning = ""
-    fee_pct = float(est.fee_pct_of_margin)
     if sl_pct > 0:
-        # Both legs are taker with no profit gate, so each round trip costs
-        # fees (plus spread) by construction and the loss accumulates toward
-        # the stop. Volume reachable before the stop trips ~= budget / rate.
-        budget = float(est.margin_usd) * sl_pct / 100.0
+        # Each round trip costs fees (plus spread) by construction and the loss
+        # accumulates toward the stop. Volume reachable before the stop trips
+        # ~= budget / rate.
+        budget = margin * sl_pct / 100.0
         rate = float(est.total_rate)
         reachable = (budget / rate) if rate > 0 else 0.0
         stop_line = (
-            f"\n\n🛑 *Session stop: {escape_md(f'{sl_pct:.0f}%')} of margin "
+            f"\n\n🛑 *Session stop: {escape_md(_pct_text(sl_pct))} of margin "
             f"\\({escape_md(f'${budget:,.2f}')}\\)*\n"
-            f"Both legs take liquidity, so every round trip costs fees \\+ spread — "
-            f"there is no profit target\\. The bot stops and closes everything once "
-            f"cumulative loss net of fees hits "
-            f"*{escape_md(f'-${budget:,.2f}')}*\\."
+            f"Every round trip costs fees \\+ spread\\. The bot stops and closes "
+            f"everything once the result of the run, net of fees and with the coins "
+            f"it holds, hits *{escape_md(f'-${budget:,.2f}')}*\\."
         )
         if reachable > 0 and reachable < float(est.target_volume_usd):
             stop_line += (
@@ -462,10 +494,21 @@ def _vol_fee_agreement_text(est, product: str, network: str, sl_pct: float = 0.0
                 f"to finish the run\\."
             )
         warning = stop_line
+    if tp_pct > 0:
+        warning += "\n\n" + _loc_fmt(
+            "🎯 *Take profit: {pct} of margin \\({usd}\\)*\nThe run also ends once its result, "
+            "net of fees, reaches *\\+{usd}*\\.",
+            pct=_pct_text(tp_pct), usd=f"${margin * tp_pct / 100.0:,.2f}")
+    else:
+        warning += "\n\n" + _loc_fmt("There is no take profit: the run goes on to its volume target\\.")
+    raised = "" if order_usd <= margin else _loc_fmt(
+        "Order size: *{size}*, raised from your margin so that it can be sold again above the "
+        "exchange minimum\\. Fees are on this size\\.", size=f"${order_usd:,.0f}") + "\n"
     return (
         "💳 *Volume Bot — confirm charges*\n\n"
         f"Market: *{escape_md(str(product).upper())} SPOT* \\({escape_md(network.upper())}\\)\n"
-        f"Margin per cycle: *{escape_md(f'${float(est.margin_usd):,.0f}')}*\n"
+        f"Margin per cycle: *{escape_md(f'${margin:,.0f}')}*\n"
+        f"{raised}"
         f"Volume target: *{escape_md(f'${float(est.target_volume_usd):,.0f}')}*\n"
         f"Estimated round trips: *{escape_md(str(est.estimated_cycles))}*\n\n"
         "*Fees*\n"
@@ -474,7 +517,7 @@ def _vol_fee_agreement_text(est, product: str, network: str, sl_pct: float = 0.0
         f"Builder fee: *{escape_md(f'{float(est.builder_fee_rate) * 10000:.2f} bp')}*\n"
         f"Total: *{escape_md(f'{float(est.total_rate_bp):.2f} bp')}* of traded volume\n\n"
         f"➡️ *Estimated total fee: {escape_md(f'${float(est.estimated_fee_usd):,.2f}')}* "
-        f"\\({escape_md(f'{float(est.fee_pct_of_margin):.1f}%')} of your margin\\)\n\n"
+        f"\\({escape_md(f'{fee_pct:.1f}%')} of your margin\\)\n\n"
         "⚠️ *Spot slippage:* both legs take liquidity at market\\. They fill at "
         "the best available price, which can be worse than the quoted touch — "
         "so your *actual total cost can exceed this estimate*\\. The estimate "
@@ -1516,6 +1559,9 @@ async def _handle_strategy(query, data, context, telegram_id):
         vol_m = _vol_market_pref(context) if strategy_id == "vol" else "perp"
         if strategy_id == "vol" and vol_m == "spot":
             start_direction = "long"
+        # What the stop and target on the Volume card are worked out from.
+        _vol_exits = {"margin_usd": _vol_run_margin_usd(strategy_conf),
+                      "tp_pct": float((strategy_conf or {}).get("tp_pct") or 0.0)}
         # Charges gate: the Volume Bot trades taker on both legs, so fees are
         # a real, quantifiable cost the user must see and accept BEFORE any
         # order is placed. Everything above (onboarding, wallet, collateral)
@@ -1530,10 +1576,11 @@ async def _handle_strategy(query, data, context, telegram_id):
             # change between rendering and tapping would start the run on
             # numbers the user never saw — and the ack record would rewrite
             # itself to match, destroying the audit trail too.
-            context.user_data["vol_fee_quote"] = _vol_fee_quote_key(vol_est, _vol_sl, network=network)
+            context.user_data["vol_fee_quote"] = _vol_fee_quote_key(
+                vol_est, _vol_sl, network=network, **_vol_exits)
             await _edit_loc(
                 query,
-                _vol_fee_agreement_text(vol_est, product, network, sl_pct=_vol_sl),
+                _vol_fee_agreement_text(vol_est, product, network, sl_pct=_vol_sl, **_vol_exits),
                 parse_mode=ParseMode.MARKDOWN_V2,
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton(
@@ -1555,14 +1602,14 @@ async def _handle_strategy(query, data, context, telegram_id):
                 _vol_fee_estimate, telegram_id, product, network
             )
             _live_sl = float((strategy_conf or {}).get("sl_pct") or 0.0)
-            _live_key = _vol_fee_quote_key(_live_est, _live_sl, network=network)
+            _live_key = _vol_fee_quote_key(_live_est, _live_sl, network=network, **_vol_exits)
             if context.user_data.get("vol_fee_quote") != _live_key:
                 context.user_data["vol_fee_quote"] = _live_key
                 await _edit_loc(
                     query,
                     "⚠️ *Your settings changed since this quote\\.*\n\n"
                     + _vol_fee_agreement_text(
-                        _live_est, product, network, sl_pct=_live_sl
+                        _live_est, product, network, sl_pct=_live_sl, **_vol_exits
                     ),
                     parse_mode=ParseMode.MARKDOWN_V2,
                     reply_markup=InlineKeyboardMarkup([
@@ -1693,7 +1740,7 @@ def _default_sl_pct(strategy: str) -> float:
 
 def _fmt_strategy_config_text(strategy: str, conf: dict, network: str) -> str:
     if strategy == "vol":
-        tp_pct = float(conf.get("tp_pct", 1.0))
+        tp_pct = float(conf.get("tp_pct", 0.0))
         sl_pct = float(conf.get("sl_pct", 1.0))
         direction = "SHORT" if str(conf.get("vol_direction", "long")).lower() == "short" else "LONG"
         return (
@@ -2427,7 +2474,7 @@ def _leg_size_display(user_leg_usd: float, spot_base: str | None, network: str) 
 def _strategy_config_section_text(strategy: str, conf: dict, network: str, section: str) -> str:
     if strategy == "vol":
         direction = "SHORT" if str(conf.get("vol_direction", "long")).lower() == "short" else "LONG"
-        tp_pct = float(conf.get("tp_pct", 1.0))
+        tp_pct = float(conf.get("tp_pct", 0.0))
         sl_pct = float(conf.get("sl_pct", 1.0))
         _vol_margin = float(conf.get("session_margin_usd", conf.get("notional_usd", 100.0)) or 100.0)
         _algo = str(conf.get("vol_execution_algo") or "twap").lower()
@@ -2439,8 +2486,8 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
         return (
             "⚙️ *Vol Bot · TP / SL*\n\n"
             f"Execution: *{escape_md(_algo_label)}*\n"
-            f"Current TP/SL: *{escape_md(f'{tp_pct:.2f}% / {sl_pct:.2f}%')}*\n"
             f"Margin per cycle: {_leg_size_display(_vol_margin, str(conf.get('product') or ''), network)}\n"
+            + _vol_exits_usd(_vol_run_margin_usd(conf), sl_pct, tp_pct) + "\n"
             + _loc_fmt("Target volume: *{target}*", target=f"${float(conf.get('target_volume_usd') or 0.0):,.0f}")
             + "\n\n"
             "Choose quick presets or set custom values\\."
@@ -3757,7 +3804,8 @@ def _build_strategy_preview_text(
         # post-only buy → wait fill → post-only sell loop per cycle.
         session_margin = float(conf.get("session_margin_usd") or conf.get("fixed_margin_usd") or 100.0)
         target_volume = float(conf.get("target_volume_usd") or 10000.0)
-        tp_pct_vol = float(conf.get("tp_pct") or 1.0)
+        tp_pct_vol = float(conf.get("tp_pct") or 0.0)
+        tp_txt_vol = f"{tp_pct_vol:.2f}%" if tp_pct_vol > 0 else "off"
         sl_pct_vol = float(conf.get("sl_pct") or 0.5)
         from src.nadobro.config import EST_FEE_RATE as _SPOT_FEE_RATE_EST
         maker_fee_rate = conf.get("vol_maker_fee_rate")
@@ -3804,7 +3852,7 @@ def _build_strategy_preview_text(
             "⚙️ *Configuration*\n"
             f"• Market: *{escape_md(market_label)}*\n"
             f"• Session margin: *{escape_md(_fmt_usd(session_margin))}*\n"
-            f"• Take profit: *{escape_md(f'{tp_pct_vol:.2f}%')}*\n"
+            f"• Take profit: *{escape_md(tp_txt_vol)}*\n"
             f"• Stop loss: *{escape_md(f'{sl_pct_vol:.2f}%')}*\n"
             f"• Target volume: *{escape_md(_fmt_usd(target_volume))}*\n\n"
             "🧮 *Pre\\-flight analytics*\n"
@@ -3821,7 +3869,7 @@ def _build_strategy_preview_text(
             "ℹ️ *How it works*\n"
             "Post\\-only spot buy at the bid → wait for fill → post\\-only sell at the ask\\. "
             "Loop repeats until target volume is reached, or the session TP/SL halts the bot at "
-            f"*{escape_md(f'{tp_pct_vol:.2f}% / {sl_pct_vol:.2f}%')}* of margin\\."
+            f"*{escape_md(f'{tp_txt_vol} / {sl_pct_vol:.2f}%')}* of margin\\."
             + (f"\n\n{warning}" if warning else "")
         )
 
