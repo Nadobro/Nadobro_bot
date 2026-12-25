@@ -53,3 +53,22 @@ def test_a_limit_chosen_later_is_kept_even_when_it_equals_the_old_default(saved,
         saved(sl_pct=0.6, tp_pct=0.8)
     ss.update_user_settings(1, lambda s: s["strategies"]["dn"].update(sl_pct=0.6))
     assert _limits() == (0.6, 0.0)
+
+
+# ── the size per side ($100 for a new user, owner decision 2026-12-25) ──
+def _size():
+    return ss.get_user_settings(1)[1]["strategies"]["dn"]["fixed_margin_usd"]
+
+
+def test_a_new_user_starts_at_100_dollars_per_side(saved):
+    assert _size() == 100.0
+
+
+@pytest.mark.parametrize("stored, size", [
+    ({"notional_usd": 50.0}, 100.0),                                # saved with the defaults, never chosen
+    ({"notional_usd": 250.0}, 250.0),                               # chosen in an older version
+    ({"notional_usd": 50.0, "fixed_margin_usd": 50.0}, 50.0),       # chosen
+    ({"notional_usd": 250.0, "fixed_margin_usd": 400.0}, 400.0)])
+def test_a_size_the_user_chose_is_kept(saved, stored, size):
+    ss.set_bot_state(KEY, {"strategies": {"dn": stored}})
+    assert _size() == size

@@ -454,3 +454,10 @@ def test_the_limits_of_the_order_size_are_the_ones_of_the_engine():
     from src.nadobro.quant.vol_fee_estimator import MAX_MARGIN_USD, MIN_MARGIN_USD
 
     assert LIMITS["vol", "session_margin_usd"] == (MIN_MARGIN_USD, MAX_MARGIN_USD)
+
+
+def test_a_new_user_can_start_delta_neutral_without_changing_the_size(rig):  # noqa: F811
+    rig.tap("strategy:preview:dn")
+    assert "Per side: $100" in rig.buttons
+    rig.tap("x:dn:review")
+    assert rig.button("x:dn:go:")

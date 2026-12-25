@@ -55,6 +55,13 @@ DN_SLTP_MIGRATION = "dn_sl_tp_off_2026_12"
 _OLD_DN_SLTP_DEFAULTS: dict[str, float] = {"sl_pct": 0.6, "tp_pct": 0.8}
 
 
+def _keep_old_dn_size(cfg: dict, saved) -> None:
+    """Older versions saved Delta Neutral's size per side as ``notional_usd``. One the user
+    chose goes on; $50 was the default there and could never start."""
+    if isinstance(saved, dict) and not saved.get("fixed_margin_usd") and saved.get("notional_usd") not in (None, 0, 50):
+        cfg["fixed_margin_usd"] = saved["notional_usd"]
+
+
 def _migrate_mid_fixed_dollar_limits(strategies: dict) -> bool:
     return _zero_old_defaults(strategies, "mid", _OLD_MID_LIMIT_DEFAULTS)
 
@@ -184,6 +191,7 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                     for sid, base in default_strats.items():
                         if sid in loaded_strats and isinstance(loaded_strats[sid], dict):
                             base.update(loaded_strats[sid])
+                    _keep_old_dn_size(default_strats["dn"], loaded_strats.get("dn"))
                     settings["strategies"] = default_strats
                 # Judge the marker from the LOADED blob (the defaults dict above
                 # carries it for new users and would otherwise mask an old blob).
