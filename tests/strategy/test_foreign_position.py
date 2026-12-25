@@ -26,7 +26,7 @@ def shared(rig):  # noqa: F811
     rig.own = RUN
     p = rig.mp.setattr
     p(ls, "get_live_session_snapshot", rig.real_snapshot)
-    p(rig.mdb, "get_session_live_metrics", lambda *_a, **_k: {})
+    p(rig.mdb, "get_session_live_metrics", lambda *_a, **_k: {"fills": 0})
     p(rig.mdb, "get_session_turnover", lambda *_a, **_k: {})
     p(rig.mdb, "count_open_orders_for_product", lambda *_a, **_k: 0)
 

@@ -128,63 +128,15 @@ class SessionPnlRailTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(closed.get("called"))
         fin.assert_not_called()
 
-    async def test_buffer_tightens_sl_only_on_a_fast_move_not_leverage_alone(self):
-        # SLTP-FEE-BLEED rebalance (prod #253): a -6% PRICE draw at 50x in a CALM
-        # market must NOT fire a 10% SL — the old leverage-only buffer tightened to
-        # ~5% on leverage alone and stopped the user at half their budget. The buffer
-        # now keeps the budget when calm and only tightens on a genuinely fast move.
-        bot_runtime._SLTP_MARK_CACHE.clear()
-        calm = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
-                "leverage": 50.0, "position_value": 5000.0, "mark": 79000.0}
-        res, _c, _s, fin = await self._run_rail(calm, sl=10.0, tp=50.0)
-        self.assertIsNone(res)                 # calm: keeps the budget
-        fin.assert_not_called()
-        # A fast ~50bp per-poll move at the same leverage reserves for the overshoot,
-        # so the SAME -6% draw now fires (protection where it is actually warranted).
-        fast = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
-                "leverage": 50.0, "position_value": 5000.0, "mark": 78600.0}
-        res2, _c2, _s2, fin2 = await self._run_rail(fast, sl=10.0, tp=50.0)
-        self.assertEqual(res2, (True, None))
-        self.assertEqual(fin2.call_args.kwargs.get("stop_reason"), "sl_hit")
-
-    async def test_buffer_absent_at_low_leverage_same_draw_holds(self):
-        # The SAME -6% draw does NOT fire without leverage (buffer ~0, raw -10%
-        # barrier governs) — proving it's the leverage-scaled buffer that fired
-        # above, not a blanket tightening of every stop.
-        snap = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0, "leverage": 1.0}
-        res, _closed, _state, fin = await self._run_rail(snap, sl=10.0, tp=50.0)
-        self.assertIsNone(res)
-        fin.assert_not_called()
-
-    async def test_buffer_uses_effective_leverage_from_position_over_margin(self):
-        # SLTP-tracer MED: the stale-DB -> fresh-venue fallback hard-codes
-        # leverage 0, which would no-op the buffer's volatility term (leverage x
-        # move) exactly when the read is freshest. The rail derives effective
-        # leverage = position_value / margin ($5,000 / $100 = 50x). Prove it: seed
-        # a mark, then a fast move fires the -6% draw ONLY because eff-leverage 50x
-        # (not snap.leverage 0) scaled the overshoot reserve.
-        bot_runtime._SLTP_MARK_CACHE.clear()
-        seed = {"session_pnl": 0.0, "session_pnl_pct": 0.0, "margin": 100.0,
-                "leverage": 0.0, "position_value": 5000.0, "mark": 79000.0}
-        await self._run_rail(seed, sl=10.0, tp=50.0)
-        fast = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
-                "leverage": 0.0, "position_value": 5000.0, "mark": 78600.0}
-        res, _closed, _state, fin = await self._run_rail(fast, sl=10.0, tp=50.0)
-        self.assertEqual(res, (True, None))
-        self.assertEqual(fin.call_args.kwargs.get("stop_reason"), "sl_hit")
-
-    async def test_mark_cache_seeds_while_running_and_is_dropped_on_stop(self):
-        # The velocity buffer needs the mark to persist across polls, but the cache
-        # must not leak: a firing stop pops the session's entry (no unbounded growth).
-        bot_runtime._SLTP_MARK_CACHE.clear()
-        calm = {"session_pnl": -0.2, "session_pnl_pct": -0.2, "session_pnl_net": -0.2,
-                "session_pnl_pct_net": -0.2, "margin": 100.0, "mark": 79000.0}
-        await self._run_rail(calm, sl=1.0)                       # non-firing poll
-        self.assertEqual(bot_runtime._SLTP_MARK_CACHE.get(11), 79000.0)  # seeded
-        hit = {"session_pnl": -2.0, "session_pnl_pct": -2.0, "session_pnl_net": -2.0,
-               "session_pnl_pct_net": -2.0, "margin": 100.0, "mark": 78000.0}
-        await self._run_rail(hit, sl=1.0)                        # firing stop
-        self.assertNotIn(11, bot_runtime._SLTP_MARK_CACHE)       # dropped, no leak
+    async def test_a_fast_market_never_moves_the_stop(self):
+        # Owner rule 2026-12-24: the stop is the user's number. A reserve for a fast
+        # market used to fire a 10% stop at -6% when price jumped between two polls.
+        for mark in (79000.0, 78000.0, 80500.0):
+            snap = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
+                    "leverage": 50.0, "position_value": 5000.0, "mark": mark}
+            res, _closed, _state, fin = await self._run_rail(snap, sl=10.0, tp=50.0)
+            self.assertIsNone(res)
+            fin.assert_not_called()
 
     async def test_safety_rails_dispatch_runs_duration_then_session_rail(self):
         # SLTP-FAST-POLL: _run_sltp_safety_rails runs the MM duration rail then
@@ -239,52 +191,33 @@ class SessionPnlRailTests(unittest.IsolatedAsyncioTestCase):
             )
         return res, closed, fin
 
-    async def test_rail_prefers_overlay_sl_when_present(self):
-        # User SL loose (20%), but the overlay wrote a tight 1% SL for this
-        # regime -> the rail fires on the overlay SL at -1.5%.
-        state = {
-            "sl_pct": 20.0, "tp_pct": 50.0, "strategy": "dgrid",
-            "strategy_session_id": 11, "running": True,
-            "overlay_sl_pct": 1.0, "overlay_tp_pct": 2.0,
-        }
-        snap = {"session_pnl": -1.5, "session_pnl_pct": -1.5, "margin": 100.0}
-        res, closed, fin = await self._run_rail_with_state(snap, state)
-        self.assertEqual(res, (True, None))
-        self.assertTrue(closed.get("called"))
-        self.assertEqual(fin.call_args.kwargs.get("stop_reason"), "sl_hit")
+    async def test_the_overlay_never_moves_the_users_stop_or_target(self):
+        # Values an older release left in the state are ignored in both directions.
+        for pnl, overlay, hit in ((-1.5, {"overlay_sl_pct": 1.0}, False), (2.5, {"overlay_tp_pct": 3.0}, True)):
+            state = {"sl_pct": 20.0, "tp_pct": 2.0, "strategy": "dgrid",
+                     "strategy_session_id": 11, "running": True, **overlay}
+            snap = {"session_pnl": pnl, "session_pnl_pct": pnl, "margin": 100.0}
+            res, closed, _fin = await self._run_rail_with_state(snap, state)
+            self.assertEqual((res, bool(closed.get("called"))), ((True, None), True) if hit else (None, False))
 
-    async def test_rail_uses_overlay_tp_widened_in_trend(self):
-        # Overlay widened TP to 3% in a trend; +2.5% does NOT hit it even though
-        # the user's static TP was 2%.
-        state = {
-            "sl_pct": 1.0, "tp_pct": 2.0, "strategy": "dgrid",
-            "strategy_session_id": 11, "running": True,
-            "overlay_sl_pct": 1.3, "overlay_tp_pct": 3.0,
-        }
-        snap = {"session_pnl": 2.5, "session_pnl_pct": 2.5, "margin": 100.0}
-        res, closed, _fin = await self._run_rail_with_state(snap, state)
-        self.assertIsNone(res)               # 2.5% < overlay TP 3% -> no stop
-        self.assertFalse(closed.get("called"))
-
-    async def test_overlay_drawdown_kill_switch_fires_when_user_sl_loose(self):
-        # User SL is loose (20%) so it does NOT fire at -12%, but the overlay's
-        # separate 10% drawdown cap trips flatten + stand-down.
+    async def test_the_built_in_stop_only_covers_a_run_without_one(self):
         snap = {"session_pnl": -12.0, "session_pnl_pct": -12.0, "margin": 100.0}
-        res, closed, state, fin = await self._run_rail(snap, sl=20.0, tp=50.0)
+        res, closed, _state, fin = await self._run_rail(snap, sl=20.0, tp=50.0)
+        self.assertIsNone(res)                       # the user chose 20%
+        res, closed, state, fin = await self._run_rail(snap, sl=0.0, tp=50.0)
         self.assertEqual(res, (True, None))
         self.assertTrue(closed.get("called"))
         self.assertFalse(state["running"])
         self.assertEqual(fin.call_args.kwargs.get("stop_reason"), "overlay_drawdown")
-        self.assertIn("overlay drawdown", (state["last_error"] or "").lower())
         self._engine_stop.assert_awaited_once_with(42, "mainnet", "dgrid")
 
-    async def test_overlay_drawdown_not_fired_within_cap(self):
-        # -8% is inside both the loose user SL (20%) and the 10% overlay cap.
-        snap = {"session_pnl": -8.0, "session_pnl_pct": -8.0, "margin": 100.0}
-        res, closed, _state, fin = await self._run_rail(snap, sl=20.0, tp=50.0)
-        self.assertIsNone(res)
-        self.assertFalse(closed.get("called"))
-        fin.assert_not_called()
+    async def test_fills_that_could_not_be_read_are_not_a_result(self):
+        # GM-5: a failed read counted as no loss and no fees, and took a false profit.
+        for pnl in (-60.0, 60.0):
+            snap = {"session_pnl": pnl, "session_pnl_pct": pnl, "margin": 100.0, "result_unknown": True}
+            res, closed, _state, _fin = await self._run_rail(snap, sl=5.0, tp=50.0)
+            self.assertIsNone(res)
+            self.assertFalse(closed.get("called"))
 
     async def test_no_basis_when_margin_zero(self):
         snap = {"session_pnl": -50.0, "session_pnl_pct": 0.0, "margin": 0.0}
