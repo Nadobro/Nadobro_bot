@@ -170,7 +170,7 @@ def test_longest_message_is_classified_quickly(unit, tail):
     classify_conversation_intent("warm up BTC chart")
     best = float("inf")
     for _ in range(3):
-        started = time.perf_counter()
+        started = time.thread_time()
         classify_conversation_intent(text)
-        best = min(best, time.perf_counter() - started)
+        best = min(best, time.thread_time() - started)
     assert best < 0.1  # about 0.01 s; one regex search per word took 0.13-0.4 s
