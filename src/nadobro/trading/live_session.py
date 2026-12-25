@@ -522,6 +522,9 @@ def _session_strategy(session: dict, state: Optional[dict]) -> str:
     return str(session.get("strategy") or (state or {}).get("strategy") or "").lower()
 
 
+_DN_NAMES = {"dn", "delta_neutral", "delta-neutral"}
+
+
 def _dn_pair_of(session: dict, state: Optional[dict], network: str) -> dict:
     """The spot and perp market of a Delta Neutral run, {} when it cannot be resolved."""
     from src.nadobro.venue.product_catalog import get_dn_pair
@@ -556,7 +559,7 @@ def _session_product_ids_for_turnover(session: dict, state: Optional[dict], netw
         product_ids.append(pid_int)
 
     _add(session.get("product_id"))
-    if _session_strategy(session, state) not in {"dn", "delta_neutral", "delta-neutral"}:
+    if _session_strategy(session, state) not in _DN_NAMES:
         return product_ids
 
     try:
@@ -848,8 +851,8 @@ def get_live_session_snapshot(
         # Signed size on the product that another owner opened (excluded above).
         "foreign_size": foreign_size,
     }
-    if len(turnover_product_ids) > 1:
-        # Delta Neutral: the figures above value one of its two legs.
+    if _session_strategy(session, state) in _DN_NAMES:
+        # The figures above value one of its two legs.
         both = get_dn_run_result(telegram_id, network, session, state=state, client=client)
         snapshot.update(both or dict.fromkeys(
             ("realized_pnl", "unrealized_pnl", "session_pnl", "session_pnl_net",

@@ -157,3 +157,21 @@ def test_a_fill_without_a_market_makes_the_result_unknown(run):
     _open_hedge(run)
     execute("UPDATE trades_testnet SET product_id = 0 WHERE user_id = %s AND order_digest = '0xdnrulespot'", (UID,))
     assert _result(run) is None
+
+
+def test_a_leg_whose_fill_is_not_recorded_yet_makes_the_result_unknown(run):
+    """A lost or late record of the short left the spot leg alone in the result: a 6%
+    drop read -$12 on a hedge that had lost nothing. The venue's record brings it back."""
+    from src.nadobro.db import execute
+    from src.nadobro.trading.engine_persistence import DbTradeRecorder
+
+    _record(run, "BTC-USDT0", "buy", 2, 100, 0.1, "0xdnrulespot")
+    DbTradeRecorder().link_placement(f"dn:{UID}:{NET}", "0xdnruleperp")
+    assert _result(run, spot=94.0, perp=94.0) is None
+    _venue(9131, PERP, -2, 100, 0.1, "0xdnruleperp")
+    assert _result(run, spot=94.0, perp=94.0)["session_pnl_net"] == pytest.approx(-0.2)
+    # An order that never filled does not switch the stop off for the rest of the run.
+    DbTradeRecorder().link_placement(f"dn:{UID}:{NET}", "0xdnrulenofill")
+    assert _result(run) is None
+    execute("UPDATE order_intents SET updated_at = now() - interval '11 minutes' WHERE order_digest = '0xdnrulenofill'")
+    assert _result(run)["session_pnl_net"] == pytest.approx(-0.2)

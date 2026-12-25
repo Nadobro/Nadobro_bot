@@ -1676,7 +1676,22 @@ def get_run_fills_of_both_legs(session_id: int, user_id: int, network: str) -> l
     the user's own trades from the Nado site in (the sync gives a run every untagged fill
     of its time window, marked ``via_nadobro`` FALSE). Both would put one leg out of
     balance here, so the product is read as stored and those rows are left out.
-    RAISES when unreadable."""
+    RAISES when unreadable, and while an order the run just placed has no fill on record:
+    every order of this bot takes, so one leg would stand alone. An older order without a
+    fill never filled: the venue sync records any it finds well within ten minutes."""
+    unseen = query_one(
+        f"""
+        SELECT oi.order_digest FROM order_intents oi
+         WHERE oi.status = 'filled' AND oi.updated_at > now() - interval '10 minutes'
+           AND oi.order_digest IS NOT NULL AND oi.value->>'strategy_session_id' = %s
+           AND NOT EXISTS (SELECT 1 FROM {_trades_table(network)} t
+                            WHERE t.user_id = %s AND t.order_digest = oi.order_digest)
+         LIMIT 1
+        """,
+        (str(int(session_id)), int(user_id)),
+    )
+    if unseen:
+        raise RuntimeError(f"order {unseen['order_digest']} of the run has no fill on record yet")
     where, params = _session_match_where(session_id, user_id)
     rows = query_all(
         f"""

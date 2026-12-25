@@ -222,6 +222,18 @@ def test_the_snapshot_shows_the_same_two_leg_result(dn):
     assert snap["result_unknown"] is True and snap["session_pnl"] == 0.0
 
 
+def test_the_snapshot_never_falls_back_to_one_leg(dn):
+    """With the pair unresolved the snapshot showed the short alone."""
+    dn.start()
+    dn.mp.setattr(dn.mdb, "get_session_live_metrics", lambda *a, **k: {"realized_pnl": -99.0, "fees": 1.0})
+    dn.mp.setattr(dn.mdb, "get_session_turnover", lambda *a, **k: {"volume": 400.0, "fills": 2})
+    dn.mp.setattr(dn.mdb, "count_open_orders_for_product", lambda *a, **k: 0)
+    dn.mp.setattr("src.nadobro.venue.product_catalog.get_dn_pair", lambda *a, **k: {})
+    dn.fills = hedge(fees=0.5)
+    snap = dn.real_snapshot(UID, NET, dn.sessions[1], state=dn.state(), client=dn.venue)
+    assert snap["result_unknown"] is True and snap["session_pnl"] == 0.0
+
+
 def test_the_size_of_the_run_is_the_size_the_user_typed():
     """DN-2: $200 per leg was measured against the untouched $50 default."""
     from src.nadobro.strategy.strategy_registry import session_margin_usd
