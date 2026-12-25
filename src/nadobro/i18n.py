@@ -4062,6 +4062,21 @@ _TEXTS = {
         "ru": "▶ Открыть карточку запуска",
         "ko": "▶ 시작 카드 열기",
     },
+    "Stop loss: *{sl}* · Take profit: *{tp}*": {
+        "zh": "止损：*{sl}* · 止盈：*{tp}*",
+        "fr": "Stop loss : *{sl}* · Take profit : *{tp}*",
+        "ar": "وقف الخسارة: *{sl}* · جني الأرباح: *{tp}*",
+        "ru": "Стоп\\-лосс: *{sl}* · Тейк\\-профит: *{tp}*",
+        "ko": "손절: *{sl}* · 익절: *{tp}*",
+    },
+    "Stop loss and take profit are a percentage of the size of one leg\\. They count the result of both legs "
+    "with funding and all fees, over every cycle\\. When one is reached, both legs are closed\\.": {
+        "zh": "止损和止盈按单腿规模的百分比计算。它们统计所有轮次中两条腿的总结果，包含资金费和全部手续费。达到任一限额时，两条腿都会平仓。",
+        "fr": "Le stop loss et le take profit sont un pourcentage de la taille d'une jambe\\. Ils comptent le résultat des deux jambes, financement et tous les frais compris, sur tous les cycles\\. Quand l'un est atteint, les deux jambes sont fermées\\.",
+        "ar": "وقف الخسارة وجني الأرباح نسبة مئوية من حجم الجزء الواحد\\. يحتسبان نتيجة الجزأين معًا مع التمويل وجميع الرسوم على مدى كل الدورات\\. عند بلوغ أحدهما يُغلق الجزآن\\.",
+        "ru": "Стоп\\-лосс и тейк\\-профит считаются в процентах от размера одной ноги\\. Учитывается общий результат обеих ног с фандингом и всеми комиссиями за все циклы\\. При достижении любого из них закрываются обе ноги\\.",
+        "ko": "손절과 익절은 한쪽 레그 크기의 백분율입니다\\. 모든 사이클에 걸쳐 펀딩과 모든 수수료를 포함한 두 레그의 결과를 계산합니다\\. 둘 중 하나에 도달하면 두 레그가 모두 청산됩니다\\.",
+    },
     "Your exits stay as they are: stop loss *{sl}*, take profit *{tp}*\\.": {
         "zh": "你的退出设置保持不变：止损 *{sl}*，止盈 *{tp}*\\.",
         "fr": "Vos sorties restent inchangées : stop loss *{sl}*, take profit *{tp}*\\.",

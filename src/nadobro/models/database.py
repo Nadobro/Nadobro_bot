@@ -1669,6 +1669,39 @@ def _session_fill_rows(table: str, where: str, params: list, session_id: int) ->
     )
 
 
+def get_run_fills_of_both_legs(session_id: int, user_id: int, network: str) -> list[dict]:
+    """The fills a Delta Neutral run made on its spot and its perp market, oldest first.
+
+    ``_session_fill_rows`` books a row without a product under the run's perp and leaves
+    the user's own trades from the Nado site in (the sync gives a run every untagged fill
+    of its time window, marked ``via_nadobro`` FALSE). Both would put one leg out of
+    balance here, so the product is read as stored and those rows are left out.
+    RAISES when unreadable."""
+    where, params = _session_match_where(session_id, user_id)
+    rows = query_all(
+        f"""
+        SELECT product_id, side, order_type, order_digest, submission_idx,
+               fill_size, size, fill_price, price, base_filled_x18, quote_filled_x18, fee_x18,
+               COALESCE(NULLIF(fee_x18, 0) / 1e18,
+                        COALESCE(fill_fee, fees, 0) + COALESCE(builder_fee, 0)) AS fee,
+               COALESCE(filled_at, created_at) AS filled_at
+          FROM {_trades_table(network)}
+         WHERE {where}
+           AND status IN ('filled', 'closed', 'partially_filled')
+           AND via_nadobro IS DISTINCT FROM FALSE
+           AND COALESCE(filled_at, created_at) >= COALESCE(
+                 (SELECT started_at FROM strategy_sessions WHERE id = %s), '-infinity'::timestamptz)
+         ORDER BY COALESCE(filled_at, created_at), id
+        """,
+        (*params, int(session_id)),
+    ) or []
+    # A close leaves a row of its own; once the venue's fill of that order is here too,
+    # the same close must not count twice.
+    synced = {str(r["order_digest"]).lower() for r in rows if r["submission_idx"] is not None and r["order_digest"]}
+    return [r for r in rows if r["submission_idx"] is not None or str(r["order_digest"]).lower() not in synced
+            or "close" not in str(r["order_type"] or "").lower()]
+
+
 def _gross_realized(rows: list[dict]) -> float:
     # GROSS of fees (GRIDFAM-2026-09-27-RAIL-FEE-2X): the venue quote_filled is
     # net of fee, so pricing fills at |quote|/base baked the round-tripped fees

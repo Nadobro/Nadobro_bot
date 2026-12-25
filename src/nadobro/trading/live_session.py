@@ -38,6 +38,7 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, NamedTuple, Optional
 
 from src.nadobro.quant.portfolio_calculator import derive_unrealized_pnl
@@ -81,11 +82,11 @@ def _epoch(value: Any) -> Optional[float]:
 def _resolve_margin(state: Optional[dict], session: Optional[dict]) -> float:
     """Allocated margin the SL/TP percentage is measured against. The user sets
     SL/TP as a % of this (SL 1% of $100 margin => stop at -$1)."""
-    state = state or {}
-    for key in ("run_margin_usd", "notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd"):
-        v = _f(state.get(key), 0.0)
-        if v > 0:
-            return v
+    from src.nadobro.strategy.strategy_registry import session_margin_usd
+
+    margin = session_margin_usd(state or {}, _session_strategy(session or {}, state))
+    if margin > 0:
+        return margin
     if session:
         for key in ("notional_usd", "margin_usd", "target_quote"):
             v = _f(session.get(key), 0.0)
@@ -521,6 +522,17 @@ def _session_strategy(session: dict, state: Optional[dict]) -> str:
     return str(session.get("strategy") or (state or {}).get("strategy") or "").lower()
 
 
+def _dn_pair_of(session: dict, state: Optional[dict], network: str) -> dict:
+    """The spot and perp market of a Delta Neutral run, {} when it cannot be resolved."""
+    from src.nadobro.venue.product_catalog import get_dn_pair
+
+    product = str(session.get("product_name") or (state or {}).get("product") or "").strip()
+    for candidate in dict.fromkeys((product, product.split("-", 1)[0])):
+        if candidate and (pair := get_dn_pair(candidate, network=network)):
+            return pair
+    return {}
+
+
 def _session_product_ids_for_turnover(session: dict, state: Optional[dict], network: str) -> list[int]:
     """Product ids whose venue turnover belongs to this session.
 
@@ -547,24 +559,78 @@ def _session_product_ids_for_turnover(session: dict, state: Optional[dict], netw
     if _session_strategy(session, state) not in {"dn", "delta_neutral", "delta-neutral"}:
         return product_ids
 
-    product = str(session.get("product_name") or (state or {}).get("product") or "").strip()
-    candidates = [product]
-    if "-" in product:
-        candidates.append(product.split("-", 1)[0])
     try:
-        from src.nadobro.venue.product_catalog import get_dn_pair
-
-        for candidate in candidates:
-            if not candidate:
-                continue
-            dn_pair = get_dn_pair(candidate, network=network) or {}
-            for key in ("spot_product_id", "perp_product_id"):
-                _add(dn_pair.get(key))
-            if len(product_ids) > 1:
-                break
+        dn_pair = _dn_pair_of(session, state, network)
+        for key in ("spot_product_id", "perp_product_id"):
+            _add(dn_pair.get(key))
     except Exception:  # noqa: BLE001
         logger.debug("dn turnover product-id resolution failed", exc_info=True)
     return product_ids
+
+
+def _live_mid(client, product_id: int) -> Decimal:
+    """The mid price of one leg. RAISES when there is none to trust: an old quote for one
+    leg beside a fresh one for the other shows a loss or a profit nobody has."""
+    quote = client.get_market_price(int(product_id)) or {}
+    mid, bid, ask = (_f(quote.get(k)) for k in ("mid", "bid", "ask"))
+    one_sided = "bid" in quote and not (bid > 0 and 0 < ask < 2 * bid)
+    if mid <= 0 or one_sided or quote.get("stale"):
+        raise RuntimeError(f"no live price for product {product_id}")
+    return Decimal(str(mid))
+
+
+def get_dn_run_result(
+    telegram_id: int, network: str, session: dict, *, state: Optional[dict] = None, client=None,
+) -> Optional[dict]:
+    """What a Delta Neutral run has made on BOTH legs over all its cycles, or None when any
+    part of it cannot be read (never a zero). Blocking — call via ``run_blocking``.
+
+    Each leg is what its fills paid and brought in, plus what is still held at the live
+    price. That is realized + unrealized, and about zero for a hedge whose price merely
+    moved. It comes from the recorded fills, so it survives a controller rebuild.
+    ``funding_paid`` is positive when the run paid, as in the session row."""
+    from src.nadobro.models.database import get_run_fills_of_both_legs
+    from src.nadobro.quant.portfolio_calculator import (
+        _fill_signed_base_price_ts, realized_pnl_windows_from_rows,
+    )
+
+    try:
+        pair = _dn_pair_of(session, state, network)
+        held = {int(pair["spot_product_id"]): Decimal(0), int(pair["perp_product_id"]): Decimal(0)}
+        rows = get_run_fills_of_both_legs(int(session["id"]), int(telegram_id), network)
+        total = fees = volume = position_value = Decimal(0)
+        for row in rows:
+            fill = _fill_signed_base_price_ts(row, gross_of_fees=True)
+            if fill is None or fill[0] not in held:
+                raise RuntimeError(f"a fill of the run has no size, price or known market: {row}")
+            product_id, base, price, _ts = fill
+            held[product_id] += base
+            total -= base * price
+            volume += abs(base) * price
+            fees += Decimal(str(row["fee"]))
+        for product_id, base in held.items():
+            if base:
+                value = base * _live_mid(client, product_id)
+                total += value
+                position_value += abs(value)
+    except Exception:  # noqa: BLE001 - unknown is not zero: the caller judges nothing
+        logger.warning("delta neutral result unreadable session=%s", session.get("id"), exc_info=True)
+        return None
+    realized = Decimal(str(realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0))
+    pnl = total - Decimal(str(_f(session.get("total_funding_paid"))))
+    margin = _resolve_margin(state, session)
+    return {
+        "realized_pnl": float(realized),
+        "unrealized_pnl": float(total - realized),
+        "session_pnl": float(pnl),
+        "session_pnl_net": float(pnl - fees),
+        "session_pnl_pct": float(pnl) / margin * 100.0 if margin > 0 else 0.0,
+        "session_pnl_pct_net": float(pnl - fees) / margin * 100.0 if margin > 0 else 0.0,
+        "fees": float(fees),
+        "volume": float(volume),
+        "margin": margin,
+        "position_value": float(position_value),
+    }
 
 
 def get_live_session_snapshot(
@@ -741,7 +807,7 @@ def get_live_session_snapshot(
                 logger.debug("live open-orders read failed pid=%s", open_pid, exc_info=True)
         open_orders += int(product_open_orders or 0)
 
-    return {
+    snapshot = {
         "product_id": product_id,
         "fills": fills,
         "volume": volume,
@@ -782,3 +848,11 @@ def get_live_session_snapshot(
         # Signed size on the product that another owner opened (excluded above).
         "foreign_size": foreign_size,
     }
+    if len(turnover_product_ids) > 1:
+        # Delta Neutral: the figures above value one of its two legs.
+        both = get_dn_run_result(telegram_id, network, session, state=state, client=client)
+        snapshot.update(both or dict.fromkeys(
+            ("realized_pnl", "unrealized_pnl", "session_pnl", "session_pnl_net",
+             "session_pnl_pct", "session_pnl_pct_net"), 0.0))
+        snapshot.update(volume=volume, result_unknown=both is None)
+    return snapshot

@@ -58,9 +58,14 @@ _SESSION_MARGIN_KEYS: tuple[str, ...] = (
 )
 
 
-def session_margin_usd(conf: Mapping) -> float:
+def session_margin_usd(conf: Mapping, strategy: str = "") -> float:
     """Allocated margin the user's SL/TP % is measured against (0 when unset)."""
-    for key in _SESSION_MARGIN_KEYS:
+    keys = _SESSION_MARGIN_KEYS
+    if str(strategy or conf.get("strategy") or "").lower() == "dn":
+        # Its Size is ``fixed_margin_usd``, per leg; ``notional_usd`` stays at a default
+        # nobody sets, so a $200 run was measured against $50.
+        keys = ("run_margin_usd", "fixed_margin_usd", "notional_usd")
+    for key in keys:
         try:
             value = float(conf.get(key) or 0.0)
         except (TypeError, ValueError):
@@ -341,7 +346,8 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "mid_execution_mode": "normal",
     },
     "dn": {
-        "notional_usd": 50.0, "spread_bp": 3.0, "interval_seconds": 90, "tp_pct": 0.8, "sl_pct": 0.6,
+        # A hedge has no stop loss or take profit until its user sets one (0 = off).
+        "notional_usd": 50.0, "spread_bp": 3.0, "interval_seconds": 90, "tp_pct": 0.0, "sl_pct": 0.0,
         "auto_close_on_maintenance": 1.0,
         "funding_entry_mode": "wait",
     },

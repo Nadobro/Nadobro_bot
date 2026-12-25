@@ -443,8 +443,8 @@ async def tick_sltp_safety():
     strategy worker under the SAME per-user job lock as real cycles, so it is
     serialized with them (never races a close) and drops itself if a real cycle
     is already running. Feature-gated (NADO_SLTP_FAST_POLL_ENABLED, default on);
-    the per-cycle rail remains the backstop when disabled. DN has no
-    single-product rail and ``bro`` is not a perp session — both are skipped."""
+    the per-cycle rail remains the backstop when disabled. DN joins only when its
+    user set a limit, and ``bro`` is not a perp session."""
     from src.nadobro.utils.env import env_bool
     if not env_bool("NADO_SLTP_FAST_POLL_ENABLED", True):
         return
@@ -456,6 +456,7 @@ async def tick_sltp_safety():
     import time as _time
 
     from src.nadobro.db import query_all
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
     from src.nadobro.trading.execution_queue import enqueue_strategy
 
     try:
@@ -470,7 +471,7 @@ async def tick_sltp_safety():
 
     interval = max(1, env_int("NADO_SLTP_POLL_SECONDS", 15))
     bucket = int(_time.time() // interval)
-    # Skip: DN (two-leg hedge, no single-product rail), bro (not a perp session),
+    # Skip: DN (unless a limit is set, see below), bro (not a perp session),
     # and vol (SPOT — no leverage, so no SL-overshoot to catch between ticks; the
     # fast cadence only added chances to trip vol's flat-in-cycle_gap spot-sweep
     # while giving no overshoot benefit). vol keeps its own per-cycle rail.
@@ -483,7 +484,9 @@ async def tick_sltp_safety():
             if not state.get("running"):
                 continue
             strategy = str(state.get("strategy") or "").lower().strip()
-            if strategy in _skip:
+            # A hedge with a limit costs this pass two price reads; without one, nothing.
+            hedge_limit = strategy == "dn" and any(p > 0 for p in effective_sl_tp_pct(strategy, state))
+            if strategy in _skip and not hedge_limit:
                 continue
             user_network = key.replace("strategy_bot:", "")
             user_id_str, network = user_network.split(":", 1)
