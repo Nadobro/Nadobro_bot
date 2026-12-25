@@ -268,6 +268,10 @@ def _maker_figures(facts: Facts, client) -> Figures:
         facts.user_id, facts.network, session, state=facts.state, client=client)
     unknown = bool(snap.get("position_unknown")) or snap.get("position_known") is False
     size, value = float(snap.get("net_base") or 0), float(snap.get("position_value") or 0)
+    # No position is stored. The run's own fills can be newer than that, and than the orders.
+    behind = (client is None and not size and not _number(snap.get("position_synced_ts"))
+              and bool(run_holds(facts.run_id, facts.network, facts.user_id)))
+    unknown = unknown or behind
     no_fills = bool(snap.get("result_unknown"))
     result = None if unknown or no_fills else float(snap["session_pnl_net"])
     before, _entry = live_session._session_baseline(session)
@@ -280,7 +284,7 @@ def _maker_figures(facts: Facts, client) -> Figures:
         run_id=facts.run_id, at=_number(snap.get("position_synced_ts")) or None, result=result,
         end_result=None if result is None else result - _closing_fee(value),
         size=None if unknown else size, value=None if unknown or (size and not value) else value,
-        orders=int(snap.get("open_orders") or 0),
+        orders=None if behind else int(snap.get("open_orders") or 0),
         volume=None if no_fills else snap.get("volume"), fees=None if no_fills else snap.get("fees"),
         own_size=None if unknown else others + before, own_result=own_result,
     )
@@ -549,6 +553,12 @@ def snapshot_of(facts: Facts) -> dict:
     return nado_sync.get_cached_snapshot(facts.user_id, facts.network) or {}
 
 
+def _unread(figures: Figures) -> Figures:
+    """Nobody has looked at the position on Nado yet, so the zeros are not a reading."""
+    return replace(figures, result=None, end_result=None, size=None, value=None, orders=None,
+                   own_size=None, own_result=None)
+
+
 def summary(facts: Facts, figures: Optional[Figures], snapshot: dict, *, now: Optional[float] = None) -> Account:
     now = time.time() if now is None else now
     read_at = epoch(snapshot.get("last_sync"))
@@ -559,6 +569,10 @@ def summary(facts: Facts, figures: Optional[Figures], snapshot: dict, *, now: Op
         pid = (facts.session or {}).get("product_id")
         if not any(int(r["product_id"]) == pid for r in snapshot.get("positions") or []):
             figures = replace(figures, at=read_at)
+        else:
+            figures = _unread(figures)
+    elif figures and figures.at is None and figures.size == 0 and facts.strategy in MODES:
+        figures = _unread(figures)
     own = _own_positions(facts, figures, snapshot)
     # Without the account summary the total is a sum of nothing.
     no_total = snapshot.get("positions_unknown") and not snapshot.get("summary")

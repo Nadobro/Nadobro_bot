@@ -85,7 +85,9 @@ class Daily(Rig):
         p(db + "get_strategy_sessions_by_user", lambda *_a, **_k: sorted(
             (dict(s) for s in self.sessions.values()), key=lambda s: -s["id"]))
         p(db + "get_session_live_metrics", lambda *_a, **_k: {
-            "fills": self.fills, "realized_pnl": 2.06, "fees": 0.64, "last_fill_ts": time.time() - 60})
+            "fills": self.fills, "realized_pnl": 2.06, "fees": 0.64,
+            # The last fill of a run that is over is its close.
+            "last_fill_ts": time.time() - (60 if any(s.get("status") == "running" for s in self.sessions.values()) else 0)})
         p(db + "count_open_orders_for_product", lambda *_a, **_k: 1, raising=False)
         p(db + "get_open_copy_positions", lambda *_a, **_k: list(self.copied))
         p("src.nadobro.trading.copy_service.get_user_copies",

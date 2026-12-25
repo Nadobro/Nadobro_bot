@@ -350,6 +350,41 @@ def test_stop_says_stopping_at_once_and_then_brings_the_result_with_its_card(dai
     assert not daily.running and [(p, s) for p, s, _r in daily.venue.closes] == [(2, 0.0012)]
 
 
+def _nothing_stored(daily):
+    """An order has just filled: Nado has the position, the saved records do not."""
+    daily.holds(0.02)
+    daily.snap.update(net_base=0.0, position_value=0.0, session_pnl_net=-0.07, position_synced_ts=0.0, open_orders=0)
+    daily.snapshot["positions"] = []
+    daily.read_at(20)
+
+
+def test_a_position_that_only_the_fills_show_yet_is_not_called_nothing(daily):  # noqa: F811
+    """"Holding nothing" and "Closes nothing, it holds no BTC" were said about a bot with a position."""
+    daily.bot()
+    _nothing_stored(daily)
+    daily.sync_error = TimeoutError()
+    for button in ("strategy:status", "x:run:stop:m"):
+        for shown in daily.tap(button):
+            text = words(shown)
+            assert ("loading" in text or "not known" in text) and "nothing" not in text and "holds no" not in text and "0.07" not in text
+
+
+def test_a_bot_that_has_not_filled_yet_holds_nothing(daily):  # noqa: F811
+    daily.bot()
+    _nothing_stored(daily)
+    daily.legs = {}
+    assert "Holding nothing" in " ".join(words(daily.tap("strategy:status")[0]).split())
+
+
+def test_the_result_says_what_the_stop_closed_and_not_what_the_check_knew(daily):  # noqa: F811
+    daily.bot()
+    daily.holds(0.0012)
+    daily.closes()
+    daily.snap.update(net_base=0.0, position_value=0.0)      # the check is from before the fill
+    text = words(daily.tap(STOP)[-2])
+    assert "position is closed" in text and "held no position" not in text
+
+
 def test_a_stop_is_not_refused_because_the_size_moved(daily):  # noqa: F811
     daily.bot()
     daily.holds(0.02)

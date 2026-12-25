@@ -33,6 +33,7 @@ from src.nadobro.venue import nado_sync
 logger = logging.getLogger(__name__)
 
 _FILLS_WAIT = (3, 8, 15, 30)      # seconds between looks for closing fills that are not in yet
+_CLOCK_SLACK = 5.0            # seconds between our clock and the times of the fills
 _SYNC_SECONDS = 25.0
 
 
@@ -172,7 +173,10 @@ def _totals(user_id: int, network: str, run: int) -> Optional[dict]:
     session = db.get_strategy_session_by_id(run, user_id=user_id, network=network) or {}
     card = build_type_b_card_data(user_id, network, run)
     funding = float(_net_funding_usd(session, network)) if card["strategy"] == "dn" else 0.0
-    return {"card": card, "fills": int(metrics.get("fills") or 0), "funding": funding}
+    last, stopped = metrics.get("last_fill_ts"), account.epoch(session.get("stopped_at"))
+    return {"card": card, "fills": int(metrics.get("fills") or 0), "funding": funding,
+            # A run is marked stopped before its position is closed. Nado's times are whole seconds.
+            "closed_at_the_end": last >= stopped - _CLOCK_SLACK if last and stopped else None}
 
 
 async def _sync(user_id: int, network: str) -> None:
@@ -242,6 +246,8 @@ async def _result(user_id: int, network: str, end: End, held: bool, since: float
         unsure = bool(yours) and not await run_blocking_db(_is_users, user_id, network, end.run)
     if totals and not totals["fills"] and unsure:
         totals = None      # the open position may be a fill that is not recorded
+    if ending is None and totals and totals["closed_at_the_end"] is not None:
+        held = totals["closed_at_the_end"]      # ``held`` is from the check, which can be old
     if totals and not totals["fills"]:
         return screens.nothing_traded(
             strategy=end.strategy, coin=end.coin, network=network, ended=end.ended), None
@@ -308,7 +314,7 @@ async def _open_screen(user_id: int, network: str, end: End, ending: Optional[Ru
 async def conclude(user_id: int, network: str, run: int, *, done: bool = False,
                    held: bool = True, ending: Optional[RunEnding] = None) -> tuple[Screen, Optional[bytes]]:
     """The screen that says how ``run`` ended, and its PnL card when everything is confirmed.
-    ``held``: it had a position when it was stopped. ``ending``: what the runtime knows of a run
+    ``held``: it had a position when it was stopped, as far as was known before. ``ending``: what the runtime knows of a run
     that it has just ended itself."""
     since = time.time()
     await _sync(user_id, network)
