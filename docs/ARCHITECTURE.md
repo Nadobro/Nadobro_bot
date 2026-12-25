@@ -115,8 +115,7 @@ that is what keeps domain→handlers imports at zero.
 ## Known residual debt (intentional, next candidates)
 
 - God modules remain by line count (`strategy/bot_runtime.py` ~3.3k,
-  `trading/trade_service.py` ~3.3k, `i18n.py` ~3.8k, `handlers/strategy_handler.py`
-  ~2.5k). Splitting them is semantic surgery — out of scope for the mechanical
+  `trading/trade_service.py` ~3.3k, `i18n.py` ~4.1k). Splitting them is semantic surgery — out of scope for the mechanical
   restructure, worth doing per-module with the self-review gate.
 - Some package-level edge pairs are bidirectional at package granularity
   (venue↔trading, llm↔strategy, users↔strategy) while remaining acyclic at module

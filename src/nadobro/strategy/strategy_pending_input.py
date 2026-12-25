@@ -1,32 +1,16 @@
-"""Persist strategy free-text prompts so config survives multi-worker webhook and restarts."""
+"""The questions of the old setup cards that were still open at a restart. No new ones are
+saved: the pages in ``handlers/taps`` keep theirs in memory."""
 
-import logging
 import time
 
 from src.nadobro.db import execute
-from src.nadobro.models.database import get_bot_state, set_bot_state
-
-logger = logging.getLogger(__name__)
+from src.nadobro.models.database import get_bot_state
 
 STRATEGY_PENDING_TTL_SECONDS = 3600
 
 
 def _key(telegram_user_id: int) -> str:
     return f"strategy_pending_input:{int(telegram_user_id)}"
-
-
-def persist_strategy_pending_input(telegram_user_id: int, payload: dict) -> None:
-    """Merge strategy | field | section into bot_state."""
-    blob = {
-        "strategy": str(payload.get("strategy", "")).strip(),
-        "field": str(payload.get("field", "")).strip(),
-        "section": payload.get("section"),
-        "_ts": time.time(),
-    }
-    if not blob["strategy"] or not blob["field"]:
-        logger.warning("Refusing to persist empty strategy_pending_input uid=%s", telegram_user_id)
-        return
-    set_bot_state(_key(telegram_user_id), blob)
 
 
 def load_strategy_pending_input(telegram_user_id: int) -> dict | None:

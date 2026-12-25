@@ -318,7 +318,6 @@ LIMIT_CLOSE_FAIL = {
 BALANCE = {"exists": True, "balances": {"0": 2481.09}}
 BALANCE_MISSING = {"exists": False, "balances": {}}
 
-STRATEGY_CONF = {"notional_usd": 100.0, "spread_bp": 8, "interval_seconds": 60, "tp_pct": 1.5, "sl_pct": 0.75}
 
 
 def _network_switch_results():
@@ -430,7 +429,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     # --- strategy / status / ops ---
     ("status_overview__running", "fmt_status_overview", (STATUS_RUNNING, ONBOARDING_DONE), {}),
     ("status_overview__stopped", "fmt_status_overview", (STATUS_STOPPED, ONBOARDING_TODO), {}),
-    ("strategy_update", "fmt_strategy_update", ("grid", "mainnet", STRATEGY_CONF), {}),
     ("ops_overview", "fmt_ops_overview", (STATUS_RUNNING, OPS), {}),
 
     # --- points / referrals ---

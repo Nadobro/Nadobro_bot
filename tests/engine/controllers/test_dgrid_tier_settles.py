@@ -185,3 +185,19 @@ def test_fill_that_races_the_close_leg_resize_is_booked(clock):
         await r.tick(4)
         assert raced and r.net == r.v.pos
     asyncio.run(body())
+
+
+def test_without_a_take_profit_nothing_is_sold_for_profit(clock):
+    """Off used to fall back to fixed tiers at 2, 4 and 6% of the deployed size."""
+    async def body():
+        r = Rig(clock)
+        r.c.configs["tp_pct"] = 0.0
+        await r.hold()
+        real = r.c._maybe_book_profit
+        r.c._maybe_book_profit = lambda _mid: real(D(200))      # +100% on the position
+        await r.tick(4)
+        assert r.tiers == [] and r.c._tp_tier_ladder()[0] == []
+        r.c.configs["tp_pct"] = 5.0                             # the live run follows the setting
+        await r.tick(4)
+        assert r.tiers
+    asyncio.run(body())

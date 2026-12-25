@@ -83,11 +83,15 @@ def test_default_rgrid_plan_is_floored_and_the_controller_still_places_every_run
     assert c.gate_reason == ""
 
 
-def test_card_and_engine_agree_on_the_floored_default_rung(monkeypatch):
-    from src.nadobro.handlers import strategy_handler as sh
+def _plan(sl_pct):
+    """The plan of DEFAULTS: $100 at 5x, 10bp."""
+    return er.revgrid_plan_from_settings(
+        DEFAULTS, levels=4, deployed=500.0, spread_frac=Decimal("0.001"), sl_pct=sl_pct, leverage=5)
 
+
+def test_the_plan_and_the_engine_agree_on_the_floored_default_rung(monkeypatch):
     cfg = _engine_cfg(monkeypatch, DEFAULTS, 5)
-    plan = sh.rgrid_trigger_plan(DEFAULTS, float(DEFAULTS["rgrid_stop_loss_pct"]))
+    plan = _plan(DEFAULTS["rgrid_stop_loss_pct"])
     assert plan.sizing.floored
     assert plan.rung_quote == Decimal(str(cfg["order_amount_quote"])) == MIN_NOTIONAL
 
@@ -203,20 +207,16 @@ def test_every_placed_rung_stays_within_the_round_up_cap_of_the_plan():
 
 def test_a_plan_whose_fees_alone_spend_the_stop_budget_holds_visibly(monkeypatch):
     """SL 0.3% of $100 = $0.30 budget; the venue-minimum pyramid (4 x $100) costs
-    $0.34 in taker fees per round trip — the card says "Stop too tight to trade".
+    $0.34 in taker fees per round trip.
     Before RGRID-B1 it placed nothing by accident; it must not now pay fees into a
-    guaranteed session stop: the ladder holds with a named reason, and card and
-    engine agree on the verdict."""
+    guaranteed session stop: the ladder holds with a named reason."""
     from src.nadobro.engine.routines.regime_gate import GATE_REASON_HUMAN, VENUE_GATE_REASONS
-    from src.nadobro.handlers import strategy_handler as sh
 
     tight = dict(DEFAULTS, rgrid_stop_loss_pct=0.3)
     cfg = _engine_cfg(monkeypatch, tight, 5)
     assert cfg["stop_budget_unfundable"] is True
-    assert sh.rgrid_stop_headroom(tight, 0.3)["fees_exceed_budget"] is True
     # Defaults are "Thin", not unfundable: they still trade (RGRID-B1 stays fixed).
     assert _engine_cfg(monkeypatch, DEFAULTS, 5)["stop_budget_unfundable"] is False
-    assert sh.rgrid_stop_headroom(DEFAULTS, 0.8)["fees_exceed_budget"] is False
 
     async def body():
         a = _adapter()
@@ -284,18 +284,12 @@ def test_dgrid_does_not_mirror_a_delegate_regime_reason():
     assert getattr(dg, "gate_reason", "") != "revgrid_chop"
 
 
-def test_the_plan_reports_a_floored_pyramid_that_outgrows_its_stop_budget(monkeypatch):
+def test_the_plan_reports_a_floored_pyramid_that_outgrows_its_stop_budget():
     """At defaults the rung is floored at $100, so a full 4-rung pyramid reaching the
     ladder's own stop (worst case: entry slip + 2 x step stop + stop slip + taker
-    round trip) costs ~$4.14 against a $0.80 budget. The plan says so (the card no
-    longer promises the pyramid fits); a roomy stop fits."""
-    from src.nadobro.handlers import strategy_handler as sh
-
-    plan = sh.rgrid_trigger_plan(DEFAULTS, 0.8)
+    round trip) costs ~$4.14 against a $0.80 budget. The plan says so; a roomy stop fits."""
+    plan = _plan(0.8)
     assert plan.sizing.floored and not plan.sizing.fees_exceed_budget
     assert float(plan.pyramid_stop_cost) == pytest.approx(4.144, abs=0.01)
-    assert not plan.pyramid_fits_budget
-    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
-    room = sh.rgrid_stop_headroom(DEFAULTS, 0.8)
-    assert room["pyramid_fits"] is False and room["levels"] == 4
-    assert sh.rgrid_trigger_plan(DEFAULTS, 10.0).pyramid_fits_budget
+    assert not plan.pyramid_fits_budget and plan.levels == 4
+    assert _plan(10.0).pyramid_fits_budget

@@ -23,6 +23,7 @@ from src.nadobro.core.async_utils import (
 from src.nadobro.handlers.taps import bot_runs, show as _show
 from src.nadobro.handlers.taps.bot_runs import coin_of, message_of, redraw, running, seq_of
 from src.nadobro.handlers.taps.router import NETWORK, WAIT_KEY, Tap
+from src.nadobro.i18n import localize_text
 from src.nadobro.screens import bots as screens
 from src.nadobro.screens import daily, kit, start
 from src.nadobro.screens.bots import DnSetup, VolumeSetup
@@ -544,7 +545,7 @@ async def _begin(t: Tap, strategy: str, args: list[str]):
         return CHANGED
     ready, said = await ask_nado((False, None), ensure_active_wallet_ready, t.telegram_id)
     if not ready:
-        return refused(daily.NADO_SILENT) if said is None else refused("", detail=said)
+        return refused(daily.NADO_SILENT) if said is None else refused("", detail=localize_text(said))
     if costs is not None:
         await _save(t, s, **_agreed(setup, costs, Decimal(args[-1])))
     message = message_of(t, await t.show(daily.starting(_run_of(strategy, s.product), network=s.network)))
@@ -591,7 +592,7 @@ async def _start(user_id: int, s: Saved, message, seq: int) -> None:
     if ok or left is bot_runs.RUNS:
         await bot_runs.draw_over(user_id, message, seq)
         return
-    screen = left or _Refused(s)("", detail=str(said or ""))
+    screen = left or _Refused(s)("", detail=localize_text(str(said or "")))
     if not await redraw(message, screen, seq) and message is not None:
         await _show.send(message, screen)
 

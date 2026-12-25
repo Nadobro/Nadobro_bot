@@ -35,4 +35,5 @@ WORDS: dict[str, dict[str, str]] = {
     "Off": {"zh": "关", "fr": "Non", "ar": "متوقف", "ru": "Выкл.", "ko": "끔"},
     "off": {"zh": "关闭", "fr": "désactivé", "ar": "متوقف", "ru": "выключен", "ko": "꺼짐"},
     "Free to use  **{amount}**": {"zh": "可用资金  **{amount}**", "fr": "Disponible  **{amount}**", "ar": "المتاح  **{amount}**", "ru": "Свободно  **{amount}**", "ko": "사용 가능  **{amount}**"},
+    "Orders  **{count}**": {"zh": "挂单  **{count}**", "fr": "Ordres  **{count}**", "ar": "الأوامر  **{count}**", "ru": "Ордера  **{count}**", "ko": "주문  **{count}**"},
 }

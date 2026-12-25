@@ -275,6 +275,6 @@ def test_a_stop_its_own_fees_would_trip_is_refused_at_start(dn, sl, starts):
     ok, msg = dn.br.start_user_bot(UID, "dn", "BTC", leverage=1, slippage_pct=1.0)
     assert ok is starts, msg
     if not starts:
-        assert msg.startswith(f"Your stop-loss of {sl:g}% of margin is $") and "first $400 order" in msg
-        assert "about $0.34" in msg and "Set the stop-loss above 0.3%" in msg
+        assert msg.startswith(f"Your stop loss of ${sl * 2:.2f} does not cover the fees")
+        assert "about $0.34" in msg and "Set the stop loss to $0.60 or more" in msg
         assert dn.sessions == {} and f"strategy_bot:{UID}:{NET}" not in dn.kv

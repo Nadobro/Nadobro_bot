@@ -1,11 +1,8 @@
-"""Mid Mode UX fixes (2026-07-31 session-178 post-mortem).
+"""A paused Mid run says so (2026-07-31 session-178 post-mortem).
 
-1. GATE-VISIBILITY: while the regime gate pauses quoting, /status used to read
+GATE-VISIBILITY: while the regime gate pauses quoting, /status used to read
    "LIVE … Last cycle: OK" with zero orders — the dark state was invisible.
    The card must name the paused state, the human reason, and how long.
-2. BIAS-ON-CARD: direction was only reachable via Advanced → Core (row 7 of
-   13) and users reported Mid had "no long/short setting". The start card now
-   carries a one-tap Short / Neutral / Long row with a ✅ on the active lean.
 """
 
 from _stubs import install_test_stubs
@@ -13,7 +10,6 @@ from _stubs import install_test_stubs
 install_test_stubs()
 
 from src.nadobro.handlers.formatters import fmt_status_overview  # noqa: E402
-from src.nadobro.handlers.keyboards import strategy_action_kb  # noqa: E402
 
 _ONBOARDING_OK = {
     "onboarding_complete": True,
@@ -40,7 +36,7 @@ def _mid_status(**extra) -> dict:
 
 
 # --------------------------------------------------------------------------
-# 1. Gate visibility on /status
+# Gate visibility on /status
 # --------------------------------------------------------------------------
 def test_status_names_paused_quoting_with_human_reason():
     text = fmt_status_overview(
@@ -96,41 +92,6 @@ def test_status_unknown_gate_reason_falls_back_to_generic_copy():
     assert "unfavourable regime" in text
 
 
-# --------------------------------------------------------------------------
-# 2. Bias row on the Mid start card
-# --------------------------------------------------------------------------
-def _flat_buttons(kb):
-    return [btn for row in kb.inline_keyboard for btn in row]
-
-
-def test_mid_start_card_carries_bias_row():
-    kb = strategy_action_kb("mid", "BTC", ["BTC", "ETH", "SOL"], mid_bias=0.0, network="mainnet")
-    callbacks = [btn.callback_data for btn in _flat_buttons(kb)]
-    assert "strategy:bias:mid:-0.5" in callbacks
-    assert "strategy:bias:mid:0" in callbacks
-    assert "strategy:bias:mid:0.5" in callbacks
-
-
-def test_mid_bias_row_marks_the_active_lean():
-    kb = strategy_action_kb("mid", "BTC", ["BTC"], mid_bias=0.5, network="mainnet")
-    by_cb = {btn.callback_data: btn.text for btn in _flat_buttons(kb)}
-    assert by_cb["strategy:bias:mid:0.5"].startswith("✅")
-    assert not by_cb["strategy:bias:mid:0"].startswith("✅")
-    assert not by_cb["strategy:bias:mid:-0.5"].startswith("✅")
-
-    kb_short = strategy_action_kb("mid", "BTC", ["BTC"], mid_bias=-1.0, network="mainnet")
-    by_cb_short = {btn.callback_data: btn.text for btn in _flat_buttons(kb_short)}
-    assert by_cb_short["strategy:bias:mid:-0.5"].startswith("✅")
-
-
-def test_other_strategies_have_no_bias_row():
-    for sid in ("grid", "rgrid", "dgrid", "vol", "dn"):
-        kb = strategy_action_kb(sid, "BTC", ["BTC"], network="mainnet")
-        callbacks = [btn.callback_data for btn in _flat_buttons(kb)]
-        assert not any(cb.startswith("strategy:bias:") for cb in callbacks), sid
-
-
-# --------------------------------------------------------------------------
 # MID-GATE-STATUS-DEAD (audit 2026-07-31): the formatter read mm_gate_* keys,
 # but get_user_bot_status — its only production feed — never exported them, so
 # the "Quoting: PAUSED" line could never render. Pin the WHOLE path: worker

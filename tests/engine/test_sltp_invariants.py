@@ -189,31 +189,35 @@ def test_a_stop_smaller_than_the_first_orders_fees_is_refused_at_start():
     """SL-BELOW-FIRST-FILL-FEES: a 0.5%-of-$100 stop is $0.50; one $5,000 order
     at 50x costs ~$4.30 in and out. The rail would fire on fees before price
     moved, so Start refuses it and says why. The same stop at 5x is fine."""
-    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+    from src.nadobro.strategy.market_maker_plan import Market
+    from src.nadobro.strategy.start_guards import settings_refusal
     from src.nadobro.strategy.strategy_registry import runtime_strategy_default
 
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
     state = dict(runtime_strategy_default("mid"))
     state.update({"notional_usd": 100.0, "cycle_notional_usd": 100.0, "sl_pct": 0.5})
-    ok, msg = sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=60000, product="BTC", leverage=50)
-    assert ok is False
-    assert "0.5%" in msg and "fees" in msg
-    assert sl_fee_floor_verdict("mid", dict(state, leverage=5), mid=60000, product="BTC", leverage=5)[0]
-    # A disarmed stop has nothing to trip; an unknown price gives no verdict.
-    assert sl_fee_floor_verdict("mid", dict(state, sl_pct=0, leverage=50), mid=60000, product="BTC", leverage=50)[0]
-    assert sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=0, product="BTC", leverage=50)[0]
+    refusal = settings_refusal("mid", dict(state, leverage=50), btc)
+    assert refusal.reason == "tight_stop" and refusal.values["first_fees"] > 0.5
+    # The stop loss it offers instead does start.
+    works = refusal.values["works_from_pct"]
+    assert works > 0.5 and settings_refusal("mid", dict(state, leverage=50, sl_pct=works), btc) is None
+    assert settings_refusal("mid", dict(state, leverage=5), btc) is None
+    # A disarmed stop has nothing to trip.
+    assert settings_refusal("mid", dict(state, sl_pct=0, leverage=50), btc) is None
 
 
 @pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_every_default_config_clears_its_own_fee_floor(strategy):
+def test_every_default_config_clears_its_own_fee_floor(monkeypatch, strategy):
     """The shipped defaults must start: default stop vs default size, at the 5x
     default leverage AND at the pair maximum a user may still pick."""
-    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+    from src.nadobro.strategy.market_maker_plan import Market
+    from src.nadobro.strategy.start_guards import settings_refusal
     from src.nadobro.strategy.strategy_registry import runtime_strategy_default
 
+    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
     for lev in (5, 50):
-        state = dict(runtime_strategy_default(strategy), leverage=lev)
-        ok, msg = sl_fee_floor_verdict(strategy, state, mid=60000, product="BTC", leverage=lev)
-        assert ok, (strategy, lev, msg)
+        assert settings_refusal(strategy, dict(runtime_strategy_default(strategy), leverage=lev), btc) is None, lev
 
 
 @pytest.mark.parametrize("margin,lev", [(100.0, 5), (100.0, 50), (2000.0, 10)])
@@ -1729,11 +1733,12 @@ def test_the_pair_leverage_cap_binds_on_the_engine():
 def test_the_fee_floor_judges_one_order_not_one_side():
     """A laddered side is split over its rungs: 10 rungs of $500 must not be
     refused as if the first order were $5,000."""
-    from src.nadobro.strategy.start_guards import first_order_notional_usd
+    from src.nadobro.strategy.market_maker_plan import Market, plan
 
-    assert first_order_notional_usd({"order_amount_quote": 5000, "ladder_levels": 10}) == 500
-    assert first_order_notional_usd({"order_amount_quote": 250}) == 250
-    assert first_order_notional_usd({"total_amount_quote": 1000, "levels_count": 4}) == 250
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
+    conf = {"notional_usd": 100.0, "leverage": 50, "levels": 10}
+    for mode in ("mid", "grid"):
+        assert plan(mode, conf, btc).order_size == 500
 
 
 def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
@@ -2860,45 +2865,56 @@ def _needs_the_handlers():
 
 
 @pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
+def test_the_margin_the_user_chose_is_the_one_deployed_and_measured(strategy):
     """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
-    a $3.75 stop while the card said 5% of $250."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
+    a $3.75 stop while the card said 5% of $250. One margin feeds both now."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import market_maker as mm
     from src.nadobro.trading.live_session import _resolve_margin
 
-    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
-    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
-    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
+    conf = mm.engine_settings(mm.MarketMaker(coin="BTC", mode=strategy, margin=250.0, leverage=5, stop_pct=5))
+    assert _resolve_margin(conf, None) == 250.0
+    assert map_risk_limits(conf, strategy, leverage=5).max_single_order_quote == Decimal(1250)
+    assert effective_sl_tp_pct(strategy, conf)[0] == 5.0
 
 
-def test_a_ladder_card_names_the_spread_key_its_engine_reads():
-    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
-    the engine quoted ``dgrid_spread_bp``."""
+def test_only_dn_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero(monkeypatch):
+    """Exactly 0 is "off" on Delta Neutral and on Volume's take profit (both off by
+    default); everything else keeps its minimum. A Volume run always has a stop loss.
+    The Market Maker's own pages: tests/handlers/test_market_maker_taps.py."""
+    import asyncio
+    from types import SimpleNamespace
+
     _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
-    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
+    from src.nadobro.handlers.taps import bots
 
-    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
-    for strategy, key in keys.items():
-        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
-        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
+    saved, asked = [], []
 
+    async def _open(_t, _strategy, **_k):
+        return SimpleNamespace(margin=200.0)
 
-def test_only_mid_dn_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero():
-    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path refused it.
-    Exactly 0 is "off" on Mid, on Delta Neutral and on Volume's take profit (the last two are
-    off by default); everything else keeps its minimum. A Volume run always has a stop loss."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
+    async def _save(_t, _s, **values):
+        saved.append(values)
 
-    for field in ("sl_pct", "tp_pct"):
-        for sid in ("mid", "dn"):
-            assert _zero_turns_it_off(sid, field, 0.0)
-            assert not _zero_turns_it_off(sid, field, 0.01)
-        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid"))
-    assert _zero_turns_it_off("vol", "tp_pct", 0.0) and not _zero_turns_it_off("vol", "sl_pct", 0.0)
-    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
+    async def _shown(*_a, **_k):
+        return None
+
+    async def _ask(_t, strategy, what):
+        asked.append((strategy, what))
+
+    for name, fake in (("_open", _open), ("_save", _save), ("open_setup", _shown), ("ask", _ask)):
+        monkeypatch.setattr(bots, name, fake)
+
+    def answer(strategy, what, value):
+        saved.clear(), asked.clear()
+        asyncio.run(bots.set_exit(None, strategy, what, value, percent=True))
+        assert bool(saved) != bool(asked)
+        return saved[0] if saved else None
+
+    for what, field in (("sl", "sl_pct"), ("tp", "tp_pct")):
+        assert answer("dn", what, 0.0) == {field: 0.0}
+        assert answer("dn", what, 0.01) is None
+    assert answer("vol", "tp", 0.0) == {"tp_pct": 0.0} and answer("vol", "sl", 0.0) is None
     assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
 
@@ -3811,6 +3827,45 @@ def test_a_stop_never_sells_more_than_the_users_part_beside_a_run(monkeypatch, u
     closes, _saved, _notices = _stop_beside_run(monkeypatch, run=0.1, user=user, stop_size=0.1)
     assert [round(c["size"], 9) for c in closes] == ([user] if user else [])
     assert all(c["never_grow"] for c in closes)
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
+def test_a_maker_run_has_no_take_profit_until_the_user_sets_one(strategy):
+    """MM-TP-NOBODY-CHOSE: a default take profit ended runs of users who never asked for one,
+    and Dynamic Grid sold in parts even with it off.
+    Behaviour: tests/engine/controllers/test_dgrid_tier_settles.py."""
+    from src.nadobro.strategy.strategy_registry import (
+        RUNTIME_STRATEGY_DEFAULTS, SETTINGS_STRATEGY_DEFAULTS, effective_sl_tp_pct,
+    )
+
+    for defaults in (SETTINGS_STRATEGY_DEFAULTS, RUNTIME_STRATEGY_DEFAULTS):
+        assert effective_sl_tp_pct(strategy, defaults[strategy])[1] == 0
+    for settings in (SETTINGS_STRATEGY_DEFAULTS[strategy], {"notional_usd": 100.0}):
+        cfg = map_strategy_config(strategy, dict(settings), MID, product=PRODUCT)
+        assert float(cfg.get("tp_pct") or 0) == 0
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
+def test_the_time_limit_ends_a_run_in_every_mode(monkeypatch, strategy):
+    """MM-TIME-LIMIT-ONLY-A-MESSAGE: Grid and Reverse Grid only sent a message and ran on.
+    Behaviour: tests/strategy/test_rail_product_scope.py."""
+    pytest.importorskip("psycopg2")
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from src.nadobro.strategy import bot_runtime
+
+    stops = []
+
+    async def _stop(*_a, reason, **_kw):
+        stops.append(reason)
+
+    state = {"mm_run_duration_minutes": 30,
+             "started_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}
+    monkeypatch.setattr(bot_runtime, "_stop_session", _stop)
+    done = asyncio.run(bot_runtime._evaluate_mm_duration_rail(
+        1, "mainnet", state, strategy, PRODUCT, client=None))
+    assert done == (True, None) and stops == ["duration_reached"]
 
 
 def test_an_order_from_the_nado_site_is_never_the_runs_to_close(monkeypatch):

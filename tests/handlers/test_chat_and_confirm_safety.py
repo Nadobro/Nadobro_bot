@@ -13,6 +13,7 @@ from tests.handlers.test_preview_network_binding import MAINNET, _card_to, h, me
 from tests.handlers.test_typed_prompts_end_when_left import app  # noqa: F401
 from src.nadobro.handlers import desk_handler
 from src.nadobro.llm import managed_agent_service as ma
+from src.nadobro.strategy import bot_runtime
 
 REAL_AGENT, REAL_DESK = messages._handle_managed_agent_message, desk_handler.handle_desk_text
 
@@ -52,12 +53,11 @@ def test_a_start_asked_for_in_chat_opens_the_start_card(h, monkeypatch):  # noqa
     p(messages, "relay_user_reply_to_lowiqpts", _relay)
     p(messages, "_typing_heartbeat", _quiet)
     p(rig._Message, "chat", None, raising=False)
-    p(messages, "start_user_bot", lambda *_a, **_k: pytest.fail("started from chat"))
+    p(bot_runtime, "start_user_bot", lambda *_a, **_k: pytest.fail("started from chat"))
     p(ma, "check_trading_readiness", lambda *_a, **_k: NS(ok=True, code="", reason=""))
     p(ma, "get_perp_products", lambda *_a, **_k: ["BTC", "ETH"])
     asyncio.run(h.say("start grid on ETH 4x"))
-    assert h.button("strategy:preview:grid")
-    assert h.ctx.user_data["strategy_pair:grid"] == "ETH"
+    assert h.button("strategy:pair:grid:ETH")
     assert "Nothing is running yet" in "\n".join(h.screen.texts(0))
 
 

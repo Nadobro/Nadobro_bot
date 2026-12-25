@@ -35,12 +35,14 @@ def test_sl_and_tp_close_only_the_strategys_product(rig, strategy, pct, sl, tp):
     _assert_only_btc_closed(rig)
 
 
-def test_duration_cap_closes_only_the_strategys_product(rig):  # noqa: F811
+@pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
+def test_duration_cap_closes_only_the_strategys_product(rig, strategy):  # noqa: F811
     started = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-    rig.run_state("mid", started_at=started, mm_run_duration_minutes=30)
+    rig.run_state(strategy, started_at=started, mm_run_duration_minutes=30)
     _with_foreign_eth(rig)
-    asyncio.run(rig.job(strategy="mid", safety_only=True))
+    asyncio.run(rig.job(strategy=strategy, safety_only=True))
     _assert_only_btc_closed(rig)
+    assert rig.sessions[1]["stop_reason"] == "duration_reached" and not rig.state()["running"]
 
 
 def test_stale_session_cleanup_closes_only_the_strategys_product(rig):  # noqa: F811

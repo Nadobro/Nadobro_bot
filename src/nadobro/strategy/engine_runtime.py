@@ -936,28 +936,6 @@ def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
     state["target_volume_usd"] = min(target, _f(state, "target_volume_usd", target))
 
 
-_SIZE_FIELDS = ("notional_usd", "cycle_notional_usd")
-
-
-def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dict[str, Any]]:
-    """What a live run of ``strategy`` is held to, or None when none is live."""
-    from src.nadobro.strategy.bot_runtime import RUN_MARGIN_KEY, _load_state
-
-    try:
-        state = _load_state(telegram_id, network)
-    except Exception:  # noqa: BLE001 - the edit is saved: a failed read only costs the note
-        logger.warning("run state of user %s unreadable for the settings note", telegram_id, exc_info=True)
-        return None
-    if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
-        return None
-    return {"strategy": strategy, "run_margin_usd": state.get(RUN_MARGIN_KEY)}
-
-
-def edit_waits_for_next_start(field: str, running: Optional[Dict[str, Any]]) -> bool:
-    """Does the live run ignore this edit? Its size is fixed at Start."""
-    return bool(running) and field in _SIZE_FIELDS
-
-
 def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:
     """Hand a running Volume / Delta Neutral controller the terms that may change
     during a run. Never the size: what is open was sized at the start."""
@@ -1732,12 +1710,10 @@ def map_strategy_config(
     # PRESENT and 0 is a deliberate disarm, and overriding it re-arms what they
     # switched off — DGRID-TP-DISARM-PHANTOM: an explicit TP of 0 became 0.6, so
     # D-Grid scaled out a third of the position at 0.2% of margin (a ~1bp move)
-    # for a user who had disarmed TP precisely to let a trend run. It also made
-    # dynamic_grid's documented "no TP set keeps the legacy tiers" branch
-    # unreachable from the mapper.
+    # for a user who had disarmed TP precisely to let a trend run.
     _sl_set, _tp_set = sltp_is_explicit(strategy, settings)
     if _tp_pct <= 0 and not _tp_set:
-        _tp_pct = _f(settings, "tp_pct", 0.6)
+        _tp_pct = _f(settings, "tp_pct", 0.0)
     if _sl_pct <= 0 and not _sl_set:
         _sl_pct = _f(settings, "sl_pct", 0.5)
     # UNITS INVARIANT (CLAUDE.md): a user value is either a price-move barrier OR a
@@ -1808,6 +1784,7 @@ def map_strategy_config(
         )
         return {
             "trading_pair": product,
+            "order_gap_fixed": bool(settings.get("order_gap_fixed")),
             "spread_bid_pct": spread_frac,
             "spread_ask_pct": spread_frac,
             # Mid Mode directional bias in [-1, +1]: the controller skews the
@@ -2704,12 +2681,9 @@ def map_strategy_config(
         # Financial overlay: below this confidence its read is not worth an extra
         # confirm tick on a flip (see DynamicGridController._required_confirm_ticks).
         cfg["dgrid_signal_min_confidence"] = _f(settings, "dgrid_signal_min_confidence", 0.45)
-        # Dynamic Grid's own min/max per-side spread bounds drive the auto-spread
-        # clamp (previously dead — _quote_defense_defaults hardcoded the band).
-        _dg_floor = Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 2.0)))) / Decimal(10000)
-        _dg_cap = Decimal(str(_f(settings, "dgrid_max_spread_bp", 50.0))) / Decimal(10000)
-        cfg["spread_floor_half_pct"] = _dg_floor
-        cfg["spread_cap_half_pct"] = max(_dg_cap, _dg_floor)
+        cfg["spread_floor_half_pct"] = (
+            Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 2.0)))) / Decimal(10000)
+        )
         # Trend phase is R-Grid (add with the move, flip when it turns), not a
         # mirrored short ladder. Map the rgrid keys the delegate reads; dgrid
         # spread fills in when the user never set rgrid_spread_bp.
@@ -3220,7 +3194,7 @@ async def _maybe_apply_overlay(
         signal, advisor_verdict = await _advise(
             signal, features, network=network, product=product
         )
-        overrides = compute_overrides(strategy, signal)
+        overrides = compute_overrides(strategy, signal, gap_fixed=bool(state.get("order_gap_fixed")))
         # USER-BIAS-WINS (2026-07-30): Mid's directional_bias is a user-facing
         # Long/Short/Neutral control, but the overlay stamped the AI signal's
         # bias over it every cycle (even at confidence 0.01), so the setting

@@ -274,8 +274,6 @@ def toast_for(data: str) -> str | None:
     if data == "pos:confirm_close_all" or data.startswith("pos:confirm_close_all:"):
         # The confirm is network-tagged (``pos:confirm_close_all:<network>``).
         return "Closing everything…"
-    if pre("strategy:start:") and not pre("strategy:start:vol:", "strategy:start:dn:"):
-        return "Starting strategy…"
     if data == "strategy:stop":
         return "Stopping strategy…"
     if pre("mode:"):

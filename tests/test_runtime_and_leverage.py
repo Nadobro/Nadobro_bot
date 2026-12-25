@@ -957,7 +957,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         with patch.object(bot_runtime, "get_user_readonly_client", return_value=FakeClient()), patch.object(
             bot_runtime, "get_product_id", return_value=2
         ), patch("src.nadobro.trading.desk_store.list_active_plans", return_value=[]):
-            ok, msg = bot_runtime._run_mm_start_guard(1, "mainnet", "BTC", 3.0, state)
+            ok, msg = bot_runtime._run_mm_start_guard(1, "mainnet", "BTC", 3.0, state, "grid")
 
         self.assertTrue(ok, msg)
 
@@ -1253,48 +1253,24 @@ class RuntimeAndLeverageTests(unittest.TestCase):
 
 
 class MMDurationTests(unittest.TestCase):
-    def test_hard_cap_modes(self):
-        from src.nadobro.strategy.bot_runtime import _mm_duration_is_hard_cap
-        # Mid / D-Grid: duration is a HARD cap. Grid / R-Grid: soft target.
-        self.assertTrue(_mm_duration_is_hard_cap("mid"))
-        self.assertTrue(_mm_duration_is_hard_cap("dgrid"))
-        self.assertFalse(_mm_duration_is_hard_cap("grid"))
-        self.assertFalse(_mm_duration_is_hard_cap("rgrid"))
-
     def test_resolve_run_duration(self):
         from src.nadobro.strategy.bot_runtime import _resolve_mm_run_duration_minutes
         # Opt-out: no custom duration → 0 (no cap; runs until stopped).
-        self.assertEqual(_resolve_mm_run_duration_minutes({}, 100.0, 1_000_000.0), 0.0)
+        self.assertEqual(_resolve_mm_run_duration_minutes({}), 0.0)
         # A participation preset ALONE never imposes a run cap — it paces sizing
         # only (a preset used to derive a POV completion time and hard-stop the
         # run after seconds-to-minutes on a high-volume pair).
-        self.assertEqual(
-            _resolve_mm_run_duration_minutes(
-                {"participation_preset": "normal"}, 1000.0, 1_440_000.0
-            ),
-            0.0,
-        )
+        self.assertEqual(_resolve_mm_run_duration_minutes({"participation_preset": "normal"}), 0.0)
         # A user-typed duration is a WALL-CLOCK cap, honored VERBATIM regardless
         # of volume or preset — never clamped to the POV window.
-        self.assertEqual(
-            _resolve_mm_run_duration_minutes({"mm_duration_minutes": 45}, 100.0, 0.0), 45.0
-        )
+        self.assertEqual(_resolve_mm_run_duration_minutes({"mm_duration_minutes": 45}), 45.0)
         # Regression (prod session 320, 2026-09-18): 100h (6000 min) requested on
-        # BTC-PERP, $100 × 40x = $4,000 deployed, ~$195M/24h volume, aggressive
-        # preset — used to collapse to ~30 min (10×Passive completion). Must now
-        # be honored as 6000.
+        # BTC-PERP collapsed to ~30 min. Must be honored as 6000.
         self.assertEqual(
             _resolve_mm_run_duration_minutes(
-                {"mm_duration_minutes": 6000, "participation_preset": "aggressive"},
-                4000.0, 194_000_000.0,
-            ),
-            6000.0,
-        )
+                {"mm_duration_minutes": 6000, "participation_preset": "aggressive"}), 6000.0)
         # No upper clamp at all: an extreme typed value passes through.
-        self.assertEqual(
-            _resolve_mm_run_duration_minutes({"mm_duration_minutes": 999999}, 1000.0, 1_440_000.0),
-            999999.0,
-        )
+        self.assertEqual(_resolve_mm_run_duration_minutes({"mm_duration_minutes": 999999}), 999999.0)
 
     def test_resolve_cycle_notional(self):
         """THROUGHPUT FLOOR (2026-08-03): sizing purely off the participation

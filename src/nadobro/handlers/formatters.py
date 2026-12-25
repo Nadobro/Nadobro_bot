@@ -1758,6 +1758,18 @@ def _fmt_signed_usd(value: float | int | None) -> str:
     return "$0.00"
 
 
+def _dn_limits_line(conf: dict) -> str:
+    """Delta Neutral's stop loss and take profit, in percent and in dollars of its size."""
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct, session_margin_usd
+
+    size = session_margin_usd(conf, "dn")
+    sl, tp = effective_sl_tp_pct("dn", conf)
+    return _loc("Stop loss: *{sl}* · Take profit: *{tp}*").format(
+        sl=escape_md(f"{sl:g}% (-${size * sl / 100.0:,.2f})" if sl > 0 else _loc("off")),
+        tp=escape_md(f"{tp:g}% (+${size * tp / 100.0:,.2f})" if tp > 0 else _loc("off")),
+    )
+
+
 def fmt_status_overview(status: dict, onboarding: dict):
     running = status.get("running")
     complete = onboarding.get("onboarding_complete")
@@ -2045,9 +2057,7 @@ def fmt_status_overview(status: dict, onboarding: dict):
             f"{_loc('Hold')}: *{escape_md(hold_lbl)}* \\| "
             f"{_loc('Cycles')}: *{escape_md(cycles_lbl)}*"
         )
-        from src.nadobro.handlers.strategy_handler import dn_limits_line    # it imports this module
-
-        lines.append(dn_limits_line({**status, "fixed_margin_usd": status.get("dn_size_usd")}))
+        lines.append(_dn_limits_line({**status, "fixed_margin_usd": status.get("dn_size_usd")}))
         if funding_earned is not None:
             lines.append(
                 f"{_loc('Funding earned')}: *{escape_md(_fmt_signed_usd(float(funding_earned)))}* \\| "
@@ -2286,92 +2296,3 @@ def fmt_ops_overview(status: dict, ops: dict) -> str:
             )
 
     return "\n".join(lines)
-
-
-# The settings a user can type, as (name shown, kind of value). ``*_off`` and
-# ``*_auto`` say what a stored 0 means to the engine.
-_STRATEGY_SETTINGS = {
-    "notional_usd": ("Margin", "usd"),
-    "cycle_notional_usd": ("Margin", "usd"),
-    "session_notional_cap_usd": ("Session cap", "usd_off"),
-    "inventory_soft_limit_usd": ("Inventory soft limit", "usd_auto"),
-    "inventory_hard_limit_usd": ("Inventory hard limit", "usd_auto"),
-    "expected_budget_usd": ("Expected budget", "usd_off"),
-    "spread_bp": ("Spread", "spread"),
-    "rgrid_spread_bp": ("Spread", "spread"),
-    "dgrid_spread_bp": ("Spread", "spread"),
-    "min_spread_bp": ("Minimum spread", "bp"),
-    "max_spread_bp": ("Maximum spread", "bp"),
-    "dgrid_min_spread_bp": ("Minimum spread", "bp"),
-    "dgrid_max_spread_bp": ("Maximum spread", "bp"),
-    "tp_pct": ("TP", "pct_off"),
-    "sl_pct": ("SL", "pct_off"),
-    "rgrid_take_profit_pct": ("TP", "pct_off"),
-    "rgrid_stop_loss_pct": ("SL", "pct_off"),
-    "rgrid_stop_pct": ("Stop distance", "pct_auto"),
-    "rgrid_trail_pct": ("Trail distance", "pct_auto"),
-    "grid_reset_threshold_pct": ("Soft reset", "pct"),
-    "dgrid_trend_drift_pct": ("Trend drift", "pct_off"),
-    "dgrid_trend_on_variance_ratio": ("Switch to RGRID", "ratio"),
-    "dgrid_range_on_variance_ratio": ("Switch to GRID", "ratio"),
-    "dgrid_flip_confirm_ticks": ("Confirm ticks", "count"),
-    "interval_seconds": ("Interval", "interval"),
-    "levels": ("Levels", "count"),
-    "mm_leverage_override": ("Leverage", "x"),
-    "mm_duration_minutes": ("Run duration", "minutes"),
-    "twap_pause_move_bp": ("Fast-move pause", "move_off"),
-}
-
-
-def _strategy_setting_line(sid: str, conf: dict, field: str) -> str:
-    """``Leverage: 20x`` for one stored setting, escaped, in the user's language."""
-    # Lazy: strategy_handler imports this module. The cards own these two texts.
-    from src.nadobro.handlers.strategy_handler import (
-        _fmt_run_duration, _interval_text, _ladder_spread_text,
-    )
-
-    label, kind = _STRATEGY_SETTINGS.get(field, (field.replace("_", " "), "number"))
-    value = float(conf.get(field) or 0.0)
-    kind, _, zero = kind.partition("_")
-    if zero and value == 0:
-        shown = _loc(zero)
-    elif kind == "minutes" and value <= 0:
-        shown = _loc("until stopped")
-    elif kind == "spread":
-        shown = _ladder_spread_text(sid, conf)
-    elif kind == "interval":
-        shown = _interval_text(sid, int(value))
-    else:
-        shown = {
-            "usd": f"${value:,.2f}", "bp": f"{value:.1f} bp", "pct": f"{value:.2f}%",
-            "move": f"{value / 100.0:.2f}%", "x": f"{value:g}x", "ratio": f"{value:.2f}",
-            "count": f"{value:.0f}", "minutes": _fmt_run_duration(value),
-        }.get(kind, f"{value:g}")
-    return f"{_loc_md(label)}: {escape_md(shown)}"
-
-
-def fmt_strategy_update(strategy: str, network: str, conf: dict, field: str | None = None) -> str:
-    """Reply to a typed setting: the setting that changed, then the others that matter.
-
-    ``field`` is the key the user just set. R-Grid and D-Grid keep their own spread
-    and SL/TP keys.
-    """
-    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS, effective_sl_tp_pct
-
-    sid = str(strategy or "").lower()
-    sl_pct, tp_pct = effective_sl_tp_pct(sid, {**SETTINGS_STRATEGY_DEFAULTS.get(sid, {}), **conf})
-    values = {
-        "notional_usd": 100.0, "interval_seconds": 60,
-        **SETTINGS_STRATEGY_DEFAULTS.get(sid, {}), **conf,
-        "tp_pct": tp_pct, "sl_pct": sl_pct,
-    }
-    spread_key = {"rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}.get(sid, "spread_bp")
-    shown = ["notional_usd", spread_key, "interval_seconds", "tp_pct", "sl_pct"]
-    lines = [_strategy_setting_line(sid, values, key) for key in shown]
-    if field:
-        changed = _strategy_setting_line(sid, values, field)
-        lines = [f"*{changed}*"] + [line for line in lines if line != changed]
-    return (
-        f"✅ *{escape_md(strategy.upper())} {_loc_md('updated')}* \\({escape_md(network.upper())}\\)\n\n"
-        + "\n".join(lines)
-    )

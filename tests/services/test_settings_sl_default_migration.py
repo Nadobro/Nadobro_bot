@@ -52,10 +52,11 @@ def test_old_defaults_move_to_five_percent(store):
     for sid in ("rgrid", "dgrid"):
         assert st[sid]["sl_pct"] == GRID_FAMILY_DEFAULT_SL_PCT
         assert st[sid]["rgrid_stop_loss_pct"] == GRID_FAMILY_DEFAULT_SL_PCT
-    # Mid's old 0.5% default moves too (its own marker); the TPs are untouched.
+    # Mid's old 0.5% default moves too (its own marker). A take profit nobody chose is off.
     assert st["mid"]["sl_pct"] == 5.0
     assert ss.MID_SL_MIGRATION in settings["migrations"]
-    assert st["grid"]["tp_pct"] == 0.6 and st["rgrid"]["rgrid_take_profit_pct"] == 1.2
+    assert all(st[sid]["tp_pct"] == 0 for sid in ("grid", "rgrid", "dgrid", "mid"))
+    assert st["rgrid"]["rgrid_take_profit_pct"] == 0 and ss.MM_TP_MIGRATION in settings["migrations"]
     assert ss.GRID_FAMILY_SL_MIGRATION in settings["migrations"]
 
 

@@ -4,66 +4,8 @@ from __future__ import annotations
 import pytest
 
 from tests.handlers import formatter_fixtures as fx
-from tests.handlers.md2 import find_problems
-from tests.handlers.strategy_card_rig import UID, NET, cards, plain  # noqa: F401
-from src.nadobro.strategy import bot_runtime as br, engine_runtime as er
-
-WAITS = "next start"
-
-
-@pytest.fixture
-def live(cards, monkeypatch):  # noqa: F811
-    state = {"running": True, "strategy": "grid"}
-    monkeypatch.setattr(br, "_load_state", lambda *_a: dict(state))
-    cards.live = state
-    return cards
-
-
-@pytest.mark.parametrize("field,value,waits", [
-    # The stop loss is followed live, raised or lowered (owner rule 2026-12-24).
-    ("sl_pct", "10", False), ("sl_pct", "2", False), ("tp_pct", "2", False), ("notional_usd", "500", True),
-])
-def test_an_edit_the_run_ignores_says_so(live, field, value, waits):
-    text = plain(live.tap(f"strategy:set:grid:{field}:{value}"))
-    assert (WAITS in text.lower()) is waits, text
-
-
-def test_a_typed_edit_says_so_too(live):
-    live.tap("strategy:input:grid:notional_usd")
-    assert live.say("400")
-    assert WAITS in plain(live.replies[-1]).lower()
-
-
-def test_no_note_without_a_run(live):
-    live.live["running"] = False
-    assert WAITS not in plain(live.tap("strategy:set:grid:notional_usd:500")).lower()
-
-
-@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
-def test_the_start_card_says_that_pov_may_use_less(cards, strategy):  # noqa: F811
-    assert "POV is on" not in plain(cards.tap(f"strategy:preview:{strategy}"))
-    cards.save(strategy, participation_preset="passive")
-    text = cards.tap(f"strategy:preview:{strategy}")
-    assert "POV is on" in plain(text) and not find_problems(text)
-
-
-@pytest.mark.parametrize("strategy", ["grid", "dgrid"])
-def test_the_start_card_says_when_not_every_level_fits(cards, monkeypatch, strategy):  # noqa: F811
-    monkeypatch.setattr("src.nadobro.venue.product_catalog.get_product_min_quote_notional_usd", lambda *_a, **_k: 100.0)
-    cards.save(strategy, notional_usd=20.0, cycle_notional_usd=20.0, levels=10)
-    conf = cards.conf(strategy)
-    note = plain(cards.sh._band_cap_note(conf, NET, 10)).strip()
-    assert note and note in plain(cards.tap(f"strategy:preview:{strategy}"))
-
-
-@pytest.mark.parametrize("mode", ["aggressive", "passive", "normal"])
-def test_mids_card_shows_the_spread_its_mode_runs(cards, mode):  # noqa: F811
-    from src.nadobro.quant.mid_market_making import resolve_mid_execution_profile
-
-    cards.save("mid", mid_execution_mode=mode, spread_bp=10.0)
-    text = plain(cards.tap("strategy:preview:mid"))
-    runs = 10.0 * resolve_mid_execution_profile(mode).spread_multiplier
-    assert (f"runs at {runs:+.1f} bp" in text) is (runs != 10.0), text
+from tests.handlers.strategy_card_rig import plain
+from src.nadobro.strategy import engine_runtime as er
 
 
 @pytest.mark.parametrize("reason", ["venue_foreign_position", "venue_rejected_triggers", "stop_budget_too_tight"])

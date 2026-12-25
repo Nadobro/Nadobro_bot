@@ -139,7 +139,6 @@ def test_the_longest_real_confirms_fit_in_64_bytes():
         lambda: keyboards.positions_kb([]),
         lambda: keyboards.close_product_kb(),
         lambda: keyboards.confirm_close_all_kb(),
-        lambda: keyboards.strategy_action_kb("grid"),
         lambda: orders_view.cancel_callback_for({}, 0),
         lambda: orders_view.render_cancel_all_confirm(),
         lambda: portfolio_deck.render_close_all_confirm(),
@@ -149,7 +148,7 @@ def test_the_longest_real_confirms_fit_in_64_bytes():
         lambda: portfolio_deck.portfolio_deck_kb(True, True),
     ],
     ids=[
-        "positions_kb", "close_product_kb", "confirm_close_all_kb", "strategy_action_kb",
+        "positions_kb", "close_product_kb", "confirm_close_all_kb",
         "cancel_callback_for", "render_cancel_all_confirm", "render_close_all_confirm",
         "deposit_confirm_card", "withdraw_confirm_card",
         "trade_confirm_kb", "portfolio_deck_kb",
@@ -178,8 +177,6 @@ def test_executing_buttons_are_tagged_with_the_network_they_were_rendered_on():
     assert keyboards.confirm_close_all_kb(network="mainnet").inline_keyboard[0][0].callback_data == (
         "pos:confirm_close_all:mainnet"
     )
-    start = keyboards.strategy_action_kb("grid", "BTC", ["BTC"], network="testnet").inline_keyboard[0][0]
-    assert start.callback_data == "strategy:start:grid:BTC:testnet"
     _text, deposit = vault_handler._deposit_confirm_card(250.0, None, network="testnet", nonce="0a1b2c3d")
     assert deposit.inline_keyboard[0][0].callback_data == "vault:deposit:confirm:0a1b2c3d:testnet"
 

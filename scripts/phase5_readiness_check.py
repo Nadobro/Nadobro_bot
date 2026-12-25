@@ -44,7 +44,6 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--product", default="BTC", help="Perp base symbol (default: BTC)")
     p.add_argument("--collateral", type=float, default=50.0, help="Collateral USD (default: 50)")
     p.add_argument("--preset", choices=("aggressive", "normal", "passive"), default="normal")
-    p.add_argument("--bias", type=float, default=0.0, help="Mid Mode bias in [-1, 1] (default: 0)")
     p.add_argument("--json", action="store_true", help="Emit JSON instead of human text")
     return p.parse_args()
 
@@ -203,50 +202,6 @@ def check_pov_engine(network: str, product: str, collateral: float, preset: str)
     return _check("pov_engine.compute", run)
 
 
-def check_pretrade_breakdown(network: str, product: str, collateral: float, preset: str, bias: float):
-    from src.nadobro.config import get_product_max_leverage
-    from src.nadobro.strategy import mm_dashboard
-    from src.nadobro.config import NADO_BUILDER_FEE_RATE_1_BPS
-
-    def run():
-        leverage = get_product_max_leverage(product, network=network)
-        conf = {
-            "notional_usd": collateral,
-            "cycle_notional_usd": collateral,
-            "spread_bp": 5.0,
-            "sl_pct": 0.5,
-            "directional_bias": bias,
-            "participation_preset": preset,
-            "max_open_orders": 6,
-        }
-        breakdown = mm_dashboard.build_pretrade_breakdown(
-            strategy_id="dgrid",
-            conf=conf,
-            network=network,
-            product=product,
-            leverage=float(leverage),
-        )
-        margin = breakdown["margin"]["required_margin_per_quote_usd"]
-        builder_bps = breakdown["fees"]["builder_fee_bps"]
-        ok = (
-            margin > 0
-            and abs(builder_bps - float(NADO_BUILDER_FEE_RATE_1_BPS) / 10.0) < 1e-9
-            and breakdown["margin"]["participation_preset"] == preset
-        )
-        detail = (
-            f"required_margin_per_quote=${margin:.2f} builder={builder_bps:.2f} bps "
-            f"max_loss=${breakdown['max_loss_usd']:.2f}"
-        )
-        return ok, detail, {
-            "required_margin_per_quote_usd": margin,
-            "builder_fee_bps": builder_bps,
-            "max_loss_usd": breakdown["max_loss_usd"],
-            "preset": breakdown["margin"]["participation_preset"],
-        }
-
-    return _check("mm_dashboard.build_pretrade_breakdown", run)
-
-
 def check_builder_fee_locked():
     from src.nadobro.config import (
         NADO_BUILDER_FEE_RATE_1_BPS,
@@ -281,9 +236,6 @@ def main() -> int:
         check_maker_taker_fees(args.network, args.product),
         check_tiny_budget_math(args.network, args.product, args.collateral),
         check_pov_engine(args.network, args.product, args.collateral, args.preset),
-        check_pretrade_breakdown(
-            args.network, args.product, args.collateral, args.preset, args.bias
-        ),
     ]
 
     all_ok = all(c.ok for c in checks)
@@ -295,13 +247,12 @@ def main() -> int:
                 "product": args.product,
                 "collateral": args.collateral,
                 "preset": args.preset,
-                "bias": args.bias,
                 "checks": [c.to_dict() for c in checks],
             },
             indent=2,
         ))
     else:
-        title = f"Phase 5 readiness — network={args.network} product={args.product} collateral=${args.collateral:.0f} preset={args.preset} bias={args.bias:+.2f}"
+        title = f"Phase 5 readiness — network={args.network} product={args.product} collateral=${args.collateral:.0f} preset={args.preset}"
         print(title)
         print("=" * len(title))
         for c in checks:

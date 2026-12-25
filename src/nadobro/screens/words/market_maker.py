@@ -100,12 +100,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "وقف الخسارة  **متوقف**. حد الأمان يوقف البوت عند نحو {limit}",
         "ru": "Стоп-лосс  **выключен**. Защитный лимит остановит бота около {limit}",
         "ko": "손절  **꺼짐**. 안전 한도가 약 {limit}에서 봇을 중지합니다"},
-    "Stop loss  **{loss}**, but the safety limit stops the bot first, at about {limit}": {
-        "zh": "止损  **{loss}**，但安全上限会先在约 {limit} 时停止机器人",
-        "fr": "Stop loss  **{loss}**, mais la limite de sécurité arrête le bot avant, vers {limit}",
-        "ar": "وقف الخسارة  **{loss}**، لكن حد الأمان يوقف البوت قبله عند نحو {limit}",
-        "ru": "Стоп-лосс  **{loss}**, но защитный лимит остановит бота раньше, около {limit}",
-        "ko": "손절  **{loss}**, 하지만 안전 한도가 먼저 약 {limit}에서 봇을 중지합니다"},
     "Stop loss at {percent}  **{loss}**": {
         "zh": "止损 {percent}  **{loss}**", "fr": "Stop loss à {percent}  **{loss}**", "ar": "وقف الخسارة عند {percent}  **{loss}**",
         "ru": "Стоп-лосс {percent}  **{loss}**", "ko": "손절 {percent}  **{loss}**"},
@@ -136,12 +130,12 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "عند وقف الخسارة يلغي أوامره ويغلق بسعر السوق. في سوق سريع قد تخسر أكثر.",
         "ru": "На стоп-лоссе он отменяет ордера и закрывает позицию по рыночной цене. На быстром рынке убыток может быть больше.",
         "ko": "손절에 닿으면 주문을 취소하고 시장가로 닫습니다. 시장이 급변하면 손실이 더 커질 수 있습니다."},
-    "You cannot turn the safety limit off. At a loss of {percent} of your margin it cancels the orders and closes the position. In a fast market you can lose more.": {
-        "zh": "安全上限无法关闭。亏损达到保证金的 {percent} 时，它会撤销挂单并平仓。行情剧烈时，亏损可能更大。",
-        "fr": "La limite de sécurité ne peut pas être désactivée. À une perte de {percent} de votre marge, elle annule les ordres et ferme la position. Si le marché va vite, vous pouvez perdre plus.",
-        "ar": "لا يمكن إيقاف حد الأمان. عند خسارة {percent} من هامشك يلغي الأوامر ويغلق المركز. في سوق سريع قد تخسر أكثر.",
-        "ru": "Защитный лимит нельзя выключить. При убытке {percent} от маржи он отменяет ордера и закрывает позицию. На быстром рынке убыток может быть больше.",
-        "ko": "안전 한도는 끌 수 없습니다. 손실이 증거금의 {percent}에 이르면 주문을 취소하고 포지션을 닫습니다. 시장이 급변하면 손실이 더 커질 수 있습니다."},
+    "The safety limit applies while your stop loss is off. At a loss of {percent} of your margin it cancels the orders and closes the position. In a fast market you can lose more.": {
+        "zh": "止损关闭时，安全上限会生效。亏损达到保证金的 {percent} 时，它会撤销挂单并平仓。行情剧烈时，亏损可能更大。",
+        "fr": "La limite de sécurité s'applique tant que votre stop loss est désactivé. À une perte de {percent} de votre marge, elle annule les ordres et ferme la position. Si le marché va vite, vous pouvez perdre plus.",
+        "ar": "يعمل حد الأمان ما دام وقف الخسارة متوقفًا. عند خسارة {percent} من هامشك يلغي الأوامر ويغلق المركز. في سوق سريع قد تخسر أكثر.",
+        "ru": "Защитный лимит действует, пока стоп-лосс выключен. При убытке {percent} от маржи он отменяет ордера и закрывает позицию. На быстром рынке убыток может быть больше.",
+        "ko": "손절이 꺼져 있는 동안에는 안전 한도가 적용됩니다. 손실이 증거금의 {percent}에 이르면 주문을 취소하고 포지션을 닫습니다. 시장이 급변하면 손실이 더 커질 수 있습니다."},
     "Without a stop loss you can lose more than your {margin} margin.": {
         "zh": "没有止损，亏损可能超过你的 {margin} 保证金。", "fr": "Sans stop loss, vous pouvez perdre plus que vos {margin} de marge.",
         "ar": "بلا وقف خسارة قد تخسر أكثر من هامشك {margin}.", "ru": "Без стоп-лосса можно потерять больше вашей маржи {margin}.",
@@ -195,11 +189,12 @@ WORDS: dict[str, dict[str, str]] = {
     "**Mid**  hardly moving. Trades the most": {
         "zh": "**Mid**  几乎不动。成交最多", "fr": "**Mid**  bouge à peine. Trade le plus", "ar": "**\u2068Mid\u2069**  شبه ثابت. الأكثر تداولًا",
         "ru": "**Mid**  почти стоит. Больше всего сделок", "ko": "**Mid**  거의 움직이지 않음. 거래가 가장 많음"},
-    "**Reverse Grid**  running one way. Waits until it does": {
-        "zh": "**Reverse Grid**  单边行情。没有就等待", "fr": "**Reverse Grid**  part dans un seul sens. Attend que ce soit le cas",
-        "ar": "**\u2068Reverse Grid\u2069**  يندفع في اتجاه واحد. ينتظر حتى يحدث ذلك",
-        "ru": "**Reverse Grid**  идёт в одну сторону. Ждёт, пока это начнётся",
-        "ko": "**Reverse Grid**  한 방향으로 달리는 중. 그때까지 기다림"},
+    "**Reverse Grid**  running one way. Sets its first orders at once": {
+        "zh": "**Reverse Grid**  单边行情。立即挂出首批订单",
+        "fr": "**Reverse Grid**  part dans un seul sens. Place ses premiers ordres tout de suite",
+        "ar": "**\u2068Reverse Grid\u2069**  يندفع في اتجاه واحد. يضع أوامره الأولى فورًا",
+        "ru": "**Reverse Grid**  идёт в одну сторону. Первые ордера ставит сразу",
+        "ko": "**Reverse Grid**  한 방향으로 달리는 중. 첫 주문을 바로 넣음"},
     "**Dynamic Grid**  not sure. Switches between the two grids": {
         "zh": "**Dynamic Grid**  不确定。在两种 Grid 之间切换", "fr": "**Dynamic Grid**  pas sûr. Passe d'un Grid à l'autre",
         "ar": "**\u2068Dynamic Grid\u2069**  لست متأكدًا. يبدّل بين الشبكتين", "ru": "**Dynamic Grid**  не уверены. Переключается между двумя сетками",
@@ -287,6 +282,81 @@ WORDS: dict[str, dict[str, str]] = {
     "Advanced · Market Maker, {mode}": {
         "zh": "高级 · Market Maker，{mode}", "fr": "Avancé · Market Maker, {mode}", "ar": "متقدم · Market Maker، {mode}",
         "ru": "Дополнительно · Market Maker, {mode}", "ko": "고급 · Market Maker, {mode}"},
+    "Orders  **automatic**, {count} of {size}": {
+        "zh": "挂单  **自动**，{count} 个，每个 {size}", "fr": "Ordres  **automatique**, {count} de {size}",
+        "ar": "الأوامر  **تلقائية**، {count} بقيمة {size} لكل أمر", "ru": "Ордера  **автоматически**, {count} по {size}",
+        "ko": "주문  **자동**, {count}개, 개당 {size}"},
+    "Orders  **automatic**, {count} of {size} each way": {
+        "zh": "挂单  **自动**，买卖各 {count} 个，每个 {size}", "fr": "Ordres  **automatique**, {count} de {size} de chaque côté",
+        "ar": "الأوامر  **تلقائية**، {count} في كل اتجاه بقيمة {size} لكل أمر",
+        "ru": "Ордера  **автоматически**, {count} по {size} в каждую сторону", "ko": "주문  **자동**, 매수·매도 각각 {count}개, 개당 {size}"},
+    "Orders  **{count}** of {size}, set by you": {
+        "zh": "挂单  **{count}** 个，每个 {size}，由你设置", "fr": "Ordres  **{count}** de {size}, choisi par vous",
+        "ar": "الأوامر  **{count}** بقيمة {size} لكل أمر، من اختيارك", "ru": "Ордера  **{count}** по {size}, задано вами",
+        "ko": "주문  **{count}**개, 개당 {size}, 직접 설정함"},
+    "Orders  **{count}** of {size} each way, set by you": {
+        "zh": "挂单  买卖各 **{count}** 个，每个 {size}，由你设置", "fr": "Ordres  **{count}** de {size} de chaque côté, choisi par vous",
+        "ar": "الأوامر  **{count}** في كل اتجاه بقيمة {size} لكل أمر، من اختيارك",
+        "ru": "Ордера  **{count}** по {size} в каждую сторону, задано вами", "ko": "주문  매수·매도 각각 **{count}**개, 개당 {size}, 직접 설정함"},
+    "Orders  **{count}** of {size}, the most here. You set {chosen}": {
+        "zh": "挂单  **{count}** 个，每个 {size}，这里的最大值。你设置的是 {chosen}",
+        "fr": "Ordres  **{count}** de {size}, le maximum ici. Vous avez choisi {chosen}",
+        "ar": "الأوامر  **{count}** بقيمة {size} لكل أمر، وهو الأقصى هنا. اخترت {chosen}",
+        "ru": "Ордера  **{count}** по {size}, максимум здесь. Вы задали {chosen}",
+        "ko": "주문  **{count}**개, 개당 {size}, 여기서 가장 많은 수입니다. 설정값은 {chosen}"},
+    "Orders  **{count}** of {size} each way, the most here. You set {chosen}": {
+        "zh": "挂单  买卖各 **{count}** 个，每个 {size}，这里的最大值。你设置的是 {chosen}",
+        "fr": "Ordres  **{count}** de {size} de chaque côté, le maximum ici. Vous avez choisi {chosen}",
+        "ar": "الأوامر  **{count}** في كل اتجاه بقيمة {size} لكل أمر، وهو الأقصى هنا. اخترت {chosen}",
+        "ru": "Ордера  **{count}** по {size} в каждую сторону, максимум здесь. Вы задали {chosen}",
+        "ko": "주문  매수·매도 각각 **{count}**개, 개당 {size}, 여기서 가장 많은 수입니다. 설정값은 {chosen}"},
+    "While the price runs one way  **{count}** of {size} each way": {
+        "zh": "单边行情时  买卖各 **{count}** 个，每个 {size}", "fr": "Quand le prix part dans un seul sens  **{count}** de {size} de chaque côté",
+        "ar": "عندما يندفع السعر في اتجاه واحد  **{count}** في كل اتجاه بقيمة {size} لكل أمر",
+        "ru": "Пока цена идёт в одну сторону  **{count}** по {size} в каждую сторону",
+        "ko": "가격이 한 방향으로 달리는 동안  매수·매도 각각 **{count}**개, 개당 {size}"},
+    "While the price runs one way  **none**. They would be too small": {
+        "zh": "单边行情时  **没有挂单**，因为每个都会太小", "fr": "Quand le prix part dans un seul sens  **aucun**. Ils seraient trop petits",
+        "ar": "عندما يندفع السعر في اتجاه واحد  **لا أوامر**. ستكون أصغر من اللازم",
+        "ru": "Пока цена идёт в одну сторону  **нет**. Они были бы слишком малы",
+        "ko": "가격이 한 방향으로 달리는 동안  **없음**. 주문이 너무 작아집니다"},
+    "Stops adding at  about **{amount}**": {
+        "zh": "停止加仓  约 **{amount}**", "fr": "N'ajoute plus à partir d'environ  **{amount}**", "ar": "يتوقف عن الزيادة عند  نحو **{amount}**",
+        "ru": "Перестаёт добавлять  около **{amount}**", "ko": "추가 중단  약 **{amount}**"},
+    "Stops adding at  about **{amount}**, except while the price runs one way": {
+        "zh": "停止加仓  约 **{amount}**，单边行情时除外",
+        "fr": "N'ajoute plus à partir d'environ  **{amount}**, sauf quand le prix part dans un seul sens",
+        "ar": "يتوقف عن الزيادة عند  نحو **{amount}**، إلا عندما يندفع السعر في اتجاه واحد",
+        "ru": "Перестаёт добавлять  около **{amount}**, кроме движения цены в одну сторону",
+        "ko": "추가 중단  약 **{amount}**, 가격이 한 방향으로 달리는 동안은 제외"},
+    "If every order fills first  up to **{amount}**": {
+        "zh": "如果所有挂单先成交  最多 **{amount}**", "fr": "Si tous les ordres passent avant  jusqu'à **{amount}**",
+        "ar": "إذا نُفذت كل الأوامر قبل ذلك  حتى **{amount}**", "ru": "Если раньше исполнятся все ордера  до **{amount}**",
+        "ko": "그 전에 모든 주문이 체결되면  최대 **{amount}**"},
+    "Orders: {value}": {"zh": "挂单：{value}", "fr": "Ordres : {value}", "ar": "الأوامر: \u200e{value}", "ru": "Ордера: {value}", "ko": "주문: {value}"},
+    "**How many orders should the bot place?**": {
+        "zh": "**机器人挂多少个单？**", "fr": "**Combien d'ordres le bot doit-il placer ?**", "ar": "**كم أمرًا يضع البوت؟**",
+        "ru": "**Сколько ордеров ставить боту?**", "ko": "**봇이 주문을 몇 개 낼까요?**"},
+    "Orders · Market Maker, {mode} · {network}": {
+        "zh": "挂单 · Market Maker，{mode} · {network}", "fr": "Ordres · Market Maker, {mode} · {network}",
+        "ar": "الأوامر · Market Maker، {mode} · {network}", "ru": "Ордера · Market Maker, {mode} · {network}",
+        "ko": "주문 · Market Maker, {mode} · {network}"},
+    "The money is split over the orders, so more orders means smaller ones.": {
+        "zh": "资金会分到各个挂单，所以挂单越多，每个越小。", "fr": "L'argent est réparti entre les ordres : plus il y en a, plus ils sont petits.",
+        "ar": "يُقسَّم المال على الأوامر، فكلما زاد عددها صغر حجم كل أمر.", "ru": "Деньги делятся между ордерами: чем их больше, тем они меньше.",
+        "ko": "금액을 주문마다 나누므로 주문이 많을수록 하나의 크기는 작아집니다."},
+    "Tap one, or type a number.": {
+        "zh": "点选一个，或输入数字。", "fr": "Touchez un choix, ou tapez un nombre.", "ar": "اختر قيمة أو اكتب رقمًا.",
+        "ru": "Выберите вариант или введите число.", "ko": "하나를 누르거나 숫자를 입력하세요."},
+    "Your margin is enough for one order only.": {
+        "zh": "你的保证金只够一个挂单。", "fr": "Votre marge ne suffit que pour un seul ordre.", "ar": "هامشك يكفي لأمر واحد فقط.",
+        "ru": "Вашей маржи хватает только на один ордер.", "ko": "증거금이 주문 하나에만 충분합니다."},
+    "A change here also applies to your running Market Maker at once, as a percent of the margin it started with.": {
+        "zh": "这里的更改也会立即用于你正在运行的 Market Maker，按它启动时的保证金百分比计算。",
+        "fr": "Un changement ici s'applique aussi tout de suite à votre Market Maker en cours, en pourcentage de sa marge de départ.",
+        "ar": "ينطبق أي تغيير هنا فورًا على Market Maker الذي يعمل الآن أيضًا، كنسبة من الهامش الذي بدأ به.",
+        "ru": "Изменение здесь сразу действует и для работающего Market Maker, в процентах от маржи, с которой он запущен.",
+        "ko": "여기서 바꾸면 실행 중인 Market Maker에도 바로 적용되며, 시작할 때의 증거금에 대한 퍼센트로 계산됩니다."},
     "Order gap  **automatic**, {gap} or wider": {
         "zh": "订单间距  **自动**，{gap} 或更宽", "fr": "Écart des ordres  **automatique**, {gap} ou plus",
         "ar": "المسافة بين الأوامر  **تلقائية**، {gap} أو أوسع", "ru": "Шаг ордеров  **автоматический**, {gap} или шире",
@@ -297,6 +367,18 @@ WORDS: dict[str, dict[str, str]] = {
     "Order gap  **{gap}**, set by you": {
         "zh": "订单间距  **{gap}**，由你设置", "fr": "Écart des ordres  **{gap}**, choisi par vous", "ar": "المسافة بين الأوامر  **{gap}**، من اختيارك",
         "ru": "Шаг ордеров  **{gap}**, задан вами", "ko": "주문 간격  **{gap}**, 직접 설정함"},
+    "Order gap  **{gap}**, set by you. {wider} while the price runs one way": {
+        "zh": "订单间距  **{gap}**，由你设置。单边行情时为 {wider}",
+        "fr": "Écart des ordres  **{gap}**, choisi par vous. {wider} quand le prix part dans un seul sens",
+        "ar": "المسافة بين الأوامر  **{gap}**، من اختيارك. {wider} عندما يندفع السعر في اتجاه واحد",
+        "ru": "Шаг ордеров  **{gap}**, задан вами. {wider}, пока цена идёт в одну сторону",
+        "ko": "주문 간격  **{gap}**, 직접 설정함. 가격이 한 방향으로 달리는 동안에는 {wider}"},
+    "Runs Grid while the price moves sideways. When the price runs one way, Dynamic Grid closes the position and waits, because this margin is too small for Reverse Grid. It loses when the price keeps changing.": {
+        "zh": "价格横盘时运行 Grid。价格单边运行时，Dynamic Grid 会平仓并等待，因为这笔保证金不够运行 Reverse Grid。价格反复变化时会亏损。",
+        "fr": "Utilise Grid quand le prix évolue sans direction. Quand le prix part dans un seul sens, Dynamic Grid ferme la position et attend, car cette marge est trop petite pour Reverse Grid. Il perd quand le prix change sans cesse.",
+        "ar": "يشغّل \u2068Grid\u2069 عندما يتحرك السعر عرضيًا. وعندما يندفع السعر في اتجاه واحد، يغلق \u2068Dynamic Grid\u2069 المركز وينتظر، لأن هذا الهامش أصغر من أن يكفي \u2068Reverse Grid\u2069. يخسر عندما يستمر السعر في التغيّر.",
+        "ru": "Работает как Grid, пока цена стоит в боковике. Когда цена идёт в одну сторону, Dynamic Grid закрывает позицию и ждёт, потому что эта маржа мала для Reverse Grid. Теряет, когда цена постоянно меняется.",
+        "ko": "가격이 횡보하는 동안 Grid를 실행합니다. 가격이 한 방향으로 달리면 Dynamic Grid는 포지션을 닫고 기다립니다. 이 증거금은 Reverse Grid를 실행하기에 너무 작기 때문입니다. 가격이 계속 바뀌면 손실이 납니다."},
     "Order gap  **{gap}**, the smallest here. You set {chosen}": {
         "zh": "订单间距  **{gap}**，这里的最小值。你设置的是 {chosen}", "fr": "Écart des ordres  **{gap}**, le minimum ici. Vous avez choisi {chosen}",
         "ar": "المسافة بين الأوامر  **{gap}**، وهي الأصغر هنا. اخترت {chosen}", "ru": "Шаг ордеров  **{gap}**, минимум здесь. Вы задали {chosen}",
@@ -314,10 +396,6 @@ WORDS: dict[str, dict[str, str]] = {
         "zh": "时限  **{limit}**，到时平仓", "fr": "Durée max  **{limit}**, puis il ferme sa position",
         "ar": "الحد الزمني  **{limit}**، ثم يغلق مركزه", "ru": "Срок  **{limit}**, затем он закроет позицию",
         "ko": "시간 제한  **{limit}**, 이후 포지션을 닫음"},
-    "Time limit  **{limit}**, a reminder only. The bot keeps running": {
-        "zh": "时限  **{limit}**，仅提醒。机器人继续运行", "fr": "Durée max  **{limit}**, un simple rappel. Le bot continue",
-        "ar": "الحد الزمني  **{limit}**، تذكير فقط. يستمر البوت في العمل", "ru": "Срок  **{limit}**, только напоминание. Бот продолжит работать",
-        "ko": "시간 제한  **{limit}**, 알림만 보냅니다. 봇은 계속 실행됩니다"},
     "Holds at most  about **{amount}**": {
         "zh": "最多持有  约 **{amount}**", "fr": "Détient au plus  environ **{amount}**", "ar": "أقصى ما يحتفظ به  نحو **{amount}**",
         "ru": "Держит не больше  около **{amount}**", "ko": "최대 보유  약 **{amount}**"},
@@ -366,12 +444,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "عند الحد الزمني يلغي أوامره ويغلق مركزه بسعر السوق ويبقى متوقفًا.",
         "ru": "По истечении срока он отменяет ордера, закрывает позицию по рыночной цене и больше не запускается сам.",
         "ko": "시간 제한에 도달하면 주문을 취소하고 시장가로 포지션을 닫은 뒤 멈춰 있습니다."},
-    "In {mode} the time limit does not stop the bot. You get a message, and it runs until you stop it.": {
-        "zh": "在 {mode} 中，时限不会停止机器人。你会收到一条消息，它会一直运行到你停止。",
-        "fr": "Avec {mode}, la durée max n'arrête pas le bot. Vous recevez un message, et il tourne jusqu'à ce que vous l'arrêtiez.",
-        "ar": "في {mode} لا يوقف الحد الزمني البوت. تصلك رسالة، ويستمر حتى توقفه.",
-        "ru": "В режиме {mode} срок не останавливает бота. Вы получите сообщение, а он работает, пока вы его не остановите.",
-        "ko": "{mode}에서는 시간 제한이 봇을 멈추지 않습니다. 메시지를 보내고, 직접 중지할 때까지 실행됩니다."},
     "Tap one, or type the hours, up to {hours}.": {
         "zh": "点选一个，或输入小时数，最多 {hours}。", "fr": "Touchez un choix, ou tapez les heures, {hours} au plus.",
         "ar": "اختر قيمة أو اكتب عدد الساعات، حتى {hours}.", "ru": "Выберите вариант или введите часы, не больше {hours}.",
@@ -581,6 +653,36 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Он построен на триггерных ордерах, а Nado не принимает их на этом рынке. Ничего не запущено.",
         "ko": "트리거 주문으로 작동하는데, Nado가 이 마켓에서는 받지 않습니다. 아무것도 시작하지 않았습니다."},
     "Use Grid": {"zh": "使用 Grid", "fr": "Utiliser Grid", "ar": "استخدم Grid", "ru": "Выбрать Grid", "ko": "Grid 사용"},
+    "All modes now use one set of numbers. We kept your last ones. Please check them.": {
+        "zh": "所有模式现在共用一套数字。我们保留了你最近使用的数字。请检查。",
+        "fr": "Tous les modes utilisent maintenant les mêmes chiffres. Nous avons gardé vos derniers. Vérifiez-les.",
+        "ar": "تستخدم كل الأوضاع الآن مجموعة أرقام واحدة. احتفظنا بآخر أرقامك. يُرجى مراجعتها.",
+        "ru": "Теперь у всех режимов общие числа. Мы сохранили ваши последние. Проверьте их.",
+        "ko": "이제 모든 모드가 하나의 설정값을 함께 씁니다. 마지막 값을 그대로 두었습니다. 확인하세요."},
+    "**{value}** is outside the range, so nothing was changed.": {
+        "zh": "**{value}** 超出范围，因此没有更改。",
+        "fr": "**{value}** est hors limites, donc rien n'a changé.",
+        "ar": "**{value}** خارج النطاق، لذلك لم يتغيّر شيء.",
+        "ru": "**{value}** вне допустимого диапазона, поэтому ничего не изменено.",
+        "ko": "**{value}**은(는) 범위를 벗어나 아무것도 바꾸지 않았습니다."},
+    "Nado does not list {coin} on {network}. Pick another coin.": {
+        "zh": "Nado 在 {network} 上没有 {coin}。请选择其他币种。",
+        "fr": "Nado ne propose pas {coin} sur {network}. Choisissez une autre crypto.",
+        "ar": "لا تدرج \u2068Nado\u2069 عملة {coin} على {network}. اختر عملة أخرى.",
+        "ru": "На Nado нет {coin} в сети {network}. Выберите другую монету.",
+        "ko": "Nado의 {network}에는 {coin}이(가) 없습니다. 다른 코인을 선택하세요."},
+    "**Your setup could not be read**": {
+        "zh": "**无法读取你的设置**",
+        "fr": "**Vos réglages n'ont pas pu être lus**",
+        "ar": "**تعذّرت قراءة إعداداتك**",
+        "ru": "**Не удалось прочитать ваши настройки**",
+        "ko": "**설정을 읽지 못했습니다**"},
+    "Nothing was changed or started. Try again.": {
+        "zh": "没有更改设置，也没有启动机器人。请重试。",
+        "fr": "Rien n'a été modifié ni démarré. Réessayez.",
+        "ar": "لم يتغيّر شيء ولم يبدأ شيء. حاول مرة أخرى.",
+        "ru": "Ничего не изменено и не запущено. Попробуйте ещё раз.",
+        "ko": "변경되거나 시작된 것이 없습니다. 다시 시도하세요."},
     "**Your account could not be read** · {network}": {
         "zh": "**无法读取你的账户** · {network}", "fr": "**Votre compte n'a pas pu être lu** · {network}", "ar": "**تعذّرت قراءة حسابك** · {network}",
         "ru": "**Не удалось получить данные вашего счёта** · {network}", "ko": "**계정을 읽지 못했습니다** · {network}"},

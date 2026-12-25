@@ -70,21 +70,6 @@ def test_turbo_interval_five_seconds_passes_for_all_mm_strategies():
         assert effective_interval_seconds(strategy, 5) == 5.0
 
 
-# config-interval-buttons-capped-8s
-@pytest.mark.parametrize("fast,offered", [(None, [5, 8]), ("12", [5, 12]), ("4", [5])])
-def test_rgrid_only_offers_intervals_it_runs_at(monkeypatch, fast, offered):
-    from src.nadobro.handlers import strategy_handler as sh
-
-    if fast:
-        monkeypatch.setenv("NADO_FAST_CADENCE_SECONDS", fast)
-    rows = sh._strategy_config_section_kb("rgrid", "setup").inline_keyboard
-    seconds = [int(b.callback_data.rsplit(":", 1)[1]) for row in rows for b in row
-               if ":rgrid:interval_seconds:" in str(b.callback_data) and ":set:" in b.callback_data]
-    assert seconds == offered
-    if fast != "4":
-        assert all(effective_interval_seconds("rgrid", s) == s for s in seconds)
-
-
 def test_status_shows_the_interval_the_run_is_ticked_at(monkeypatch):
     from types import SimpleNamespace
 

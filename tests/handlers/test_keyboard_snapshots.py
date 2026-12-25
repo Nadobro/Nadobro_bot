@@ -48,7 +48,6 @@ PARAMETERISED: list[tuple[str, str, tuple, dict]] = [
     # card was rendered on, so these builders take a required ``network``.
     ("positions_kb__two", "positions_kb", ([POSITION_LONG, POSITION_SHORT],), {"network": "mainnet"}),
     ("positions_kb__empty", "positions_kb", ([],), {"network": "mainnet"}),
-    ("strategy_action_kb__grid", "strategy_action_kb", ("grid",), {"network": "mainnet"}),
     ("close_product_kb__mainnet", "close_product_kb", (), {"network": "mainnet"}),
     ("confirm_close_all_kb__mainnet", "confirm_close_all_kb", (), {"network": "mainnet"}),
     # Single-slot confirms: the button carries the network of the preview it showed.

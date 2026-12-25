@@ -16,8 +16,7 @@ Each scenario drives the REAL handlers end to end: the callback router
 (``messages.handle_message``) and the domain handlers they dispatch to. Only
 process boundaries and inputs are faked: the user row, readiness gates,
 settings, the product catalog, portfolio and vault snapshots, the copy trader
-list, the strategy preview body, the Volume fee quote, the venue teardown of a
-switch, and the Desk / AI-chat tail that unclaimed free text falls through to.
+list, the venue teardown of a switch, and the Desk / AI-chat tail that unclaimed free text falls through to.
 Every function that moves money is a spy, so nothing reaches Nado.
 
 Most scenarios run twice:
@@ -51,7 +50,6 @@ import logging
 import sys
 import time
 import traceback
-from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -445,8 +443,6 @@ class Harness:
             return h.snapshot(h.network)
 
         mp.setattr(portfolio_deck, "snapshot_for_user", _snapshot_for_user)
-        mp.setattr(strategy_handler, "_render_strategy_preview_card",
-                   lambda _tid, sid, product, *_a, **_k: (f"🧪 *{sid.upper()} {product} preview*", None))
 
         # Free text nobody claims ends here rather than in Desk / AI chat.
         async def _desk_declines(*_a, **_k):
@@ -703,24 +699,6 @@ def test_trade_card_half_built_on_testnet_cannot_continue_on_mainnet(h, step):
 
     asyncio.run(scenario())
     _assert_nothing_executed(h)
-
-
-# --------------------------------------------------------------------------- #
-# S7 + H1 - strategy start (the start button and the Volume fee consent)      #
-# --------------------------------------------------------------------------- #
-async def _build_strategy_start(h: Harness):
-    await h.tap("strategy:preview:grid")
-    start = h.button("strategy:start:grid:")
-    return lambda: h.tap(start)
-
-
-@pytest.mark.parametrize("cross_network", _same_and_cross("strategy:start:<sid>:<product> (strategy card Start)"))
-def test_strategy_start_button_is_bound_to_the_network_it_was_rendered_on(h, cross_network):
-    """A GRID card rendered on TESTNET (showing testnet settings) is tapped
-    after the switch: no run starts, least of all a MAINNET run with mainnet
-    settings the card never showed."""
-    mark = _drive(h, _build_strategy_start, cross_network=cross_network)
-    _verdict(h, mark, cross_network, "start_user_bot")
 
 
 # --------------------------------------------------------------------------- #
@@ -1570,7 +1548,6 @@ def test_a_card_built_after_the_switch_trades_on_the_new_network(h):
         "portfolio:cancel_all_yes",
         "pos:close:BTC",
         "portfolio:cancel_order:0",
-        "strategy:start:grid:BTC",
         "vault:deposit:confirm:100.0",
         "vault:withdraw:confirm:10.0",
         # Bulk openers: an untagged one cannot say which view it was on.
@@ -1756,14 +1733,14 @@ def test_bulk_opener_opens_no_confirm_when_the_network_is_unreadable(h, monkeypa
 # --------------------------------------------------------------------------- #
 def test_retired_alpha_agent_start_keeps_its_old_answer_on_the_same_network(h):
     """The Alpha Agent dashboard (bro_action_kb) still renders an untagged
-    ``strategy:start:bro:MULTI``. It never started anything (MULTI is no
-    product, and start_user_bot refuses "bro"), and it keeps its old answer
+    ``strategy:start:bro:MULTI``. It never started anything (start_user_bot
+    refuses "bro"), and it says that the agent is retired
     rather than an "out of date" refusal that re-tapping the same dashboard
     could never clear."""
     mark = h.screen.mark()
     asyncio.run(h.tap("strategy:start:bro:MULTI"))
     shown = h.screen.texts(mark)
-    assert any("MULTI" in t and "not currently available" in t and TESTNET in t for t in shown), shown
+    assert any("Alpha Agent has been retired" in t for t in shown), shown
     assert not any("nothing was sent" in t.lower() for t in shown), shown
     _assert_nothing_executed(h)
 
