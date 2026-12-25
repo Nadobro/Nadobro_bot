@@ -4487,7 +4487,10 @@ class NadoClient:
         never_grow: bool = False,
         sender: Optional[str] = None,
         client_id: Optional[int] = None,
+        limit_price: Optional[float] = None,
     ) -> dict:
+        """``limit_price``: the worst price the user confirmed. It is sent as it is instead of
+        the market now plus ``slippage_pct``, which could be worse than what was shown."""
         # AUDIT-FIX-NC-1: defensive dict access. get_market_price can return
         # an unexpected shape (None on certain SDK error paths); the previous
         # mp["mid"] would KeyError/TypeError and crash the placement path.
@@ -4507,6 +4510,8 @@ class NadoClient:
         slippage_pct = max(0.1, min(slippage_pct, 10.0))
         multiplier = 1.0 + (slippage_pct / 100.0)
         price = ask_value * multiplier if is_buy else bid_value / multiplier
+        if limit_price is not None:
+            price = float(limit_price)
         return self.place_order(
             product_id,
             size,

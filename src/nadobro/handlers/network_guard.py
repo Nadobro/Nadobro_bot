@@ -204,12 +204,3 @@ async def network_unknown_message(message, *, kind: str, telegram_id, reply_mark
     markup = localize_markup(reply_markup, get_active_language()) if reply_markup is not None else None
     await message.reply_text(network_unknown_text(), reply_markup=markup)
 
-
-async def refuse_message(
-    message, *, kind: str, built, current, telegram_id, reply_markup=None, notice: str = "action",
-) -> None:
-    """Answer a stale typed confirmation with the refusal notice. Executes nothing."""
-    _log_refusal(kind, built, current, telegram_id)
-    text = stale_preview_text(built, current, notice=notice)
-    markup = localize_markup(reply_markup, get_active_language()) if reply_markup is not None else None
-    await message.reply_text(text, reply_markup=markup)

@@ -2,8 +2,8 @@
 
 ``screens/bots.py`` lists the buttons. What is chosen is saved at once, like every bot setting.
 A page is drawn from what is saved and in memory; prices, funding and the free balance are read
-behind the tap and the same message is drawn again. The running bot and its stop are in
-``bot_runs.py``, copy trading is in ``copying.py``.
+behind the tap and the same message is drawn again. The running bot is in ``daily.py``, its stop
+in ``stopping.py`` and ``endings.py``, copy trading in ``copying.py``.
 """
 from __future__ import annotations
 
@@ -20,12 +20,15 @@ from src.nadobro.config import (
 from src.nadobro.core.async_utils import (
     fire_and_forget, run_blocking, run_blocking_db, run_blocking_sdk, run_blocking_sdk_capped,
 )
-from src.nadobro.handlers.taps import bot_runs, show as _show
-from src.nadobro.handlers.taps.bot_runs import coin_of, message_of, redraw, running, seq_of
+from src.nadobro.handlers import account
+from src.nadobro.handlers.account import bot_name, coin_of
+from src.nadobro.handlers.taps import daily as bot_card
+from src.nadobro.handlers.taps import stopping
+from src.nadobro.handlers.taps.endings import deliver, message_of, redraw, run_number, seq_of
 from src.nadobro.handlers.taps.router import NETWORK, WAIT_KEY, Tap
 from src.nadobro.i18n import localize_text
 from src.nadobro.screens import bots as screens
-from src.nadobro.screens import daily, kit, start
+from src.nadobro.screens import daily, kit, results, start
 from src.nadobro.screens.bots import DnSetup, VolumeSetup
 from src.nadobro.screens.kit import Screen
 from src.nadobro.strategy import bot_runtime, engine_runtime
@@ -77,7 +80,7 @@ class Saved:
 
     @property
     def coin(self) -> str:
-        return coin_of(self.product)
+        return coin_of(self.product, self.strategy)
 
     @property
     def margin(self) -> float:
@@ -318,7 +321,7 @@ async def _open(t: Tap, strategy: str, *, live: bool = False) -> Optional[Saved]
         return None
     s = await _saved(t, strategy)
     if s is not None and s.live and not live:
-        await running(t)
+        await bot_card.bot(t)
         return None
     return s
 
@@ -339,7 +342,7 @@ async def markets(t: Tap, strategy: str) -> None:
         return
     if strategy == "vol":
         setup, _costs = await run_blocking(volume_setup, s, Quotes())
-        await t.show(screens.volume_market(setup, [(coin_of(p), p) for p in s.products], network=s.network))
+        await t.show(screens.volume_market(setup, [(coin_of(p, strategy), p) for p in s.products], network=s.network))
         return
 
     def read(live: bool) -> tuple[screens.DnMarket, ...]:
@@ -465,7 +468,7 @@ async def review(t: Tap, strategy: str, *, changed: bool = False) -> None:
 
 
 def _run_of(strategy: str, product: str) -> daily.Run:
-    return daily.Run(bot=bot_runs.name_of(strategy), coin=coin_of(product), state=daily.STARTING)
+    return daily.Run(bot=bot_name(strategy), coin=coin_of(product, strategy), state=daily.STARTING)
 
 
 async def _show_starting(t: Tap) -> None:
@@ -507,7 +510,7 @@ async def go(t: Tap, strategy: str, args: list[str]) -> None:
     if answer is CHANGED:
         await review(t, strategy, changed=True)
     elif answer is RUNNING:
-        await running(t)
+        await bot_card.bot(t)
     elif isinstance(answer, Screen):
         await t.show(answer)
 
@@ -530,7 +533,7 @@ async def _begin(t: Tap, strategy: str, args: list[str]):
         return CHANGED
     refused = _Refused(s)
     if s.running:
-        return refused(daily.BOT_RUNNING, running_bot=bot_runs.name_of(s.running))
+        return refused(daily.BOT_RUNNING, running_bot=bot_name(s.running))
     quotes = await ask_nado(Quotes(), read_quotes, s, True)
     costs = None
     if strategy == "vol":
@@ -588,13 +591,29 @@ async def _start(user_id: int, s: Saved, message, seq: int) -> None:
         _starting.pop(user_id, None)
     logger.info("start of %s user=%s ok=%s: %s", s.strategy, user_id, ok, said)
     # A start that failed half way can have left a bot that runs, or orders on Nado.
-    left = await bot_runs.after_failed_start(user_id, s.state.get("strategy_session_id")) if not ok else None
-    if ok or left is bot_runs.RUNS:
-        await bot_runs.draw_over(user_id, message, seq)
-        return
-    screen = left or _Refused(s)("", detail=localize_text(str(said or "")))
-    if not await redraw(message, screen, seq) and message is not None:
-        await _show.send(message, screen)
+    left = None if ok else await _left_by_failed_start(user_id, s)
+    if ok or left is RUNNING:
+        await bot_card.draw_over(user_id, message, seq)
+    elif message is not None:
+        await deliver(message, left or _Refused(s)("", detail=localize_text(str(said or ""))), seq=seq)
+
+
+async def _left_by_failed_start(user_id: int, s: Saved) -> object:
+    """RUNNING, a Screen for the part that Nado has not confirmed, or None for nothing."""
+    try:
+        now = await run_blocking_db(account.read_facts, user_id)
+    except Exception:  # noqa: BLE001 - the reason of the failure is said all the same
+        logger.warning("bot of user=%s not readable after a failed start", user_id, exc_info=True)
+        return None
+    if now.network != s.network or now.strategy != s.strategy \
+            or now.run_id == int(s.state.get("strategy_session_id") or 0):
+        return None
+    if now.running:
+        return RUNNING
+    if any(run_number(entry) == now.run_id for _row, entry in now.pending):
+        return results.stop_unconfirmed(strategy=s.strategy, coin=now.coin, network=s.network, run=now.run_id,
+                                        closed=None, cancelled=None)
+    return None
 
 
 # ── the buttons ─────────────────────────────────────────────────
@@ -613,10 +632,10 @@ async def tap(t: Tap) -> None:
         await review(t, strategy, changed=bool(args) and not await t.still_on(args[0]))
     elif what == "time":
         await ask(t, strategy, "dn_hold_seconds" if strategy == "dn" else "target_volume_usd")
-    elif what in ("stop", "stopok") and len(args) >= 2:
-        await (bot_runs.stop_review if what == "stop" else bot_runs.stop_now)(t, args[0], args[1])
-    elif what == "close" and len(args) >= 3:
-        await bot_runs.close_side(t, *args[:3])
+    elif what == "stop":
+        await stopping.review(t)
+    elif what == "stopok" and len(args) >= 2:
+        await stopping.stop_now(t, *args[:2])
     else:
         await open_setup(t, strategy)
 

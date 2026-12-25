@@ -18,7 +18,8 @@ def w(rig):  # noqa: F811
     """The rig plus the wallet row of ``users`` and the other automation."""
     # Imported before anything is patched: a module first loaded inside a test keeps
     # that test's fakes for the rest of the process.
-    from src.nadobro.handlers import callbacks, wallet_handler  # noqa: F401
+    from src.nadobro.handlers import callbacks  # noqa: F401
+    from src.nadobro.handlers.taps import account, start  # noqa: F401
     from src.nadobro.trading import copy_service, desk_store
     from src.nadobro.users import user_service as us
 
@@ -263,55 +264,78 @@ def test_unlinking_retries_a_leftover_cleanup_while_the_key_still_works(w, pendi
 
 
 # -- the screens -----------------------------------------------------------------
-@pytest.mark.parametrize("action", ["revoke_confirm", "remove_active"])
-def test_the_wallet_buttons_show_the_refusal(w, action):
-    from src.nadobro.handlers import wallet_handler as wh
+def _drawn(w, module, page):
+    """What the last page said, after ``page(tap)`` ran."""
+    from src.nadobro.handlers.taps.router import Tap
 
+    texts, message = [], SimpleNamespace(chat_id=UID, message_id=7)
+
+    async def _draw(_message, screen, *_a):
+        texts.append(screen.plain)
+        return message
+    for name in ("show", "redraw", "send"):
+        w.mp.setattr(f"src.nadobro.handlers.taps.show.{name}", _draw)
+    w.mp.setattr(module, "get_user", lambda _u: w.user)
+    tap = Tap(UID, SimpleNamespace(bot=None, user_data={}), "pf", (), object(), message)
+    asyncio.run(page(tap))
+    return texts[-1]
+
+
+def test_the_disconnect_page_and_its_button_show_that_a_bot_runs(w):
+    from src.nadobro.handlers.taps import account
+
+    w.user.encrypted_linked_signer_pk = "cipher"
     w.run_state("grid", wallet_address=WALLET)
-    w.mp.setattr(wh, "get_user", lambda _u: w.user)
-    query = SimpleNamespace(edit_message_text=AsyncMock(), message=None)
-    asyncio.run(wh._handle_wallet(query, f"wallet:{action}", UID, None))
-    text = query.edit_message_text.call_args.args[0]
-    assert "Stop it first" in text.replace("\\", "") and w.user.main_address == WALLET
-    assert query.edit_message_text.call_args.kwargs["parse_mode"] == wh.ParseMode.MARKDOWN_V2
+    assert "still running" in _drawn(w, account, account.disconnect)
+
+    def confirmed(t):
+        t.args = ("disconnect", NET[0], WALLET[-6:])
+        return account.disconnect(t)
+    assert "Stop it first" in _drawn(w, account, confirmed) and w.user.main_address == WALLET
 
 
-def _paste_address(w, address):
-    from src.nadobro.handlers import messages
+def _save_the_key(w, address):
+    """'I have saved it' for ``address``, on a Nado that lists the key."""
+    from src.nadobro.handlers.taps import start
 
-    replies = []
+    async def _none(*_a):
+        return True
 
-    async def _reply(_m, text, **fmt):
-        replies.append(text.format(**{k: v for k, v in fmt.items() if k not in ("parse_mode", "reply_markup")})
-                       if "{" in text else text)
+    async def _figures(_uid):
+        return {"balance": None, "positions": None, "updated_at": None}
+
+    async def _home(_t):
+        texts.append("home")
+    texts = []
     p = w.mp.setattr
-    p(messages, "hydrate_wallet_flow_context", lambda *_a: True)
-    p(messages, "encrypt_with_server_key", lambda _b: b"cipher")
-    p(messages, "active_network", AsyncMock(return_value=NET))
-    p(messages, "read_signer_registration", lambda *_a: True)
-    p(messages, "detach_previous_accounts", lambda *_a: [])
-    p(messages, "clear_wallet_pending_flow", lambda _u: None)
-    p(messages, "_delete_user_message", AsyncMock())
-    p(messages, "_reply_loc", _reply)
-    ctx = SimpleNamespace(bot=SimpleNamespace(delete_message=AsyncMock()), user_data={
-        "wallet_flow": "awaiting_main_address", "wallet_linked_signer_pk": "0xabc",
-        "wallet_linked_signer_address": "0x" + "11" * 20})
-    asyncio.run(messages._handle_wallet_flow(SimpleNamespace(message=object()), ctx, UID, address))
-    return replies
+    p(start, "encrypt_with_server_key", lambda _b: b"cipher")
+    p(start, "read_signer_registration", lambda *_a: True)
+    p(start, "detach_previous_accounts", lambda *_a: [])
+    for name in ("clear_wallet_pending_flow", "forget_key_message"):
+        p(start, name, lambda *_a: None)
+    p(start, "_remove_key_messages", _none)
+    p(start, "_first_figures", _figures)
+    p(start, "_home", _home)
+    key = {"pk_hex": "0xabc", "linked_signer_address": "0x" + "11" * 20, "main_address": address}
+    texts.append(_drawn(w, start, lambda t: start._ask_key(t, NET, key, t.message)) if address != WALLET else "")
+    if address == WALLET:
+        with pytest.raises(IndexError):  # nothing is drawn over the running bot's own page
+            _drawn(w, start, lambda t: start._ask_key(t, NET, key, t.message))
+    return texts
 
 
 def test_linking_another_wallet_is_refused_while_a_strategy_runs(w):
     w.run_state("grid", wallet_address=WALLET)
-    replies = _paste_address(w, OTHER_WALLET)
+    texts = _save_the_key(w, OTHER_WALLET)
     assert w.user.main_address == WALLET and w.writes == []
-    assert "Stop it first" in replies[-1]
+    assert "Stop it first" in texts[-1]
 
 
 def test_relinking_the_runs_own_wallet_is_allowed(w):
     w.run_state("grid", wallet_address=WALLET)
     w.user.main_address = None
-    replies = _paste_address(w, WALLET)
-    assert w.user.main_address == WALLET and "1CT linked" in replies[-1]
+    assert "home" in _save_the_key(w, WALLET)
+    assert w.user.main_address == WALLET
 
 
 def test_removing_the_wallet_says_which_stop_losses_stop_working(w):

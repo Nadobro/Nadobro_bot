@@ -15,8 +15,11 @@ from decimal import ROUND_DOWN
 from types import SimpleNamespace
 from typing import Callable, Optional
 
+from telegram.error import TelegramError
+
 from src.nadobro.config import get_nado_builder_routing_config, get_perp_products, get_product_id
 from src.nadobro.core.async_utils import fire_and_forget, run_blocking, run_blocking_db, run_blocking_sdk
+from src.nadobro.handlers.account import bot_name
 from src.nadobro.handlers.network_guard import normalize_network
 from src.nadobro.handlers.taps.router import WAIT_KEY, Tap
 from src.nadobro.i18n import localize_text
@@ -302,10 +305,6 @@ async def _draw_again(t: Tap, v: View, moved_on: Callable[[], bool], build: Call
 
 # ── the review ──────────────────────────────────────────────────
 
-def _bot_name(strategy: str) -> str:
-    return {"vol": kit.word("Volume"), "dn": "Delta Neutral"}.get(strategy, "Market Maker")
-
-
 def _not_started(v: View, reason: str, detail: str = "") -> Screen:
     run = daily.Run(bot="Market Maker", coin=v.record.coin, mode=mm.MODES[v.record.mode])
     return daily.start_refused(run, reason, network=v.network, setup=mm.CARD, detail=localize_text(detail))
@@ -363,7 +362,7 @@ def _in_the_way(telegram_id: int, v: View) -> Optional[Screen]:
         return refusal
     run = bot_runtime.run_in_the_way(telegram_id, v.network)
     if run is not None:
-        return mm.refuse_running(network=v.network, bot=_bot_name(run["strategy"]), coin=run["product"],
+        return mm.refuse_running(network=v.network, bot=bot_name(run["strategy"]), coin=run["product"],
                                  stopping=run["stopping"])
     refused = settings_refusal(v.record.mode, v.conf, v.market)
     return _refused(v, refused) if refused else None
@@ -404,6 +403,17 @@ def _judge(telegram_id: int, changed: bool, looked: bool) -> tuple[Optional[View
 
 
 async def _review(t: Tap, changed: bool = False) -> None:
+    from src.nadobro.handlers.taps.start import not_connected
+
+    try:
+        if await not_connected(replace(t, area="start")):
+            return
+    except TelegramError:
+        raise
+    except Exception:  # noqa: BLE001 - as in _judge
+        logger.warning("market maker review: user=%s not readable", t.telegram_id, exc_info=True)
+        await _show(t, mm.unread())
+        return
     v, screen, waits = await run_blocking(_judge, t.telegram_id, changed, False)
     await _show(t, screen)
     if v is not None and v.market is None:
@@ -452,9 +462,9 @@ async def _start(t: Tap, v: View, left: Callable[[], bool]) -> None:
             return
         t.query, t.message = None, t.query.message  # type: ignore[attr-defined]
     if ok:
-        from src.nadobro.handlers.callbacks import _handle_strategy
+        from src.nadobro.handlers.taps import daily as bot_card
 
-        await _handle_strategy(t.query, "strategy:status", t.context, t.telegram_id)
+        await bot_card.bot(t)
     elif why == bot_runtime.SETUP_CHANGED:
         await _review(t, changed=True)
     else:
@@ -533,6 +543,12 @@ def _outside(what: str, value, typed_as: str):
     except ValueError:
         return None
     return mm.outside(typed_as or _shown(what, number)) if math.isfinite(number) else None
+
+
+def typed_percent(text: str) -> Optional[float]:
+    """"5" or "5%", as an answer on a stop loss page."""
+    match = _ANSWER["stop"].fullmatch(plain_numbers(text).strip())
+    return float(match.group(1)) if match else None
 
 
 async def typed(t: Tap, what: str, text: str) -> bool:

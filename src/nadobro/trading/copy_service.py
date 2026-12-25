@@ -11,8 +11,9 @@ import math
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from src.nadobro.utils.visual import price_text
 from src.nadobro.config import get_product_name, get_product_max_leverage
@@ -389,40 +390,40 @@ def _end_if_wallet_changed(mirror: dict) -> Optional[str]:
     return text
 
 
-async def _post_copy_close_card(
-    telegram_id: int, network: str, position_id: int, caption: str
-) -> bool:
-    """Auto-post the Type A PnL card for a just-closed copy position, with a
-    Share button. Returns True if the card was sent, False to fall back to a
-    plain text notification. Best-effort — the position must already be marked
-    closed (this runs after ``close_copy_position``)."""
-    if not _bot_app or not position_id:
+@dataclass(frozen=True)
+class CopyEnding:
+    """A copied position that is closed, or with ``position_id`` None a whole copy that has ended."""
+
+    user_id: int
+    network: str
+    mirror_id: int
+    trader: str
+    closed_by: str                      # trader, user, stop_loss, take_profit, trade_stop_loss, trade_take_profit, nado
+    position_id: Optional[int] = None
+    copying: bool = True                # the copy goes on
+
+
+_send_ending: Optional[Callable[[CopyEnding], Awaitable[bool]]] = None
+
+
+def set_ending_sender(send: Optional[Callable[[CopyEnding], Awaitable[bool]]]) -> None:
+    """``send`` draws the result with its PnL card; it returns False when it sent nothing. The
+    handlers register it: this package may not import them."""
+    global _send_ending
+    _send_ending = send
+
+
+async def _tell_ending(mirror: dict, closed_by: str, position_id: Optional[int] = None) -> bool:
+    """Send the result. False: the caller sends its short text instead."""
+    if _send_ending is None:
         return False
     try:
-        import io as _io
-
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        from src.nadobro.portfolio.pnl_card_builder import build_copy_trade_card_data
-        from src.nadobro.portfolio.pnl_card_type_a import generate_type_a_card
-
-        data = await run_blocking(
-            build_copy_trade_card_data, telegram_id, str(network), int(position_id)
-        )
-        if not data or data.get("unsupported"):
-            return False
-        png = await run_blocking(generate_type_a_card, data)
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
-            "📤 Share", callback_data=f"portfolio:share_pnl:copy:{int(position_id)}"
-        )]])
-        # Full-quality PNG upload — media-sized timeouts (the ~1.5MB card was
-        # tripping the default 5s write timeout).
-        await _bot_app.bot.send_photo(
-            chat_id=telegram_id, photo=_io.BytesIO(png), caption=caption, reply_markup=kb,
-            read_timeout=60, write_timeout=120, connect_timeout=30, pool_timeout=30,
-        )
-        return True
-    except Exception as e:  # noqa: BLE001 - card is best-effort; caller falls back to text
-        logger.warning("copy close card failed for user %s pos %s: %s", telegram_id, position_id, e)
+        return await _send_ending(CopyEnding(
+            user_id=int(mirror["user_id"]), network=str(mirror.get("network", "mainnet")), mirror_id=int(mirror["id"]),
+            trader=str(mirror.get("wallet_address") or ""), closed_by=closed_by, position_id=position_id,
+            copying=position_id is not None and not mirror.get("stop_requested")))
+    except Exception:  # noqa: BLE001 - the caller says it in short
+        logger.warning("result of copy %s position %s not sent", mirror.get("id"), position_id, exc_info=True)
         return False
 
 
@@ -1624,12 +1625,15 @@ async def _sync_mirror_positions(
             return
         await run_blocking(stop_copy_mirror, mirror_id)
         await run_blocking(_clear_mirror_runtime_state, mirror_id)
-        await run_blocking(_finalize_mirror_session, mirror, "user_stop")
-        await _notify_user(
-            user_id,
-            "✅ Copy trading stopped after closing "
-            f"{closed_count} copied position(s) for ${total_pnl:+,.2f}.",
-        )
+        # Its stop loss or take profit asked for this stop, or else its user did.
+        rail = str(mirror.get("auto_stopped_reason") or "")
+        await run_blocking(_finalize_mirror_session, mirror, rail if rail in _RAIL_ENDINGS else "user_stop")
+        if not await _tell_ending(mirror, _RAIL_ENDINGS.get(rail, "user")):
+            await _notify_user(
+                user_id,
+                "✅ Copy trading stopped after closing "
+                f"{closed_count} copied position(s) for ${total_pnl:+,.2f}.",
+            )
         return
 
     session_id = mirror.get("strategy_session_id")
@@ -1774,11 +1778,13 @@ async def _sync_mirror_positions(
                     "copy rail %s flatten incomplete for mirror %s (%s) — retrying next poll",
                     reason, mirror_id, "; ".join(errors[:3]),
                 )
-                await run_blocking(request_copy_mirror_stop, mirror_id)
+                await run_blocking(request_copy_mirror_stop, mirror_id, reason)
             else:
                 await run_blocking(auto_stop_mirror, mirror_id, hit.format(**shown))
                 await run_blocking(_clear_mirror_runtime_state, mirror_id)
                 await run_blocking(_finalize_mirror_session, mirror, reason)
+                if await _tell_ending(mirror, _RAIL_ENDINGS[reason]):
+                    return
             closing_fee = close_cost * total_allocated / 100.0
             lines: list[tuple[str, dict]] = [(title, {}), (hit, shown), (
                 "Net P&L: {net} (realized {realized}, unrealized {unrealized}, fees {fees}, funding {funding}) "
@@ -1839,13 +1845,7 @@ async def _sync_mirror_positions(
                     )
                     continue
                 pnl, fee = res["pnl"], res["fee"]
-                # Auto-post the Type A PnL card (+ Share button); fall back to
-                # the plain text notification if the card can't render.
-                _caption = (
-                    f"📋 Copy trade closed — {product_name}\n"
-                    f"P&L: ${pnl:+,.2f}" + (f" (fees ${fee:,.2f})" if fee else "")
-                )
-                if not await _post_copy_close_card(user_id, network, cp["id"], _caption):
+                if not await _tell_ending(mirror, "trader", cp["id"]):
                     await _notify_user(
                         user_id,
                         f"📋 Copy Position Closed\n"
@@ -1882,10 +1882,11 @@ async def _sync_mirror_positions(
                 except Exception as e:
                     logger.error("Failed to flip copy position %s: %s", existing["id"], e)
                     continue
+                await _tell_ending(mirror, "trader", existing["id"])
                 copy_pos_by_product.pop(pid, None)
             else:
                 resized = await _mirror_partial_close_if_needed(
-                    existing, leader_pos, user_id, mirror_id, network,
+                    mirror, existing, leader_pos,
                     session_id=session_id, follower_client=follower_client,
                     held=_held_like(existing, venue, network),
                 )
@@ -2823,6 +2824,10 @@ async def _unwind_stop_raced_open(
     )
 
 
+# What _rail_decision says -> CopyEnding.closed_by
+_RAIL_ENDINGS = {"auto_stop_loss": "stop_loss", "auto_take_profit": "take_profit"}
+
+
 def _rail_decision(
     net_pnl: float, total_allocated: float, stop_loss_pct: float, take_profit_pct: float,
     close_cost: float = 0.0,
@@ -3055,8 +3060,8 @@ async def _sweep_external_closes(
                 label += "\n" + await run_blocking(
                     _user_text, user_id, "It will not be copied again until the trader has closed theirs."
                 )
-            _caption = f"📋 Copy trade closed — {product_name}\n{label}\nP&L: ${pnl:+,.2f}"
-            if not await _post_copy_close_card(user_id, network, cp["id"], _caption):
+            closed_by = {"bracket_take_profit": "trade_take_profit", "bracket_stop_loss": "trade_stop_loss"}.get(reason, "nado")
+            if not await _tell_ending(mirror, closed_by, cp["id"]):
                 await _notify_user(
                     user_id,
                     f"📋 Copy Position Closed\n{product_name}: {label}\nP&L: ${pnl:+,.2f}",
@@ -3694,7 +3699,7 @@ async def _mirror_leader_add_if_needed(
 
 
 async def _mirror_partial_close_if_needed(
-    existing_cp: dict, leader_pos: dict, user_id: int, mirror_id: int, network: str,
+    mirror: dict, existing_cp: dict, leader_pos: dict,
     session_id=None, follower_client=None, held: Optional[float] = None,
 ) -> str:
     """Mirror a leader's partial close onto the copy position.
@@ -3704,6 +3709,7 @@ async def _mirror_partial_close_if_needed(
     """
     if not PARTIAL_CLOSES_ENABLED:
         return ""
+    mirror_id, user_id, network = mirror["id"], mirror["user_id"], mirror.get("network", "mainnet")
     baseline = float(existing_cp.get("leader_size") or 0.0)
     new_leader = float(leader_pos.get("size") or 0.0)
     fraction = _partial_close_fraction(baseline, new_leader)
@@ -3752,7 +3758,7 @@ async def _mirror_partial_close_if_needed(
             logger.warning("copy partial close failed for position %s: %s", existing_cp["id"], res["error"])
             return ""
         pnl, remaining = res["pnl"], res["rest"]
-        if whole and not remaining:
+        if whole and not remaining and not await _tell_ending(mirror, "trader_mostly", existing_cp["id"]):
             await _notify_user(
                 user_id,
                 f"📋 Copy Position Closed\n"

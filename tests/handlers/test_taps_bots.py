@@ -1,4 +1,5 @@
-"""The Volume and Delta Neutral pages: every button, typed value, start and stop."""
+"""The Volume and Delta Neutral pages: every button, typed value and start. How a run is shown and
+stopped is the same for every bot: test_home_and_running_bot.py."""
 from __future__ import annotations
 
 import pytest
@@ -303,10 +304,10 @@ def test_what_a_failed_start_has_left_is_never_called_nothing(ready, monkeypatch
         if left != "nothing":
             ready.run("vol", running=left == "run")
         if left == "orders":
-            monkeypatch.setattr(ready.runs.pending_cleanup, "list_entries", lambda *_a: [("key", {"run_id": "7"})])
+            monkeypatch.setattr(ready.account.pending_cleanup, "list_entries", lambda *_a: [("key", {"run_id": "7"})])
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(ready.runs.bot_runtime, "start_user_bot", fails)
+    monkeypatch.setattr(ready.account.bot_runtime, "start_user_bot", fails)
     ready.tap(go)
     assert says in ready.buttons and ("Nothing was started" in ready.text) is (left == "nothing")
 
@@ -356,97 +357,6 @@ def test_the_running_bot_shows_unknown_figures_as_loading(ready, bot):
     ready.nado_down = False
     ready.tap(f"strategy:preview:{bot}")
     assert {"vol": "1.25", "dn": "0.75"}[bot] in ready.text
-
-
-@pytest.mark.parametrize("bot", BOTS)
-def test_a_stop_runs_once_and_ends_with_its_pnl_card(ready, monkeypatch, bot):
-    from src.nadobro.portfolio import pnl_card_type_b
-
-    monkeypatch.setattr(ready.runs, "_totals", lambda r: {
-        "fills": 4, "funding": 0.5, "card": {"pnl": 3.0, "net_fees": 1.0, "volume": 4000.0}})
-    monkeypatch.setattr(pnl_card_type_b, "generate_type_b_card", lambda _data: b"png")
-    ready.run(bot, COIN[bot])
-    ready.tap(f"x:{bot}:stop:m:7")
-    assert not ready.stopped
-    ok = ready.button(f"x:{bot}:stopok:")
-    ready.tap(ok, ok)
-    assert ready.stopped == 1 and ready.photos == 1
-    assert {"vol": "+$2.00", "dn": "+$3.00"}[bot] in ready.text
-
-
-def test_a_stop_is_good_for_its_own_run_however_old_its_figures_are(ready):
-    ready.run("vol")
-    ready.nado_down = True
-    for other in ("x:vol:stopok:m:6", "x:vol:stopok:t:7"):
-        ready.tap(other)
-        assert ready.stopped == 0 and ready.button("x:vol:stopok:m:7")
-    ready.tap("x:vol:stopok:m:7")
-    assert ready.stopped == 1
-
-
-@pytest.mark.parametrize("answer", [(False, "timeout"), RuntimeError("boom")])
-def test_a_stop_that_nado_did_not_confirm_never_says_stopped(ready, answer):
-    ready.run("vol")
-    ready.stop_answer = answer
-    ready.tap("x:vol:stopok:m:7")
-    assert "not confirm" in ready.text.lower() or "could not" in ready.text.lower()
-    assert ready.photos == 0
-
-
-@pytest.mark.parametrize("position_left", [False, True])
-def test_the_red_button_tries_an_unfinished_stop_again(ready, monkeypatch, position_left):
-    """The first stop ended the run, and Nado did not confirm its cleanup."""
-    entries = [("key", {"run_id": "7"})]
-
-    def again(*_a):
-        ready.stopped += 1
-        entries.clear()
-        return False, "No running strategy bot found."
-
-    monkeypatch.setattr(ready.runs.pending_cleanup, "list_entries", lambda *_a: list(entries))
-    monkeypatch.setattr(ready.runs.bot_runtime, "stop_user_bot", again)
-    monkeypatch.setattr(ready.runs, "_totals", lambda r: None if position_left else {
-        "fills": 0, "funding": 0.0, "card": {}})
-    ready.run("vol", running=False)
-    ready.tap("x:vol:stopok:m:6")
-    assert ready.stopped == 0
-    ready.tap("x:vol:stopok:m:7")
-    assert ready.stopped == 1
-    assert ("Coins sold  not confirmed" in ready.text) is position_left, ready.text
-    ready.tap("x:vol:stopok:m:7")
-    assert ready.stopped == 1, "nothing is left to stop"
-
-
-def test_the_side_that_is_left_of_delta_neutral(ready):
-    ready.run("dn", "BTC")
-    ready.stop_answer = (False, "timeout")
-    ready.hedge = {**ready.hedge, "legs": [(0.0, 0.0), (-0.002, -200.0)]}
-    ready.tap("x:dn:stopok:m:7")
-    assert "0.002" in ready.text and any(d.startswith("x:dn:close:m:BTC:short") for d in ready.buttons.values())
-
-
-def test_a_run_that_traded_nothing_and_one_that_ended_meanwhile(ready, monkeypatch):
-    monkeypatch.setattr(ready.runs, "_totals", lambda r: {"fills": 0, "funding": 0.0, "card": {}})
-    ready.run("vol")
-    ready.tap("x:vol:stopok:m:7")
-    assert ready.stopped == 1 and ready.photos == 0 and "BTC" in ready.text
-    ready.tap("x:vol:stop:m:7")
-    assert "What do you want it to do?" in ready.text
-    ready.tap("x:vol:stopok:m:7")
-    assert ready.stopped == 1
-
-
-def test_a_card_that_is_read_behind_a_tap_never_covers_the_next_page(ready, monkeypatch):
-    from src.nadobro.handlers import callbacks
-
-    def gone_on(*_a, **_k):
-        callbacks._CB_SEQ[UID] += 1       # the next tap
-        return {"net_base": 0, "session_pnl_net": 1.0, "volume": 1.0}
-
-    monkeypatch.setattr(ready.runs.live_session, "get_live_session_snapshot", gone_on)
-    ready.run("vol")
-    ready.tap("strategy:preview:vol")
-    assert len(ready.pages) == 1
 
 
 def test_the_limits_of_the_order_size_are_the_ones_of_the_engine():

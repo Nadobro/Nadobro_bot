@@ -245,7 +245,7 @@ def test_delta_neutral_between_two_rounds_holds_nothing():
     ("short", "|ETH bought  **not open**", "**0.125 ETH** short, about $500.00", "If ETH rises, you lose money."),
 ])
 def test_one_side_open_names_the_risk_of_that_side(side, gone, still, risk):
-    screen = bots.dn_one_side(market="ETH", side=side, size=0.125, value=500, network="mainnet")
+    screen = bots.dn_one_side(market="ETH", side=side, size=0.125, value=500, run_id=7, network="mainnet")
     text = text_of(screen)
     assert text.startswith("**Only one side is open** · Mainnet\n🔴 Needs you · Delta Neutral ETH")
     assert gone in text and still in text and risk in text
@@ -253,12 +253,12 @@ def test_one_side_open_names_the_risk_of_that_side(side, gone, still, risk):
     look = "Portfolio" if side == "long" else "View position"
     assert buttons_of(screen) == ["Close the other side {red}", f"{look}|Home"]
     assert actions(screen)[look] == ("portfolio:view" if side == "long" else "x:tr:pos:m:ETH")
-    assert actions(screen)["Close the other side"] == f"x:dn:close:m:ETH:{side}:0.125"
+    assert actions(screen)["Close the other side"] == "x:res:both:m:7"
 
 
 def test_one_side_refuses_a_side_it_does_not_know():
     with pytest.raises(ValueError):
-        bots.dn_one_side(market="ETH", side="buy", size=1, value=1, network="mainnet")
+        bots.dn_one_side(market="ETH", side="buy", size=1, value=1, run_id=7, network="mainnet")
 
 
 def test_stop_delta_neutral_sells_one_side_and_buys_back_the_other():
@@ -499,8 +499,8 @@ def _all(net: str) -> dict[str, tuple]:
         "dn_running": (bots.dn_running(**run(DN_RUN)), ["+$0.42", "0.125 ETH", "$500.50", "+$0.31", "20h 48m"]),
         "dn_small_coin": (bots.dn_running(**{**run(DN_RUN), **pepe}), ["1,234,567.5 kPEPE", "$0.50"]),
         "dn_flat": (bots.dn_running(**{**run(DN_RUN), "bought": 0, "shorted": 0}), []),
-        "dn_long_left": (bots.dn_one_side(market="ETH", side="long", size=0.125, value=500, network=net), ["0.125 ETH"]),
-        "dn_short_left": (bots.dn_one_side(market="ETH", side="short", size=None, value=None, network=net), ["ETH"]),
+        "dn_long_left": (bots.dn_one_side(market="ETH", side="long", size=0.125, value=500, run_id=7, network=net), ["0.125 ETH"]),
+        "dn_short_left": (bots.dn_one_side(market="ETH", side="short", size=None, value=None, run_id=7, network=net), ["ETH"]),
         "dn_stop": (bots.dn_stop(**run(DN_STOP)), ["0.125 ETH", "$500.50", "+$0.42"]),
         "dn_stop_flat": (bots.dn_stop(**{**run(DN_STOP), "bought": 0, "shorted": 0}), []),
         "copy_who": (bots.copy_who(network=net), []),
@@ -535,6 +535,8 @@ def _all(net: str) -> dict[str, tuple]:
         "copy_stopping": (bots.copy_stopping(trader=TRADER, open_positions=2, copy_id=9, network=net), ["2"]),
         "copy_stopping_flat": (bots.copy_stopping(trader=TRADER, open_positions=0, copy_id=9, network=net), []),
         "copy_stopped": (bots.copy_stopped(trader=TRADER, result=-4.2, network=net), ["−$4.20", "0x4b1d…77e0"]),
+        **{f"copy_stopped_{e}": (bots.copy_stopped(trader=TRADER, result=-4.2, network=net, ended=e),
+                                 ["−$4.20", "0x4b1d…77e0"]) for e in ("stop_loss", "take_profit")},
         "copy_who_admin": (bots.copy_who(network=net, admin=True), []),
         "copy_changed": (bots.copy_setup(COPY, network=net, changed=True), ["$500"]),
         "copy_settings": (bots.copy_settings(COPY, copy_id=9, network=net), ["$500", "$50", "10x"]),
@@ -606,9 +608,9 @@ def test_a_recovery_phrase_sent_as_an_address_is_a_warning():
     assert text_of(screen).startswith("**That may be a private key or a recovery phrase**\n🔴 Needs you · Mainnet")
 
 
-def test_the_close_review_gets_the_whole_market_name():
-    screen = bots.dn_one_side(market="VERYLONGMARKETNAME", side="short", size=1.5, value=1, network="mainnet")
-    assert actions(screen)["Close the other side"] == "x:dn:close:m:VERYLONGMARKETNAME:short:1.5"
+def test_the_other_side_is_closed_by_the_run_it_belongs_to():
+    screen = bots.dn_one_side(market="VERYLONGMARKETNAME", side="short", size=1.5, value=1, run_id=7, network="mainnet")
+    assert actions(screen)["Close the other side"] == "x:res:both:m:7"
 
 
 # ── limits that can be changed ──────────────────────────────────

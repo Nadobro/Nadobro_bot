@@ -397,6 +397,42 @@ def start_refused(run: Run, reason: str, *, network: str, setup: str, detail: st
     )
 
 
+def not_read() -> Screen:
+    """Nadobro could not read its own records, so nothing may be said about a bot."""
+    return Screen(
+        kit.page(
+            say("**Your account could not be read**"),
+            say("It is not known now whether a bot is running. Nothing was changed."),
+        ),
+        kit.keyboard([button("Refresh", REFRESH_HOME)]),
+    )
+
+
+def still_running(run: Run, *, network: str) -> Screen:
+    """The stop function failed before it did anything."""
+    return Screen(
+        kit.page(
+            kit.block(say("**{bot} is still running** · {network}", bot=run.bot, network=kit.network_name(network)),
+                      _as_is(run.setup)),
+            say("The stop did not go through. Nothing was cancelled or closed. Try again."),
+        ),
+        kit.keyboard([button("Stop bot", ask_stop(network), kit.RED)],
+                     [button("Refresh", BOT), button("Home", HOME)]),
+    )
+
+
+def stop_all_unread() -> Screen:
+    """/stop_all ran, but Nadobro could not read its records to say what it did."""
+    return Screen(
+        kit.page(
+            kit.block(say("**It is not confirmed that your bots have stopped**"),
+                      Html(f"{kit.NEEDS_YOU} {say('Needs you · Mainnet and Testnet')}")),
+            say("Your account could not be read. Check your positions, or send /stop_all again."),
+        ),
+        kit.keyboard([button("Portfolio", PORTFOLIO), button("Home", HOME)]),
+    )
+
+
 # ── stopping ────────────────────────────────────────────────────
 
 def _others_stay(coins: tuple[str, ...]) -> Optional[Html]:

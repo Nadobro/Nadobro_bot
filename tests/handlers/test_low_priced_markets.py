@@ -4,26 +4,14 @@ Prices at or above $1 keep the text they had; dollar amounts stay at cents."""
 from __future__ import annotations
 
 import asyncio
-from decimal import Decimal as D
 from types import SimpleNamespace as NS
 
 import pytest
 
 from tests.handlers.test_preview_network_binding import h, messages  # noqa: F401 - installs the stubs
 from tests.handlers.md2 import find_problems
-from src.nadobro.handlers import formatters, history_view, keyboards, orders_view, portfolio_deck, positions_view
+from src.nadobro.handlers import formatters, history_view, keyboards
 from src.nadobro.utils import visual
-
-ORDER = {"product_name": "KPEPE-PERP", "side": "LONG", "amount": D("50000"), "price": D("0.003655"), "digest": "0xabcdef0123456789aa"}
-SNAP = {
-    "network": "mainnet", "open_orders": [ORDER],
-    "positions": [{
-        "product_id": 9, "symbol": "KPEPE-PERP", "is_long": True, "amount": D("50000"),
-        "avg_entry_price": D("0.003712"), "notional_value": D("185.6"), "est_pnl": D("1.2"),
-        "est_liq_price": D("0.003011"),
-    }],
-    "summary": {"cross_positions": [{"product_id": 9, "mark_price": D("0.003736")}]},
-}
 
 
 @pytest.mark.parametrize("value,shown", [
@@ -42,48 +30,12 @@ def test_a_trigger_price_is_shown_as_it_was_typed(value, shown):
     assert visual.price_text(value, exact=True) == shown
 
 
-def test_portfolio_screens_show_the_real_prices():
-    text = positions_view.render_positions_view(SNAP)[0]
-    for part in ("Entry $0.003712 → Mark $0.003736", "Liq $0.003011", "@ $0.003655", "Value $185.60"):
-        assert part in text
-    assert "@ $0.003655" in orders_view.render_orders_view(SNAP)[0]
-    assert "$0.003655" in portfolio_deck.render_portfolio_deck(SNAP)[0]
+def test_the_trades_of_a_run_show_the_real_prices():
     row = {"product_name": "KPEPE-PERP", "is_long": True, "avg_entry_price": "0.003712", "avg_exit_price": "0.003801",
            "total_close_amount": "50000", "realized_pnl": "4.45", "close_fee": "0.05"}
     closed = "\n".join(history_view.window_lines(row, "mainnet"))
     assert "@ $0.003712 → $0.003801" in closed and "Fees -$0.05" in closed
     assert "@ $0.003712 · OPEN" in "\n".join(history_view.window_lines({**row, "is_open": True, "amount": "50000"}, "mainnet"))
-
-
-def test_the_chat_cards_show_the_real_prices():
-    text = formatters.fmt_positions(
-        [{"product_name": "KPEPE-PERP", "side": "LONG", "amount": 50000, "price": 0.003712, "unrealized_pnl": 1.2,
-          "liquidation_price": 0.003011}], prices={"KPEPE": {"mid": 0.003736}},
-    )
-    assert not find_problems(text)
-    plain = text.replace("\\", "")
-    for part in ("Entry: $0.003712", "Mark: $0.003736", "Liq: $0.003011"):
-        assert part in plain
-
-
-@pytest.mark.parametrize("strategy", ["GRID", "RGRID", "DGRID"])
-@pytest.mark.parametrize("anchor,buy,sell,stop", [
-    ("0.003712", "0.003705", "0.00372", "0.0036"), ("95,000.50", "94,990.00", "95,010.00", "93,000.00"),
-])
-def test_the_status_card_shows_the_real_levels(strategy, anchor, buy, sell, stop):
-    number = lambda text: float(text.replace(",", ""))  # noqa: E731
-    status = dict(
-        running=True, strategy=strategy, product="KPEPE", network="mainnet", rgrid_rungs_per_side=4,
-        rgrid_anchor_price=number(anchor), rgrid_buy_exposure_price=number(buy),
-        rgrid_sell_exposure_price=number(sell), rgrid_stop_level=number(stop),
-    )
-    text = formatters.fmt_status_overview(
-        status, {"onboarding_complete": True, "has_key": True, "funded": True, "network": "mainnet"})
-    assert not find_problems(text)
-    plain = text.replace("\\", "").replace("*", "")
-    for part in (f"Anchor: {anchor} |", f"Buy VWAP: {buy} |", f"Sell VWAP: {sell}\n"):
-        assert part in plain
-    assert strategy == "GRID" or f"Stop: {stop} |" in plain
 
 
 ALERTS = [
@@ -139,5 +91,5 @@ def test_no_price_is_cut_to_cents_where_low_priced_markets_appear():
     root = Path(__file__).resolve().parents[2] / "src" / "nadobro"
     cut = re.compile(r"\{[^{}]*(?:price|mid|bid|ask|entry|mark(?!out)|liq)[^{}]*:,?\.2f\}", re.I)
     for name in ("llm/bro_llm.py", "llm/knowledge_service.py", "llm/morning_brief.py", "market_data/market_scanner.py",
-                 "strategy/mm_dashboard.py", "trading/stop_loss_service.py", "trading/copy_service.py"):
+                 "trading/stop_loss_service.py", "trading/copy_service.py"):
         assert not cut.findall((root / name).read_text()), name

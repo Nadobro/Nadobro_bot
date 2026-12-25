@@ -9,9 +9,11 @@ import pytest
 
 from src.nadobro.i18n import language_context
 from src.nadobro.screens import kit, results as r
+from src.nadobro.strategy.run_endings import ENDINGS as REASONS
 from tests.screens.approved import APPROVED
 from tests.screens.design import buttons_of, text_of
 
+ENDINGS = sorted({*REASONS.values(), "liquidated"})
 LANGS = ("en", "zh", "fr", "ar", "ru", "ko")
 TRADER = "0x4b1d2c3e4f5a6b7c8d9e0f1a2b3c4d5e6f7077e0"
 WALLET = "0x7a3f00000000000000000000000000000000" + "91c2"
@@ -29,6 +31,8 @@ VOL = dict(coin="BTC", network="mainnet", run=7, traded=10080, before_fees=-1.10
 DN = dict(coin="SOL", network="mainnet", run=9, before_fees=1.21, fees=0.86, funding=1.5)
 OLD = dict(coin="BTC", side="short", network="mainnet", before_fees=-1.99, fees=0.42, opened_at=at(8, 53),
            closed_at=at(9, 41), now=at(11, 0), newer=41, older=39)
+RUN = dict(strategy="grid", coin="BTC", network="mainnet", run=61, before_fees=-3.88, fees=1.20,
+           started_at=at(8, 53), stopped_at=at(9, 41), now=at(11, 0), ended="stop_loss")
 OPEN = dict(strategy="grid", coin="BTC", network="mainnet", run=812, size=0.0012, closed=None, cancelled=True)
 RESTART = dict(strategy="grid", coin="BTC", network="mainnet", run=812, position="open", cancelled=True,
                side="long", size=0.0012, value=120)
@@ -72,13 +76,25 @@ STATES = {
     "unlinked": (lambda: r.wallet_unlinked(strategy="mid", network="mainnet", wallet=WALLET, coin_names=("BTC",)),
                  ["0x7a3f…91c2", "BTC", "Mainnet"]),
     "unlinked_copy": (lambda: r.wallet_unlinked(strategy="copy", network="mainnet", wallet=WALLET), ["0x7a3f…91c2"]),
+    **{f"ended_{e}": (lambda e=e: r.bot_result(**{**BOT, "ended": e}), ["Market Maker", "BTC Grid"]) for e in ENDINGS},
+    "vol_own_orders": (lambda: r.volume_result(**VOL, own_orders=True), ["BTC"]),
+    "dn_stop_loss": (lambda: r.delta_neutral_result(**DN, ended="stop_loss", stop_loss=5), ["−$5.00"]),
+    "close_both": (lambda: r.close_both(coin="SOL", network="mainnet", run=9, bought=2.5, bought_value=500, short=2.4,
+                                        short_value=480), ["2.5 SOL", "2.4 SOL", "$500.00", "$480.00", "Mainnet"]),
+    **{f"close_{e}": (lambda e=e, b=b, s=s: r.close_both(coin="SOL", network="mainnet", run=9, bought=b, bought_value=500,
+                                                         short=s, short_value=480), [size, value, "Mainnet"])
+       for e, b, s, size, value in (("bought", 2.5, 0, "2.5 SOL", "$500.00"), ("short", 0, 2.4, "2.4 SOL", "$480.00"))},
+    "closing_one": (lambda: r.closing_both(coin="SOL", network="mainnet", both=False), ["SOL", "Mainnet"]),
+    "closing_both": (lambda: r.closing_both(coin="SOL", network="testnet"), ["SOL", "Testnet"]),
+    "on_tap": (lambda: r.card_on_tap(r.bot_result(**BOT), run=7), ["BTC Grid"]),
     "trade_both": (lambda: r.trade_result(**TRADE, take_profit_cancelled=True), ["+$9.14", "ETH"]),
     "trade_tp_off": (lambda: r.trade_result(**{**TRADE, "stop_loss_cancelled": False}, take_profit_cancelled=True), ["ETH"]),
     **{f"trade_{e}": (lambda e=e: r.trade_result(**{**TRADE, "side": "short", "before_fees": -20}, closed_by=e),
                       ["−$20.86", "$0.86", "ETH"]) for e in ("stop_loss", "take_profit", "liquidated")},
     **{f"copy_{e}": (lambda e=e: r.copy_result(**COPIED, closed_by=e), ["+$6.10", "$0.29", "SOL", "0x4b1d…77e0"])
-       for e in ("you", "stop_loss", "take_profit", "trade_stop_loss", "trade_take_profit", "nado")},
+       for e in ("trader_mostly", "trade_stop_loss", "trade_take_profit", "nado")},
     "copy_over": (lambda: r.copy_result(**COPIED, copying=False), ["SOL", "0x4b1d…77e0"]),
+    "history_run": (lambda: r.run_card(**RUN), ["−$5.08", "$1.20", "BTC Grid", "08:53", "09:41"]),
     "history_long": (lambda: r.history_card(**{**OLD, "side": "long"}), ["−$2.41", "08:53", "09:41"]),
     **{f"open_{e}": (lambda e=e: r.stop_unconfirmed(**{**OPEN, "cancelled": None}, ended=e, result=-5.08),
                      ["−$5.08", "0.0012 BTC", "Market Maker", "Mainnet"])
@@ -95,6 +111,7 @@ STATES = {
     "restart_orders": (lambda: r.restart_notice(**{**RESTART, "cancelled": False}), ["0.0012 BTC"]),
     "restart_kept": (lambda: r.restart_notice(**RESTART, stop_kept=True), ["0.0012 BTC"]),
     "restart_kept_price": (lambda: r.restart_notice(**RESTART, stop_kept=True, stop_price=95833), ["$95,833.00"]),
+    "restart_stop_unread": (lambda: r.restart_notice(**RESTART, stop_kept=None), ["0.0012 BTC"]),
     "restart_unknown": (lambda: r.restart_notice(**{**RESTART, "position": "unknown"}, stop_kept=True), ["BTC"]),
     "restart_flat": (lambda: r.restart_notice(**{**RESTART, "position": "flat"}), ["BTC", "Market Maker"]),
     "restart_flat_orders": (lambda: r.restart_notice(**{**RESTART, "position": "flat", "cancelled": False}), ["BTC"]),
@@ -257,7 +274,6 @@ def test_an_exit_is_only_called_cancelled_when_it_was():
 def test_a_copy_that_goes_on_says_so_and_one_that_ended_does_not():
     assert "Still copying." in text_of(r.copy_result(**COPIED))
     assert "Still copying." not in text_of(r.copy_result(**COPIED, copying=False))
-    assert "Copying has stopped." in text_of(r.copy_result(**COPIED, closed_by="stop_loss"))
 
 
 def test_volume_that_ended_with_a_gain_is_not_shown_as_a_cost():
@@ -281,6 +297,20 @@ def test_an_older_trade_shows_its_date():
     overnight = r.history_card(**{**OLD, "opened_at": at(8, 0, day=22)}).text
     assert overnight.count('format="dt"') == 2
     assert "Opened loading, closed 09:41" in text_of(r.history_card(**{**OLD, "opened_at": None}))
+
+
+def test_a_run_from_history_says_when_it_ran_and_how_it_ended():
+    text = text_of(r.run_card(**RUN))
+    assert "**−$5.08 after $1.20 in fees** · BTC Grid\n⚪ Market Maker stopped, stop loss reached\n" in text
+    assert "Started 08:53 UTC, stopped 09:41 UTC" in text or "Started 08:53, stopped 09:41" in text
+    running = text_of(r.run_card(**{**RUN, "stopped_at": None, "ended": None, "fees": None}))
+    assert "**−$3.88 before fees**" in running and "stopped" not in running
+    assert buttons_of(r.run_card(**RUN)) == ["Trades", "Close this card"]
+
+
+def test_a_run_of_a_kind_that_no_longer_exists_has_a_name():
+    assert [r.run_title(s, "BTC") for s in ("vol", "dn", "copy", "old_kind")] == [
+        "BTC spot", "BTC Delta Neutral", "BTC Copy trading", "BTC Old Kind"]
 
 
 def test_history_has_no_button_past_its_ends():

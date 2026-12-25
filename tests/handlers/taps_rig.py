@@ -64,6 +64,9 @@ class Message:
     async def _nothing(self, *_a, **_k):
         return True
 
+    async def delete(self):
+        return True
+
     async def edit_text(self, text, **kw):
         self.rig.shown(text, kw.get("reply_markup"))
 
@@ -80,16 +83,16 @@ class Message:
 class Rig:
     def __init__(self, monkeypatch):
         from src.nadobro.core import user_rate_limit
-        from src.nadobro.handlers import desk_handler, intent_handlers, messages, wallet_view
-        from src.nadobro.handlers.taps import bot_runs, bots, copying
+        from src.nadobro.handlers import desk_handler, messages
+        from src.nadobro.handlers import account
+        from src.nadobro.handlers.taps import bots, copying
         from src.nadobro.strategy import bot_runtime, strategy_pending_input
-        from src.nadobro.trading import text_trade_pending
+        from src.nadobro.trading import live_session, session_resolver, stop_loss_service
         from src.nadobro.users import onboarding_service, settings_service, user_service
         from src.nadobro.venue import nado_sync, product_catalog
         from src.nadobro import config
 
-        swap(monkeypatch, wallet_view, "hydrate_wallet_flow_context", lambda *_a, **_k: False)
-        self.bots, self.runs, self.copying, self.ss = bots, bot_runs, copying, settings_service
+        self.bots, self.account, self.copying, self.ss = bots, account, copying, settings_service
         self.network, self.lang = "mainnet", "en"
         self.kv: dict[str, str] = {}
         self.state: dict = {}
@@ -139,15 +142,20 @@ class Rig:
         p(bot_runtime, "is_stop_in_progress", lambda *_a: False)
         p(bot_runtime, "start_user_bot", self._start)
         p(bot_runtime, "stop_user_bot", self._stop)
-        p(bot_runs, "resolve_current_strategy_session", lambda *_a, **_k: {"id": 7, "total_funding_paid": -0.5})
-        p(bot_runs, "FILLS_WAIT", (0,))
+        swap(monkeypatch, session_resolver, "resolve_current_strategy_session",
+             lambda *_a, **_k: {"id": 7, "total_funding_paid": -0.5})
+        p("src.nadobro.models.database.get_strategy_sessions_by_user", lambda *_a, **_k: [])
+        p("src.nadobro.trading.copy_service.get_user_copies", lambda *_a, **_k: [])
+        p(stop_loss_service, "list_active_stop_loss_rules", lambda *_a: [])
+        p(nado_sync, "get_cached_snapshot", lambda *_a, **_k: {})
+        p(nado_sync, "mark_user_active", lambda *_a: None)
         p(bots, "READ_SECONDS", 120.0)       # a busy machine is not a silent Nado
-        p(bot_runs.live_session, "get_live_session_snapshot", lambda *a, **k: self._figures({
+        p(live_session, "get_live_session_snapshot", lambda *a, **k: self._figures({
             "net_base": 0.001, "position_value": 100.0, "session_pnl_net": -1.25, "volume": 4000.0, "open_orders": 1}))
-        p(bot_runs.live_session, "get_dn_run_result", lambda *a, **k: self._figures(self.hedge))
+        p(live_session, "get_dn_run_result", lambda *a, **k: self._figures(self.hedge))
         self.hedge = {"legs": [(0.002, 200.0), (-0.002, -200.0)], "session_pnl_net": -0.75, "volume": 400.0,
                       "position_value": 400.0, "last_fill_at": None}
-        p(bot_runs.pending_cleanup, "list_entries", lambda *_a: [])
+        p(account.pending_cleanup, "list_entries", lambda *_a: [])
 
         async def synced(*_a, **_k):
             if self.nado_down:
@@ -162,23 +170,19 @@ class Rig:
 
         p(nado_sync, "sync_user", synced)
         p(desk_handler, "handle_desk_text", declined)
-        p(intent_handlers, "handle_trade_intent_message", declined)
         p(messages, "handle_trade_intent_message", declined)
         p(messages, "_handle_managed_agent_message", to_chat)
         p(user_rate_limit, "check_rate_limit", lambda *_a, **_k: (True, 0.0))
-        swap(monkeypatch, text_trade_pending, "load_text_trade_pending", lambda *_a: None)
-        swap(monkeypatch, text_trade_pending, "clear_text_trade_pending", lambda *_a: None)
-        swap(monkeypatch, text_trade_pending, "load_text_close_all_pending", lambda *_a: None)
-        swap(monkeypatch, text_trade_pending, "clear_text_close_all_pending", lambda *_a: None)
-        for held in (bots._quotes, bots._starting, bot_runs._figures, bot_runs._stopping,
-                     copying._starting, copying._stopping, copying._paused_here):
+        for held in (bots._quotes, bots._starting, account._figures, account._jobs, copying._starting, copying._stopping, copying._paused_here):
             held.clear()
 
     # -- fakes ---------------------------------------------------------------
     def user(self):
         from src.nadobro.models.database import UserRow
 
-        return UserRow({"telegram_id": UID, "network_mode": self.network, "main_address": OWN, "language": self.lang})
+        return UserRow({"telegram_id": UID, "network_mode": self.network, "main_address": OWN,
+                        "linked_signer_address": OWN, "encrypted_linked_signer_pk": "sealed",
+                        "language": self.lang})
 
     def _save(self, key, value):
         self.kv[key] = value if isinstance(value, str) else json.dumps(value)

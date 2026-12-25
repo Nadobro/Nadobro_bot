@@ -192,16 +192,6 @@ NAV_PREV = "‹ Prev"
 NAV_NEXT = "Next ›"
 
 
-def pager(label: str) -> tuple[str, str]:
-    """Prev/next labels for a screen with MORE THAN ONE paginated list.
-
-    ``positions_view`` stacks a positions pager and an orders pager on one
-    screen. Unlabelled arrows there are ambiguous — the user cannot tell which
-    list a bare "‹ Newer" moves — so each pager keeps its list's name.
-    """
-    return f"‹ {label}", f"{label} ›"
-
-
 # ---------------------------------------------------------------------------
 # Numbers — deliberately NOT defined here.
 #
@@ -232,7 +222,7 @@ def pager(label: str) -> tuple[str, str]:
 # takes two seconds looks identical to one that did nothing.
 #
 # ``toast_for`` turns that same single answer into a one-line present-tense
-# acknowledgement — "Placing your order…", "Loading portfolio…" — derived from
+# acknowledgement — "Closing everything…", "Loading portfolio…" — derived from
 # ``callback_data`` ALONE, because the pre-ack fires before the handler has run
 # and before the lock is held. No lookup, no IO: a pure string map.
 #
@@ -240,9 +230,8 @@ def pager(label: str) -> tuple[str, str]:
 # UNMAPPED callback keeps today's silent bare ack (no regression), while a WRONG
 # verb would actively lie about what a tap does. So a verb is added only for a
 # callback whose behaviour was read from the handler, and the screen-vs-execute
-# distinction is honoured: ``pos:close_all`` merely opens a confirm dialog and
-# is intentionally NOT mapped, while ``pos:confirm_close_all`` (which executes)
-# is. Sub-flow micro-steps (a size tap, a leverage tap) stay silent too —
+# distinction is honoured: ``portfolio:close_all_confirm`` merely opens a review and
+# is intentionally NOT mapped. Sub-flow micro-steps (a size tap, a leverage tap) stay silent too —
 # toasting each one would be noise, not feedback.
 #
 # Localization is intentionally deferred to Phase 5 (the i18n/copy pass): these
@@ -265,36 +254,28 @@ def toast_for(data: str) -> str | None:
         return any(data.startswith(p) for p in prefixes)
 
     # --- actions that execute something (verb = what is happening now) ---
-    if pre("card:trade:") and data.endswith(":confirm"):
-        return "Placing your order…"
-    if pre("exec_trade:"):
-        return "Placing your order…"
-    if pre("pos:close:"):
-        return "Closing position…"
-    if data == "pos:confirm_close_all" or data.startswith("pos:confirm_close_all:"):
-        # The confirm is network-tagged (``pos:confirm_close_all:<network>``).
-        return "Closing everything…"
-    if data == "strategy:stop":
-        return "Stopping strategy…"
-    if pre("mode:"):
-        return "Switching mode…"
+    # An order and a close first compare what they showed with Nado; only then do they send.
+    if pre("x:tr:go:"):
+        return "Checking the price…"
+    if pre("x:tr:shut:"):
+        return "Checking the position…"
+    if pre("x:pf:switch"):
+        return "Switching network…"
     if data in ("refer:claim", "refer:autogen"):
         return "Claiming your code…"
     if pre("alert:del:"):
         return "Deleting alert…"
 
     # --- refreshes ---
-    if data in ("nav:refresh", "status:refresh", "strategy:status"):
+    if data in ("nav:refresh", "status:refresh", "mm:status:refresh", "strategy:status") or pre("x:res:check"):
         return "Refreshing…"
-    if data == "pos:view":
-        return "Loading positions…"
+    if pre("x:pf:closecheck:"):
+        return "Checking Nado…"
 
     # --- screen loads that do real fetching (verb = loading X) ---
-    if data == "portfolio:view":
+    if data in ("portfolio:view", "pos:view"):
         return "Loading portfolio…"
-    if data == "portfolio:performance":
-        return "Loading performance…"
-    if pre("portfolio:history"):
+    if pre("portfolio:history", "portfolio:performance"):
         return "Loading history…"
     if data == "wallet:view":
         return "Loading wallet…"
@@ -313,7 +294,7 @@ def toast_for(data: str) -> str | None:
     if data == "desk:view":
         return "Opening Nadobro…"
     if data == "card:trade:start":
-        return "Opening trade console…"
+        return "Opening the ticket…"
     if data == "nav:strategy_hub":
         return "Loading strategies…"
 

@@ -16,6 +16,8 @@ x:start:net:<net>            Go to that network. With nothing connected and noth
                              and show welcome. Otherwise open the switch review, never switch here.
 x:home:more                  The More card (shared with daily.py).
 
+wallet_in_use (portfolio.py) is shown when the wallet cannot be changed now.
+
 For the two checks: if <net> or <tail> is not the pending one, check nothing and show the
 step the user is at.
 
@@ -29,7 +31,7 @@ from typing import Optional
 
 from src.nadobro.screens.kit import (
     BLUE, HOME, MARKET_MAKER, MORE, NADO, OTHER_BOTS, PORTFOLIO, Html, Screen, address as short, button, cents,
-    is_real, keyboard, net, network_name, page, quote, say, updated, usd,
+    is_real, keyboard, net, network_name, page, quote, say, updated, usd, word,
 )
 
 CONNECT = "x:start:connect"
@@ -119,10 +121,7 @@ def address_not_valid(*, network: str, maybe_secret: bool = False) -> Screen:
     recovery phrase (12 to 24 words): ``kit.maybe_secret``."""
     if maybe_secret:
         text = page(
-            say("**That may be a private key or a recovery phrase**\n🔴 Needs you · {network}",
-                network=network_name(network)),
-            say("Delete your message from this chat now. If it was one of these, move your money to a new wallet: "
-                "whoever has it can take everything."),
+            *_maybe_secret(network),
             say("Then send only the wallet address. It starts with 0x and has 42 characters."),
         )
     else:
@@ -131,6 +130,20 @@ def address_not_valid(*, network: str, maybe_secret: bool = False) -> Screen:
             say("An address starts with 0x and has 42 characters. Copy it from your wallet and send it again."),
         )
     return Screen(text, _address_buttons(network))
+
+
+def maybe_key_sent(*, network: str) -> Screen:
+    """The same warning for a user who is connected, so no address is asked for."""
+    return Screen(page(*_maybe_secret(network)), keyboard([button("Home", HOME)]))
+
+
+def _maybe_secret(network: str) -> tuple:
+    return (
+        say("**That may be a private key or a recovery phrase**\n🔴 Needs you · {network}",
+            network=network_name(network)),
+        say("Delete your message from this chat now. If it was one of these, move your money to a new wallet: "
+            "whoever has it can take everything."),
+    )
 
 
 def no_account(*, network: str, address: str) -> Screen:
@@ -197,6 +210,53 @@ def connect_failed(*, network: str, address: str, key: str, answered: bool = Tru
             [button("Change address", CHANGE_ADDRESS)],
         ),
     )
+
+
+def checking(*, network: str, address: str) -> Screen:
+    """While Nado is asked about the wallet or its key."""
+    return Screen(
+        page(say("**Asking Nado about {address}** · {network}\n🟡 In progress",
+                 address=short(address), network=network_name(network))),
+        keyboard([button("Back", LATER)]),
+    )
+
+
+def key_expired(*, network: str) -> Screen:
+    """The key that was waiting to be saved on Nado is gone. Typed text is read as an address."""
+    return Screen(
+        page(
+            say("**This trading key can no longer be used**\n🔴 Needs you · {network}", network=network_name(network)),
+            say("An unused key is kept for one hour. Send your wallet address again to get a new key, then save the "
+                "new one on Nado."),
+        ),
+        _address_buttons(network),
+    )
+
+
+def key_removed() -> Screen:
+    """In place of a message with the key that Telegram does not let the bot delete."""
+    return Screen(say("This message showed your trading key. The key is no longer in it."))
+
+
+def key_left_in_chat() -> Screen:
+    return Screen(say("Your trading key is still visible in an older message here. Delete that message now."),
+                  keyboard([button("Home", HOME)]))
+
+
+def other_account_stopped(*, network: str) -> Screen:
+    """For the user who connected a wallet that another Telegram account was trading."""
+    return Screen(say("Another Telegram account was running a bot on this wallet. The bot was stopped, but it could "
+                      "not cancel its orders or close its position. Check your orders and positions on Nado now."),
+                  keyboard([_open_nado(network, color=BLUE), button("Home", HOME)]))
+
+
+def replaced_by_another_account(*, network: str) -> Screen:
+    """For the Telegram account that lost its key to another one."""
+    return Screen(say("The trading key this account used on Nado {network} was replaced from another Telegram "
+                      "account. Nadobro can no longer trade that wallet from here, and any bot that ran on it was "
+                      "stopped. If this was not you, check 1-Click Trading in the Nado settings now.",
+                      network=network_name(network)),
+                  keyboard([_open_nado(network, color=BLUE), button("Home", HOME)]))
 
 
 # ── Home ────────────────────────────────────────────────────────
@@ -289,3 +349,16 @@ def help_screen(*, connected: bool = True, support_url: Optional[str] = None) ->
             [button("Home", HOME)],
         ),
     )
+
+
+def commands() -> list[tuple[str, str]]:
+    """The command menu. The other commands still work, they are only not listed."""
+    return [
+        ("start", word("Home")),
+        ("status", word("What your bot is doing now")),
+        ("portfolio", word("Your positions, orders and results")),
+        ("trade", word("Open a trade")),
+        ("stop", word("Stop your bot, asks first")),
+        ("stop_all", word("Stop every bot at once, without asking")),
+        ("help", word("How to trade and how to stop")),
+    ]

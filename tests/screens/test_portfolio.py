@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -187,8 +188,9 @@ def test_an_order_without_a_digest_has_no_cancel_button():
 
 
 def test_the_orders_of_a_bot_are_counted_not_cancelled_one_by_one():
-    s = _orders(orders=[], bot="Market Maker", bot_orders=4)
+    s = _orders(orders=[], others=[("Market Maker", 4), ("Your plan", 1)])
     assert "**You have no open orders**" in text_of(s) and "Market Maker has its own orders: 4." in text_of(s)
+    assert "Your plan has its own orders: 1." in text_of(s)
     assert not [c for c in callbacks(s) if "cancel" in c]
 
 
@@ -210,7 +212,7 @@ def test_a_cancel_that_was_not_confirmed_needs_you():
 
 def test_cancel_all_says_when_stop_losses_go_too():
     given = [Order("ETH", True, 1, 1, "aa"), Order("ETH", False, 1, 1, "bb", "stop")]
-    s = pf.cancel_all(network="testnet", orders=given, bot="Market Maker")
+    s = pf.cancel_all(network="testnet", orders=given, others=["Market Maker"])
     assert "|Orders  **2**\n|Stop losses among them  **1**" in text_of(s)
     assert "without those stop losses" in text_of(s) and "Market Maker keeps its own orders." in text_of(s)
     assert action(s, "Cancel them all") == f"x:pf:cancelall:t:{pf.order_code(given)}"
@@ -285,6 +287,7 @@ def test_the_code_follows_what_is_listed_not_its_price():
     moved = Position("ETH", "long", 99, 98, 3000, size=Decimal("0.2500"))
     assert pf.open_code([SOL, moved], [Bot("Market Maker", -3)]) == code
     assert code not in {pf.open_code([ETH], [MM]), pf.open_code([ETH, SOL], []), pf.open_code([ETH, SOL], [MM], 1),
+                        pf.open_code([ETH, SOL], [replace(MM, run="2 BTC")]),
                         pf.open_code([Position("ETH", "short", size=0.25), SOL], [MM]),
                         pf.open_code([Position("ETH", "long", size=0.5), SOL], [MM])}
     assert action(_close_all(), "Close all now") == f"x:pf:closeall:m:{pf.open_code([ETH, SOL], [MM])}"
@@ -353,6 +356,7 @@ def test_the_wallet_page():
 
 def test_an_unknown_key_is_not_a_refused_key():
     unknown, refused = _wallet(key_ok=None, free=None), _wallet(key_ok=False)
+    assert "Check again" in buttons_of(unknown), "loading can be asked again"
     assert "Trading key  **loading**" in text_of(unknown) and "can trade" not in text_of(unknown) and "🔴" not in text_of(unknown)
     assert text_of(refused).startswith("**Nado does not accept this trading key** · Mainnet\n🔴 Needs you")
     assert "Check again {blue}" in buttons_of(refused) and "can trade your account" not in text_of(refused)
@@ -361,7 +365,7 @@ def test_an_unknown_key_is_not_a_refused_key():
 def test_disconnect_names_the_stop_losses_that_end():
     s = pf.disconnect(network="testnet", address=WALLET, stop_markets=["ETH", "SOL", "ETH"])
     assert "no longer watches these stop losses: ETH, SOL." in text_of(s)
-    assert action(s, "Disconnect now") == f"x:pf:disconnect:t:{WALLET[-6:]}"
+    assert action(s, "Disconnect now") == f"x:pf:disconnect:t:{WALLET[-6:]}:{pf.stops_code(['SOL', 'ETH'])}"
     assert "stop loss" not in text_of(pf.disconnect(network="mainnet", address=WALLET, stop_markets=[]))
     assert "stop losses." in text_of(pf.disconnect(network="mainnet", address=WALLET, stop_markets=None))
 
@@ -464,7 +468,7 @@ EVERY = {
                                           page=1, window="all", stale_since=AT), [LONG, "−$12,345.67", "14:32", "12"]),
     "portfolio_7d": (lambda: _portfolio(window="7d"), ["+$16.19"]),
     "portfolio_30d": (lambda: _portfolio(window="30d"), ["+$16.19"]),
-    "orders": (lambda: _orders(cancel_unconfirmed=True, bot="Market Maker", bot_orders=4),
+    "orders": (lambda: _orders(cancel_unconfirmed=True, others=[("Market Maker", 4)]),
                ["0.075 ETH", "$3,900", "2 SOL", "$210.50", "$3,920", "Market Maker", "4"]),
     "orders_kinds": (lambda: _orders(orders=[Order(LONG, True, 2, 180, "a1", "target"),
                                              Order("BTC", True, 0.01, 101000, "b2", "trigger"),
@@ -472,8 +476,13 @@ EVERY = {
                      [LONG, "$180", "0.01 BTC", "$101,000", "0.02 BTC", "$99,000"]),
     "orders_empty": (lambda: _orders(orders=[]), ["Mainnet"]),
     "orders_unknown": (lambda: _orders(orders=None), ["Mainnet"]),
-    "cancel_all": (lambda: pf.cancel_all(network="mainnet", bot="Market Maker", orders=[
+    "cancel_all": (lambda: pf.cancel_all(network="mainnet", others=["Market Maker"], orders=[
         Order("ETH", True, 1, 1, "a"), Order("ETH", True, 1, 1, "b", "stop")]), ["2", "1", "Market Maker"]),
+    "orders_of_a_plan": (lambda: _orders(others=[("Your plan", 3)]), ["3"]),
+    "cancelling": (lambda: pf.cancelling(network="mainnet"), ["Mainnet"]),
+    "no_card": (lambda: pf.no_card(network="mainnet"), ["Mainnet"]),
+    "close_all_kept_list": (lambda: pf.close_all(network="mainnet", positions=[Position("ETH", "long", 1, 1)], bots=[],
+                                                 complete=False), ["ETH"]),
     "cancel_all_plain": (lambda: pf.cancel_all(network="mainnet", orders=[Order("ETH", True, 1, 1, "a")]), ["1"]),
     "history": (_history, ["+$16.19", "ETH", "+$12.50", "6h 30m", "BTC", "−$2.41", "48m", "SOL", "+$6.10", "2h 5m"]),
     "history_bots": (lambda: _history(bots=True, page=1, items=[Closed("BTC Grid", -5.08, 11520, card=61)]),
@@ -527,6 +536,15 @@ EVERY = {
     "network_refused": (lambda: pf.network_refused(network="mainnet", bot="Market Maker"), ["Market Maker", "Mainnet"]),
     "network_refused_orders": (lambda: pf.network_refused(network="mainnet"), ["Mainnet"]),
     "network_refused_flip": (lambda: pf.network_refused(network="mainnet", stopped=True), ["Mainnet"]),
+    "position_may_be_open": (lambda: pf.position_may_be_open(left="mainnet", markets=["BTC", "", "BTC", "ETH"]),
+                             ["Mainnet", "Testnet", "BTC", "ETH"]),
+    "position_may_be_open_where": (lambda: pf.position_may_be_open(left="testnet", markets=[""]), ["Mainnet", "Testnet"]),
+    "switch_unknown": (lambda: pf.switch_unknown(network="mainnet"), ["Mainnet"]),
+    "wallet_in_use": (lambda: pf.wallet_in_use(network="mainnet", reason="GRID <BTC>", again="wallet:revoke_steps"),
+                      ["Mainnet", "GRID"]),
+    "disconnecting": (lambda: pf.disconnecting(network="mainnet", address=WALLET), ["Mainnet", "0x7a3f…91c2"]),
+    "disconnected": (lambda: pf.disconnected(network="testnet", address=WALLET, still_live="ETH <open>"),
+                     ["Testnet", "0x7a3f…91c2", "ETH"]),
 }
 
 
@@ -549,7 +567,8 @@ def test_every_screen_in_every_language(lang, name):
 def test_every_function_is_in_the_language_test():
     screens = {"portfolio", "orders", "cancel_all", "history", "close_all", "close_all_working", "close_all_result", "more",
                "wallet", "disconnect", "language", "price_limit", "result_cards", "network", "network_working",
-               "network_refused"}
+               "network_refused", "switch_unknown", "position_may_be_open", "disconnecting", "disconnected", "wallet_in_use",
+               "cancelling", "no_card"}
     public = {n for n, f in vars(pf).items() if callable(f) and getattr(f, "__module__", "") == pf.__name__
               and str(getattr(f, "__annotations__", {}).get("return")) == "Screen"}
     assert public == screens

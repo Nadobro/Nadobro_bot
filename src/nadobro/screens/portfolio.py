@@ -14,7 +14,8 @@ no list and said so: act on whatever is open or running.
                                then gets the review instead
   x:pf:cards                   the page "result cards"
   x:pf:cards:all, :ask         save the choice, draw the page again
-  x:pf:disconnect:<n>:<tail>   remove the key, only if the linked address still ends in tail
+  x:pf:disconnect:<n>:<tail>:<code>  remove the key, only if the linked address still ends in tail
+                               and ``stops_code`` of the stop losses that end is the same
 
 Shared, in kit.py: x:tr:pos:<n>:<market> (that position), x:mm (the Market Maker start card) and
 x:home:more (the More page).
@@ -27,6 +28,7 @@ settings:language_menu, home:mode (the switch review), wallet:view, wallet:revok
 from __future__ import annotations
 
 import hashlib
+import html
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional, Sequence, Union
@@ -74,10 +76,12 @@ class Holding:
 
 @dataclass(frozen=True)
 class Bot:
-    """A running bot, or copy trading. ``holding``: None is unknown, () is nothing."""
+    """A running bot, or copy trading. ``holding``: None is unknown, () is nothing.
+    ``run`` tells two runs with the same name apart."""
     name: str
     result: Optional[Number] = None
     holding: Optional[Sequence[Holding]] = None
+    run: str = ""
 
 
 @dataclass(frozen=True)
@@ -132,12 +136,21 @@ def open_code(positions: Optional[Sequence[Position]], bots: Optional[Sequence[B
     if positions is None or bots is None:
         return "unknown"
     return _code([f"p {p.market} {p.side} {kit.plain(p.size)}" for p in positions]
-                 + [f"b {b.name}" for b in bots] + [f"plans {plans}"])
+                 + _runs(bots, plans))
+
+
+def _runs(bots: Sequence[Bot], plans: int) -> list[str]:
+    return [f"b {b.name} {b.run}" for b in bots] + [f"plans {plans}"]
 
 
 def run_code(bots: Optional[Sequence[Bot]], plans: int = 0) -> str:
     """What the switch review said will stop."""
-    return "unknown" if bots is None else _code([f"b {b.name}" for b in bots] + [f"plans {plans}"])
+    return "unknown" if bots is None else _code(_runs(bots, plans))
+
+
+def stops_code(markets: Optional[Sequence[str]]) -> str:
+    """The stop losses that the disconnect review said will end."""
+    return "unknown" if markets is None else _code(sorted(set(markets)))
 
 
 def order_code(orders: Sequence[Order]) -> str:
@@ -151,7 +164,8 @@ def _cancel_action(order: Order, network: str) -> str:
 # ── small pieces ────────────────────────────────────────────────
 
 def _bot(name: str) -> str:
-    return {"Volume": word("Volume"), "Copy trading": word("Copy trading")}.get(name, name)
+    return {"Volume": word("Volume"), "Copy trading": word("Copy trading"),
+            "Your plan": word("Your plan")}.get(name, name)
 
 
 def _named(market: str, side: str) -> Union[Html, str]:
@@ -291,10 +305,11 @@ def _order_line(number: int, o: Order) -> Html:
             say("{number}  Sell **{order_size}** at **{order_price}**", **v))
 
 
-def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0, bot: str = "",
-           bot_orders: int = 0, cancel_unconfirmed: bool = False, updated: Optional[float] = None) -> Screen:
-    """The user's own orders. Those of a running bot are only counted: cancelled one by one,
-    the bot would place them again."""
+def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0,
+           others: Sequence[tuple[str, int]] = (), cancel_unconfirmed: bool = False,
+           updated: Optional[float] = None) -> Screen:
+    """The user's own orders. ``others``: (name, orders) of a running bot, copy or plan. Those are
+    only counted: cancelled one by one, the bot would place them again."""
     name = kit.network_name(network)
     found = list(orders or ())
     last_page = max(0, (len(found) - 1) // ORDERS_SHOWN)
@@ -314,8 +329,8 @@ def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0, bo
             quote(*(_order_line(n, o) for n, o in visible)) if visible else None,
             say("An order you place at your own price waits here until the market reaches it.")
             if orders is not None and not found else None,
-            say("{bot_name} has its own orders: {count}. They are cancelled when you stop it.",
-                bot_name=_bot(bot), count=bot_orders) if bot and bot_orders else None,
+            block(*(say("{bot_name} has its own orders: {count}. They are cancelled when you stop it.",
+                        bot_name=_bot(owner), count=count) for owner, count in others)) if others else None,
             None if orders is None else kit.updated(updated),
         ),
         keyboard(
@@ -330,7 +345,8 @@ def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0, bo
     )
 
 
-def cancel_all(*, network: str, orders: Sequence[Order], bot: str = "", updated: Optional[float] = None) -> Screen:
+def cancel_all(*, network: str, orders: Sequence[Order], others: Sequence[str] = (),
+               updated: Optional[float] = None) -> Screen:
     if not orders:  # the last one filled or was cancelled since the button was drawn
         return Screen(say("**You have no open orders** · {network}", network=kit.network_name(network)),
                       keyboard([button("Trade", TRADE, BLUE)], [button("Back", PORTFOLIO)]))
@@ -341,7 +357,7 @@ def cancel_all(*, network: str, orders: Sequence[Order], bot: str = "", updated:
             quote(say("Orders  **{count}**", count=len(orders)),
                   say("Stop losses among them  **{count}**", count=stops) if stops else None),
             say("Your positions stay open, without those stop losses.") if stops else say("Your positions stay open."),
-            say("{bot_name} keeps its own orders.", bot_name=_bot(bot)) if bot else None,
+            block(*(say("{bot_name} keeps its own orders.", bot_name=_bot(b)) for b in others)) if others else None,
             kit.updated(updated),
         ),
         keyboard([button("Cancel them all", f"x:pf:cancelall:{net(network)}:{order_code(orders)}", RED)],
@@ -349,7 +365,17 @@ def cancel_all(*, network: str, orders: Sequence[Order], bot: str = "", updated:
     )
 
 
+def cancelling(*, network: str) -> Screen:
+    return Screen(block(say("**Cancelling your orders** · {network}", network=kit.network_name(network)),
+                        say("🟡 In progress")), keyboard([button("Home", HOME)]))
+
+
 # ── history ─────────────────────────────────────────────────────
+
+def no_card(*, network: str) -> Screen:
+    return Screen(say("**This result card is not available** · {network}", network=kit.network_name(network)),
+                  keyboard([button("History", HISTORY), button("Home", HOME)]))
+
 
 def _history_line(number: int, item: Closed, bots: bool) -> Html:
     v = {"number": number, "trade": _named(item.name, item.side), "result": kit.signed(item.result)}
@@ -413,9 +439,11 @@ def history(*, network: str, items: Optional[Sequence[Closed]], result: Optional
 # ── close all ───────────────────────────────────────────────────
 
 def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Optional[Sequence[Bot]],
-              plans: int = 0, updated: Optional[float] = None, stale_since: Optional[float] = None) -> Screen:
+              plans: int = 0, complete: bool = True, updated: Optional[float] = None,
+              stale_since: Optional[float] = None) -> Screen:
+    """``complete`` False: Nado did not answer, so ``positions`` are the last known ones."""
     name = kit.network_name(network)
-    unknown = positions is None or bots is None
+    unknown = positions is None or bots is None or not complete
     if not unknown and not positions and not bots and not plans:
         return Screen(
             say("**There is nothing to close** · {network}", network=name),
@@ -435,6 +463,7 @@ def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Op
     if plans:
         lines.append(say("Cancels plans  **{count}**", count=plans))
     lines.append(say("Also cancels  all open orders"))
+    code = "unknown" if unknown else open_code(positions, bots, plans)
     return Screen(
         text_page(
             block(say("**Close all your positions?** · {network}", network=name), _waiting(stale_since)),
@@ -444,7 +473,7 @@ def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Op
             say("It closes at the market price. Coins you hold on spot are not sold."),
             None if unknown or stale_since is not None else kit.updated(updated),
         ),
-        keyboard([button("Close all now", f"x:pf:closeall:{net(network)}:{open_code(positions, bots, plans)}", RED)],
+        keyboard([button("Close all now", f"x:pf:closeall:{net(network)}:{code}", RED)],
                  [button("Keep them", PORTFOLIO)]),
     )
 
@@ -568,7 +597,7 @@ def wallet(*, network: str, address: str, free: Optional[Number], key_ok: Option
             say("With this key Nadobro can trade your account, not withdraw from it.") if key_ok else None,
         ),
         keyboard(
-            [button("Check again", WALLET, BLUE)] if refused else [],
+            [button("Check again", WALLET, BLUE if refused else None)] if not key_ok else [],
             [button("Copy address", copy=address), open_nado(network)],
             [button("Disconnect", "wallet:revoke_steps", RED)],
             [button("Back", MORE)],
@@ -599,19 +628,53 @@ def disconnect(*, network: str, address: str, stop_markets: Optional[Sequence[st
                   say("Stays open  every position and order on Nado")),
             stops,
         ),
-        keyboard([button("Disconnect now", f"x:pf:disconnect:{net(network)}:{address[-6:]}", RED)],
+        keyboard([button("Disconnect now",
+                         f"x:pf:disconnect:{net(network)}:{address[-6:]}:{stops_code(stop_markets)}", RED)],
                  [button("Stay connected", WALLET)]),
     )
 
 
-def language(*, current: str) -> Screen:
+def wallet_in_use(*, network: str, reason: str, again: str) -> Screen:
+    """The wallet cannot be connected or disconnected now. ``reason`` comes from the service that
+    refused, already in the user's language. ``again``: the button that tries once more."""
+    return Screen(
+        text_page(block(say("**Your wallet was not changed** · {network}", network=kit.network_name(network)),
+                        say("🔴 Needs you")), Html(html.escape(reason, quote=False))),
+        keyboard([button("Try again", again, BLUE)], [button("Home", HOME)]),
+    )
+
+
+def disconnecting(*, network: str, address: str) -> Screen:
+    return Screen(
+        block(say("**Disconnecting {wallet}** · {network}", wallet=kit.address(address),
+                  network=kit.network_name(network)), say("🟡 In progress")),
+        keyboard([button("Home", HOME)]),
+    )
+
+
+def disconnected(*, network: str, address: str, still_live: str = "") -> Screen:
+    """``still_live``: what the service says may still be open on that wallet, already in the
+    user's language."""
+    return Screen(
+        text_page(
+            say("**{wallet} is disconnected** · {network}", wallet=kit.address(address),
+                network=kit.network_name(network)),
+            Html(html.escape(still_live, quote=False)),
+            say("Nadobro has deleted its trading key. To switch it off on Nado too, open Settings, "
+                "1-Click Trading."),
+        ),
+        keyboard([button("Connect my Nado account", WALLET, BLUE)], [open_nado(network), button("Home", HOME)]),
+    )
+
+
+def language(*, current: str, back: str = MORE) -> Screen:
     picks = [pick(label, f"settings:language:{code}", chosen=code == current)
              for code, label in i18n.LANGUAGE_LABELS.items()]
     return Screen(
         text_page(say("**Nadobro writes to you in {language}**",
                       language=i18n.LANGUAGE_LABELS.get(current, current)),
                   say("Names like Market Maker and the words in result cards stay in English.")),
-        keyboard(*rows(picks, 2), [button("Back", MORE)]),
+        keyboard(*rows(picks, 2), [button("Back", back)]),
     )
 
 
@@ -746,4 +809,31 @@ def network_refused(*, network: str, bot: str = "", stopped: bool = False) -> Sc
         keyboard([button("Try again", f"x:pf:switchretry:{net(network)}", BLUE)],
                  [button("Open bot", OPEN_BOT) if bot and not stopped else button("Orders", ORDERS),
                   button("Home", HOME)]),
+    )
+
+
+def switch_unknown(*, network: str) -> Screen:
+    """The switch away from ``network`` broke off, and the network cannot be read now."""
+    return Screen(
+        text_page(
+            block(say("**Your network is not known right now**"), say("🔴 Needs you")),
+            say("The switch from {network} did not finish cleanly, so a bot may have stopped. Check your network "
+                "before you trade.", network=kit.network_name(network)),
+        ),
+        keyboard([button("Check again", HOME, BLUE)]),
+    )
+
+
+def position_may_be_open(*, left: str, markets: Sequence[str]) -> Screen:
+    """The network has changed, and a position on ``left`` was not closed with its bot or plan."""
+    name, now = kit.network_name(left), kit.network_name(_other(left))
+    names = list(dict.fromkeys(m for m in markets if m))
+    return Screen(
+        text_page(
+            block(say("**You are on {network} now**", network=now), say("🔴 Needs you")),
+            say("A position in {markets} may still be open on {network}. Switch back to close it.",
+                markets=_and(names), network=name) if names else
+            say("A position may still be open on {network}. Switch back to close it.", network=name),
+        ),
+        keyboard([button("Home", HOME, BLUE)], [button("Network: {network}", "home:mode", network=now)]),
     )

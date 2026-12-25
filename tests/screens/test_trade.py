@@ -304,11 +304,9 @@ _Updated 14:20_"""
 
 
 def test_the_cancel_button_is_the_one_the_orders_list_uses():
-    from src.nadobro.handlers.orders_view import cancel_callback_for
-
     digest = "0x" + "AB" * 32
     assert actions(trade.order_placed(LIMIT, digest=digest))["Cancel order"] == \
-        cancel_callback_for({"digest": digest}, 0, network="mainnet")
+        "portfolio:cancel_order:d:" + "ab" * 8 + ":mainnet"
     assert "Cancel order" not in actions(trade.order_placed(LIMIT, digest=None))
 
 
@@ -638,7 +636,39 @@ def every_screen(network="mainnet", coin="ETH"):
         for spot_order in (True, False):
             yield trade.order_unknown(**{**UNKNOWN, **side}, spot=spot_order)
         yield trade.order_unknown(**{**UNKNOWN, **side}, stop_wanted=False)
+        for o in (perp, limit, spot, replace(spot, at=3900), replace(perp, price=None, margin=None, position=None)):
+            for is_spot in (True, False):
+                yield trade.market_page(o, ticket_id=ID, spot=is_spot, coins=("BTC", "ETH", "SOL"))
+            yield trade.market_page(o, ticket_id=ID, spot=False, coins=("BTC",), missing="ABC")
+            yield trade.price_page(o, ticket_id=ID, choices=(3950, 3900.5, 3800))
+            yield trade.price_page(o, ticket_id=ID)
+            yield trade.margin_page(o, ticket_id=ID, free=1217.92, smallest=4, largest=1100.5)
+            yield trade.margin_page(o, ticket_id=ID, free=None)
+            yield trade.leverage_page(o, ticket_id=ID, highest=25)
+            yield trade.leverage_page(o, ticket_id=ID, highest=None)
+        yield trade.close_all(**{**CLOSE, **side, "stop": stop}, bot="Market Maker")
+        yield trade.close_half(**{**CLOSE_HALF, **side, "stop": stop}, bot="Market Maker")
+        for level in (stop, OFF, None):
+            yield trade.half_closed(**side, left=0.125, stop=level)
+        yield trade.closed(**side)
+        yield trade.closed(**side, reported=False)
+        yield trade.not_closed(**side, part="all", reason="Below $10")
     yield trade.shared(**on, bot="Market Maker", ticket_id=ID)
+    yield trade.outdated()
+    yield trade.no_position(network, coin)
+    yield trade.not_read(network, coin)
+    yield trade.not_sent(network, ticket_id=ID, reason="Below $10")
+    yield trade.not_sent(network)
+    yield trade.not_checked(network, coin, ticket_id=ID)
+    yield trade.not_checked(network, coin, ticket_id=ID, bots=True)
+    yield trade.close_unknown(**on, size=0.25)
+    yield trade.close_unknown(**on, size=None)
+    yield trade.order_not_read(network, "t9")
+    yield trade.closed(**on, long=True, orders_unsure=True)
+    yield trade.close_all(**{**CLOSE, **on, "bot_unread": True})
+    for kind in ("sl", "tp"):
+        yield trade.exit_not_saved(kind, **on, reason="Below $10")
+        yield trade.exit_not_saved(kind, **on, unsure=True)
 
 
 # Signed amounts, prices, percents, sizes, times and names: the same in every language.
@@ -681,8 +711,9 @@ def test_no_screen_falls_back_to_english(lang, monkeypatch):
 @pytest.mark.parametrize("network", ["mainnet", "testnet"])
 @pytest.mark.parametrize("coin", ["ETH", "kPEPE", "FARTCOIN", "VERYLONGMARKETNAME"])
 def test_every_button_fits_telegram_for_long_names_too(network, coin):
+    outdated = trade.outdated().text  # its ticket is gone, and with it the network
     for s in every_screen(network, coin):
-        assert ("Mainnet" in s.plain) is (network == "mainnet")
+        assert ("Mainnet" in s.plain) is (network == "mainnet" and s.text != outdated)
         for row in s.keyboard.inline_keyboard:
             for b in row:
                 assert b.url or 0 < len(b.callback_data.encode()) <= 64

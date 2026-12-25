@@ -1,8 +1,7 @@
 import json
 import logging
-from datetime import datetime
 
-from src.nadobro.models.database import get_bot_state_raw, get_last_strategy_session, set_bot_state
+from src.nadobro.models.database import get_bot_state, get_bot_state_raw, get_last_strategy_session, set_bot_state
 from src.nadobro.strategy import market_maker as mm
 from src.nadobro.strategy.strategy_registry import (
     GRID_FAMILY_DEFAULT_SL_PCT,
@@ -265,6 +264,21 @@ def update_user_settings(telegram_id: int, mutator):
     mutator(settings)
     save_user_settings(telegram_id, network, settings)
     return network, settings
+
+
+def _result_cards_key(telegram_id: int) -> str:
+    return f"result_cards:{int(telegram_id)}"
+
+
+def every_result_card(telegram_id: int) -> bool:
+    """Send a PnL card for every result (the default), or only when the user asks for one.
+    One choice for both networks. Blocking (DB)."""
+    row = get_bot_state(_result_cards_key(telegram_id))
+    return not (isinstance(row, dict) and row.get("every") is False)
+
+
+def set_every_result_card(telegram_id: int, every: bool) -> None:
+    set_bot_state(_result_cards_key(telegram_id), {"every": bool(every)})
 
 
 def get_strategy_settings(telegram_id: int, strategy: str) -> tuple[str, dict]:

@@ -1006,8 +1006,10 @@ def execute_market_order(
     strategy_session_id: int = None,
     reduce_only: bool = False,
     network: str | None = None,
+    limit_price: float | None = None,
     **kwargs,
 ) -> dict:
+    """``limit_price``: the worst price the user confirmed; the order never fills beyond it."""
     selected_network = _resolve_user_network(telegram_id, network)
     builder_route = _builder_route_payload(selected_network)
     if builder_route.get("error"):
@@ -1177,6 +1179,7 @@ def execute_market_order(
     pre_order_mid = mark
 
     submit_timeout = _order_submit_timeout_seconds()
+    worst = {} if limit_price is None else {"limit_price": float(limit_price)}
     submit_ok, submit_result = _submit_with_timeout(
         client.place_market_order,
         product_id,
@@ -1188,12 +1191,14 @@ def execute_market_order(
         reduce_only=bool(reduce_only),
         never_grow=exact_size,
         timeout_s=submit_timeout,
+        **worst,
     )
     if (submit_ok and reduce_only and submit_result.get("min_notional_block")
             and _covers_position(client, product_id, size, -1 if is_long else 1)):
         submit_ok, submit_result = _submit_with_timeout(
             client.place_market_order, product_id, size, is_buy=is_long, slippage_pct=slippage_pct,
             isolated_only=isolated_only, isolated_margin=isolated_margin, reduce_only=True, timeout_s=submit_timeout,
+            **worst,
         )
     if not submit_ok:
         unknown_msg = _submit_unknown_message(submit_result)
@@ -1452,6 +1457,7 @@ def execute_spot_market_order(
     spot_product_id: int | None = None,
     spot_symbol: str | None = None,
     asset_label: str | None = None,
+    limit_price: float | None = None,
 ) -> dict:
     asset = (asset or "").upper().strip()
     user = get_user(telegram_id)
@@ -1578,6 +1584,7 @@ def execute_spot_market_order(
         slippage_pct=slippage_pct,
         never_grow=True,
         timeout_s=submit_timeout,
+        **({} if limit_price is None else {"limit_price": float(limit_price)}),
     )
     if not submit_ok:
         unknown_msg = _submit_unknown_message(submit_result)
@@ -1645,6 +1652,7 @@ def execute_spot_market_order(
             "product_id": spot_product_id,
             "digest": digest,
             "network": network,
+            "trade_id": trade_id,
         }
 
     update_trade(trade_id, {
@@ -2469,23 +2477,23 @@ def apply_tp_sl_to_open_position(
     product: str,
     tp_price: float | None = None,
     sl_price: float | None = None,
+    network: str | None = None,
 ) -> dict:
     """
     Place a reduce-only take-profit limit and/or arm the bot stop-loss rule for an existing PERP position.
-    Used by natural-language commands so replies reflect real execution, not LLM text.
+    ``network``: the one the user saw the position on. Replies reflect real execution, not LLM text.
     """
     tp_price = None if tp_price is None else float(tp_price)
     sl_price = None if sl_price is None else float(sl_price)
     if (tp_price is None or tp_price <= 0) and (sl_price is None or sl_price <= 0):
         return {"success": False, "error": "Provide a valid TP and/or SL price greater than zero."}
 
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
+    network = _resolve_user_network(telegram_id, network)
     product_id = get_product_id(product, network=network)
     if product_id is None:
         return {"success": False, "error": f"Unknown product '{product}'."}
 
-    client = get_user_nado_client(telegram_id)
+    client = get_user_nado_client(telegram_id, network=network)
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
 
@@ -3486,6 +3494,7 @@ def close_position(
                 detail.append("could not confirm the order book is clear")
             return {
                 "success": False,
+                "unconfirmed": True,             # sent, and part of it may still be open
                 "error": f"Close verification failed for {product}: {', '.join(detail)}.",
             }
         if not only_side:
@@ -4098,19 +4107,6 @@ def close_all_positions(
         suffix = f"{remaining_orders} open orders remain."
         result["error"] = f"{existing_error} {suffix}".strip()
     return result
-
-
-def get_trade_history(telegram_id: int, limit: int = 20) -> list:
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
-    requested = max(1, int(limit or 20))
-    # Over-fetch modestly because logical rows can merge related open/close records.
-    fetch_limit = min(max(requested * 3, requested), 500)
-    trades = get_trades_by_user(telegram_id, limit=fetch_limit, network=network)
-    logical_rows = _build_logical_trade_rows(trades)
-    for row in logical_rows:
-        row["network"] = network
-    return logical_rows[:requested]
 
 
 def get_open_limit_orders(telegram_id: int, refresh: bool = False) -> list[dict]:

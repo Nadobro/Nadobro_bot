@@ -15,7 +15,7 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
-from src.nadobro.strategy import bot_runtime, engine_runtime, mm_dashboard
+from src.nadobro.strategy import bot_runtime, engine_runtime
 
 from src.nadobro.trading import live_session
 
@@ -397,129 +397,6 @@ class LiveSnapshotMathTests(unittest.TestCase):
         self.assertEqual(snap["open_orders"], 3)
 
 
-class StatusRenderTests(unittest.TestCase):
-    def test_status_lines_show_upnl_and_session_pnl(self):
-        snap = {
-            "unrealized_pnl": -30.0, "session_pnl": -32.0, "session_pnl_pct": -32.0,
-            "margin": 100.0, "realized_pnl": -2.0, "volume": 1000.0, "fees": 0.5,
-            "fills": 4, "open_orders": 1, "has_position": True, "position_size": 0.0527,
-            "position_side": "long", "entry_price": 65558.0, "liq_price": 61765.0,
-        }
-        s = mm_dashboard.build_status_snapshot(
-            state={"running": True}, strategy_id="dgrid", network="mainnet",
-            product="BTC", open_orders_count=0, live_snapshot=snap,
-        )
-        text = "\n".join(mm_dashboard.render_status_lines(s))
-        # PnL leads with the per-run realized+unrealized session PnL, then a
-        # realized/unrealized breakdown.
-        self.assertIn("PnL (realized+unrealized): $-32.00", text)
-        self.assertIn("-32.00%", text)
-        self.assertIn("realized $-2.00 | unrealized $-30.00", text)
-        self.assertIn("Position: LONG", text)
-
-
-class DashboardSessionResolverTests(unittest.TestCase):
-    def test_mm_status_uses_state_session_id(self):
-        from src.nadobro.handlers import commands
-
-        state = {
-            "running": True,
-            "strategy": "dgrid",
-            "strategy_session_id": 22,
-            "notional_usd": 100.0,
-        }
-        status = {
-            "running": True,
-            "strategy": "dgrid",
-            "network": "mainnet",
-            "product": "BTC",
-            "open_orders_count": 0,
-            "strategy_session_id": 22,
-        }
-        state_sess = {"id": 22, "product_id": 2, "status": "running"}
-        wrong_newest = {"id": 99, "product_id": 3, "status": "running"}
-        chosen = {}
-
-        def fake_snapshot(_user, _network, sess, **_kwargs):
-            chosen["id"] = sess["id"]
-            return {
-                "unrealized_pnl": -3.0,
-                "session_pnl": -5.0,
-                "session_pnl_pct": -5.0,
-                "margin": 100.0,
-                "realized_pnl": -2.0,
-                "volume": 1000.0,
-                "fees": 0.5,
-                "fills": 4,
-                "open_orders": 1,
-                "has_position": True,
-                "position_size": 0.01,
-                "position_side": "long",
-                "entry_price": 65000.0,
-                "liq_price": 0.0,
-            }
-
-        with patch("src.nadobro.strategy.bot_runtime.get_user_bot_status", return_value=status), \
-             patch("src.nadobro.strategy.bot_runtime.get_user_bot_state", return_value=state), \
-             patch("src.nadobro.models.database.get_strategy_session_by_id", return_value=state_sess), \
-             patch("src.nadobro.models.database.get_active_strategy_session_for_strategy", return_value=wrong_newest), \
-             patch("src.nadobro.users.user_service.get_user_readonly_client", return_value=None), \
-             patch("src.nadobro.trading.live_session.get_live_session_snapshot", side_effect=fake_snapshot):
-            text, is_active = commands.build_mm_status_text(42)
-
-        self.assertTrue(is_active)
-        self.assertEqual(chosen["id"], 22)
-        self.assertIn("PnL (realized+unrealized): $-5.00", text)
-
-    def test_mm_status_includes_volume_spot_session(self):
-        from src.nadobro.handlers import commands
-
-        state = {
-            "running": True,
-            "strategy": "vol",
-            "strategy_session_id": 55,
-            "product": "WGOOGLX",
-            "network": "mainnet",
-            "vol_market": "spot",
-            "vol_phase": "pending_fill",
-            "target_volume_usd": 10_000.0,
-            "volume_done_usd": 200.0,
-            "volume_remaining_usd": 9_800.0,
-            "session_realized_pnl_usd": 0.8,
-            "order_observability": {"orders_placed": 1, "orders_filled": 0, "orders_cancelled": 0},
-        }
-        status = {
-            "running": True,
-            "strategy": "vol",
-            "network": "mainnet",
-            "product": "WGOOGLX",
-            "vol_market": "spot",
-            "strategy_session_id": 55,
-        }
-        live_snap = {
-            "volume": 200.0,
-            "realized_pnl": 1.2,
-            "fees": 0.4,
-            "fills": 0,
-            "open_orders": 1,
-        }
-
-        with patch("src.nadobro.strategy.bot_runtime.get_user_bot_status", return_value=status), \
-             patch("src.nadobro.strategy.bot_runtime.get_user_bot_state", return_value=state), \
-             patch("src.nadobro.trading.session_resolver.resolve_current_strategy_session",
-                   return_value={"id": 55, "product_id": 77, "status": "running"}), \
-             patch("src.nadobro.users.user_service.get_user_readonly_client", return_value=None), \
-             patch("src.nadobro.trading.live_session.get_live_session_snapshot", return_value=live_snap):
-            text, is_active = commands.build_mm_status_text(42)
-
-        self.assertTrue(is_active)
-        self.assertIn("VOL WGOOGLX SPOT (mainnet) — LIVE", text)
-        self.assertIn("Phase: pending_fill", text)
-        self.assertIn("Volume: $200.00 / $10,000.00 (2.0%)", text)
-        self.assertIn("PnL: realized $+1.20", text)
-        self.assertIn("Orders: 1 open / 1 placed / 0 filled / 0 cancelled", text)
-
-
 class MultiprocessTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_delegated_timeout_does_not_run_local_fallback(self):
         state = {
@@ -691,8 +568,9 @@ class LiqProximityRailTests(unittest.IsolatedAsyncioTestCase):
 
     def _near_liq_snap(self):
         # long: entry 100, liq 98 (runway 2), mark 98.4 -> 0.8 consumed (>= 0.75).
+        # The run itself is down less than the built-in 10% stop, so only the guard can fire.
         return {
-            "session_pnl": -80.0, "session_pnl_pct": -80.0, "session_pnl_pct_net": -80.0,
+            "session_pnl": -8.0, "session_pnl_pct": -8.0, "session_pnl_pct_net": -8.0,
             "margin": 100.0, "entry_price": 100.0, "mark": 98.4, "liq_price": 98.0,
             "net_base": 1.0, "leverage": 50.0,
         }
@@ -762,9 +640,12 @@ class _BotStateFake:
 
 
 def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cleanup_result: dict):
-    """Tap Execution Mode -> ``to_network`` through the real handler and return
-    (network_mode UPDATE params seen, the rendered edit call, the bot_state fake)."""
-    from src.nadobro.handlers import callbacks
+    """Tap the button that switches to ``to_network`` and return
+    (network_mode UPDATE params seen, the pages drawn, the bot_state fake)."""
+    from types import SimpleNamespace
+
+    from src.nadobro.handlers.taps import account
+    from src.nadobro.handlers.taps.router import Tap
     from src.nadobro.llm import managed_agent_state
     from src.nadobro.models.database import UserRow
     from src.nadobro.trading import copy_service, desk_store, stop_loss_service
@@ -789,10 +670,17 @@ def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cl
     async def _run_blocking(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
-    edit = AsyncMock()
-    query = AsyncMock()
-    with patch.object(callbacks, "run_blocking", _run_blocking), \
-         patch.object(callbacks, "_edit_loc", edit), \
+    drawn = []
+
+    async def _draw(_message, screen):
+        drawn.append(screen.plain)
+
+    reviewed = {"bots": [], "plans": 0, "positions": [], "stop_markets": [], "copying": False}
+    tap = Tap(uid, SimpleNamespace(user_data={}), "pf", ("switchretry", from_network[0]), object(), object())
+    with patch.object(account, "run_blocking", _run_blocking), \
+         patch.object(account, "_leaving", return_value=reviewed), \
+         patch.object(account.show, "show", _draw), \
+         patch.object(account.show, "redraw", _draw), \
          patch.object(user_service, "execute", side_effect=_execute), \
          patch.object(user_service, "_invalidate_user_caches"), \
          patch.object(bot_runtime, "query_all", side_effect=fake.query_all), \
@@ -808,17 +696,17 @@ def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cl
          patch.object(stop_loss_service, "query_all", return_value=[]), \
          patch.object(managed_agent_state, "get_managed_agent_state", return_value={"enabled": False}):
         try:
-            asyncio.run(callbacks._handle_mode(query, f"mode:{to_network}", uid))
+            asyncio.run(account.switch(tap))
         finally:
             user_service.invalidate_user_cache(uid)
-    return flips, edit, fake
+    return flips, drawn, fake
 
 
 def test_network_switch_does_not_flip_when_old_network_teardown_fails():
     # NETSWITCH-FAIL-OPEN — fixed: was a strict xfail until the fail-closed switch
     # (strategy/network_switch.py) landed.
     key = f"{bot_runtime.STATE_PREFIX}4242:testnet"
-    flips, edit, fake = _drive_mode_switch(
+    flips, drawn, fake = _drive_mode_switch(
         from_network="testnet",
         to_network="mainnet",
         bot_rows={key: {"running": True, "strategy": "grid", "product": "BTC", "strategy_session_id": 7}},
@@ -827,8 +715,7 @@ def test_network_switch_does_not_flip_when_old_network_teardown_fails():
     # Fail-closed: the venue could not confirm the old network is clean, so the
     # user must stay on it (where Stop / /status can still reach the leftovers).
     assert flips == [], f"network_mode flipped despite a failed teardown: {flips}"
-    template = str(edit.call_args.args[1]) if edit.call_args else ""
-    assert "Switched to" not in template, template
+    assert "Still on Testnet" in drawn[-1], drawn
     # ...and the unconfirmed cleanup stays retriable instead of looking clean.
     assert fake.state(key).get("running") is False
     from src.nadobro.strategy import pending_cleanup

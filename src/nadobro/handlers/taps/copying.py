@@ -15,9 +15,11 @@ from typing import Optional
 from telegram.error import TelegramError
 
 from src.nadobro.core.async_utils import fire_and_forget, run_blocking, run_blocking_db, run_blocking_sdk
-from src.nadobro.handlers.taps.bot_runs import deliver, epoch, message_of, redraw, seq_of
+from src.nadobro.handlers.account import epoch
 from src.nadobro.handlers.taps.bots import amount, ask_nado, exit_bounds, free_usd, typed_number
+from src.nadobro.handlers.taps.endings import Chat, deliver, message_of, picture_wanted, redraw, seq_of
 from src.nadobro.handlers.taps.router import NETWORK, WAIT_KEY, Tap
+from src.nadobro.i18n import get_user_language, language_context
 from src.nadobro.screens import bots as screens
 from src.nadobro.screens import daily, kit, results, start
 from src.nadobro.screens.bots import CopyLine, CopySetup, TopTrader
@@ -435,26 +437,24 @@ async def _stop(user_id: int, copy: dict, message, seq: int) -> None:
             kept = await run_blocking_db(copy_service.get_user_copies, user_id)
         except Exception:  # noqa: BLE001 - not known: the user can look again
             logger.warning("copies of user=%s not readable after a stop", user_id, exc_info=True)
-            await deliver(message, screens.not_read(screens.COPY), None, seq)
+            await deliver(message, screens.not_read(screens.COPY), seq=seq)
             return
         now = next((c for c in kept if c["mirror_id"] == mirror), None)
         if now is not None:
             if not now["stop_requested"]:
-                await deliver(message, _stop_page(now), None, seq)
+                await deliver(message, _stop_page(now), seq=seq)
             return
         # It is gone: its stop loss, or an earlier try, ended it before this one.
     _paused_here.discard(mirror)
-    result = png = None
     try:
         if wallet := await run_blocking_db(_other_wallet, user_id, mirror):
             await deliver(message, results.wallet_unlinked(
-                strategy="copy", network=copy["network"], wallet=wallet), None, seq)
+                strategy="copy", network=copy["network"], wallet=wallet), seq=seq)
             return
-        result, png = await run_blocking(_ending, user_id, copy)
     except Exception:  # noqa: BLE001 - it has stopped, and that is what the user must hear
-        logger.warning("result of copy %s not readable user=%s", mirror, user_id, exc_info=True)
-    await deliver(message, screens.copy_stopped(trader=copy["wallet"], result=result, network=copy["network"]),
-                   png, seq)
+        logger.warning("wallet of copy %s not readable user=%s", mirror, user_id, exc_info=True)
+    screen, png = await _over(user_id, mirror, copy["network"], copy["wallet"], "user")
+    await deliver(message, screen, png, seq=seq)
 
 
 def _other_wallet(user_id: int, mirror: int) -> Optional[str]:
@@ -465,19 +465,68 @@ def _other_wallet(user_id: int, mirror: int) -> Optional[str]:
     return wallet if copy_service.on_other_wallet(user_id, wallet) else None
 
 
-def _ending(user_id: int, copy: dict) -> tuple[Optional[float], Optional[bytes]]:
-    """What the copy made after fees and funding, and its PnL card when it has traded."""
+def _totals(user_id: int, mirror_id: int, network: str) -> tuple[float, Optional[dict]]:
+    """What the copy made after fees and funding, and the figures of its PnL card when it has traded."""
     from src.nadobro.models.database import get_copy_mirror, get_mirror_funding_paid
     from src.nadobro.portfolio.pnl_card_builder import build_type_b_card_data
-    from src.nadobro.portfolio.pnl_card_type_b import generate_type_b_card
 
-    mirror = get_copy_mirror(copy["mirror_id"]) or {}
+    mirror = get_copy_mirror(mirror_id) or {}
     result = (float(mirror["cumulative_pnl"] or 0) - float(mirror.get("cumulative_fees_usd") or 0)
-              - float(get_mirror_funding_paid(copy["mirror_id"], copy["network"])))
+              - float(get_mirror_funding_paid(mirror_id, network)))
     if not mirror.get("strategy_session_id"):
         return result, None
-    card = build_type_b_card_data(user_id, copy["network"], int(mirror["strategy_session_id"]))
-    return result, generate_type_b_card(card) if card["volume"] else None
+    card = build_type_b_card_data(user_id, network, int(mirror["strategy_session_id"]))
+    return result, card if card["volume"] else None
+
+
+async def _over(user_id: int, mirror_id: int, network: str, trader: str,
+                ended: str) -> tuple[screens.Screen, Optional[bytes]]:
+    """The result of a copy that has ended, with its PnL card or the button for it."""
+    from src.nadobro.portfolio.pnl_card_type_b import generate_type_b_card
+
+    result = card = None
+    try:
+        result, card = await run_blocking_db(_totals, user_id, mirror_id, network)
+    except Exception:  # noqa: BLE001 - it has stopped, and that is what the user must hear
+        logger.warning("result of copy %s not readable user=%s", mirror_id, user_id, exc_info=True)
+    screen = screens.copy_stopped(trader=trader, result=result, network=network, ended=ended)
+    return await _with_card(user_id, screen, generate_type_b_card, card, run=card and card["run"])
+
+
+async def _with_card(user_id: int, screen: screens.Screen, draw, card: Optional[dict],
+                     **of) -> tuple[screens.Screen, Optional[bytes]]:
+    if not card:
+        return screen, None
+    if not await picture_wanted(user_id):
+        return results.card_on_tap(screen, **of), None
+    try:
+        return screen, await run_blocking(draw, card)
+    except Exception:  # noqa: BLE001 - the words carry the same figures
+        logger.warning("PnL card could not be drawn user=%s", user_id, exc_info=True)
+        return screen, None
+
+
+async def report(bot, ending: copy_service.CopyEnding) -> bool:
+    """Registered with ``copy_service.set_ending_sender``: what the copying itself has ended. Raises or
+    returns False when nothing was sent; the service then sends its short text."""
+    from src.nadobro.portfolio.pnl_card_builder import build_copy_trade_card_data
+    from src.nadobro.portfolio.pnl_card_type_a import generate_type_a_card
+
+    user_id, network, position = ending.user_id, ending.network, ending.position_id
+    with language_context(await run_blocking_db(get_user_language, user_id)):
+        if position is None:
+            screen, png = await _over(user_id, ending.mirror_id, network, ending.trader, ending.closed_by)
+        else:
+            card = await run_blocking_db(build_copy_trade_card_data, user_id, network, position)
+            if card.get("unsupported"):
+                return False
+            # The fees are recorded per copy, not per position.
+            screen = results.copy_result(
+                coin=card["base_symbol"], trader=ending.trader, network=network, before_fees=card["pnl"],
+                fees=card["fees"], closed_by=ending.closed_by, copying=ending.copying)
+            screen, png = await _with_card(user_id, screen, generate_type_a_card, card, copied=position)
+        await deliver(Chat(bot, user_id), screen, png)
+    return True
 
 
 # ── typed text and buttons ──────────────────────────────────────

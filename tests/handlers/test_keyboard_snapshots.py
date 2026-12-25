@@ -3,15 +3,12 @@
 The companion to ``test_formatter_snapshots.py``. Cards and keyboards ship
 together, so freezing one without the other leaves half the surface unguarded.
 
-This is the gate for two later phases specifically:
+This is the gate for one later phase specifically:
 
 * Phase 1 rewrites nav labels (six back/home variants collapse to one) and
   splits pagination verbs away from hierarchical back. Those are pure label
   edits — and a label edit that accidentally moves a ``callback_data`` is a
   dead button, which this snapshot makes impossible to merge unnoticed.
-* Phase 4 re-weights the home card by row width. Its stated gate is that no
-  ``callback_data`` value is added, removed or renamed — only labels, order and
-  row widths. ``test_home_card_destinations_are_stable`` enforces exactly that.
 
 Regenerate after an intended change::
 
@@ -31,8 +28,9 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
+from src.nadobro.config import PRODUCTS  # noqa: E402
 from src.nadobro.handlers import keyboards as K  # noqa: E402
-from tests.handlers.formatter_fixtures import ALERTS, POSITION_LONG, POSITION_SHORT  # noqa: E402
+from tests.handlers.formatter_fixtures import ALERTS  # noqa: E402
 
 SNAPSHOT_PATH = Path(__file__).parent / "__snapshots__" / "keyboards.snap.md"
 UPDATE = os.environ.get("NADO_UPDATE_SNAPSHOTS") == "1"
@@ -44,22 +42,6 @@ PARAMETERISED: list[tuple[str, str, tuple, dict]] = [
     ("alert_condition_kb__btc", "alert_condition_kb", ("BTC",), {}),
     ("alert_delete_kb__two", "alert_delete_kb", (ALERTS,), {}),
     ("alert_delete_kb__empty", "alert_delete_kb", ([],), {}),
-    # PREVIEW-NETWORK-BIND: executing buttons are bound to the network their
-    # card was rendered on, so these builders take a required ``network``.
-    ("positions_kb__two", "positions_kb", ([POSITION_LONG, POSITION_SHORT],), {"network": "mainnet"}),
-    ("positions_kb__empty", "positions_kb", ([],), {"network": "mainnet"}),
-    ("close_product_kb__mainnet", "close_product_kb", (), {"network": "mainnet"}),
-    ("confirm_close_all_kb__mainnet", "confirm_close_all_kb", (), {"network": "mainnet"}),
-    # Single-slot confirms: the button carries the network of the preview it showed.
-    ("trade_confirm_kb__mainnet", "trade_confirm_kb", (), {"network": "mainnet"}),
-    ("trade_card_direction_kb", "trade_card_direction_kb", ("sess-1",), {}),
-    ("trade_card_order_type_kb", "trade_card_order_type_kb", ("sess-1",), {}),
-    ("trade_card_leverage_kb", "trade_card_leverage_kb", ("sess-1",), {}),
-    ("trade_card_confirm_kb", "trade_card_confirm_kb", ("sess-1",), {}),
-    ("trade_card_tpsl_kb", "trade_card_tpsl_kb", ("sess-1",), {}),
-    ("trade_card_size_kb__btc", "trade_card_size_kb", ("sess-1", "BTC"), {}),
-    ("status_overview_kb__running", "compose_status_overview_kb", (), {"is_running": True, "strategy_label": "grid"}),
-    ("status_overview_kb__stopped", "compose_status_overview_kb", (), {"is_running": False, "strategy_label": None}),
 ]
 
 
@@ -146,7 +128,8 @@ def _render_all() -> str:
     # (2026-09-27: "USELESS" was listed). Pin it to the static config list — the
     # snapshot guards layout and callback wiring, not today's listings.
     original = K._perp_products
-    K._perp_products = lambda network="mainnet", client=None: list(K.PERP_PRODUCTS)
+    K._perp_products = lambda network="mainnet", client=None: [
+        name for name, info in PRODUCTS.items() if info["type"] == "perp"]
     try:
         return _render_cases()
     finally:
@@ -183,41 +166,6 @@ def test_no_keyboard_raises():
         except Exception as exc:  # pragma: no cover - the assert reports it
             failures.append(f"{case_id} ({fn_name}): {type(exc).__name__}: {exc}")
     assert not failures, "keyboards raised while building:\n" + "\n".join(failures)
-
-
-def test_home_card_destinations_are_stable():
-    """Phase 4 may reorder and re-weight the home card. It may not re-wire it.
-
-    Row width and label are presentation. ``callback_data`` is the contract with
-    the router, and changing one here without changing the router is precisely
-    how a button goes dead.
-    """
-    expected = {
-        "card:trade:start",
-        "desk:view",
-        "portfolio:view",
-        "nav:strategy_hub",
-        "wallet:view",
-        "points:view",
-        "vault:home",
-        "alert:menu",
-        "refer:view",
-        "settings:view",
-        "resources:home",
-        "home:mode",
-    }
-    actual = {
-        btn.callback_data
-        for row in K.home_card_kb().inline_keyboard
-        for btn in row
-        if btn.callback_data is not None
-    }
-    assert actual == expected, (
-        "the home card's set of destinations changed.\n"
-        f"  added:   {sorted(actual - expected)}\n"
-        f"  removed: {sorted(expected - actual)}\n"
-        "Re-weighting rows is fine; re-wiring them needs a router change too."
-    )
 
 
 def test_rendered_keyboards_match_snapshot():

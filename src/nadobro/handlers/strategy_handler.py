@@ -1,8 +1,9 @@
 """``strategy:*`` buttons, of new and old messages.
 
 The bots are set up and started on the pages in ``taps/``: ``market_maker.py`` for the four
-modes, ``bots.py`` for Volume and Delta Neutral. What is left here is the status card, the
-stop button and the dashboard of the retired Alpha Agent ("bro").
+modes, ``bots.py`` for Volume and Delta Neutral. The running bot and its stop are in
+``daily.py`` and ``stopping.py``. What is left here is the dashboard of the retired Alpha
+Agent ("bro").
 
 ``callbacks.py`` imports this module lazily, so it may import from callbacks at the top.
 """
@@ -16,13 +17,12 @@ from src.nadobro.config import get_perp_products
 from src.nadobro.core.async_utils import run_blocking
 from src.nadobro.core.perf import timed_metric
 from src.nadobro.handlers.callbacks import _edit_loc, _handle_nav
-from src.nadobro.handlers.commands import build_status_dashboard_parts
 from src.nadobro.handlers.formatters import escape_md
 from src.nadobro.handlers.keyboards import back_kb, bro_action_kb
 from src.nadobro.handlers.network_guard import unbind_cb
-from src.nadobro.handlers.taps import bots, market_maker
+from src.nadobro.handlers.taps import bots, daily, market_maker, stopping
 from src.nadobro.handlers.taps.router import Tap
-from src.nadobro.strategy.bot_runtime import get_user_bot_status, stop_user_bot
+from src.nadobro.strategy.bot_runtime import get_user_bot_status
 from src.nadobro.strategy.strategy_registry import MARKET_MAKING_STRATEGIES
 from src.nadobro.users.settings_service import get_user_settings
 from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_readonly_client, get_user_wallet_info
@@ -33,23 +33,10 @@ async def _handle_strategy(query, data, context, telegram_id):
     action = parts[1] if len(parts) > 1 else ""
     strategy_id = parts[2] if len(parts) > 2 else ""
 
-    if action == "status":
-        # The same card as /status.
-        body, merged_kb = await build_status_dashboard_parts(telegram_id)
-        await _edit_loc(query, body, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=merged_kb)
-    elif action == "stop":
-        ok, msg = await run_blocking(stop_user_bot, telegram_id, True)
-        body, merged_kb = await build_status_dashboard_parts(telegram_id)
-        prefix = "🛑" if ok else "⚠️"
-        await _edit_loc(
-            query,
-            "{body}\n\n{prefix} {msg}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=merged_kb,
-            body=body,
-            prefix=prefix,
-            msg=escape_md(msg),
-        )
+    if action in ("status", "stop"):
+        # A stop asks first (taps/stopping.py), also from the buttons of old cards.
+        page = daily.bot if action == "status" else stopping.review
+        await page(Tap(telegram_id, context, "run", query=query, message=query.message))
     elif strategy_id in MARKET_MAKING_STRATEGIES:
         # The four former start cards are one now. Their buttons still arrive from old messages.
         named = unbind_cb(data)[0].split(":")

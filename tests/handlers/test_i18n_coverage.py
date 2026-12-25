@@ -50,23 +50,15 @@ def _english_only_strings() -> list[str]:
     no venue/DB/product-catalog dependency, so the set is a pure function of the
     committed code and fixtures.
     """
-    # Freeze the two clocks so a card that renders an age/heartbeat is stable.
-    orig_uptime, orig_age, orig_time = F._fmt_uptime, F._fmt_age_seconds, F.time.time
-    F._fmt_uptime = lambda _s: "6h 30m" if _s else "—"
-    F._fmt_age_seconds = lambda ts: "12s" if ts else "—"
-    F.time.time = lambda: 1_756_000_012.0
-    try:
-        i18n.clear_missing_translations()
-        for lang in NON_EN:
-            with i18n.language_context(lang):
-                for _cid, fn_name, args, kwargs in CASES:
-                    try:
-                        getattr(F, fn_name)(*args, **kwargs)
-                    except Exception:
-                        pass
-        return sorted({src for _lang, src in i18n.get_missing_translations()})
-    finally:
-        F._fmt_uptime, F._fmt_age_seconds, F.time.time = orig_uptime, orig_age, orig_time
+    i18n.clear_missing_translations()
+    for lang in NON_EN:
+        with i18n.language_context(lang):
+            for _cid, fn_name, args, kwargs in CASES:
+                try:
+                    getattr(F, fn_name)(*args, **kwargs)
+                except Exception:
+                    pass
+    return sorted({src for _lang, src in i18n.get_missing_translations()})
 
 
 def _serialise(strings: list[str]) -> str:

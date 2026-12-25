@@ -12,12 +12,14 @@ import pytest
 
 from tests.handlers import test_preview_network_binding as preview_rig
 from tests.handlers.test_preview_network_binding import (  # noqa: F401 - h is a fixture
-    MAINNET, TESTNET, UID, _swap, h, messages, strategy_handler,
+    MAINNET, TESTNET, UID, _swap, h, messages,
 )
 from src.nadobro.core import async_utils
 from src.nadobro.handlers.taps import market_maker as taps
 from src.nadobro.i18n import language_context
+from src.nadobro.screens import kit
 from src.nadobro.screens import market_maker as mm
+from src.nadobro.screens.kit import Screen
 from src.nadobro.strategy import bot_runtime
 from src.nadobro.strategy.market_maker import engine_settings
 from src.nadobro.users import settings_service, user_service
@@ -55,7 +57,7 @@ class App:
     def __init__(self, h, monkeypatch):  # noqa: F811
         self.h, self.mp, self.nado, self.kv, self.desk = h, monkeypatch, Nado(), {}, []
         self.starts, self.answer, self.before_answer, self.hold = [], (True, "started"), None, None
-        h.network = MAINNET
+        h.network, h.waits_for_the_rest = MAINNET, False
         p = monkeypatch.setattr
         p(settings_service, "get_bot_state_raw", self._read)
         p(settings_service, "set_bot_state", self._write)
@@ -72,10 +74,10 @@ class App:
 
         p(preview_rig._Message, "edit_text", _edit_text, raising=False)
 
-        async def _bot_card(_uid):
-            return "THE BOT CARD", None
+        async def _bot_card(tap):
+            await tap.show(Screen(kit.Html("THE BOT CARD"), kit.keyboard()))
 
-        p(strategy_handler, "build_status_dashboard_parts", _bot_card)
+        p("src.nadobro.handlers.taps.daily.bot", _bot_card)
         monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
         p(taps, "get_nado_builder_routing_config", lambda network: (1, 10) if network == MAINNET else (0, 0))
         p(taps, "get_product_maker_fee_rate", lambda *_a, **_k: 0.0001)

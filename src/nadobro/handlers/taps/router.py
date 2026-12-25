@@ -30,6 +30,13 @@ AREAS = {
     "pf": "portfolio",
     "res": "results",
 }
+# Pages behind More belong to one module, whatever area their button is in.
+ACCOUNT = {
+    ("home", "more"): "more",
+    ("pf", "cards"): "cards",
+    ("pf", "disconnect"): "disconnect",
+    ("pf", "switch"): "switch", ("pf", "switchretry"): "switch",
+}
 NETWORK = {"m": "mainnet", "t": "testnet"}
 WAIT_KEY = "x_wait"  # user_data: {"area", "what", "network"} of the open page that takes text
 
@@ -71,10 +78,15 @@ def _module(area: str):
 async def route(update, context, query, data: str, telegram_id: int) -> bool:
     """False when no area owns this button."""
     _, area, *args = data.split(":")
+    tap = Tap(telegram_id, context, area, tuple(args), query, query.message)
+    page = ACCOUNT.get((area, args[0] if args else ""))
+    if page:
+        await getattr(import_module("src.nadobro.handlers.taps.account"), page)(tap)
+        return True
     module = _module(area)
     if module is None:
         return False
-    await module.tap(Tap(telegram_id, context, area, tuple(args), query, query.message))
+    await module.tap(tap)
     return True
 
 

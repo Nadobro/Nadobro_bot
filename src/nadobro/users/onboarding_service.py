@@ -3,11 +3,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from src.nadobro.models.database import get_bot_state_raw, set_bot_state
-from src.nadobro.users.user_service import (
-    get_user,
-    has_mode_private_key,
-    get_user_readonly_client,
-)
+from src.nadobro.users.user_service import get_user
 
 ONBOARDING_PREFIX = "onboarding:"
 ONBOARDING_V2_PREFIX = "onboarding_v2:"
@@ -194,33 +190,3 @@ def get_onboarding_progress(telegram_id: int) -> dict:
         "total": total,
         "percent": int((done / total) * 100) if total else 0,
     }
-
-
-def evaluate_readiness(telegram_id: int) -> dict:
-    network, state = get_onboarding_state(telegram_id)
-    user = get_user(telegram_id)
-    has_key = has_mode_private_key(telegram_id, network)
-    funded = False
-    if has_key:
-        try:
-            client = get_user_readonly_client(telegram_id)
-            if client:
-                bal = client.get_balance()
-                funded = bool(bal.get("exists"))
-        except Exception:
-            funded = False
-
-    missing_step = get_resume_step(telegram_id)
-    new_complete = is_new_onboarding_complete(telegram_id)
-    readiness = {
-        "network": network,
-        "has_key": has_key,
-        "funded": funded,
-        "onboarding_complete": new_complete,
-        "missing_step": None if new_complete else missing_step,
-        "selected_template": state.get("selected_template"),
-        "risk_profile_set": "risk" in set(state.get("completed_steps", []))
-        or "risk" in set(state.get("skipped_steps", [])),
-        "user_exists": bool(user),
-    }
-    return readiness

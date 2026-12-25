@@ -30,7 +30,7 @@ def test_normalize_numbers(typed, read):
 def test_dollars_are_never_coins(text, usd):
     got = trade(text)
     assert got["size"] is None and got["size_usd"] == usd
-    assert got["missing"] == ["size in coins"]
+    assert got["missing"] == [], "the ticket works out the coins"
     assert manage(text) is None  # and it never turns into a stop on an open position
 
 
@@ -140,11 +140,15 @@ def _reply_to(monkeypatch, text):
     def never(*a, **k):
         raise AssertionError("a position was changed")
 
+    async def inline_false(_tap):
+        return False
+
     monkeypatch.setattr(ih, "_reply_md_safe", reply)
     monkeypatch.setattr(ih, "run_blocking", inline)
     monkeypatch.setattr(ih, "run_blocking_sdk", inline)
     monkeypatch.setattr(ih, "get_user", lambda _i: SimpleNamespace(network_mode=SimpleNamespace(value="testnet")))
     monkeypatch.setattr(ih, "get_user_readonly_client", lambda *_a, **_k: None)
+    monkeypatch.setattr(ih.start, "not_connected", inline_false)
     monkeypatch.setattr(ih, "get_resume_step", lambda _i: "complete")
     monkeypatch.setattr(ih, "ensure_active_wallet_ready", lambda _i: (True, ""))
     monkeypatch.setattr(ih, "is_trading_paused", lambda: False)

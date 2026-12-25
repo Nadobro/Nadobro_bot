@@ -1032,12 +1032,32 @@ class DeniedOpenOrdersSweepTests(unittest.IsolatedAsyncioTestCase):
         written = write_snapshot.call_args[0][0]
         assert written["open_orders_unknown"] is True
 
+    async def test_a_trigger_list_that_was_refused_is_kept_and_flagged(self):
+        """The stop losses wait there: "could not read" must not become "no stop orders"."""
+        class DeniedTriggersClient(_Client):
+            async def get_trigger_orders(self, *_a, **_k):
+                return None
+
+        nado_sync.set_cached_snapshot(42, "testnet", {
+            "user_id": 42, "network": "testnet", "last_sync": datetime.now(timezone.utc), "positions": [],
+            "open_orders": [{"product_id": 1, "digest": "0xstop", "amount": "1", "price": "90", "is_trigger": True},
+                            {"product_id": 1, "digest": "0xgone", "amount": "1", "price": "100"}],
+        })
+        with patch.object(nado_sync, "get_user", return_value=SimpleNamespace(network_mode=SimpleNamespace(value="testnet"))), patch.object(
+            nado_sync, "get_user_nado_client", return_value=DeniedTriggersClient()
+        ), patch.object(nado_sync, "_write_snapshot"), patch.object(nado_sync, "_write_sync_log_error"):
+            result = await nado_sync.sync_user(42, network="testnet", force=True)
+        digests = {o.get("digest") for o in result["open_orders"]}
+        assert "0xstop" in digests and "0xgone" not in digests, "the book itself was read"
+        assert result["trigger_orders_unknown"] is True and result["venue_throttled"] is True
+        assert result["open_orders_unknown"] is False
+
     async def test_a_successful_read_is_not_flagged(self):
         with patch.object(nado_sync, "get_user", return_value=SimpleNamespace(network_mode=SimpleNamespace(value="testnet"))), patch.object(
             nado_sync, "get_user_nado_client", return_value=_Client()
         ), patch.object(nado_sync, "_write_snapshot"), patch.object(nado_sync, "_write_sync_log_error"):
             result = await nado_sync.sync_user(42, network="testnet", force=True)
-        assert result["open_orders_unknown"] is False
+        assert result["open_orders_unknown"] is False and result["trigger_orders_unknown"] is False
 
     def _write(self, snapshot):
         from contextlib import ExitStack

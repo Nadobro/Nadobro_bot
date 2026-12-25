@@ -162,44 +162,6 @@ def test_round_trip_builder_gates_spot_and_missing():
 
 # ── History integration (display-only, no double-count) ─────────
 
-def test_history_shows_copy_and_desk_trades_from_the_venue_ledger():
-    """Copy trades and desk trades are both venue position windows now; each
-    is labelled by its source and gets a venue-window share card."""
-    from src.nadobro.handlers import history_view
-
-    from datetime import datetime, timezone
-    rows = [
-        {
-            "id": 55, "product_id": 2, "product_name": "BTC-PERP", "is_long": False, "isolated": True,
-            "total_close_amount": "2", "max_amount": "2", "amount": "0",
-            "avg_entry_price": "100", "avg_exit_price": "90", "realized_pnl": "20",
-            "open_fee": "0.5", "close_fee": "0.5", "is_open": False,
-            "open_ts": datetime(2026, 7, 19, 11, 30, tzinfo=timezone.utc),
-            "update_ts": datetime(2026, 7, 19, 12, tzinfo=timezone.utc),
-            "strategy_session_id": 311, "session_strategy": "copy", "source": "copy",
-        },
-        {
-            "id": 77, "product_id": 1, "product_name": "ETH-PERP", "is_long": True, "isolated": False,
-            "total_close_amount": "1", "max_amount": "1", "amount": "0",
-            "avg_entry_price": "2400", "avg_exit_price": "2450", "realized_pnl": "50",
-            "open_fee": "0.5", "close_fee": "0.5", "is_open": False,
-            "open_ts": datetime(2026, 7, 19, 10, tzinfo=timezone.utc),
-            "update_ts": datetime(2026, 7, 19, 11, tzinfo=timezone.utc),
-            "strategy_session_id": None, "session_strategy": None, "source": "manual",
-        },
-    ]
-    with patch("src.nadobro.models.database.get_venue_positions", return_value=rows):
-        text, kb = history_view.render_history_view({"network": "mainnet", "user_id": 42})
-
-    cbs = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-    assert "portfolio:share_pnl:vp:55" in cbs
-    assert "portfolio:share_pnl:vp:77" in cbs
-    assert "copy #311" in text and "ETH-PERP" in text and "manual" in text
-    # The venue's own exit is rendered — no reconstruction from an accumulated pnl.
-    assert "$100.00 → $90.00" in text
-    assert "No trades yet" not in text
-
-
 def test_venue_position_card_data_uses_the_venue_figures():
     from src.nadobro.portfolio.pnl_card_builder import build_venue_position_card_data
 

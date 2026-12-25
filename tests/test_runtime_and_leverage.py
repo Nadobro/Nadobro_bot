@@ -11,9 +11,8 @@ from _stubs import install_test_stubs
 install_test_stubs()
 
 from src.nadobro.config import get_product_max_leverage
-from src.nadobro.handlers.intent_handlers import _enrich_trade_payload
 from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
-from src.nadobro.handlers import callbacks, home_card, formatters
+from src.nadobro.handlers import formatters
 from src.nadobro.i18n import get_active_language, language_context
 from src.nadobro.strategy import bot_runtime
 from src.nadobro.trading import execution_queue
@@ -43,82 +42,6 @@ class RuntimeAndLeverageTests(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_portfolio_view_handles_snapshot_failures(self):
-        # Click path no longer awaits snapshot_for_user. A boom on the cache
-        # read still degrades to the unavailable card instead of raising.
-        from src.nadobro.venue import nado_sync
-
-        with patch.object(
-            home_card,
-            "get_user",
-            return_value=SimpleNamespace(network_mode=SimpleNamespace(value="mainnet")),
-        ), patch.object(nado_sync, "mark_user_active"), patch.object(
-            nado_sync, "get_cached_snapshot", side_effect=RuntimeError("boom")
-        ):
-            text, reply_markup = asyncio.run(home_card._view_portfolio_text(telegram_id=7))
-
-        self.assertIn("Can't pull your portfolio right now", text)
-        self.assertIsNotNone(reply_markup)
-
-    def test_portfolio_view_cache_miss_does_not_await_venue(self):
-        from src.nadobro.venue import nado_sync
-        from src.nadobro.handlers import portfolio_deck
-
-        snap = AsyncMock()
-        with patch.object(
-            home_card,
-            "get_user",
-            return_value=SimpleNamespace(network_mode=SimpleNamespace(value="mainnet")),
-        ), patch.object(nado_sync, "mark_user_active"), patch.object(
-            nado_sync, "get_cached_snapshot", return_value=None
-        ), patch.object(portfolio_deck, "snapshot_for_user", snap), patch.object(
-            home_card, "_warm_portfolio_snapshot"
-        ):
-            text, reply_markup = asyncio.run(home_card._view_portfolio_text(telegram_id=7))
-
-        self.assertIn("Portfolio", text)
-        self.assertIn("Refreshing", text)
-        self.assertIsNotNone(reply_markup)
-        snap.assert_not_called()
-
-    def test_resolve_home_view_uses_new_portfolio_deck_path(self):
-        view_mock = AsyncMock(return_value=("portfolio", "keyboard"))
-        with patch.object(home_card, "_view_portfolio_text", view_mock):
-            result = asyncio.run(home_card.resolve_home_view("portfolio:view", telegram_id=5))
-
-        self.assertEqual(result, ("portfolio", "keyboard"))
-        view_mock.assert_awaited_once_with(5)
-
-    def test_handle_portfolio_history_invalid_page_does_not_raise(self):
-        # _handle_portfolio lives in handlers/portfolio_handler.py since the
-        # callbacks.py decomposition; patch names where they now resolve.
-        from src.nadobro.handlers import portfolio_handler
-
-        query = SimpleNamespace()
-        edit_mock = AsyncMock()
-
-        async def _run_blocking_stub(func, *args, **kwargs):
-            if func is portfolio_handler.get_trade_history:
-                return [
-                    {
-                        "product": "BTC-PERP",
-                        "side": "LONG",
-                        "status": "closed",
-                        "price": 60000,
-                        "close_price": 60500,
-                        "pnl": 25,
-                        "created_at": "2026-03-27T12:00:00Z",
-                    }
-                ]
-            return func(*args, **kwargs)
-
-        with patch.object(portfolio_handler, "run_blocking", side_effect=_run_blocking_stub), patch.object(
-            portfolio_handler, "_edit_loc", edit_mock
-        ):
-            asyncio.run(callbacks._handle_portfolio(query, "portfolio:history:not-a-number", telegram_id=77))
-
-        edit_mock.assert_awaited()
-
     def test_stop_workers_cancels_and_awaits_worker_tasks(self):
         async def _worker():
             await asyncio.sleep(60)
@@ -137,31 +60,6 @@ class RuntimeAndLeverageTests(unittest.TestCase):
                 execution_queue._workers = old_workers
 
         asyncio.run(_run())
-
-    def test_enrich_trade_payload_clamps_leverage_by_product_cap(self):
-        cap = get_product_max_leverage("LINK", network="mainnet")
-        payload = {
-            "direction": "long",
-            "order_type": "market",
-            "product": "LINK",
-            "size": 1.0,
-            "leverage": 40,
-        }
-        settings = {"default_leverage": 3, "slippage": 1}
-        enriched = _enrich_trade_payload(telegram_id=1, payload=payload, settings=settings)
-        self.assertEqual(enriched["leverage"], min(40, cap))
-
-    def test_enrich_trade_payload_enforces_minimum_leverage(self):
-        payload = {
-            "direction": "long",
-            "order_type": "market",
-            "product": "BTC",
-            "size": 1.0,
-            "leverage": 0,
-        }
-        settings = {"default_leverage": 0, "slippage": 1}
-        enriched = _enrich_trade_payload(telegram_id=1, payload=payload, settings=settings)
-        self.assertEqual(enriched["leverage"], 1)
 
     def test_start_user_bot_rejects_product_leverage_over_cap(self):
         cap = get_product_max_leverage("LINK", network="mainnet")
@@ -695,7 +593,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         self.assertIn("No running strategy", msg)
         self.assertIn("copy mirror", msg)
 
-    def test_stop_all_pending_copy_failure_reaches_result_formatter(self):
+    def test_stop_all_reports_a_pending_copy_failure(self):
         pending = (
             "Stopped 1 copy mirror(s). "
             "1 mirror(s) remain monitored while failed closes retry."
@@ -710,12 +608,9 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ):
             ok, msg = bot_runtime.stop_all_automation_for_user(42)
 
-        rendered = formatters.fmt_stop_all_result(ok, msg, "Check Positions if exposure remains.")
         self.assertFalse(ok)
         self.assertIn("strategy loop", msg)
         self.assertIn("failed closes retry", msg)
-        self.assertIn("⚠️", rendered)
-        self.assertIn("failed closes retry", rendered)
 
     def test_stop_all_ignores_ordinary_no_active_copy_message(self):
         with patch.object(
@@ -1221,36 +1116,6 @@ class RuntimeAndLeverageTests(unittest.TestCase):
             execution_queue._stats = old_stats
             execution_queue._workers = old_workers
             execution_queue._dedupe_seen = old_seen
-
-    def test_fmt_status_overview_surfaces_cycle_and_order_reason(self):
-        status = {
-            "running": True,
-            "strategy": "vol",
-            "product": "WGOOGLX",
-            "vol_market": "spot",
-            "notional_usd": 100,
-            "runs": 3,
-            "interval_seconds": 10,
-            "started_at": "2026-01-01T00:00:00",
-            "next_cycle_in": 0,
-            "last_cycle_result": "error",
-            "last_error": "VOL[opened_market_wait_close/execution]: order rejected",
-            "last_error_category": "execution",
-            "error_streak": 4,
-            "runtime_diagnostics": {"queue": {"strategy_qsize": 0, "strategy_qmax": 500}, "pending_coalesced_ticks": 0},
-            "order_observability": {"orders_placed": 0, "orders_filled": 0, "orders_cancelled": 0, "cycles": 3, "zero_order_cycles": 3, "last_reason": "order rejected"},
-            "vol_order_attempts": 2,
-            "vol_order_failures": 2,
-            "last_order_error": "builder unavailable",
-        }
-        onboarding = {"onboarding_complete": True, "network": "mainnet", "has_key": True, "funded": True}
-        text = formatters.fmt_status_overview(status, onboarding)
-        self.assertIn("WGOOGLX SPOT", text)
-        self.assertNotIn("WGOOGLX\\-PERP", text)
-        self.assertIn("Last cycle", text)
-        self.assertIn("Error class", text)
-        self.assertIn("Last order error", text)
-
 
 class MMDurationTests(unittest.TestCase):
     def test_resolve_run_duration(self):

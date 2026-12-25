@@ -92,6 +92,16 @@ def test_the_running_bot_follows_a_raised_and_a_lowered_number(rig, strategy):  
 
 
 @pytest.mark.parametrize("strategy", BOTS)
+@pytest.mark.parametrize("tp", [0.0, 50.0])
+def test_a_run_without_a_stop_loss_ends_at_the_built_in_ten_percent(rig, strategy, tp):  # noqa: F811
+    """BUILT-IN-STOP-BOTH-OFF: with the take profit off too, the rail returned before it judged
+    anything, and only a liquidation ended the run."""
+    run = Run(rig, strategy, sl=0.0, tp=tp)
+    assert run.ends_at(-19.0) is None
+    assert run.ends_at(-20.5) == "overlay_drawdown"
+
+
+@pytest.mark.parametrize("strategy", BOTS)
 def test_the_message_names_the_result_the_user_is_left_with(rig, strategy):  # noqa: F811
     Run(rig, strategy, lev=20.0).ends_at(-10.02, fees=3.0)
     assert any("PnL $-10.02 / -5.01% of margin" in n for n in rig.notes), rig.notes

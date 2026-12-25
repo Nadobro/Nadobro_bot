@@ -96,7 +96,7 @@ def test_stop_request_unpauses_a_mirror_so_the_retry_poller_can_see_it():
     assert "active = true" in sql
     assert "stop_requested = true" in sql
     assert "paused = false" in sql
-    assert params == (7,)
+    assert "auto_stopped_reason = %s" in sql and params == (None, 7), "its user asked for it"
 
 
 def test_pending_stop_cannot_be_paused_or_resumed_by_a_stale_callback():
@@ -414,6 +414,7 @@ def test_network_switch_does_not_stop_a_network_scoped_mirror():
              patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "get_user_nado_client", return_value=None) as client, \
              patch.object(copy_service, "set_mirror_unrealized"), \
+             patch.object(copy_service, "get_copy_mirror", return_value=mirror), \
              patch.object(copy_service, "auto_stop_mirror") as auto_stop, \
              patch.object(copy_service, "_flatten_mirror_positions") as flatten:
             await copy_service._sync_mirror_positions(mirror, {})

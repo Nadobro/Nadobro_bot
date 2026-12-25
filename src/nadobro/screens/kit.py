@@ -195,8 +195,13 @@ def plain(value) -> str:
 
 
 def short_digest(digest: Optional[str]) -> str:
-    """The part of an order digest that fits in a callback, as handlers/orders_view.py cuts it."""
+    """The part of an order digest that fits in a callback."""
     return (digest or "").lower().removeprefix("0x")[:16]
+
+
+def close_sides_action(network: str, run: int) -> str:
+    """The review for closing what a Delta Neutral run left open."""
+    return f"x:res:both:{net(network)}:{int(run)}"
 
 
 def position_action(network: str, coin: str) -> str:
@@ -308,10 +313,17 @@ def address(value: str) -> str:
     return value if len(value) <= 12 else f"{value[:6]}…{value[-4:]}"
 
 
+def maybe_key(sent: str) -> bool:
+    """What was sent has the shape of a private key: 64 hex characters. Never repeat it."""
+    return bool(re.fullmatch(r"(0[xX])?[0-9a-fA-F]{64}", sent.strip()))
+
+
 def maybe_secret(sent: str) -> bool:
-    """What was sent has the shape of a private key or of a recovery phrase. Never repeat it."""
+    """What was sent has the shape of a private key or of a recovery phrase. Never repeat it.
+
+    The words of a phrase have 3 to 8 letters. Ordinary sentences have shorter ones."""
     text = sent.strip()
-    return bool(re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", text) or re.fullmatch(r"[A-Za-z]+(\s+[A-Za-z]+){11,23}", text))
+    return maybe_key(text) or bool(re.fullmatch(r"[A-Za-z]{3,8}(\s+[A-Za-z]{3,8}){11,23}", text))
 
 
 def clock(ts: float | None) -> Html:

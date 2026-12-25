@@ -561,8 +561,9 @@ def stop_copy_mirror(mirror_id: int):
     )
 
 
-def request_copy_mirror_stop(mirror_id: int):
-    """Keep a mirror monitored while its requested flatten is retried.
+def request_copy_mirror_stop(mirror_id: int, reason: str | None = None):
+    """Keep a mirror monitored while its requested flatten is retried. ``reason``: its stop loss or
+    take profit asked for it, not its user.
 
     Of a paused mirror the poller only judges SL and TP. Clearing that flag,
     and reactivating a legacy inactive mirror with tracked exposure, is safe
@@ -571,9 +572,10 @@ def request_copy_mirror_stop(mirror_id: int):
     """
     execute(
         """UPDATE copy_mirrors
-           SET active = true, stop_requested = true, paused = false, stopped_at = NULL
+           SET active = true, stop_requested = true, paused = false, stopped_at = NULL,
+               auto_stopped_reason = %s
            WHERE id = %s""",
-        (int(mirror_id),),
+        (reason, int(mirror_id)),
     )
 
 
@@ -1584,6 +1586,30 @@ def _own_lots(rows: list[dict], realized: float) -> dict[int, tuple[float, float
             else _gross_realized([r for r in rows if int(r.get("product_id") or 0) == pid])))
         for pid, (base, cost) in paid.items()
     }
+
+
+def get_session_open_legs(session_id: int, network: str, user_id: int) -> dict[int, tuple[Decimal, Decimal]]:
+    """``{product_id: (signed base, average entry)}`` of what a run holds now, replayed from
+    its own fills. The entry is the match price, without fees. A leg that is closed is not
+    listed. RAISES when the fills cannot be read."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
+    where, params = _session_match_where(session_id, user_id)
+    legs: dict[int, tuple[Decimal, Decimal]] = {}
+    for row in _session_fill_rows(table, where, params, int(session_id)):
+        fill = _fill_signed_base_price_ts(row, gross_of_fees=True)
+        if fill is None:
+            continue
+        pid, base, price, _at = fill
+        held, entry = legs.get(pid, (Decimal(0), Decimal(0)))
+        now = held + base
+        if held * base >= 0:
+            entry = (entry * abs(held) + price * abs(base)) / abs(now)
+        elif held * now < 0:      # turned around: the rest was opened at this price
+            entry = price
+        legs[pid] = (now, entry)
+    return {pid: leg for pid, leg in legs.items() if abs(leg[0]) > Decimal("1e-9")}
 
 
 def _session_fill_rows(table: str, where: str, params: list, session_id: int) -> list[dict]:

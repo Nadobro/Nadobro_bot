@@ -1,11 +1,13 @@
 """The copy trading pages: whom to copy, the limits, the start, and the copies that run."""
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from src.nadobro import i18n
 from src.nadobro.screens.bots import CopySetup
 from tests.handlers.taps_rig import OWN, UID, rig, swap  # noqa: F401 - rig is a fixture
 
@@ -62,7 +64,11 @@ def copies(rig, monkeypatch):  # noqa: F811
     does("stop_copy", lambda *_a: rig.copies.clear())
     does("set_copy_exit", lambda _uid, mirror, what, share: set_to(**{
         {"sl": "cumulative_stop_loss_pct", "tp": "cumulative_take_profit_pct"}[what]: share})(_uid, mirror))
-    monkeypatch.setattr(rig.copying, "_ending", lambda *_a: (-13.0, b"png"))
+    monkeypatch.setattr(rig.copying, "_totals", lambda *_a: (-13.0, {"run": 7, "volume": 900.0}))
+    rig.every_card = True
+    swap(monkeypatch, rig.ss, "every_result_card", lambda _uid: rig.every_card)
+    monkeypatch.setattr("src.nadobro.portfolio.pnl_card_type_b.generate_type_b_card", lambda _card: b"run")
+    monkeypatch.setattr("src.nadobro.portfolio.pnl_card_type_a.generate_type_a_card", lambda _card: b"trade")
     return rig
 
 
@@ -287,6 +293,81 @@ def test_a_stop_runs_once_and_ends_with_its_pnl_card(copies):
     copies.copies[0]["open_positions"] = 3      # one more since: it is closed too
     copies.tap(ok, ok)
     assert _names(copies) == ["stop_copy"] and copies.photos == 1 and "$13.00" in copies.text
+
+
+def test_with_cards_only_on_request_the_result_has_a_button_for_it(copies):
+    copies.add()
+    copies.every_card = False
+    copies.tap("x:copy:stopok:m:9")
+    assert not copies.photos and "$13.00" in copies.text
+    assert "portfolio:share_pnl:7" in copies.buttons.values()
+
+
+# ── what ends without a tap ─────────────────────────────────────
+
+class Chat:
+    """The bot of the poller. Nobody has tapped anything."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, chat_id, text, **kw):
+        self.sent.append((None, text, kw["reply_markup"]))
+
+    async def send_photo(self, chat_id, photo, caption, **kw):
+        self.sent.append((photo.getvalue(), caption, kw["reply_markup"]))
+
+
+def _reported(copies, monkeypatch, **ending):
+    from src.nadobro.portfolio import pnl_card_builder
+    from src.nadobro.trading.copy_service import CopyEnding
+
+    monkeypatch.setattr(pnl_card_builder, "build_copy_trade_card_data", lambda _uid, _network, position: {
+        "unsupported": "not_found"} if position == 404 else {"base_symbol": "SOL", "pnl": 6.39, "fees": None})
+    chat = Chat()
+    told = asyncio.run(copies.copying.report(chat, CopyEnding(
+        **{"user_id": UID, "network": "mainnet", "mirror_id": 9, "trader": WHO, "closed_by": "trader", **ending})))
+    assert told is bool(chat.sent)
+    return chat.sent[0] if told else None
+
+
+def _callbacks(markup):
+    return [b.callback_data for row in markup.inline_keyboard for b in row]
+
+
+@pytest.mark.parametrize("closed_by, says", [
+    ("trader", "closed SOL, so yours closed too. Still copying."), ("trader_mostly", "closed almost all of their SOL"),
+    ("trade_stop_loss", "The stop loss of this position was reached."), ("nado", "This position was closed on Nado."),
+])
+def test_a_copied_position_that_closes_comes_as_its_card(copies, monkeypatch, closed_by, says):
+    png, words, markup = _reported(copies, monkeypatch, closed_by=closed_by, position_id=5)
+    assert png == b"trade" and says in words and "+$6.39" in words and "0xc1c1…c1c1" in words
+    assert "before fees" in words, "the fees are only known for the whole copy"
+    assert not any(c.startswith("portfolio:share_pnl") for c in _callbacks(markup))
+
+
+def test_a_copied_position_with_cards_only_on_request(copies, monkeypatch):
+    copies.every_card = False
+    png, words, markup = _reported(copies, monkeypatch, position_id=5)
+    assert png is None and "+$6.39" in words and "portfolio:share_pnl:copy:5" in _callbacks(markup)
+
+
+def test_a_position_that_is_not_there_is_left_to_the_short_text(copies, monkeypatch):
+    assert _reported(copies, monkeypatch, position_id=404) is None
+
+
+@pytest.mark.parametrize("lang", ["en", "zh", "fr", "ar", "ru", "ko"])
+@pytest.mark.parametrize("closed_by", ["stop_loss", "take_profit", "user"])
+def test_a_copy_that_its_own_limit_ends(copies, monkeypatch, closed_by, lang):
+    copies.lang = lang
+    swap(monkeypatch, i18n, "get_user_language", lambda _uid: lang)
+    png, words, _markup = _reported(copies, monkeypatch, closed_by=closed_by, copying=False)
+    assert png == b"run" and "13.00" in words
+    if lang == "en":
+        assert {"stop_loss": "Your stop loss for copying", "take_profit": "Your take profit for copying",
+                "user": "You stopped copying"}[closed_by] in words
+    else:
+        assert "Copying has stopped" not in words and "You stopped" not in words
 
 
 @pytest.mark.parametrize("answer", [(False, "2 positions are still open"), RuntimeError("boom")])

@@ -1,3 +1,4 @@
+import functools
 import os
 import sys
 import logging
@@ -213,8 +214,8 @@ def setup_bot():
 
     from src.nadobro.config import BOT_USERNAME
     from src.nadobro.handlers.commands import (
-        cmd_start, cmd_help, cmd_status, cmd_ops, cmd_stop_all, cmd_revoke,
-        cmd_mm_status, cmd_mm_fills, cmd_airdrop,
+        cmd_start, cmd_help, cmd_status, cmd_ops, cmd_stop, cmd_stop_all, cmd_revoke,
+        cmd_mm_status, cmd_mm_fills, cmd_airdrop, cmd_portfolio, cmd_trade,
     )
     from src.nadobro.handlers.managed_agent import cmd_agent_on, cmd_agent_off, cmd_agent_status
     from src.nadobro.handlers.brief_commands import cmd_market_news, cmd_morning_brief
@@ -319,7 +320,10 @@ def setup_bot():
     app.add_handler(CommandHandler("start", with_user_serialized(cmd_start)))
     app.add_handler(CommandHandler("help", with_user_serialized(cmd_help)))
     app.add_handler(CommandHandler("status", with_user_serialized(cmd_status)))
+    app.add_handler(CommandHandler("portfolio", with_user_serialized(cmd_portfolio)))
+    app.add_handler(CommandHandler("trade", with_user_serialized(cmd_trade)))
     app.add_handler(CommandHandler("ops", with_user_serialized(cmd_ops)))
+    app.add_handler(CommandHandler("stop", with_user_serialized(cmd_stop)))
     app.add_handler(CommandHandler("stop_all", with_user_serialized(cmd_stop_all)))
     app.add_handler(CommandHandler("revoke", with_user_serialized(cmd_revoke)))
     app.add_handler(CommandHandler("agent_on", with_user_serialized(cmd_agent_on)))
@@ -335,6 +339,9 @@ def setup_bot():
     from src.nadobro.handlers.desk_handler import cmd_desk
 
     app.add_handler(CommandHandler("desk", with_user_serialized(cmd_desk)))
+    from src.nadobro.handlers.taps.trade import cmd_trade
+
+    app.add_handler(CommandHandler("trade", with_user_serialized(cmd_trade)))
 
     # ``with_callback_ack`` sits OUTSIDE the serialization wrapper on purpose: the
     # button spinner is cleared before we queue behind this user's previous
@@ -376,6 +383,15 @@ async def run_bot():
     from src.nadobro.vault.vault_deposit_watch_service import set_vault_watch_bot_app
     set_bot_app(bot_app)
     set_runtime_app(bot_app)
+    # The runtime tells how a run ended with the approved result screens and the PnL card.
+    from src.nadobro.handlers.taps.endings import report as report_ending
+    from src.nadobro.strategy.run_endings import set_sender
+
+    set_sender(functools.partial(report_ending, bot_app.bot))
+    from src.nadobro.handlers.taps.copying import report as report_copy_ending
+    from src.nadobro.trading.copy_service import set_ending_sender as set_copy_ending_sender
+
+    set_copy_ending_sender(functools.partial(report_copy_ending, bot_app.bot))
     set_copy_bot_app(bot_app)
     set_vault_watch_bot_app(bot_app)
     # P2 fill-nudge: venue WS fill events wake the strategy runtime so MM
@@ -576,25 +592,13 @@ async def run_bot():
     except Exception:
         logger.warning("Could not signal boot stand-down complete to the SLTP safety poll", exc_info=True)
 
-    from telegram import BotCommand
-    await bot_app.bot.set_my_commands([
-        BotCommand("start", "Open your home dashboard"),
-        BotCommand("help", "Guide and examples"),
-        BotCommand("desk", "Talk out a trade, then confirm"),
-        BotCommand("status", "Bot and strategy status"),
-        BotCommand("ops", "Order flow and diagnostics"),
-        BotCommand("brief", "Your morning market brief"),
-        BotCommand("news", "Latest market news"),
-        BotCommand("airdrop", "Check your Ink airdrop allocation"),
-        BotCommand("mm_status", "Live market-making dashboard"),
-        BotCommand("mm_fills", "Recent MM fills"),
-        BotCommand("stop_all", "Stop strategies and flatten bot exposure"),
-        BotCommand("revoke", "Revoke your 1CT signer"),
-        BotCommand("agent_on", "Turn on managed AI"),
-        BotCommand("agent_off", "Turn off managed AI"),
-        BotCommand("agent_status", "Check managed AI"),
-    ])
-    logger.info("Bot commands registered in Menu")
+    try:
+        from src.nadobro.handlers.commands import set_command_menu
+
+        await set_command_menu(bot_app.bot)
+        logger.info("Bot commands registered in Menu")
+    except Exception:  # policy: degrade-ok(the commands work without the menu)
+        logger.warning("Could not register the command menu", exc_info=True)
 
     try:
         from telegram import MenuButtonCommands

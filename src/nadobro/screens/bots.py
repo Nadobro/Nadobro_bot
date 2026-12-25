@@ -17,7 +17,6 @@ result, which moves with the market: compare that one with a margin, the rest ex
   x:dn:go:<n>:<values>         dn_start_action      start Delta Neutral
   x:dn:stop:<n>:<run>          dn_stop (a review, stops nothing)
   x:dn:stopok:<n>:<run>        stop that run: close both sides
-  x:dn:close:<n>:<market>:<side>:<size>   the close review for the side that is still open
   x:copy:setup                 draw copy_setup again and drop a waiting typed value
   x:copy:who                   copy_who, also beside running copies
   x:copy:<total|trade|lev|sl|tp>  ask for one value: its page + a typed number
@@ -853,7 +852,7 @@ def dn_running(*, market: str, result, stop_loss, take_profit, funding, bought, 
     ), _run_buttons("dn", run_id, network, stop_loss, take_profit))
 
 
-def dn_one_side(*, market: str, side: str, size, value, network: str) -> Screen:
+def dn_one_side(*, market: str, side: str, size, value, run_id: int, network: str) -> Screen:
     """One side is gone and the other is still open. ``side`` is the open one: "long" or "short"."""
     if side not in ("long", "short"):
         raise ValueError(f"unknown side {side!r}")
@@ -876,7 +875,7 @@ def dn_one_side(*, market: str, side: str, size, value, network: str) -> Screen:
         ),
         risk,
     ), keyboard(
-        [button("Close the other side", f"x:dn:close:{net(network)}:{market}:{side}:{plain(size)}", RED)],
+        [button("Close the other side", kit.close_sides_action(network, run_id), RED)],
         # The bought side is a coin, not a position.
         [button("Portfolio", PORTFOLIO) if side == "long" else
          button("View position", kit.position_action(network, market)), button("Home", HOME)],
@@ -1257,14 +1256,21 @@ def copy_stopping(*, trader: str, open_positions, copy_id: int, network: str) ->
     ))
 
 
-def copy_stopped(*, trader: str, result, network: str) -> Screen:
+def copy_stopped(*, trader: str, result, network: str, ended: str = "user") -> Screen:
+    """``ended``: user, stop_loss or take_profit (of the whole copy)."""
+    who, name, on = kit.address(trader), kit.word("Copy trading"), network_name(network)
+    if ended == "stop_loss":
+        status = Html(f"{kit.STOPPED} {say('{bot} stopped, stop loss reached', bot=name)} · {on}")
+        why = say("Your stop loss for copying {trader} was reached. Copying has stopped.", trader=who)
+    elif ended == "take_profit":
+        status = Html(f"{kit.STOPPED} {say('{bot} stopped, take profit reached', bot=name)} · {on}")
+        why = say("Your take profit for copying {trader} was reached. Copying has stopped.", trader=who)
+    else:
+        status = say("{dot} You stopped copying {trader} · {net}", dot=kit.STOPPED, trader=who, net=on)
+        why = None
     return Screen(kit.page(
-        kit.block(
-            say("**{result} after fees** · Copy trading", result=kit.signed(result)),
-            say("{dot} You stopped copying {trader} · {net}", dot=kit.STOPPED, trader=kit.address(trader),
-                net=network_name(network)),
-        ),
-        say("Its copies are closed. Your other positions stay open."),
+        kit.block(say("**{result} after fees** · Copy trading", result=kit.signed(result)), status),
+        why, say("Its copies are closed. Your other positions stay open."),
     ), keyboard(
         [button("Copy trading", COPY), button("Trades", TRADES)],
         [button("Home", HOME)],
