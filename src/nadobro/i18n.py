@@ -1044,13 +1044,6 @@ _TEXTS = {
         "ru": "🏆 *Ваш дашборд баллов Nado*",
         "ko": "🏆 *내 Nado 포인트 대시보드*",
     },
-    "🎯 *Nadobro Command Center*": {
-        "zh": "🎯 *Nadobro 控制中心*",
-        "fr": "🎯 *Centre de commande Nadobro*",
-        "ar": "🎯 *مركز تحكم Nadobro*",
-        "ru": "🎯 *Командный центр Nadobro*",
-        "ko": "🎯 *Nadobro 커맨드 센터*",
-    },
     "Your toolkit": {
         "zh": "你的工具箱",
         "fr": "Votre boîte à outils",

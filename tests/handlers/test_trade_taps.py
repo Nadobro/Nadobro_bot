@@ -13,7 +13,7 @@ import pytest
 from tests.handlers import test_preview_network_binding as rig
 from tests.handlers.test_preview_network_binding import MAINNET, TESTNET, UID, h  # noqa: F401
 from tests.handlers.trade_rig import OFF, settle
-from src.nadobro.handlers import desk_handler, messages
+from src.nadobro.handlers import commands, desk_handler
 from src.nadobro.handlers.taps import daily
 from src.nadobro.handlers.taps import trade as taps
 from src.nadobro.trading import trade_service, trading_readiness
@@ -103,7 +103,7 @@ def test_every_way_in_opens_the_ticket(app, way_in):
 def test_the_trade_command_opens_the_ticket(app):
     message = rig._Message(app.screen, text="/trade")
     update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=UID), effective_chat=rig._Chat(UID))
-    asyncio.run(taps.cmd_trade(update, app.ctx))
+    asyncio.run(commands.cmd_trade(update, app.ctx))
     assert "ETH $2,000.00 · Testnet" in _last(app)
 
 

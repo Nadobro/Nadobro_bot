@@ -1094,14 +1094,6 @@ def _below(update, context, telegram_id: int) -> Tap:
     return Tap(telegram_id, context, "tr", message=update.message)
 
 
-async def cmd_trade(update, context) -> None:
-    from src.nadobro.i18n import get_user_language, language_context
-
-    uid = update.effective_user.id
-    with language_context(get_user_language(uid)):
-        await open_ticket(_below(update, context, uid))
-
-
 async def open_from_message(update, context, telegram_id: int, label: str = "") -> None:
     """A button of the old keyboards ("nav:trade", "trade_flow:direction:short")."""
     side = {"long": True, "short": False}.get(label.rpartition(":")[2])

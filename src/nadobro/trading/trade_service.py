@@ -4109,19 +4109,6 @@ def close_all_positions(
     return result
 
 
-def get_trade_history(telegram_id: int, limit: int = 20) -> list:
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
-    requested = max(1, int(limit or 20))
-    # Over-fetch modestly because logical rows can merge related open/close records.
-    fetch_limit = min(max(requested * 3, requested), 500)
-    trades = get_trades_by_user(telegram_id, limit=fetch_limit, network=network)
-    logical_rows = _build_logical_trade_rows(trades)
-    for row in logical_rows:
-        row["network"] = network
-    return logical_rows[:requested]
-
-
 def get_open_limit_orders(telegram_id: int, refresh: bool = False) -> list[dict]:
     """
     Return currently open exchange orders for the active user/network, enriched

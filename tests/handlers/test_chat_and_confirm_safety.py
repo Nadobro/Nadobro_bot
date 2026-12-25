@@ -3,7 +3,6 @@ what is on the screen (final review of the merged fixes, screens U1, U3 and U4).
 from __future__ import annotations
 
 import asyncio
-import threading
 from types import SimpleNamespace as NS
 
 import pytest

@@ -175,7 +175,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     # --- static cards (no inputs) ---
     ("alert_menu_intro", "fmt_alert_menu_intro", (), {}),
     ("alert_product_prompt", "fmt_alert_product_prompt", (), {}),
-    ("home_header", "fmt_home_header", (), {}),
     ("managed_agent_disabled", "fmt_managed_agent_disabled", (), {}),
     ("managed_agent_enabled", "fmt_managed_agent_enabled", (), {}),
     ("managed_agent_globally_disabled", "fmt_managed_agent_globally_disabled", (), {}),

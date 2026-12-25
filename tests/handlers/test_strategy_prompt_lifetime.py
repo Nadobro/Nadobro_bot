@@ -246,3 +246,8 @@ def test_every_command_is_registered_behind_that_wrapper():
     registered = re.findall(r"add_handler\(CommandHandler\((.*)\)\)$", source, re.MULTILINE)
     assert len(registered) == source.count("CommandHandler(") >= 15
     assert all("with_user_serialized(" in line for line in registered)
+    names = [line.split('"')[1] for line in registered]
+    assert len(names) == len(set(names)), "the second handler of a command never runs"
+    from src.nadobro.screens.start import commands
+
+    assert {name for name, _words in commands()} <= set(names)

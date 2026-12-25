@@ -1,7 +1,6 @@
 import re
 import logging
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
-from typing import Optional
 from src.nadobro.i18n import get_active_language, localize_text
 from src.nadobro.handlers import ui as _ui
 from src.nadobro.utils.visual import price_text
@@ -210,33 +209,6 @@ def fmt_bro_answer_card(
             lines.append("")
             lines.append(f"_{escape_md('Sources: ' + ', '.join(unique))}_")
     return "\n".join(lines)
-
-
-def _calc_position_pnl(position: dict, current_price: float) -> Optional[float]:
-    """Unrealized PnL aligned with Nado: prefer exchange-reported uPnL, else v_quote settlement."""
-    raw = position.get("unrealized_pnl")
-    if raw is not None:
-        try:
-            return float(raw)
-        except Exception:
-            pass
-
-    v_quote = position.get("v_quote_balance")
-    signed_amount = position.get("signed_amount")
-    if v_quote is not None and signed_amount is not None and current_price:
-        try:
-            return float(v_quote) + float(signed_amount) * float(current_price)
-        except Exception:
-            pass
-
-    entry = float(position.get("price", 0) or 0)
-    amount = abs(float(position.get("amount", 0) or 0))
-    if not current_price or not entry or not amount:
-        return None
-    side = str(position.get("side", "LONG")).upper()
-    if side == "LONG":
-        return (float(current_price) - entry) * amount
-    return (entry - float(current_price)) * amount
 
 
 def fmt_price(price, product="BTC"):
@@ -500,37 +472,6 @@ def _ui_section(title: str, lines: list[str] | None = None, icon: str | None = N
 
 def _ui_footer_hint(text: str) -> str:
     return f"_{_loc(text)}_"
-
-
-def fmt_home_header() -> str:
-    """First lines of home / start dashboard (MarkdownV2)."""
-    return "\n".join(
-        [
-            _loc("🎯 *Nadobro Command Center*"),
-            _loc(
-                "_Your trading bro's online\\. Let's get it\\._"
-            ),
-            "📌",
-        ]
-    )
-
-
-def _fmt_home_toolkit_tree() -> str:
-    """Module map: matches reply keyboard and home card inline actions (MarkdownV2)."""
-    return "\n".join(
-        [
-            f"├ 💼 *Wallet Vault* · {escape_md('balances and signer')}",
-            f"├ 🤖 *Trade Console* · {escape_md('place perp orders')}",
-            f"├ 🧠 *Strategy Lab* · {escape_md('automation')}",
-            f"├ 📁 *Portfolio Deck* · {escape_md('positions and PnL')}",
-            f"├ 💰 *Nado Vault* · {escape_md('LP deposit and withdraw')}",
-            f"├ 🏆 *Nado Points* · {escape_md('rewards and market radar')}",
-            f"├ 🎁 *Referrals* · {escape_md('your code')}",
-            f"├ 🔔 *Alerts* · {escape_md('price and funding triggers')}",
-            f"├ ⚙️ *Settings* · {escape_md('leverage and slippage')}",
-            f"└ 🌐 *Execution Mode* · {escape_md('mainnet or testnet')}",
-        ]
-    )
 
 
 def fmt_referral_dashboard(payload: dict) -> str:
