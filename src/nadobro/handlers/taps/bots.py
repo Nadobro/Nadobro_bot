@@ -337,8 +337,8 @@ async def markets(t: Tap, strategy: str) -> None:
     if s is None:
         return
     if strategy == "vol":
-        await t.show(screens.volume_market(volume_setup(s, Quotes())[0], [(coin_of(p), p) for p in s.products],
-                                           network=s.network))
+        setup, _costs = await run_blocking(volume_setup, s, Quotes())
+        await t.show(screens.volume_market(setup, [(coin_of(p), p) for p in s.products], network=s.network))
         return
 
     def read(live: bool) -> tuple[screens.DnMarket, ...]:
@@ -392,7 +392,7 @@ async def set_value(t: Tap, strategy: str, what: str, value: Optional[float]) ->
     if value is None or not low <= value <= high:
         await ask(t, strategy, what)
         return
-    await _save(t, s, **{what: int(value) if what in WHOLE else value})
+    await _save(t, s, **{what: int(value) if what in WHOLE else round(value, 2)})
     await open_setup(t, strategy)
 
 
@@ -476,7 +476,7 @@ def _still_good(tapped: list[str], now: str, strategy: str) -> bool:
     """Everything the card showed is what is saved. The last value is the quoted cost (Volume) or
     result (Delta Neutral): it moves with the market, and may not have become clearly worse."""
     *values, quoted = tapped
-    *current, live = now.split(":")[4:]
+    *current, live = now.split(":")[3:]
     if values != current:
         return False
     try:
@@ -540,13 +540,13 @@ async def _begin(t: Tap, strategy: str, args: list[str]):
         now, known = screens.dn_start_action(hedge, s.network), None not in (hedge.costs, hedge.funding)
     if not known:
         return refused(daily.NADO_SILENT)
-    if not _still_good(args[1:], now, strategy):
+    if not _still_good(args, now, strategy):
         return CHANGED
     ready, said = await ask_nado((False, None), ensure_active_wallet_ready, t.telegram_id)
     if not ready:
         return refused(daily.NADO_SILENT) if said is None else refused("", detail=said)
     if costs is not None:
-        await _save(t, s, **_agreed(setup, costs))
+        await _save(t, s, **_agreed(setup, costs, Decimal(args[-1])))
     message = message_of(t, await t.show(daily.starting(_run_of(strategy, s.product), network=s.network)))
     fire_and_forget(_start(t.telegram_id, s, message, seq_of(message)), name=f"bot-start-{t.telegram_id}")
     return STARTED
@@ -561,23 +561,23 @@ class _Refused:
                                    setup=SETUP[self.s.strategy], **more)
 
 
-def _agreed(setup: VolumeSetup, costs) -> dict:
-    """What the user has agreed to pay, as shown. Kept with the settings of the run."""
+def _agreed(setup: VolumeSetup, costs, shown: Decimal) -> dict:
+    """What the user has agreed to pay. Kept with the settings of the run. ``shown``: the cost on the
+    tapped card. It moves with the price gap, so the one of this moment can be another."""
     target = Decimal(str(setup.target))
     return {
         "vol_fee_ack_ts": time.time(), "vol_fee_ack_margin_usd": float(setup.per_order),
-        "vol_fee_ack_volume_usd": float(target), "vol_fee_ack_estimate_usd": float(costs.at_once),
+        "vol_fee_ack_volume_usd": float(target), "vol_fee_ack_estimate_usd": float(shown),
         "vol_fee_ack_waiting_usd": float(costs.waiting), "vol_fee_ack_nadobro_usd": float(costs.nadobro),
-        "vol_fee_ack_rate_bp": float(costs.at_once / target * 10000) if target else 0.0,
+        "vol_fee_ack_rate_bp": float(shown / target * 10000) if target else 0.0,
     }
 
 
 async def _start(user_id: int, s: Saved, message, seq: int) -> None:
     """Behind the tap: it can take as long as Nado needs for the first orders."""
-    leverage = 1.0 if s.strategy == "vol" else max(1.0, min(_number(s.settings.get("default_leverage"), 3), 5.0))
     try:
         ok, said = await run_blocking_sdk(
-            bot_runtime.start_user_bot, user_id, strategy=s.strategy, product=s.product, leverage=leverage,
+            bot_runtime.start_user_bot, user_id, strategy=s.strategy, product=s.product, leverage=1.0,
             slippage_pct=_number(s.settings.get("slippage"), 1), network=s.network, direction="long",
             vol_market="spot")
     except Exception:  # noqa: BLE001 - the user must hear that it did not start
@@ -586,10 +586,12 @@ async def _start(user_id: int, s: Saved, message, seq: int) -> None:
     finally:
         _starting.pop(user_id, None)
     logger.info("start of %s user=%s ok=%s: %s", s.strategy, user_id, ok, said)
-    if ok:
+    # A start that failed half way can have left a bot that runs, or orders on Nado.
+    left = await bot_runs.after_failed_start(user_id, s.state.get("strategy_session_id")) if not ok else None
+    if ok or left is bot_runs.RUNS:
         await bot_runs.draw_over(user_id, message, seq)
         return
-    screen = _Refused(s)("", detail=str(said or ""))
+    screen = left or _Refused(s)("", detail=str(said or ""))
     if not await redraw(message, screen, seq) and message is not None:
         await _show.send(message, screen)
 

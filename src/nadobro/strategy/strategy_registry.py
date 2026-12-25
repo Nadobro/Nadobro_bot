@@ -347,7 +347,9 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
     },
     "dn": {
         # A hedge has no stop loss or take profit until its user sets one (0 = off).
-        "notional_usd": 50.0, "spread_bp": 3.0, "interval_seconds": 90, "tp_pct": 0.0, "sl_pct": 0.0,
+        # Size per side: $50 was below Nado's minimum, so a new user could not start.
+        "notional_usd": 50.0, "fixed_margin_usd": 100.0, "spread_bp": 3.0, "interval_seconds": 90,
+        "tp_pct": 0.0, "sl_pct": 0.0,
         "auto_close_on_maintenance": 1.0,
         "funding_entry_mode": "wait",
     },
@@ -493,6 +495,7 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
     },
     "dn": {
         "notional_usd": 50.0,
+        "fixed_margin_usd": 100.0,
         "spread_bp": 3.0,
         "interval_seconds": 90,
         "auto_close_on_maintenance": 1.0,

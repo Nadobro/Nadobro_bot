@@ -19,7 +19,7 @@ from src.nadobro.handlers.taps.bot_runs import deliver, epoch, message_of, redra
 from src.nadobro.handlers.taps.bots import amount, ask_nado, exit_bounds, free_usd, typed_number
 from src.nadobro.handlers.taps.router import NETWORK, WAIT_KEY, Tap
 from src.nadobro.screens import bots as screens
-from src.nadobro.screens import daily, kit, start
+from src.nadobro.screens import daily, kit, results, start
 from src.nadobro.screens.bots import CopyLine, CopySetup, TopTrader
 from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS
 from src.nadobro.trading import copy_discovery, copy_service
@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 DRAFT = "copy_setup"         # user_data: a CopySetup. Leaving for Home or another network drops it
 LOWEST_TOTAL, HIGHEST_TOTAL = 100, 1_000_000
 HIGHEST_LEVERAGE = 40
+CHECK_SECONDS = 300.0        # an open copy that was valued longer ago has an unknown result
 FIELDS = {"total": "total", "trade": "per_trade", "lev": "leverage", "sl": "stop_loss", "tp": "take_profit"}
 LIMITS = {"sl": SL_LIMITS, "tp": TP_LIMITS}
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
@@ -72,7 +73,7 @@ async def hub(t: Tap) -> None:
     copies = await _copies(t) if network else None
     if network is None or copies is None:
         return
-    here = [CopyLine(c["wallet"], c["mirror_id"], c["net_pnl"], c["open_positions"],
+    here = [CopyLine(c["wallet"], c["mirror_id"], _result(c)[0], c["open_positions"],
                      "stopping" if c["stop_requested"] or c["mirror_id"] in _stopping
                      else "paused" if c["paused"] else "running")
             for c in copies if c["network"] == network]
@@ -202,7 +203,8 @@ async def set_value(t: Tap, what: str, value: Optional[float]) -> None:
     if value is None or not (off or low <= value <= high):
         await ask(t, what)
         return
-    t.context.user_data[DRAFT] = replace(draft, **{FIELDS[what]: value})
+    # What is shown is what runs: dollars to the cent, 7.5x.
+    t.context.user_data[DRAFT] = replace(draft, **{FIELDS[what]: round(value, 1 if what == "lev" else 2)})
     await setup(t)
 
 
@@ -280,6 +282,15 @@ def _limits_of(copy: dict) -> CopySetup:
                        for kind in ("stop_loss", "take_profit")))
 
 
+def _result(copy: dict) -> tuple[Optional[float], Optional[float]]:
+    """``(after the fees so far, when it was read)``. None is unknown: nobody values what is open in a
+    paused copy, or in a new one before its first check."""
+    at = epoch(copy["checked_at"])
+    if copy["open_positions"] and time.time() - (at or 0) > CHECK_SECONDS:
+        return None, None
+    return copy["net_pnl"], at
+
+
 async def _one(t: Tap, copy_id, tag: Optional[str] = None) -> Optional[dict]:
     """The copy. None: something else is on the screen now. ``tag``: the button is for its network."""
     copies = await _copies(t)
@@ -302,15 +313,15 @@ async def run(t: Tap, copy_id) -> None:
         return
     shown = {"trader": copy["wallet"], "open_positions": copy["open_positions"], "copy_id": copy["mirror_id"],
              "network": copy["network"]}
-    limits, since = _limits_of(copy), epoch(copy["created_at"])
+    limits, since, (result, at) = _limits_of(copy), epoch(copy["created_at"]), _result(copy)
     if copy["paused"]:
         await t.show(screens.copy_paused(stop_loss=limits.stop_loss, take_profit=limits.take_profit,
                                          exits_work=copy["exits_work_paused"],
                                          restarted=copy["mirror_id"] not in _paused_here, **shown))
         return
     await t.show(screens.copy_running(
-        result=copy["net_pnl"], stop_loss=limits.stop_loss, take_profit=limits.take_profit,
-        seconds=None if since is None else max(0.0, time.time() - since), updated_at=epoch(copy["checked_at"]),
+        result=result, stop_loss=limits.stop_loss, take_profit=limits.take_profit,
+        seconds=None if since is None else max(0.0, time.time() - since), updated_at=at,
         **shown))
 
 
@@ -363,7 +374,10 @@ async def resume(t: Tap, tag: str, copy_id) -> None:
     if copy is None:
         return
     if copy["paused"]:
-        ok, said = await run_blocking_db(copy_service.resume_copy, t.telegram_id, copy["mirror_id"])
+        if await t.still_on(tag):        # it opens trades: with real money, or without
+            ok, said = await run_blocking_db(copy_service.resume_copy, t.telegram_id, copy["mirror_id"])
+        else:
+            ok, said = False, kit.word("You are on another network now, so copying was not resumed.")
         logger.info("resume of copy %s user=%s ok=%s: %s", copy_id, t.telegram_id, ok, said)
         if not ok:
             line = daily.Run(bot=kit.word("Copy trading"), coin=kit.address(copy["wallet"]))
@@ -383,8 +397,10 @@ async def stop_review(t: Tap, copy_id) -> None:
 
 
 def _stop_page(copy: dict) -> screens.Screen:
-    return screens.copy_stop(trader=copy["wallet"], open_positions=copy["open_positions"], result=copy["net_pnl"],
-                             copy_id=copy["mirror_id"], network=copy["network"], updated_at=epoch(copy["checked_at"]))
+    result, at = _result(copy)
+    return screens.copy_stop(trader=copy["wallet"], open_positions=copy["open_positions"],
+                             result=None if result is None else result - copy["close_fee_usd"],
+                             copy_id=copy["mirror_id"], network=copy["network"], updated_at=at)
 
 
 async def stop_now(t: Tap, tag: str, copy_id) -> None:
@@ -422,17 +438,31 @@ async def _stop(user_id: int, copy: dict, message, seq: int) -> None:
             await deliver(message, screens.not_read(screens.COPY), None, seq)
             return
         now = next((c for c in kept if c["mirror_id"] == mirror), None)
-        if now is not None and not now["stop_requested"]:
-            await deliver(message, _stop_page(now), None, seq)
-        return
+        if now is not None:
+            if not now["stop_requested"]:
+                await deliver(message, _stop_page(now), None, seq)
+            return
+        # It is gone: its stop loss, or an earlier try, ended it before this one.
     _paused_here.discard(mirror)
     result = png = None
     try:
+        if wallet := await run_blocking_db(_other_wallet, user_id, mirror):
+            await deliver(message, results.wallet_unlinked(
+                strategy="copy", network=copy["network"], wallet=wallet), None, seq)
+            return
         result, png = await run_blocking(_ending, user_id, copy)
     except Exception:  # noqa: BLE001 - it has stopped, and that is what the user must hear
         logger.warning("result of copy %s not readable user=%s", mirror, user_id, exc_info=True)
     await deliver(message, screens.copy_stopped(trader=copy["wallet"], result=result, network=copy["network"]),
                    png, seq)
+
+
+def _other_wallet(user_id: int, mirror: int) -> Optional[str]:
+    """The wallet of a copy when it is not the linked one any more: then its stop closed nothing."""
+    from src.nadobro.models.database import get_copy_mirror
+
+    wallet = (get_copy_mirror(mirror) or {}).get("follower_address")
+    return wallet if copy_service.on_other_wallet(user_id, wallet) else None
 
 
 def _ending(user_id: int, copy: dict) -> tuple[Optional[float], Optional[bytes]]:

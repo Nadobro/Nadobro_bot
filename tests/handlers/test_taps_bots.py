@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.handlers.taps_rig import UID, rig  # noqa: F401 - rig is a fixture
+from tests.handlers.taps_rig import UID, rig, swap  # noqa: F401 - rig is a fixture
 
 BOTS = ("vol", "dn")
 NAME = {"vol": "Volume", "dn": "Delta Neutral"}
@@ -170,7 +170,7 @@ def test_the_green_button_starts_what_it_showed_once(ready, bot):
     (args, given), = ready.started
     assert args == (UID,)
     assert (given["strategy"], given["product"], given["network"]) == (bot, COIN[bot], "mainnet")
-    assert given["leverage"] == (1.0 if bot == "vol" else 3.0)
+    assert given["leverage"] == 1.0, "a default of 5x is no reason to refuse a hedge that runs at 1x"
     assert "Stop bot" in " ".join(ready.buttons), "the running bot is on the screen"
 
 
@@ -213,11 +213,61 @@ def test_a_start_for_another_coin_or_network_shows_the_review_again(ready, bot):
 
 
 @pytest.mark.parametrize("bot", BOTS)
+def test_a_switch_of_the_network_during_the_checks_starts_nothing(ready, monkeypatch, bot):
+    go, read = _start_button(ready, bot), ready.bots._read_saved
+
+    def switched(*args):
+        ready.network = "testnet"
+        ready.save(bot, **mainnet)
+        return read(*args)
+
+    mainnet = ready.conf(bot)
+    monkeypatch.setattr(ready.bots, "_read_saved", switched)
+    ready.tap(go)
+    assert not ready.started and "Testnet" in ready.text
+
+
+@pytest.mark.parametrize("bot", BOTS)
 def test_clearly_worse_costs_are_shown_before_the_start(ready, bot):
     go = _start_button(ready, bot)
     ready.price = {"bid": 99000.0, "ask": 101000.0, "mid": 100000.0}
     ready.tap(go)
     assert not ready.started and ready.button(f"x:{bot}:go:") != go
+
+
+@pytest.mark.parametrize("ask", [100015.0, 100001.0])         # now $5.75 and $5.05
+def test_the_agreement_keeps_the_cost_that_was_on_the_card(ready, ask):
+    go = _start_button(ready, "vol")
+    ready.price = {"bid": 200000.0 - ask, "ask": ask, "mid": 100000.0}
+    ready.tap(go)
+    agreed = ready.conf("vol")
+    assert len(ready.started) == 1 and agreed["vol_fee_ack_estimate_usd"] == 5.5
+    assert agreed["vol_fee_ack_rate_bp"] == pytest.approx(5.5)
+
+
+@pytest.mark.parametrize("bot, page", [("vol", "strategy:input:vol:session_margin_usd"), ("vol", "strategy:input:vol:target_volume_usd"),
+                                       ("dn", "strategy:input:dn:fixed_margin_usd")])
+def test_a_typed_amount_with_many_decimals_runs_as_it_is_shown(ready, bot, page):
+    ready.tap(page)
+    ready.say("333.123456789")
+    assert ready.conf(bot)[page.rsplit(":", 1)[1]] == 333.12
+    ready.save(bot, **{page.rsplit(":", 1)[1]: 333.123456789})      # saved before amounts were rounded
+    ready.tap(_start_button(ready, bot))
+    assert len(ready.started) == 1
+
+
+def test_the_list_of_coins_never_reads_the_catalog_on_the_event_loop(ready, monkeypatch):
+    import asyncio
+
+    from src.nadobro.venue import product_catalog
+
+    def reads(*_a, **_k):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return 100.0
+
+    swap(monkeypatch, product_catalog, "get_spot_min_notional_usd", reads)
+    assert "Which coin" in ready.tap("strategy:custom:vol:0")
 
 
 @pytest.mark.parametrize("bot", BOTS)
@@ -242,6 +292,23 @@ def test_a_failed_start_is_said_and_can_be_tried_again(ready, answer):
     ready.start_answer = (True, "")
     ready.tap(go)
     assert len(ready.started) == 2
+
+
+@pytest.mark.parametrize("left, says", [("run", "Stop bot"), ("orders", "Check again"), ("nothing", "Change")])
+def test_what_a_failed_start_has_left_is_never_called_nothing(ready, monkeypatch, left, says):
+    go = _start_button(ready, "vol")
+
+    def fails(*_a, **_k):
+        ready.started.append(1)
+        if left != "nothing":
+            ready.run("vol", running=left == "run")
+        if left == "orders":
+            monkeypatch.setattr(ready.runs.pending_cleanup, "list_entries", lambda *_a: [("key", {"run_id": "7"})])
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ready.runs.bot_runtime, "start_user_bot", fails)
+    ready.tap(go)
+    assert says in ready.buttons and ("Nothing was started" in ready.text) is (left == "nothing")
 
 
 def test_what_keeps_a_bot_from_starting(ready):
@@ -326,6 +393,30 @@ def test_a_stop_that_nado_did_not_confirm_never_says_stopped(ready, answer):
     assert ready.photos == 0
 
 
+@pytest.mark.parametrize("position_left", [False, True])
+def test_the_red_button_tries_an_unfinished_stop_again(ready, monkeypatch, position_left):
+    """The first stop ended the run, and Nado did not confirm its cleanup."""
+    entries = [("key", {"run_id": "7"})]
+
+    def again(*_a):
+        ready.stopped += 1
+        entries.clear()
+        return False, "No running strategy bot found."
+
+    monkeypatch.setattr(ready.runs.pending_cleanup, "list_entries", lambda *_a: list(entries))
+    monkeypatch.setattr(ready.runs.bot_runtime, "stop_user_bot", again)
+    monkeypatch.setattr(ready.runs, "_totals", lambda r: None if position_left else {
+        "fills": 0, "funding": 0.0, "card": {}})
+    ready.run("vol", running=False)
+    ready.tap("x:vol:stopok:m:6")
+    assert ready.stopped == 0
+    ready.tap("x:vol:stopok:m:7")
+    assert ready.stopped == 1
+    assert ("Coins sold  not confirmed" in ready.text) is position_left, ready.text
+    ready.tap("x:vol:stopok:m:7")
+    assert ready.stopped == 1, "nothing is left to stop"
+
+
 def test_the_side_that_is_left_of_delta_neutral(ready):
     ready.run("dn", "BTC")
     ready.stop_answer = (False, "timeout")
@@ -363,3 +454,10 @@ def test_the_limits_of_the_order_size_are_the_ones_of_the_engine():
     from src.nadobro.quant.vol_fee_estimator import MAX_MARGIN_USD, MIN_MARGIN_USD
 
     assert LIMITS["vol", "session_margin_usd"] == (MIN_MARGIN_USD, MAX_MARGIN_USD)
+
+
+def test_a_new_user_can_start_delta_neutral_without_changing_the_size(rig):  # noqa: F811
+    rig.tap("strategy:preview:dn")
+    assert "Per side: $100" in rig.buttons
+    rig.tap("x:dn:review")
+    assert rig.button("x:dn:go:")

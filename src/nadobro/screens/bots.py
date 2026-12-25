@@ -294,7 +294,7 @@ def other_bots(*, network: str) -> Screen:
 
 def volume_start_action(setup: VolumeSetup, network: str) -> str:
     speed = "f" if setup.fast else "s"
-    values = (setup.product[:10], speed, plain(setup.per_order), plain(setup.target), _cents(setup.stop_loss),
+    values = (setup.product[:10], speed, _cents(setup.per_order), _cents(setup.target), _cents(setup.stop_loss),
               _cents(setup.take_profit), _cents(setup.cost_at_once))
     return f"x:vol:go:{net(network)}:" + ":".join(values)
 
@@ -582,7 +582,7 @@ def dn_start_action(setup: DnSetup, network: str) -> str:
         return plain(None if limit is None else kit.cents(
             Decimal(str(limit)) * 100 / Decimal(str(setup.per_side)) if limit else 0))
 
-    values = (setup.market[:8], plain(setup.per_side), plain(setup.hold_seconds), plain(setup.rounds),
+    values = (setup.market[:8], _cents(setup.per_side), plain(setup.hold_seconds), plain(setup.rounds),
               percent(setup.stop_loss), percent(setup.take_profit), _cents(_dn_result(setup)))
     return f"x:dn:go:{net(network)}:" + ":".join(values)
 
@@ -918,7 +918,7 @@ def dn_stop(*, market: str, bought, bought_value, shorted, shorted_value, fundin
 
 def copy_start_action(setup: CopySetup, network: str) -> str:
     who = setup.trader[2:6] + setup.trader[-4:]
-    values = (who, plain(setup.total), plain(setup.per_trade), plain(setup.leverage), _cents(setup.stop_loss),
+    values = (who, _cents(setup.total), _cents(setup.per_trade), plain(setup.leverage), _cents(setup.stop_loss),
               _cents(setup.take_profit))
     return f"x:copy:go:{net(network)}:" + ":".join(values)
 

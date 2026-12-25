@@ -87,6 +87,7 @@ class Run:
     session: Optional[dict] = None
     on: bool = True
     stopping: bool = False
+    unfinished: bool = False      # it has stopped, but Nado has not confirmed all of the stop
 
     @property
     def coin(self) -> str:
@@ -148,8 +149,15 @@ def read_run(user_id: int) -> Optional[Run]:
         return None
     session = resolve_current_strategy_session(user_id, network, strategy, state=state)
     run_id = int(state.get("strategy_session_id") or (session or {}).get("id") or 0)
+    on = bool(state.get("running"))
     return Run(user_id, network, strategy, run_id, state, (settings.get("strategies") or {}).get(strategy) or {},
-               session, bool(state.get("running")), bot_runtime.is_stop_in_progress(user_id, network))
+               session, on, bot_runtime.is_stop_in_progress(user_id, network),
+               not on and _is_unfinished(user_id, network, run_id))
+
+
+def _is_unfinished(user_id: int, network: str, run_id: int) -> bool:
+    return any(str(entry.get("run_id") or "") == str(run_id)
+               for _key, entry in pending_cleanup.list_entries(user_id, network))
 
 
 def read_figures(r: Run) -> Figures:
@@ -273,6 +281,22 @@ async def draw_over(user_id: int, message, seq: int) -> None:
         await _again(r, card, message, seq)
 
 
+RUNS = object()
+
+
+async def after_failed_start(user_id: int, before) -> object:
+    """What a start that failed has left: RUNS, a Screen for what Nado has not confirmed, or None for
+    nothing. ``before`` is the run that was the last one until then."""
+    try:
+        r = await run_blocking_db(read_run, user_id)
+    except Exception:  # noqa: BLE001 - the reason of the failure is said all the same
+        logger.warning("bot of user=%s not readable after a failed start", user_id, exc_info=True)
+        return None
+    if r is None or r.run_id == int(before or 0):
+        return None
+    return RUNS if r.on else _unknown(r) if r.unfinished else None
+
+
 # ── the stop ────────────────────────────────────────────────────
 
 _stopping: set[tuple[int, str, int]] = set()
@@ -290,7 +314,8 @@ async def stop_now(t: Tap, tag: str, run: str) -> None:
     readable, r = await _load(t)
     if not readable:
         return
-    if r is None or NETWORK.get(tag) != r.network or str(r.run_id) != run or not (r.on or r.stopping):
+    if r is None or NETWORK.get(tag) != r.network or str(r.run_id) != run \
+            or not (r.on or r.stopping or r.unfinished):
         await _draw(t, r, _stop_page)
         return
     key = (r.user_id, r.network, r.run_id)
@@ -310,6 +335,8 @@ async def stop_now(t: Tap, tag: str, run: str) -> None:
 async def _stop(r: Run, key: tuple, message, seq: int) -> None:
     try:
         ok, said = await run_blocking_sdk(bot_runtime.stop_user_bot, r.user_id, True)
+        # Trying the rest of an earlier stop again answers False when nothing is left to do.
+        ok = ok or r.unfinished
         logger.info("stop of run %s user=%s ok=%s: %s", r.run_id, r.user_id, ok, said)
     except Exception:  # noqa: BLE001 - said as "not confirmed" below
         logger.exception("stop of run %s failed user=%s", r.run_id, r.user_id)
@@ -375,8 +402,7 @@ async def _finished(r: Run) -> tuple[Screen, Optional[bytes]]:
     """The result with its PnL card."""
     from src.nadobro.portfolio.pnl_card_type_b import generate_type_b_card
 
-    left = await run_blocking_db(pending_cleanup.list_entries, r.user_id, r.network)
-    if any(str(entry.get("run_id") or "") == str(r.run_id) for _key, entry in left):
+    if await run_blocking_db(_is_unfinished, r.user_id, r.network, r.run_id):
         return await _not_confirmed(r), None
     totals = None
     for wait in FILLS_WAIT:
@@ -385,6 +411,8 @@ async def _finished(r: Run) -> tuple[Screen, Optional[bytes]]:
             totals = await run_blocking_sdk(_totals, r)
         if totals:
             break
+    if totals is None and r.unfinished:      # the second try only cancels: a position may be left
+        return await _not_confirmed(r), None
     if totals and not totals["fills"]:
         return results.nothing_traded(strategy=r.strategy, coin=r.coin, network=r.network, ended="user"), None
     facts: dict = {"coin": r.coin, "network": r.network, "run": r.run_id, "before_fees": None, "fees": None,
