@@ -941,7 +941,7 @@ _SIZE_FIELDS = ("notional_usd", "cycle_notional_usd", "session_margin_usd", "fix
 
 def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dict[str, Any]]:
     """What a live run of ``strategy`` is held to, or None when none is live."""
-    from src.nadobro.strategy.bot_runtime import _load_state
+    from src.nadobro.strategy.bot_runtime import RUN_MARGIN_KEY, _load_state
 
     try:
         state = _load_state(telegram_id, network)
@@ -950,7 +950,8 @@ def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dic
         return None
     if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
         return None
-    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd")}
+    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd"),
+            "run_margin_usd": state.get(RUN_MARGIN_KEY)}
 
 
 def edit_waits_for_next_start(field: str, value: object, running: Optional[Dict[str, Any]]) -> bool:

@@ -168,10 +168,10 @@ def _loc_fmt(template: str, **values: object) -> str:
 
 
 def _zero_turns_it_off(strategy_id: str, field: str, value: float) -> bool:
-    """Mid's TP and SL take exactly 0 as "off", below their normal minimum. Shared by
-    the tapped and the typed path (config-mid-typed-zero-sltp-rejected). A run whose
-    leverage makes a missing stop unsafe is still refused by the start guard."""
-    return strategy_id == "mid" and field in ("tp_pct", "sl_pct") and value == 0
+    """Mid's TP and SL and Volume's TP take exactly 0 as "off", below their normal minimum.
+    Shared by the tapped and the typed path (config-mid-typed-zero-sltp-rejected). A run
+    whose leverage makes a missing stop unsafe is still refused by the start guard."""
+    return value == 0 and (strategy_id, field) in (("mid", "tp_pct"), ("mid", "sl_pct"), ("vol", "tp_pct"))
 
 
 def _align_session_size(strategies: dict, strategy_id: str, field: str) -> None:
@@ -431,6 +431,16 @@ def _vol_exits_usd(margin: float, sl_pct: float, tp_pct: float) -> str:
                     target=f"+${margin * tp_pct / 100.0:,.2f} ({_pct_text(tp_pct)})")
 
 
+def _vol_live_exits_note(field: str, conf: dict, running: dict | None) -> str:
+    """A live run keeps the margin it started with, so when that is not the saved one, a
+    changed stop or target is another amount for it than the card shows."""
+    margin = (running or {}).get("run_margin_usd")
+    if field not in ("sl_pct", "tp_pct") or not margin or margin == _vol_run_margin_usd(conf):
+        return ""
+    return "\n\n" + _loc_fmt("Current run, margin {margin}:", margin=f"${margin:,.0f}") + " " + _vol_exits_usd(
+        margin, float(conf["sl_pct"]), float(conf.get("tp_pct") or 0.0))
+
+
 def _vol_fee_quote_key(
     est, sl_pct: float, *, network: str, margin_usd: float | None = None, tp_pct: float = 0.0,
 ) -> tuple:
@@ -480,13 +490,11 @@ def _vol_fee_agreement_text(
         budget = margin * sl_pct / 100.0
         rate = float(est.total_rate)
         reachable = (budget / rate) if rate > 0 else 0.0
-        stop_line = (
-            f"\n\n🛑 *Session stop: {escape_md(_pct_text(sl_pct))} of margin "
-            f"\\({escape_md(f'${budget:,.2f}')}\\)*\n"
-            f"Every round trip costs fees \\+ spread\\. The bot stops and closes "
-            f"everything once the result of the run, net of fees and with the coins "
-            f"it holds, hits *{escape_md(f'-${budget:,.2f}')}*\\."
-        )
+        stop_line = "\n\n" + _loc_fmt(
+            "🛑 *Session stop: {pct} of margin \\({usd}\\)*\nEvery round trip costs fees and spread\\. "
+            "The bot stops and closes everything once the result of the run, net of fees and with the "
+            "coins it holds, reaches *\\-{usd}*\\.",
+            pct=_pct_text(sl_pct), usd=f"${budget:,.2f}")
         if reachable > 0 and reachable < float(est.target_volume_usd):
             stop_line += (
                 f"\n⚠️ On fees alone that is about "
@@ -1248,9 +1256,11 @@ async def _handle_strategy(query, data, context, telegram_id):
         conf = _conf_for_card(settings, strategy_id, context, network)
         section = context.user_data.get(f"strategy_config_section:{strategy_id}") or _strategy_section_for_field(strategy_id, field)
         context.user_data[f"strategy_config_section:{strategy_id}"] = section
+        running = await run_blocking(running_terms, telegram_id, network, strategy_id)
         await _edit_loc(query, 
             _strategy_config_section_text(strategy_id, conf, network, section)
-            + _next_start_note(field, value, await run_blocking(running_terms, telegram_id, network, strategy_id)),
+            + (_vol_live_exits_note(field, conf, running) if strategy_id == "vol" else "")
+            + _next_start_note(field, value, running),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=_section_kb(strategy_id, section, context, telegram_id),
         )
@@ -1412,7 +1422,7 @@ async def _handle_strategy(query, data, context, telegram_id):
                 f"Enter leverage for {escape_md(_lev_product)} "
                 f"\\(1 – {_hi}; position size \\= margin × leverage, example: `5`\\)"
             )
-        if strategy_id == "mid" and field == "tp_pct":
+        if strategy_id in ("mid", "vol") and field == "tp_pct":
             help_text[field] = "Enter take profit % \\(example: `1\\.2`, or `0` to disable\\)"
         if strategy_id == "mid" and field == "sl_pct":
             help_text[field] = "Enter stop loss % \\(example: `0\\.7`, or `0` to disable\\)"
@@ -2904,6 +2914,7 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                 InlineKeyboardButton("TP 2.0%", callback_data="strategy:set:vol:tp_pct:2.0"),
             ],
             [
+                InlineKeyboardButton("TP Off", callback_data="strategy:set:vol:tp_pct:0"),
                 InlineKeyboardButton("✍️ Custom TP", callback_data="strategy:input:vol:tp_pct"),
             ],
             [

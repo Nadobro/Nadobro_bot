@@ -4140,6 +4140,20 @@ _TEXTS = {
         "ru": "Начальный спред: *{spread}*",
         "ko": "시작 스프레드: *{spread}*",
     },
+    "🛑 *Session stop: {pct} of margin \\({usd}\\)*\nEvery round trip costs fees and spread\\. The bot stops and closes everything once the result of the run, net of fees and with the coins it holds, reaches *\\-{usd}*\\.": {
+        "zh": "🛑 *运行止损：保证金的 {pct} \\({usd}\\)*\n每次买卖往返都要付出手续费和点差\\. 当本次运行的结果（扣除手续费并计入所持币）达到 *\\-{usd}* 时，机器人会停止并全部平仓\\.",
+        "fr": "🛑 *Stop du run : {pct} de la marge \\({usd}\\)*\nChaque aller\\-retour coûte des frais et le spread\\. Le bot s'arrête et ferme tout dès que le résultat du run, net de frais et coins détenus compris, atteint *\\-{usd}*\\.",
+        "ar": "🛑 *إيقاف التشغيل: {pct} من الهامش \\({usd}\\)*\nكل عملية شراء وبيع تكلّف رسومًا وفارق سعر\\. يتوقف البوت ويغلق كل شيء عندما تبلغ نتيجة التشغيل، بعد الرسوم ومع العملات المحتفظ بها، *\\-{usd}*\\.",
+        "ru": "🛑 *Стоп запуска: {pct} от маржи \\({usd}\\)*\nКаждый цикл покупки и продажи стоит комиссий и спреда\\. Бот остановится и закроет всё, когда результат запуска за вычетом комиссий и с учётом удерживаемых монет достигнет *\\-{usd}*\\.",
+        "ko": "🛑 *실행 손절: 마진의 {pct} \\({usd}\\)*\n매수·매도 한 번마다 수수료와 스프레드가 듭니다\\. 수수료를 빼고 보유 코인을 포함한 실행 결과가 *\\-{usd}* 에 도달하면 봇이 멈추고 모두 정리합니다\\.",
+    },
+    "Current run, margin {margin}:": {
+        "zh": "当前运行，保证金 {margin}：",
+        "fr": "Run en cours, marge {margin} :",
+        "ar": "التشغيل الحالي، الهامش {margin}:",
+        "ru": "Текущий запуск, маржа {margin}:",
+        "ko": "현재 실행, 마진 {margin}:",
+    },
     "Stop at *{stop}*, no take profit\\.": {
         "zh": "止损 *{stop}*，未设止盈\\.",
         "fr": "Arrêt à *{stop}*, sans take profit\\.",

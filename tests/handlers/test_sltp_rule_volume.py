@@ -79,6 +79,36 @@ def test_the_reply_to_a_change_names_the_dollars(cards, monkeypatch, typed):  # 
     assert "Stop at -$20.00 (10%), no take profit" in plain(text) and find_problems(text) == []
 
 
+@pytest.mark.parametrize("typed", [False, True])
+def test_the_reply_names_the_dollars_of_the_live_run_when_its_margin_is_another(cards, monkeypatch, typed):  # noqa: F811
+    live = {"running": True, "strategy": "vol", "run_margin_usd": 200.0}
+    monkeypatch.setattr("src.nadobro.strategy.bot_runtime._load_state", lambda *_a: live)
+    cards.save("vol", session_margin_usd=500.0)
+    if typed:
+        cards.tap("strategy:input:vol:sl_pct")
+        assert cards.say("10")
+        text = cards.replies[-1]
+    else:
+        text = cards.tap("strategy:set:vol:sl_pct:10")
+    assert "Stop at -$50.00 (10%)" in plain(text)
+    assert "Current run, margin $200: Stop at -$20.00 (10%)" in plain(text) and find_problems(text) == []
+    assert "next Start" not in text
+    live["run_margin_usd"] = 500.0
+    assert "Current run" not in cards.tap("strategy:set:vol:sl_pct:10")
+
+
+def test_a_take_profit_can_be_turned_off_again(cards):  # noqa: F811
+    cards.save("vol", tp_pct=1.0)
+    cards.tap("strategy:input:vol:tp_pct")
+    assert "`0` to disable" in cards.cards[-1][0]
+    assert cards.say("0") and cards.conf("vol")["tp_pct"] == 0
+    cards.save("vol", tp_pct=1.0)
+    assert "no take profit" in cards.tap("strategy:set:vol:tp_pct:0") and cards.conf("vol")["tp_pct"] == 0
+    assert "strategy:set:vol:tp_pct:0" in cards.buttons()
+    cards.tap("strategy:set:vol:sl_pct:0")       # a Volume run always has a stop loss
+    assert cards.conf("vol")["sl_pct"] == 5.0
+
+
 @pytest.mark.parametrize("lang", ["zh", "fr", "ar", "ru", "ko"])
 def test_the_new_lines_are_translated(lang, monkeypatch):
     from src.nadobro.handlers import strategy_handler as sh
@@ -88,5 +118,6 @@ def test_the_new_lines_are_translated(lang, monkeypatch):
         shown = [sh._vol_exits_usd(200, 5, tp) for tp in (0, 50)]
         texts = [_card(order=115, margin_usd=100.0, tp_pct=tp) for tp in (0.0, 1.0)]
     assert all(a != b for a, b in zip(shown, english)) and not any(find_problems(t) for t in shown)
+    assert not any("Every round trip" in t for t in texts)
     assert "There is no take profit" not in texts[0] and "Order size" not in texts[0]
     assert "The run also ends" not in texts[1]

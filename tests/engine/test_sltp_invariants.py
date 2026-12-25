@@ -2873,16 +2873,18 @@ def test_a_ladder_card_names_the_spread_key_its_engine_reads():
         assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
 
 
-def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
+def test_only_mid_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero():
     """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
-    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
+    refused it. Exactly 0 on Mid is "off", and on Volume's take profit, where none is the
+    default; everything else keeps its minimum. A Volume run always has a stop loss."""
     _needs_the_handlers()
     from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
 
     for field in ("sl_pct", "tp_pct"):
         assert _zero_turns_it_off("mid", field, 0.0)
         assert not _zero_turns_it_off("mid", field, 0.01)
-        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
+        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn"))
+    assert _zero_turns_it_off("vol", "tp_pct", 0.0) and not _zero_turns_it_off("vol", "sl_pct", 0.0)
     assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
     assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
