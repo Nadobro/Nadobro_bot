@@ -346,8 +346,8 @@ def test_sl_and_tp_judge_the_users_net_total_loss():
     repo = Path(__file__).resolve().parents[2]
     src = (repo / "src" / "nadobro" / "strategy" / "bot_runtime.py").read_text()
     assert "pct_net = pct" in src                          # rail judges the net basis
-    assert "pct_net <= -sl_trigger" in src                 # SL on net total loss, buffered
-    assert "pct_net - close_cost >= tp_pct" in src         # TP on net total gain, after the close fee
+    assert "pct_net - 1e-9 <= -sl_trigger" in src          # SL on net total loss, buffered
+    assert "pct_net - close_cost + 1e-9 >= tp_pct" in src  # TP on net total gain, after the close fee
     assert "pct_drawdown" not in src                       # no gross-only stop basis
 
 
@@ -3800,3 +3800,30 @@ def test_a_stop_never_sells_more_than_the_users_part_beside_a_run(monkeypatch, u
     closes, _saved, _notices = _stop_beside_run(monkeypatch, run=0.1, user=user, stop_size=0.1)
     assert [round(c["size"], 9) for c in closes] == ([user] if user else [])
     assert all(c["never_grow"] for c in closes)
+
+
+def test_an_order_from_the_nado_site_is_never_the_runs_to_close(monkeypatch):
+    """ownership-P11: the user opened 0.5 on the Nado site beside a run of 0.08. The bot had
+    no tag for that order, booked it to the run, stopped the run on the user's loss and
+    closed all of it. Behaviour: tests/strategy/test_site_orders.py."""
+    from src.nadobro.quant import user_analytics
+    from src.nadobro.trading import live_session as ls
+    from src.nadobro.venue import nado_sync as ns
+
+    def outside(appendix):
+        return ns._placed_outside({"order": {"appendix": appendix}}, "mainnet")
+
+    monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: 77)
+    ours, trigger = 77 << 48, 1 << 12
+    assert outside("1") and outside(str(5 << 48 | 1)) and outside(str(5 << 48 | trigger | 1))
+    # The bot's own price triggers carry no builder id; without flags nothing is known.
+    assert not any(outside(a) for a in (str(ours | 1), str(trigger | 1), None, "", "x"))
+    monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: None)
+    assert not outside("1")
+
+    # Whatever the venue shows, a stop closes no more than what the run's orders filled.
+    for net in (0.58, 0.5, 0.08, 0.05, 0.0, -0.42):
+        part = ls.proven_part(net, (0.0, 0.0, 0.08))
+        assert abs(part) <= 0.08 and part >= 0
+    assert ls.proven_part(0.58, (0.5, 60000.0, 0.08)) == pytest.approx(0.08)
+

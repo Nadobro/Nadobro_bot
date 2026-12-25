@@ -2171,6 +2171,20 @@ _TEXTS = {
         "ru": "Всего",
         "ko": "합계",
     },
+    "ℹ️ Your {side} {size} {product} position on {network} was not opened by {strategy}, so it was left open. All resting orders on this market were cancelled, including your own take-profit or stop orders: place them again if you need them.": {
+        "zh": "ℹ️ 您在 {network} 上的 {side} {size} {product} 仓位不是由 {strategy} 开立的，因此已保留。该市场的所有挂单均已取消，包括您自己的止盈或止损单：如有需要请重新下单。",
+        "fr": "ℹ️ Votre position {side} {size} {product} sur {network} n'a pas été ouverte par {strategy} et a donc été laissée ouverte. Tous les ordres en attente sur ce marché ont été annulés, y compris vos propres ordres take-profit ou stop : replacez-les si nécessaire.",
+        "ar": "ℹ️ مركزك {side} {size} {product} على {network} لم يفتحه {strategy}، لذلك تُرك مفتوحًا. أُلغيت جميع الأوامر المعلقة في هذا السوق، بما فيها أوامر جني الأرباح أو وقف الخسارة الخاصة بك: ضعها من جديد إذا كنت تحتاجها.",
+        "ru": "ℹ️ Ваша позиция {side} {size} {product} в сети {network} была открыта не {strategy}, поэтому она оставлена открытой. Все отложенные ордера на этом рынке отменены, включая ваши тейк-профит и стоп-ордера: выставьте их снова, если они нужны.",
+        "ko": "ℹ️ {network}의 {side} {size} {product} 포지션은 {strategy}가 연 것이 아니므로 그대로 두었습니다. 이 마켓의 모든 미체결 주문은 직접 설정한 익절/손절 주문을 포함해 취소되었습니다. 필요하면 다시 설정하세요.",
+    },
+    "⚠️ A {side} {size} {product} position on {network} is still open. It could not be confirmed that {strategy} opened it, so it was not closed. All resting orders on this market were cancelled. Check it in Portfolio and close it there if you do not want it.": {
+        "zh": "⚠️ {network} 上仍有一个 {side} {size} {product} 仓位未平。无法确认它是由 {strategy} 开立的，因此没有平仓。该市场的所有挂单均已取消。请在投资组合中查看，如不需要可在那里平仓。",
+        "fr": "⚠️ Une position {side} {size} {product} sur {network} est toujours ouverte. Il n'a pas été possible de confirmer que {strategy} l'a ouverte ; elle n'a donc pas été fermée. Tous les ordres en attente sur ce marché ont été annulés. Vérifiez-la dans Portefeuille et fermez-la si vous n'en voulez pas.",
+        "ar": "⚠️ لا يزال مركز {side} {size} {product} على {network} مفتوحًا. تعذّر التأكد من أن {strategy} هو من فتحه، لذلك لم يُغلق. أُلغيت جميع الأوامر المعلقة في هذا السوق. راجعه في المحفظة وأغلقه من هناك إذا كنت لا تريده.",
+        "ru": "⚠️ Позиция {side} {size} {product} в сети {network} всё ещё открыта. Не удалось подтвердить, что её открыла стратегия {strategy}, поэтому она не закрыта. Все отложенные ордера на этом рынке отменены. Проверьте её в портфеле и закройте там, если она вам не нужна.",
+        "ko": "⚠️ {network}에 {side} {size} {product} 포지션이 아직 열려 있습니다. {strategy}가 연 포지션인지 확인할 수 없어 청산하지 않았습니다. 이 마켓의 모든 미체결 주문은 취소되었습니다. 포트폴리오에서 확인하고 필요 없으면 직접 청산하세요.",
+    },
     "ℹ️ {count} resting {product} order(s) on {network} were not placed by {strategy}, so they were left in place. Check Orders if you want to cancel them.": {
         "zh": "ℹ️ {network} 上有 {count} 个 {product} 挂单不是由 {strategy} 下的，因此已保留。如需取消，请查看订单。",
         "fr": "ℹ️ {count} ordre(s) {product} en attente sur {network} n'ont pas été placés par {strategy} et ont donc été laissés en place. Consultez Ordres si vous souhaitez les annuler.",

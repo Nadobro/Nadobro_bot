@@ -91,5 +91,7 @@ def test_a_run_matching_the_closed_side_still_trips_its_stop(book):
     book.rig.sessions[1]["started_at"] = datetime.fromtimestamp(book.started, timezone.utc)
     book.row(size=0.01, entry=60000.0, mark=59000.0)
     book.rig.venue.mid, book.rig.venue.pos = 59000.0, {2: 0.01}
+    book.rig.mp.setattr(book.rig.mdb, "get_session_live_metrics",
+                        lambda *_a, **_k: {"fills": 1, "own_lots": {2: (0.01, 600.0)}})
     assert book.rail() is False
     assert book.rig.sessions[1]["stop_reason"] == "sl_hit"

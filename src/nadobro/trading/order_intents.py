@@ -255,6 +255,7 @@ def link_digest_intent(
     reduce_only: bool = False,
     kind: str | None = None,
     keep_existing: bool = False,
+    outside: bool = False,
 ) -> bool:
     """Tag an order digest with its ``source`` (and session, when known) so the
     venue match-sync (``nado_sync._back_link_intent``) attributes the fill
@@ -265,7 +266,8 @@ def link_digest_intent(
     closes, manual AND strategy — must leave a digest tag, because an untagged
     fill is indistinguishable from external venue activity. Best-effort: a link
     failure must never fail the order that produced the digest. ``keep_existing``:
-    a tag the order got when it was placed stays as it is.
+    a tag the order got when it was placed stays as it is. ``outside``: the bot did not
+    place this order. The tag only says whose it is, and never lets the bot cancel it.
 
     Returns True when the order is tagged, False otherwise.
     """
@@ -290,7 +292,7 @@ def link_digest_intent(
         value["reduce_only"] = True
     if kind:
         value["kind"] = str(kind)
-    intent_id = f"close:{network}:{digest}"
+    intent_id = f"{'outside' if outside else 'close'}:{network}:{digest}"
     on_conflict = "DO NOTHING" if keep_existing else (
         "DO UPDATE SET order_digest = EXCLUDED.order_digest, value = EXCLUDED.value, updated_at = now()")
     try:

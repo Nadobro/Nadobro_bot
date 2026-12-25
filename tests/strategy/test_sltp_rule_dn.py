@@ -264,3 +264,17 @@ def test_the_fast_poll_takes_a_hedge_only_when_a_limit_is_set(rig, monkeypatch):
         queued.clear()
         asyncio.run(scheduler.tick_sltp_safety())
         assert queued == expected, limits
+
+
+# -- a stop smaller than the run's own fees ---------------------------------------------
+@pytest.mark.parametrize("sl, starts", [(0.1, False), (0.17, False), (0.3, True), (0.0, True)])
+def test_a_stop_its_own_fees_would_trip_is_refused_at_start(dn, sl, starts):
+    """Both legs in and out are 4 x $200 at 4.3bp: $0.34, or 0.17% of the $200."""
+    dn.settings = {"fixed_margin_usd": 200.0, "notional_usd": 50.0, "sl_pct": sl, "tp_pct": 0.0}
+    dn.mp.setattr("src.nadobro.trading.copy_service.copied_products", lambda *_a: set())
+    ok, msg = dn.br.start_user_bot(UID, "dn", "BTC", leverage=1, slippage_pct=1.0)
+    assert ok is starts, msg
+    if not starts:
+        assert msg.startswith(f"Your stop-loss of {sl:g}% of margin is $") and "first $400 order" in msg
+        assert "about $0.34" in msg and "Set the stop-loss above 0.3%" in msg
+        assert dn.sessions == {} and f"strategy_bot:{UID}:{NET}" not in dn.kv

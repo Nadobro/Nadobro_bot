@@ -2122,6 +2122,15 @@ def start_user_bot(
         state["mm_leverage_override"] = float(leverage)
     if strategy != "vol":       # Volume settles its size below
         _fix_run_margin(strategy, state)
+    if strategy == "dn":
+        # As for the grids and Mid: a stop its own fees would trip ends the run at once.
+        # Both legs are sized in dollars, so the check needs no price.
+        from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+
+        fee_ok, fee_msg = sl_fee_floor_verdict(
+            "dn", state, mid=1.0, product=product.upper(), leverage=1.0, network=network)
+        if not fee_ok:
+            return False, fee_msg
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
         mm_ok, mm_msg = _run_mm_start_guard(telegram_id, network, product.upper(), float(state.get("leverage") or leverage or 1.0), state, strategy)
         if not mm_ok:
@@ -2704,8 +2713,20 @@ _LEFT_OPEN_TEXT = (
 )
 
 
+_LEFT_UNSURE_TEXT = (
+    "⚠️ A {side} {size} {product} position on {network} is still open. It could not be confirmed that "
+    "{strategy} opened it, so it was not closed. All resting orders on this market were cancelled. "
+    "Check it in Portfolio and close it there if you do not want it."
+)
+
+
+def _left_open_text(close_res: dict) -> str:
+    return _LEFT_UNSURE_TEXT if close_res.get("left_unsure") else _LEFT_OPEN_TEXT
+
+
 def _left_open_fmt(close_res: dict, network: str, state: dict) -> dict | None:
-    """Fields of ``_LEFT_OPEN_TEXT`` when a stop left another owner's position open."""
+    """Fields of ``_left_open_text`` when a stop left a position open that is not proven
+    to be the run's."""
     left = float(close_res.get("left_open") or 0.0) if isinstance(close_res, dict) else 0.0
     if not left:
         return None
@@ -2876,7 +2897,7 @@ async def _stop_session_steps(
         await report(close_res)
         left_open = _left_open_fmt(close_res, network, state)
         if left_open:
-            await _notify(telegram_id, _LEFT_OPEN_TEXT, **left_open)
+            await _notify(telegram_id, _left_open_text(close_res), **left_open)
         left_orders = _left_orders_fmt(close_res, network, state)
         if left_orders:
             await _notify(telegram_id, _LEFT_ORDERS_TEXT, **left_orders)
@@ -3141,7 +3162,7 @@ def _stop_running_strategy_steps(
         cleanup_ok = bool(close_res.get("success"))
         cleanup_error = None if cleanup_ok else str(close_res.get("error") or "unknown")
         left_open = _left_open_fmt(close_res, network, state)
-        left_open_note = _user_text(_LEFT_OPEN_TEXT, **left_open) if left_open else ""
+        left_open_note = _user_text(_left_open_text(close_res), **left_open) if left_open else ""
         left_orders = _left_orders_fmt(close_res, network, state)
         left_orders_note = _user_text(_LEFT_ORDERS_TEXT, **left_orders) if left_orders else ""
 
@@ -4543,6 +4564,12 @@ def _session_sl_error(pnl: float, pct: float, margin: float) -> str:
     return f"Stopped by session SL: PnL ${pnl:,.2f} ({pct:.2f}% of ${margin:,.2f} margin)."
 
 
+# The archive lists a fill well within this. A position it still cannot explain after that
+# counts in the run's result again: a loss is never hidden for good.
+_FILL_LISTED_SECONDS = 60.0
+_beyond_since: dict[int, float] = {}         # session id -> when its position first was unexplained
+
+
 async def _evaluate_session_pnl_rail(
     telegram_id: int,
     network: str,
@@ -4629,6 +4656,18 @@ async def _evaluate_session_pnl_rail(
         get_live_session_snapshot, telegram_id, network, sess,
         state=state, client=client,
     )
+    if not snap.get("beyond_fills"):
+        _beyond_since.pop(sess.get("id"), None)
+    elif time.time() - _beyond_since.setdefault(sess.get("id"), time.time()) < _FILL_LISTED_SECONDS:
+        # A fill of the run's, or a position the user just opened on the Nado site? The
+        # newest fills say. When they show neither, the archive is a moment behind or was
+        # not read: until it must have caught up, the run is judged on what is known to be
+        # its own.
+        from src.nadobro.venue.nado_sync import record_new_fills
+
+        await run_blocking(record_new_fills, client, telegram_id, network, int(snap["product_id"]))
+        snap = await run_blocking(
+            get_live_session_snapshot, telegram_id, network, sess, state=state, client=client, fills_read=True)
     from src.nadobro.strategy.engine_runtime import note_run_venue_position
     note_run_venue_position(telegram_id, network, strategy, snap)
     if float(snap.get("margin") or 0.0) <= 0:
@@ -4683,9 +4722,10 @@ async def _evaluate_session_pnl_rail(
             telegram_id, network, strategy, sess.get("id"),
         )
         return None
-    if not reason and sl_pct > 0 and pct_net <= -sl_trigger:
+    # 1e-9: exactly -$10.00 or +$100.00 counts, whatever the last digit of the sum is.
+    if not reason and sl_pct > 0 and pct_net - 1e-9 <= -sl_trigger:
         reason = "sl_hit"
-    elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost >= tp_pct:
+    elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost + 1e-9 >= tp_pct:
         # Never on an estimate: profit is only taken on a position actually read.
         # Symmetric: the TP also clears NET (profit is what the user actually nets)
         # — including the flatten's own fee (GRIDFAM-2026-09-27-SL-CLOSE-FEE).

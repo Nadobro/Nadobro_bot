@@ -64,7 +64,7 @@ class Run:
         monkeypatch.setattr(bot_runtime, "_runtime_loop", None)
         monkeypatch.setattr(engine_runtime, "note_run_venue_position", lambda *_a: None)
 
-    def fill(self, base, price, fee, *, minutes=270, owner="run", known=True, builder=None):
+    def fill(self, base, price, fee, *, minutes=270, owner="run", known=True, builder=None, appendix=None):
         """A fill on the venue; ``known=False``: the bot has not recorded it yet;
         ``owner=None``: of an order the bot has no tag for."""
         from src.nadobro.venue import nado_sync
@@ -80,11 +80,14 @@ class Run:
             self.execute("INSERT INTO order_intents (intent_id, status, value, order_digest) VALUES (%s, 'filled', %s::jsonb, %s)",
                          (f"t:{digest}", json.dumps({**tag, "product_id": PID}), digest))
         x18 = 10 ** 18
+        if appendix is None and builder is not None:        # the venue signs it into the order's flags
+            appendix = str(builder << 48 | 1)
         nado_sync._write_matches(UID, NET, [{
             "submission_idx": str(990_881_000 + self.seq), "product_id": PID, "product_name": "BTC-PERP",
             "digest": digest, "base_filled": str(round(base * 1e9) * 10 ** 9),
             "quote_filled": str(round((-base * price - fee) * 1e9) * 10 ** 9), "fee": str(int(fee * x18)),
-            "timestamp": int((NOW - timedelta(minutes=minutes)).timestamp()), "isolated": False, "builder_id": builder}])
+            "timestamp": int((NOW - timedelta(minutes=minutes)).timestamp()), "isolated": False, "builder_id": builder,
+            "order": {"digest": digest, "appendix": appendix}}])
 
     def funding(self, amount, *, minutes=60, charged=None):
         from src.nadobro.venue import nado_sync
@@ -127,7 +130,7 @@ class Run:
     def rail(self):
         """One pass of the real rail; the reason it stopped the run with, or None."""
         self.stops.clear()
-        asyncio.run(self.br._run_sltp_safety_rails(UID, NET, self.state, "grid", "BTC", self.venue))
+        asyncio.run(self.br._run_sltp_safety_rails(UID, NET, self.state, self.state["strategy"], "BTC", self.venue))
         return self.stops[0] if self.stops else None
 
     def price_for(self, result, costs):
@@ -387,3 +390,74 @@ def test_a_payment_that_arrives_after_the_stop_still_reaches_the_run(run):
     run.funding(1.5, minutes=30)
     run.funding(1.0, minutes=10)                        # after the run
     assert run.session()["total_funding_paid"] == pytest.approx(1.5)
+
+
+# -- a trade the user makes on the Nado site meanwhile ----------------------------------
+@pytest.fixture
+def ours(monkeypatch):
+    monkeypatch.setattr("src.nadobro.quant.user_analytics.our_builder_id", lambda *_a: 77)
+
+
+@pytest.mark.parametrize("source", ("cross", "live"))
+@pytest.mark.parametrize("theirs", (0.5, -0.5))
+def test_a_position_opened_on_the_nado_site_is_not_the_runs(run, ours, source, theirs):
+    run.fill(SIZE, ENTRY, FEE)
+    run.fill(theirs, ENTRY, 0.0, owner=None, builder=0, minutes=100)
+    for mid in (ENTRY - 20, ENTRY + 300):               # -$10 and +$150 on the user's own
+        _arrange(run, source, mid)
+        snap = run.snap()
+        assert snap["net_base"] == pytest.approx(SIZE) and snap["foreign_size"] == pytest.approx(theirs)
+        assert snap["session_pnl_net"] == pytest.approx(SIZE * (mid - ENTRY) - FEE)
+        assert run.rail() is None
+
+
+def test_the_funding_of_that_position_is_not_the_runs(run, ours):
+    run.fill(SIZE, ENTRY, 0.0)
+    run.fill(0.92, ENTRY, 0.0, owner=None, builder=0, minutes=100)
+    run.funding(10.0)
+    assert run.session()["total_funding_paid"] == pytest.approx(0.8)
+
+
+def test_closing_the_run_on_the_nado_site_is_the_runs_result(run, ours):
+    run.fill(SIZE, ENTRY, FEE)
+    run.fill(-SIZE, ENTRY - 1000, FEE, owner=None, builder=0, minutes=100)
+    _arrange(run, "live", ENTRY - 1000)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-80.0 - 2 * FEE)
+    assert run.rail() == "sl_hit"
+
+
+def test_a_run_closed_there_does_not_get_the_users_next_position(run, ours):
+    run.fill(SIZE, ENTRY, FEE)
+    run.fill(-SIZE, ENTRY, 0.0, owner=None, builder=0, minutes=100)
+    run.fill(0.5, ENTRY, 0.0, owner=None, builder=0, minutes=90)
+    _arrange(run, "live", ENTRY - 200)                  # -$100 on the user's own
+    snap = run.snap()
+    assert snap["net_base"] == pytest.approx(0.0) and snap["session_pnl_net"] == pytest.approx(-FEE)
+    assert run.rail() is None
+
+
+def test_unreadable_funding_is_not_a_run_without_funding(run, monkeypatch):
+    """The refresh of the session totals wrote a zero over it first."""
+    from src.nadobro.models import database as db
+
+    run.fill(SIZE, ENTRY, FEE)
+    run.funding(4.0)
+
+    def unreadable(*_a):
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(db, "_run_funding", unreadable)
+    db.rollup_session_from_trades(run.sid, NET)
+    db.rollup_engine_session_pnl_funding(run.sid, NET)
+    assert run.session()["total_funding_paid"] == pytest.approx(4.0)
+
+
+def test_a_rung_of_the_run_whose_tag_is_lost_stays_the_runs(run, ours):
+    """Reverse Grid enters with price triggers, and those carry no builder id."""
+    run.execute("UPDATE strategy_sessions SET strategy = 'rgrid' WHERE id = %s", (run.sid,))
+    run.state["strategy"] = "rgrid"
+    run.fill(SIZE, ENTRY, FEE)
+    run.fill(SIZE, ENTRY, FEE, owner=None, builder=0, appendix=str(1 | 1 << 12), minutes=100)
+    _arrange(run, "live", ENTRY - 100)
+    assert run.snap()["net_base"] == pytest.approx(2 * SIZE)
+    assert run.rail() == "sl_hit"                       # -$16 - $6.88
