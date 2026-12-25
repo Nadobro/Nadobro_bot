@@ -344,7 +344,7 @@ def _short_wallet(address) -> str:
     return f"{text[:6]}...{text[-4:]}" if len(text) > 12 else text
 
 
-def _on_other_wallet(user_id: int, recorded) -> bool:
+def on_other_wallet(user_id: int, recorded) -> bool:
     """Whether ``recorded`` (a mirror's wallet) is not the one linked now. Compares the
     main address, never the signer: a new key for the same wallet is the same wallet.
     Nothing recorded (older rows) is unknown: False. Raises when the user is unreadable."""
@@ -360,7 +360,7 @@ def _end_if_wallet_changed(mirror: dict) -> Optional[str]:
     """End a mirror whose wallet is no longer linked: nothing is sent, no PnL is booked.
     Returns the message for the user, or None when the wallet is still the right one."""
     user_id, wallet = mirror["user_id"], mirror.get("follower_address")
-    if not _on_other_wallet(user_id, wallet):
+    if not on_other_wallet(user_id, wallet):
         return None
     mirror_id = int(mirror["id"])
     left = []
@@ -776,7 +776,7 @@ def resume_copy(telegram_id: int, mirror_id: int) -> tuple[bool, str]:
     if is_trading_paused():
         return False, "Trading is temporarily paused by admin controls."
     wallet = mirror.get("follower_address")
-    if _on_other_wallet(telegram_id, wallet):
+    if on_other_wallet(telegram_id, wallet):
         return False, _user_text(
             telegram_id,
             "This copy was started on wallet {wallet} and a different wallet is linked now. "
@@ -864,6 +864,9 @@ def get_user_copies(telegram_id: int, network: str = None) -> list[dict]:
             ),
             "strategy_session_id": m.get("strategy_session_id"),
             "open_positions": len(open_positions),
+            # The fee of closing them now, as the SL and TP rail counts it.
+            "close_fee_usd": close_fee_rate() * sum(
+                float(p.get("size") or 0.0) * float(p.get("entry_price") or 0.0) for p in open_positions or []),
             "paused": bool(m.get("paused")),
             "stop_requested": bool(m.get("stop_requested")),
             "network": m.get("network", "mainnet"),
@@ -882,7 +885,7 @@ def _flatten_mirror_positions(
 ) -> tuple[int, float, float, list[str]]:
     """Close every tracked copy. ``venue``: the positions read of this poll, if there is one."""
     mirror = get_copy_mirror(mirror_id) or {}
-    if _on_other_wallet(user_id, mirror.get("follower_address")):
+    if on_other_wallet(user_id, mirror.get("follower_address")):
         # Re-linked since the caller looked; the next poll ends the mirror.
         return 0, 0.0, 0.0, ["a different wallet is linked now — nothing was closed"]
     session_id = mirror.get("strategy_session_id")
@@ -1199,7 +1202,7 @@ async def _poll_all_mirrors():
                 continue
             await _resolve_pending_maker_opens_for_mirror(mirror)
             if any(o["mirror_id"] == mirror_id for o in list(_ROW_ORDERS.values())) and not await run_blocking(
-                _on_other_wallet, mirror["user_id"], mirror.get("follower_address")
+                on_other_wallet, mirror["user_id"], mirror.get("follower_address")
             ):
                 rows = {cp["product_id"]: cp for cp in await run_blocking(get_open_copy_positions, mirror_id) or []}
                 client, venue = await run_blocking(
@@ -2639,7 +2642,7 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
             continue
         pid = key[1]
         wallet = pending.get("follower_address") or mirror.get("follower_address")
-        if await run_blocking(_on_other_wallet, user_id, wallet):
+        if await run_blocking(on_other_wallet, user_id, wallet):
             # The order is on a wallet this key cannot act for.
             await run_blocking(_pop_pending_maker_open, mirror_id, pid)
             await _tell_open_unresolved(user_id, pending, pid, wallet)

@@ -19,6 +19,12 @@ WORDS: dict[str, dict[str, str]] = {
     "One bot at a time. Copy trading can run beside it.": {"zh": "一次只能运行一个机器人，跟单交易可以同时运行。", "fr": "Un seul bot à la fois. Le copy trading peut tourner en parallèle.", "ar": "بوت واحد في كل مرة. ويمكن تشغيل نسخ التداول إلى جانبه.", "ru": "Одновременно работает один бот. Копитрейдинг может идти параллельно.", "ko": "봇은 한 번에 하나만 실행됩니다. 카피 트레이딩은 함께 실행할 수 있습니다."},
     "Volume": {"zh": "Volume", "fr": "Volume", "ar": "Volume", "ru": "Volume", "ko": "Volume"},
     "Delta Neutral": {"zh": "Delta Neutral", "fr": "Delta Neutral", "ar": "Delta Neutral", "ru": "Delta Neutral", "ko": "Delta Neutral"},
+    "You are on another network now, so copying was not resumed.": {
+        "zh": "你现在处于另一个网络，因此没有恢复跟单。",
+        "fr": "Vous êtes maintenant sur un autre réseau, la copie n'a donc pas repris.",
+        "ar": "أنت الآن على شبكة أخرى، لذلك لم يُستأنف النسخ.",
+        "ru": "Вы сейчас в другой сети, поэтому копирование не возобновлено.",
+        "ko": "지금 다른 네트워크에 있어 카피를 재개하지 않았습니다."},
     "Copy trading": {"zh": "跟单交易", "fr": "Copy trading", "ar": "نسخ التداول", "ru": "Копитрейдинг", "ko": "카피 트레이딩"},
 
     # ── shared by the three ──

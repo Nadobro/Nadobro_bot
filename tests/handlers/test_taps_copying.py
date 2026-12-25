@@ -1,6 +1,7 @@
 """The copy trading pages: whom to copy, the limits, the start, and the copies that run."""
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ OTHER = "0x" + "d2" * 20
 
 @pytest.fixture
 def copies(rig, monkeypatch):  # noqa: F811
+    from src.nadobro.models import database
     from src.nadobro.trading import copy_discovery, copy_service
     from src.nadobro.users import admin_service
 
@@ -25,7 +27,7 @@ def copies(rig, monkeypatch):  # noqa: F811
             "mirror_id": mirror, "wallet": wallet, "network": "mainnet", "margin_per_trade": 100.0, "max_leverage": 10.0,
             "cumulative_stop_loss_pct": 20.0, "cumulative_take_profit_pct": 0.0, "total_allocated_usd": 500.0,
             "net_pnl": -12.5, "open_positions": 2, "paused": False, "stop_requested": False,
-            "created_at": 1_700_000_000, "checked_at": 1_700_000_100, **more})
+            "created_at": 1_700_000_000, "checked_at": time.time(), "close_fee_usd": 0.5, **more})
 
     def does(name, change=lambda *a, **k: None):
         def called(*args, **kwargs):
@@ -45,7 +47,8 @@ def copies(rig, monkeypatch):  # noqa: F811
     def set_to(**values):
         return lambda _uid, mirror, *_a: next(c for c in rig.copies if c["mirror_id"] == mirror).update(values)
 
-    rig.add = add
+    rig.add, rig.wallet_of_copy = add, OWN
+    monkeypatch.setattr(database, "get_copy_mirror", lambda _id: {"follower_address": rig.wallet_of_copy})
     monkeypatch.setattr(copy_service, "get_user_copies", listed)
     monkeypatch.setattr(copy_service, "add_trader", lambda *_a, **_k: (True, "ok", 7))
     monkeypatch.setattr(copy_service, "get_available_traders", lambda *_a: [{"id": 7, "wallet": WHO}])
@@ -131,6 +134,16 @@ def test_a_typed_limit(copies, page, text, field, value):
     draft = copies.ctx.user_data["copy_setup"]
     assert float(getattr(draft, field)) == (float(getattr(before, field)) if value is None else value)
     assert not copies.chat
+
+
+def test_typed_limits_with_many_decimals_start_as_they_are_shown(copies):
+    copies.tap(f"copy:lb:follow:{WHO}")
+    for page, text in (("total", "999999.987654"), ("trade", "4999.987654"), ("lev", "39.87654"), ("sl", "99.98%"), ("tp", "199.98%")):
+        copies.tap(f"x:copy:{page}")
+        copies.say(text)
+    copies.tap(copies.button("x:copy:go:"))
+    (_name, _args, given), = copies.calls
+    assert (given["total_allocated_usd"], given["margin_per_trade"], given["max_leverage"]) == (999999.99, 4999.99, 39.9)
 
 
 def test_nothing_below_the_smallest_trade_of_the_service_is_offered(copies):
@@ -226,6 +239,29 @@ def test_a_paused_copy_says_that_its_stop_loss_is_not_checked(copies):
     assert _names(copies) == ["pause_copy", "resume_copy"] and "not checked" not in copies.text
 
 
+def test_a_resume_works_only_on_the_network_of_its_button(copies):
+    copies.add(paused=True)
+    copies.network = "testnet"
+    assert "another network" in copies.tap("x:copy:resume:m:9") and not copies.calls
+    copies.network = "mainnet"
+    copies.tap("x:copy:resume:m:9")
+    assert _names(copies) == ["resume_copy"]
+
+
+@pytest.mark.parametrize("checked", [None, 1_700_000_100])
+def test_open_copies_that_nobody_values_have_no_known_result(copies, checked):
+    copies.add(net_pnl=0.0, checked_at=checked)
+    for data in ("copy:hub", "x:copy:run:9", "x:copy:stop:m:9"):
+        assert "loading" in copies.tap(data) and "$0.00" not in copies.text and "Updated" not in copies.text
+    copies.copies[0].update(open_positions=0, net_pnl=-3.0)
+    assert "$3.00" in copies.tap("x:copy:run:9"), "with nothing open the result is final"
+
+
+def test_the_check_before_a_stop_counts_the_fee_of_closing(copies):
+    copies.add()
+    assert "−$13.00" in copies.tap("x:copy:stop:m:9")
+
+
 def test_a_resume_that_is_refused_is_said(copies):
     copies.add(paused=True)
     copies.answer = (False, "Not while the wallet is not linked.")
@@ -266,6 +302,26 @@ def test_a_stop_that_is_not_done_never_says_stopped(copies, answer, kept, monkey
     assert copies.photos == 0
     assert ("is stopping" in copies.text) is kept
     assert ("x:copy:stopok:m:9" in copies.buttons.values()) is not kept, "nothing tries again: the user can"
+
+
+def test_a_stop_on_a_wallet_that_is_no_longer_linked_closed_nothing(copies):
+    copies.add()
+    copies.wallet_of_copy = OTHER
+    copies.tap("x:copy:stopok:m:9")
+    assert "Nothing was closed" in copies.text and "copies are closed" not in copies.text and not copies.photos
+
+
+def test_a_copy_that_ended_before_its_stop_shows_its_result(copies, monkeypatch):
+    from src.nadobro.trading import copy_service
+
+    def ended(*_a):
+        copies.copies.clear()
+        return False, "Mirror already stopped."
+
+    copies.add()
+    monkeypatch.setattr(copy_service, "stop_copy", ended)
+    copies.tap("x:copy:stopok:m:9")
+    assert copies.photos == 1 and "$13.00" in copies.text
 
 
 def test_a_failed_stop_whose_state_cannot_be_read_says_so(copies):
