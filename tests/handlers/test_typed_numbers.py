@@ -30,7 +30,7 @@ def test_normalize_numbers(typed, read):
 def test_dollars_are_never_coins(text, usd):
     got = trade(text)
     assert got["size"] is None and got["size_usd"] == usd
-    assert got["missing"] == ["size in coins"]
+    assert got["missing"] == [], "the ticket works out the coins"
     assert manage(text) is None  # and it never turns into a stop on an open position
 
 

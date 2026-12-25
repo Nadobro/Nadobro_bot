@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -117,7 +118,7 @@ def test_the_ticket_is_filled_in_page_by_page(app):
 
 
 def test_changing_the_side_keeps_a_percent_and_drops_a_price(app):
-    _walk(app, START, "Take profit: Off", "say 2200", "Save $2,200", "Long")
+    _walk(app, START, "Take profit: Off", "say 2200", "Save $2,200", "✓ Long")
     d = app.ctx.user_data[taps.DRAFT]
     assert d.tp == ("price", 2200.0), "the same side again changes nothing"
     assert "$2,133.30" in _walk(app, "Short")
@@ -521,23 +522,20 @@ def test_close_all_asks_then_closes_everything(held):
 def test_the_result_is_the_pnl_card_with_nados_figures(held, monkeypatch):
     from src.nadobro.portfolio import pnl_card_builder, pnl_card_type_a
 
-    sent = []
-
-    async def photo(self, **kwargs):
-        sent.append(kwargs)
-
+    photo = AsyncMock()
     monkeypatch.setattr(rig._Message, "reply_photo", photo, raising=False)
     monkeypatch.setattr(pnl_card_builder, "build_venue_position_card_data", lambda uid, net, row_id: {"id": (uid, net, row_id)})
     monkeypatch.setattr(pnl_card_type_a, "generate_type_a_card", lambda data: b"png" if data["id"] == (UID, TESTNET, 77) else None)
     held.market.window = {"id": 77, "realized_pnl": 12.5, "open_fee": 0.5, "close_fee": 0.5}
     held.answers["close_position"] = lambda *_a, **_k: held.market.exits.clear() or {"success": True, "cancelled": 0.5}
     _walk(held, "x:tr:shut:t:ETH:all:any")
-    caption, = [re.sub(r"<[^>]+>", "", s["caption"]) for s in sent]
-    assert "$11.50" in caption and "ETH" in caption and sent[0]["photo"].read() == b"png"
+    sent, = [call.kwargs for call in photo.await_args_list]
+    caption = re.sub(r"<[^>]+>", "", sent["caption"])
+    assert "$11.50" in caption and "ETH" in caption and sent["photo"].read() == b"png"
     monkeypatch.setattr(pnl_card_type_a, "generate_type_a_card", _boom)
     held.market.positions[TESTNET] = {"ETH": 0.5}
     assert "$11.50" in _walk(held, "x:tr:shut:t:ETH:all:any"), "the figures come without the picture"
-    assert len(sent) == 1
+    assert photo.await_count == 1
 
 
 def test_close_half_keeps_the_other_orders_and_the_stop(held):

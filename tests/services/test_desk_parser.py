@@ -335,3 +335,9 @@ def test_a_spot_buy_below_the_venue_minimum_is_refused_not_grown():
 def test_a_question_about_buying_is_not_a_desk_plan():
     assert _real("should I buy ETH on spot now?").not_trade is True
     assert _real("is it a good time to buy $200 of BTC").not_trade is True
+
+
+@pytest.mark.parametrize("unit", ["usdc", "USDC", "usdt", "usdt0", "usd", "dollars"])
+def test_a_typed_amount_in_dollars_is_never_coins(unit):
+    p = parse(f"long btc 100 {unit} at 5x").plan
+    assert float(p.size_quote) == 100 and not p.size_base
