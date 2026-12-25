@@ -346,8 +346,8 @@ def test_sl_and_tp_judge_the_users_net_total_loss():
     repo = Path(__file__).resolve().parents[2]
     src = (repo / "src" / "nadobro" / "strategy" / "bot_runtime.py").read_text()
     assert "pct_net = pct" in src                          # rail judges the net basis
-    assert "pct_net <= -sl_trigger" in src                 # SL on net total loss, buffered
-    assert "pct_net - close_cost >= tp_pct" in src         # TP on net total gain, after the close fee
+    assert "pct_net - 1e-9 <= -sl_trigger" in src          # SL on net total loss, buffered
+    assert "pct_net - close_cost + 1e-9 >= tp_pct" in src  # TP on net total gain, after the close fee
     assert "pct_drawdown" not in src                       # no gross-only stop basis
 
 

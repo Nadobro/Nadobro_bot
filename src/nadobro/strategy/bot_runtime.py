@@ -2114,6 +2114,15 @@ def start_user_bot(
         state["mm_leverage_override"] = float(leverage)
     if strategy != "vol":       # Volume settles its size below
         _fix_run_margin(strategy, state)
+    if strategy == "dn":
+        # As for the grids and Mid: a stop its own fees would trip ends the run at once.
+        # Both legs are sized in dollars, so the check needs no price.
+        from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+
+        fee_ok, fee_msg = sl_fee_floor_verdict(
+            "dn", state, mid=1.0, product=product.upper(), leverage=1.0, network=network)
+        if not fee_ok:
+            return False, fee_msg
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
         mm_ok, mm_msg = _run_mm_start_guard(telegram_id, network, product.upper(), float(state.get("leverage") or leverage or 1.0), state, strategy)
         if not mm_ok:
@@ -4599,9 +4608,10 @@ async def _evaluate_session_pnl_rail(
     # Both barriers disarmed AND not near liquidation -> nothing to enforce.
     if not reason and sl_pct <= 0 and tp_pct <= 0:
         return None
-    if not reason and sl_pct > 0 and pct_net <= -sl_trigger:
+    # 1e-9: exactly -$10.00 or +$100.00 counts, whatever the last digit of the sum is.
+    if not reason and sl_pct > 0 and pct_net - 1e-9 <= -sl_trigger:
         reason = "sl_hit"
-    elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost >= tp_pct:
+    elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost + 1e-9 >= tp_pct:
         # Never on an estimate: profit is only taken on a position actually read.
         # Symmetric: the TP also clears NET (profit is what the user actually nets)
         # — including the flatten's own fee (GRIDFAM-2026-09-27-SL-CLOSE-FEE).

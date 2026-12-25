@@ -16,13 +16,17 @@ logger = logging.getLogger(__name__)
 def first_order_notional_usd(configs: dict) -> float:
     """Notional of ONE order the mapped engine config will place: the
     per-order size for quote/trigger ladders, else the grid's total split over
-    its levels (``grid_executor`` caps each level at total / levels)."""
+    its levels (``grid_executor`` caps each level at total / levels). Delta Neutral opens
+    its two legs together, so there it is both of them."""
     def _num(key: str) -> float:
         try:
             return float(configs.get(key) or 0.0)
         except (TypeError, ValueError):
             return 0.0
 
+    leg = _num("leg_amount_quote")
+    if leg > 0:
+        return leg * (1.0 + _num("hedge_ratio"))
     per_order = _num("order_amount_quote")
     if per_order > 0:
         # Mid and the fill-anchored grid carry the whole SIDE here and split it
@@ -44,7 +48,7 @@ def sl_fee_floor_verdict(
     from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct, session_margin_usd
 
     sl_pct = float(effective_sl_tp_pct(strategy, state)[0] or 0.0)
-    margin = float(session_margin_usd(state) or 0.0)
+    margin = float(session_margin_usd(state, strategy) or 0.0)
     if sl_pct <= 0 or margin <= 0 or float(mid or 0.0) <= 0:
         return True, ""
     try:
