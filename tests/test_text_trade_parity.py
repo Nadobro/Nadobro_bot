@@ -5,7 +5,6 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
-from src.nadobro.handlers.formatters import build_trade_preview_text
 from src.nadobro.handlers.intent_handlers import _reply_md_safe
 
 
@@ -25,21 +24,6 @@ class _FakeMessage:
 
 
 class TextTradeParityTests(unittest.TestCase):
-    def test_trade_preview_escapes_localized_est_margin_label(self):
-        preview = build_trade_preview_text(
-            action="short",
-            product="XAG",
-            size=2.0,
-            price=31.25,
-            leverage=10,
-            est_margin=6.25,
-            tp=29.0,
-            sl=33.5,
-        )
-        self.assertIn("*Est\\. Margin:*", preview)
-        self.assertIn("Take Profit", preview)
-        self.assertIn("Stop Loss", preview)
-
     def test_reply_md_safe_falls_back_to_plain_text(self):
         msg = _FakeMessage()
         asyncio.run(_reply_md_safe(msg, "Test *Est\\. Margin:* value"))

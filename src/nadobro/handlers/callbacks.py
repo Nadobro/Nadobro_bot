@@ -9,7 +9,6 @@ from src.nadobro.i18n import language_context, get_user_language, localize_text,
 from src.nadobro.handlers.formatters import (
     escape_md, fmt_alert_menu_intro, fmt_alert_product_prompt, fmt_alert_target_prompt,
     fmt_close_all_confirm, fmt_dashboard_home, fmt_mode_view, fmt_positions,
-    fmt_trade_preview, fmt_trade_result,
     fmt_wallet_balance_card, fmt_wallet_balance_error, fmt_wallet_connect_card,
     fmt_wallet_info, fmt_alerts, fmt_portfolio, fmt_wallet_revoke_steps_card, fmt_network_switch_result,
     fmt_settings, fmt_help, fmt_price, fmt_points_dashboard,
@@ -17,8 +16,7 @@ from src.nadobro.handlers.formatters import (
     fmt_referral_dashboard, fmt_getting_started,
 )
 from src.nadobro.handlers.keyboards import (
-    persistent_menu_kb, trade_product_kb, trade_size_kb, trade_leverage_kb,
-    trade_confirm_kb, positions_kb, wallet_kb, wallet_kb_not_linked, wallet_revoke_confirm_kb, alerts_kb,
+    persistent_menu_kb, positions_kb, wallet_kb, wallet_kb_not_linked, wallet_revoke_confirm_kb, alerts_kb,
     alert_product_kb, alert_condition_kb, alert_delete_kb, settings_kb, settings_leverage_kb,
     settings_slippage_kb, settings_language_kb, close_product_kb, confirm_close_all_kb, back_kb,
     risk_profile_kb, strategy_hub_kb, strategy_action_kb, strategy_product_picker_kb,
@@ -30,8 +28,8 @@ from src.nadobro.handlers.keyboards import (
     copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_admin_menu_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
+from src.nadobro.handlers.taps import trade as trade_tap
 from src.nadobro.handlers.taps.router import route
-from src.nadobro.handlers.trade_card import handle_trade_card_callback, open_trade_card_from_callback
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.wallet_view import build_wallet_view_payload
 from src.nadobro.handlers.home_card import (
@@ -45,7 +43,7 @@ from src.nadobro.handlers.state_reset import (
 )
 from src.nadobro.handlers.network_guard import active_network, network_of, refuse_query, same_network, unbind_cb
 from src.nadobro.users.user_service import (
-    get_or_create_user, get_user_nado_client, get_user_readonly_client, get_user_wallet_info,
+    get_or_create_user, get_user_nado_client, get_user_wallet_info,
     get_user, remove_user_private_key, ensure_active_wallet_ready, update_user_language,
 )
 from src.nadobro.strategy.network_switch import switch_network
@@ -84,8 +82,6 @@ from src.nadobro.config import (
     get_dn_pair,
     get_dn_products,
     get_perp_products,
-    get_product_id,
-    get_product_max_leverage,
     get_product_name,
     get_spot_product_id,
     list_volume_spot_product_names,
@@ -252,25 +248,16 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
             from src.nadobro.handlers.resources_handler import handle_resources_callback
 
             await handle_resources_callback(query, context)
+        elif data == "nav:trade" or data == "cancel_trade" or data.startswith(
+            ("card:trade:", "product:", "size:", "leverage:", "exec_trade:", "trade:long", "trade:short", "trade:limit_")
+        ):
+            await trade_tap.old_button(context, query, data, telegram_id)
         elif data.startswith("nav:"):
             await _handle_nav(query, data, telegram_id, context)
-        elif data.startswith("card:trade:"):
-            await handle_trade_card_callback(update, context, telegram_id, data)
         elif data.startswith("onboarding:"):
             await _handle_onboarding(query, data, telegram_id, context)
         elif data.startswith("trade:"):
             await _handle_trade(query, data, telegram_id, context)
-        elif data.startswith("product:"):
-            await _handle_product(query, data, telegram_id, context)
-        elif data.startswith("size:"):
-            await _handle_size(query, data, telegram_id, context)
-        elif data.startswith("leverage:"):
-            await _handle_leverage(query, data, telegram_id, context)
-        elif data.startswith("exec_trade:"):
-            await _handle_exec_trade(query, data, telegram_id, context)
-        elif data == "cancel_trade":
-            context.user_data.pop("pending_trade", None)
-            await _show_dashboard(query, telegram_id)
         elif data.startswith("pos:"):
             await _handle_positions(query, data, telegram_id, context)
         elif data.startswith("portfolio:"):
@@ -486,19 +473,6 @@ async def _handle_nav(query, data, telegram_id, context=None):
             reply_markup=mode_kb(current_network),
             label=escape_md(network_label),
         )
-    elif target == "trade" and context is not None:
-        if not is_new_onboarding_complete(telegram_id):
-            await _edit_loc(query,
-                "⚠️ Complete setup first \\(language \\+ accept terms\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("▶ Complete setup", callback_data="onboarding:resume")],
-                    [InlineKeyboardButton("Exit", callback_data="nav:main")],
-                ]),
-            )
-            return
-        if await open_trade_card_from_callback(query, context, telegram_id):
-            return
     elif target == "ask_nado" and context is not None:
         context.user_data["pending_question"] = True
         await _edit_loc(query,
@@ -593,11 +567,10 @@ async def _handle_trade(query, data, telegram_id, context):
     data, built_network = unbind_cb(data)
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
-    needs_wallet = action in ("long", "short", "limit_long", "limit_short")
     readiness = await run_blocking(
         check_trading_readiness,
         telegram_id,
-        require_wallet=needs_wallet,
+        require_wallet=False,
         block_when_paused=False,
     )
     if not readiness.ok:
@@ -606,26 +579,7 @@ async def _handle_trade(query, data, telegram_id, context):
     user = await run_blocking(get_user, telegram_id)
     network = user.network_mode.value if user else "mainnet"
 
-    if action in ("long", "short"):
-        action_label = "🟢 BUY / LONG" if action == "long" else "🔴 SELL / SHORT"
-        await _edit_loc(query,
-            "*{label}*\n\n{select_product}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_product_kb(action, network=network),
-            label=escape_md(action_label),
-            select_product=localize_text("Select a product:", get_active_language()),
-        )
-    elif action in ("limit_long", "limit_short"):
-        context.user_data["pending_trade"] = {"action": action, "step": "product_select", "network": network}
-        action_label = "LIMIT LONG" if action == "limit_long" else "LIMIT SHORT"
-        await _edit_loc(query, 
-            "*{label}*\n\n{select_product}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_product_kb(action, network=network),
-            label=escape_md(action_label),
-            select_product=localize_text("Select a product:", get_active_language()),
-        )
-    elif action == "close":
+    if action == "close":
         await _edit_loc(query, 
             "*Close Position*\n\nSelect the product to close:",
             parse_mode=ParseMode.MARKDOWN_V2,
@@ -651,201 +605,6 @@ async def _handle_trade(query, data, telegram_id, context):
             reply_markup=confirm_close_all_kb(network=built_network),
         )
 
-
-
-async def _handle_product(query, data, telegram_id, context):
-    parts = data.split(":")
-    if len(parts) < 3:
-        return
-
-    action = parts[1]
-    product = parts[2]
-
-    if action in ("limit_long", "limit_short"):
-        context.user_data["pending_trade"] = {
-            "action": action,
-            "product": product,
-            "step": "limit_input",
-            # PREVIEW-NETWORK-BIND: checked before the typed size/price is priced.
-            "network": await active_network(telegram_id),
-        }
-        _lang = get_active_language()
-        await _edit_loc(query, 
-            "*{label} {product}*\n\n{enter_size_price}\n{example}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=back_kb(),
-            label=escape_md(action.replace('_', ' ').upper()),
-            product=escape_md(product),
-            enter_size_price=localize_text("Enter size and price:", _lang),
-            example=localize_text("Example: `0\\.01 95000`", _lang),
-        )
-        return
-
-    action_label = "LONG" if action == "long" else "SHORT"
-    await _edit_loc(query, 
-        "*{label} {product}\\-PERP*\n\n{select_size}",
-        parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=trade_size_kb(product, action),
-        label=escape_md(action_label),
-        product=escape_md(product),
-        select_size=localize_text("Select trade size:", get_active_language()),
-    )
-
-
-async def _handle_size(query, data, telegram_id, context):
-    parts = data.split(":")
-    if len(parts) < 4:
-        return
-
-    action = parts[1]
-    product = parts[2]
-    size_str = parts[3]
-
-    if size_str == "custom":
-        context.user_data["pending_trade"] = {
-            "action": action,
-            "product": product,
-            "step": "custom_size",
-            # PREVIEW-NETWORK-BIND: checked before the typed size is priced.
-            "network": await active_network(telegram_id),
-        }
-        _lang = get_active_language()
-        await _edit_loc(query, 
-            "*{label} {product}\\-PERP*\n\n{prompt}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=back_kb(),
-            label=escape_md(action.upper()),
-            product=escape_md(product),
-            prompt=localize_text("Type the trade size \\(e\\.g\\. `0\\.01`\\):", _lang),
-        )
-        return
-
-    size = float(size_str)
-    action_label = "LONG" if action == "long" else "SHORT"
-    await _edit_loc(query, 
-        "*{label} {size} {product}\\-PERP*\n\n{select_leverage}",
-        parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=trade_leverage_kb(product, action, size),
-        label=escape_md(action_label),
-        size=escape_md(str(size)),
-        product=escape_md(product),
-        select_leverage=localize_text("Select leverage:", get_active_language()),
-    )
-
-
-async def _handle_leverage(query, data, telegram_id, context):
-    parts = data.split(":")
-    if len(parts) < 5:
-        return
-
-    action = parts[1]
-    product = parts[2]
-    size = float(parts[3])
-    leverage = int(parts[4])
-    user = await run_blocking(get_user, telegram_id)
-    network = user.network_mode.value if user else "mainnet"
-    max_leverage = get_product_max_leverage(product, network=network)
-    if leverage > max_leverage:
-        await _edit_loc(query, 
-            "⚠️ Max leverage for *{product}* is *{max_lev}x*\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_leverage_kb(product, action, size),
-            product=escape_md(product),
-            max_lev=escape_md(str(max_leverage)),
-        )
-        return
-
-    price = 0
-    try:
-        client = await run_blocking(get_user_readonly_client, telegram_id, network=network)
-        if client:
-            pid = await run_blocking(get_product_id, product, network=network, client=client)
-            if pid is not None:
-                mp = await run_blocking(client.get_market_price, pid)
-                price = mp.get("mid", 0)
-    except Exception:
-        pass
-
-    est_margin = (size * price) / leverage if leverage > 0 and price else None
-
-    context.user_data["pending_trade"] = {
-        "action": action,
-        "product": product,
-        "size": size,
-        "leverage": leverage,
-        "price": price,
-        "est_margin": est_margin,
-        "slippage_pct": _get_user_settings(telegram_id, context).get("slippage", 1),
-        # PREVIEW-NETWORK-BIND: the network this preview was priced on.
-        "network": network,
-    }
-
-    preview = fmt_trade_preview(action, product, size, price, leverage, est_margin)
-    await _edit_loc(query, 
-        preview,
-        parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=trade_confirm_kb(network=network),
-    )
-
-
-async def _handle_exec_trade(query, data, telegram_id, context):
-    # Confirm carries the network its preview card was priced on.
-    data, card_network = unbind_cb(data)
-    # Taken before the first wait: a second tap must find nothing to place.
-    pending = context.user_data.pop("pending_trade", None)
-    if not pending:
-        await _edit_loc(query, 
-            "⚠️ No pending trade found\\. Please start again\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=back_kb(),
-        )
-        return
-    # PREVIEW-NETWORK-BIND: never confirm a preview on a network it was not
-    # priced on (a missing stamp fails closed). Both must match the current
-    # network: the slot's own stamp, and the tag on the tapped card. The slot
-    # is single, so a stale card from the other network could otherwise
-    # confirm a newer preview it never showed.
-    built_network = pending.get("network")
-    current_network = await active_network(telegram_id)
-    slot_ok = same_network(built_network, current_network)
-    if not (slot_ok and same_network(card_network, current_network)):
-        if slot_ok:
-            context.user_data.setdefault("pending_trade", pending)
-        await refuse_query(
-            query,
-            kind="exec_trade",
-            notice="trade",
-            built=built_network if not slot_ok else card_network,
-            current=current_network,
-            telegram_id=telegram_id,
-            reply_markup=back_kb(),
-        )
-        return
-    readiness = await run_blocking(check_trading_readiness, telegram_id)
-    if not readiness.ok:
-        context.user_data.setdefault("pending_trade", pending)
-        await _show_trading_readiness_block(query, readiness)
-        return
-
-    action = pending.get("action", "long")
-    product = pending.get("product", "BTC")
-    size = pending.get("size", 0)
-    leverage = pending.get("leverage", 1)
-    slippage_pct = pending.get("slippage_pct", _get_user_settings(telegram_id, context).get("slippage", 1))
-
-    from src.nadobro.handlers.messages import execute_action_directly
-    await execute_action_directly(query, context, telegram_id, {
-        "type": "exec_trade_callback",
-        "pending": {
-            "action": action,
-            "product": product,
-            "size": size,
-            "leverage": leverage,
-            "slippage_pct": slippage_pct,
-            "price": pending.get("price", 0),
-            "network": built_network,
-        },
-    })
 
 
 async def _handle_positions(query, data, telegram_id, context):
@@ -874,23 +633,7 @@ async def _handle_positions(query, data, telegram_id, context):
 
     elif action == "close" and len(parts) >= 3:
         product = parts[2]
-        # PREVIEW-NETWORK-BIND: a one-tap close only acts on the network its
-        # button was rendered on; an untagged (legacy) button fails closed.
-        current_network = await active_network(telegram_id)
-        if not same_network(built_network, current_network):
-            await refuse_query(
-                query,
-                kind="close_position",
-                built=built_network,
-                current=current_network,
-                telegram_id=telegram_id,
-                reply_markup=back_kb(),
-            )
-            return
-        from src.nadobro.handlers.messages import execute_action_directly
-        await execute_action_directly(query, context, telegram_id, {
-            "type": "close_position", "product": product, "network": built_network,
-        })
+        await trade_tap.old_close(context, query, product, built_network, telegram_id)
 
     elif action == "close_all":
         # The opener carries the network of the positions card it was on; the

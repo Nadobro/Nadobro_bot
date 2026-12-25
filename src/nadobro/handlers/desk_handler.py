@@ -21,6 +21,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
 from src.nadobro.handlers.callbacks import _edit_loc
+from src.nadobro.handlers.taps import trade as trade_tap
 from src.nadobro.i18n import get_active_language, localize_text
 from src.nadobro.core.async_utils import run_blocking
 from src.nadobro.trading import desk_store
@@ -294,6 +295,29 @@ def _desk_view_kb(active: list[dict]) -> InlineKeyboardMarkup:
 LLM_PARSE_TIMEOUT_SECONDS = 12.0
 
 
+def _plain_order(plan, missing: list) -> dict | None:
+    """The plan as one order for the ticket's review. None: only the Desk can run it (a TWAP, a
+    trigger, exits that wait for a fill or on spot), or it must ask back first."""
+    exits = plan.exits
+    has_exits = exits is not None and not exits.is_empty()
+    if plan.algo not in ("market", "limit") or plan.entry_trigger is not None or set(missing) - {"size"}:
+        return None
+    if has_exits and (plan.algo == "limit" or plan.market == "spot" or exits.trailing_pct):
+        return None
+    if plan.algo == "limit" and not plan.limit_price:
+        return None
+
+    def level(kind: str):
+        percent = getattr(exits, f"{kind}_pct", None)
+        return ("percent", percent) if percent else getattr(exits, f"{kind}_price", None)
+
+    return {
+        "coin": plan.product, "spot": plan.market == "spot", "long": plan.side == "buy",
+        "usd": plan.size_quote, "size": plan.size_base, "leverage": plan.leverage,
+        "at": plan.limit_price if plan.algo == "limit" else None, "sl": level("sl"), "tp": level("tp"),
+    }
+
+
 async def handle_desk_text(update, context, telegram_id: int, text: str) -> bool:
     if not looks_like_desk_text(text):
         return False
@@ -324,6 +348,10 @@ async def handle_desk_text(update, context, telegram_id: int, text: str) -> bool
     if result.not_trade or result.plan is None:
         return False
     plan = result.plan
+    order = _plain_order(plan, result.clarify)
+    if order is not None:
+        await trade_tap.review_typed(update, context, telegram_id, order)
+        return True
 
     lang = get_active_language()
     step = await run_blocking(get_resume_step, telegram_id)

@@ -335,6 +335,9 @@ def setup_bot():
     from src.nadobro.handlers.desk_handler import cmd_desk
 
     app.add_handler(CommandHandler("desk", with_user_serialized(cmd_desk)))
+    from src.nadobro.handlers.taps.trade import cmd_trade
+
+    app.add_handler(CommandHandler("trade", with_user_serialized(cmd_trade)))
 
     # ``with_callback_ack`` sits OUTSIDE the serialization wrapper on purpose: the
     # button spinner is cleared before we queue behind this user's previous
@@ -580,6 +583,7 @@ async def run_bot():
     await bot_app.bot.set_my_commands([
         BotCommand("start", "Open your home dashboard"),
         BotCommand("help", "Guide and examples"),
+        BotCommand("trade", "Open a trade"),
         BotCommand("desk", "Talk out a trade, then confirm"),
         BotCommand("status", "Bot and strategy status"),
         BotCommand("ops", "Order flow and diagnostics"),

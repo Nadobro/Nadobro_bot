@@ -163,9 +163,7 @@ def parse_trade_intent(text: str, network: str = "mainnet", client=None) -> Opti
         missing.append("side")
     if not product:
         missing.append("product")
-    if size_usd is not None:
-        missing.append("size in coins")
-    elif size is None:
+    if size is None and size_usd is None:
         missing.append("size")
     if order_type == "limit" and limit_price is None:
         missing.append("limit_price")

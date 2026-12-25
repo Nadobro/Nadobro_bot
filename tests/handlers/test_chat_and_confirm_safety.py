@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from tests.handlers import test_preview_network_binding as rig
-from tests.handlers.test_preview_network_binding import MAINNET, _card_to, h, messages  # noqa: F401
+from tests.handlers.test_preview_network_binding import h, messages  # noqa: F401
 from tests.handlers.test_typed_prompts_end_when_left import app  # noqa: F401
 from src.nadobro.handlers import desk_handler
 from src.nadobro.llm import managed_agent_service as ma
@@ -74,8 +74,7 @@ def chat(h, monkeypatch):  # noqa: F811
 def test_confirm_under_a_newer_card_runs_nothing_older(chat, first):
     async def go():
         await chat.say(first)
-        await _card_to(chat, order_type="limit", stop_after="size")
-        await chat.say("50000")
+        await rig._ticket_to(chat, limit=True)
         mark = chat.screen.mark()
         await chat.say("confirm")
         return chat.screen.texts(mark)
@@ -85,13 +84,13 @@ def test_confirm_under_a_newer_card_runs_nothing_older(chat, first):
     assert "Nothing is waiting for a confirm" in shown
 
 
-def test_a_close_all_typed_at_the_cards_price_step_is_gone_after_the_price(chat):
+def test_a_close_all_typed_on_the_price_page_is_gone_after_the_price(chat):
     async def go():
-        sid = await _card_to(chat, order_type="limit", stop_after="size")
+        await chat.tap("card:trade:start")
+        await chat.tap(chat.button(f"x:tr:open:{chat.ticket()}:price"))
         await chat.say("close all")
-        await chat.tap(rig.trade_card_cb(sid, "back"))
-        await chat.tap(chat.button(rig.trade_card_cb(sid, "size")))
-        await chat.say("50000")
+        assert chat.ctx.user_data.get(messages.PENDING_TEXT_CLOSE_ALL_KEY)
+        await chat.say("1900")
         await chat.say("confirm")
 
     asyncio.run(go())
@@ -113,10 +112,10 @@ def test_an_alert_price_goes_to_the_alert_and_not_to_an_older_prompt(app, prompt
     assert prompt not in app.ctx.user_data
 
 
-def test_a_tap_forgets_a_typed_trade_saved_before_a_restart(h):  # noqa: F811
-    h.bot_state[f"text_trade_pending:{rig.UID}"] = {"network": rig.TESTNET, "product": "BTC"}
+def test_a_tap_forgets_a_typed_close_all_saved_before_a_restart(h):  # noqa: F811
+    h.bot_state[f"text_close_all_pending:{rig.UID}"] = {"_ts": 1.0}
     asyncio.run(h.tap("nav:main", message_id=909))
-    assert f"text_trade_pending:{rig.UID}" not in h.bot_state
+    assert f"text_close_all_pending:{rig.UID}" not in h.bot_state
 
 
 def test_a_failed_clear_is_tried_again_at_the_next_tap(monkeypatch):
@@ -128,8 +127,7 @@ def test_a_failed_clear_is_tried_again_at_the_next_tap(monkeypatch):
         calls.append(threading.current_thread() is threading.main_thread())
         return answers.pop(0)
 
-    monkeypatch.setattr(sr, "clear_text_trade_pending", _clear)
-    monkeypatch.setattr(sr, "clear_text_close_all_pending", lambda _u: True)
+    monkeypatch.setattr(sr, "clear_text_close_all_pending", _clear)
     ctx = NS(user_data={})
 
     async def go():

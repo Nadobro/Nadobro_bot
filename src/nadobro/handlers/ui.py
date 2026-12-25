@@ -232,7 +232,7 @@ def pager(label: str) -> tuple[str, str]:
 # takes two seconds looks identical to one that did nothing.
 #
 # ``toast_for`` turns that same single answer into a one-line present-tense
-# acknowledgement — "Placing your order…", "Loading portfolio…" — derived from
+# acknowledgement — "Closing everything…", "Loading portfolio…" — derived from
 # ``callback_data`` ALONE, because the pre-ack fires before the handler has run
 # and before the lock is held. No lookup, no IO: a pure string map.
 #
@@ -265,12 +265,6 @@ def toast_for(data: str) -> str | None:
         return any(data.startswith(p) for p in prefixes)
 
     # --- actions that execute something (verb = what is happening now) ---
-    if pre("card:trade:") and data.endswith(":confirm"):
-        return "Placing your order…"
-    if pre("exec_trade:"):
-        return "Placing your order…"
-    if pre("pos:close:"):
-        return "Closing position…"
     if data == "pos:confirm_close_all" or data.startswith("pos:confirm_close_all:"):
         # The confirm is network-tagged (``pos:confirm_close_all:<network>``).
         return "Closing everything…"

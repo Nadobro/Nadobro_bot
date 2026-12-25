@@ -90,7 +90,6 @@ def test_same_network_is_true_only_for_two_equal_valid_networks(built, current, 
         "pos:close_all",
         "trade:close_all",
         "copy:confirm",
-        "exec_trade:pending",
     ],
 )
 @pytest.mark.parametrize("network", ["testnet", "mainnet"])
@@ -156,7 +155,6 @@ def _est():
         lambda: vault_handler._deposit_confirm_card(100.0, nonce="0a1b2c3d"),
         lambda: vault_handler._withdraw_confirm_card(1.0, {}, nonce="0a1b2c3d"),
         lambda: strategy_handler._vol_fee_quote_key(_est(), 0.0),
-        lambda: keyboards.trade_confirm_kb(),
         lambda: keyboards.copy_confirm_kb(setup_id="0a1b2c3d"),
         lambda: portfolio_deck.portfolio_deck_kb(True, True),
     ],
@@ -164,7 +162,7 @@ def _est():
         "positions_kb", "close_product_kb", "confirm_close_all_kb", "strategy_action_kb",
         "cancel_callback_for", "render_cancel_all_confirm", "render_close_all_confirm",
         "deposit_confirm_card", "withdraw_confirm_card", "vol_fee_quote_key",
-        "trade_confirm_kb", "copy_confirm_kb", "portfolio_deck_kb",
+        "copy_confirm_kb", "portfolio_deck_kb",
     ],
 )
 def test_every_binding_builder_requires_the_network(build):
@@ -186,7 +184,6 @@ def test_executing_buttons_are_tagged_with_the_network_they_were_rendered_on():
     # to it, never to the network current at the second tap.
     assert "pos:close_all:testnet" in callbacks
     assert "pos:close_all" not in callbacks
-    assert _callbacks(keyboards.trade_confirm_kb(network="testnet"))[1] == "exec_trade:pending:testnet"
     assert _callbacks(keyboards.copy_confirm_kb(network="testnet", setup_id="0a1b2c3d"))[0] == "copy:confirm:0a1b2c3d:testnet"
     assert keyboards.confirm_close_all_kb(network="mainnet").inline_keyboard[0][0].callback_data == (
         "pos:confirm_close_all:mainnet"
@@ -317,7 +314,6 @@ def _patch_persisted(monkeypatch) -> tuple[list, list]:
     pooled: list = []
     for name in (
         "clear_strategy_pending_input",
-        "clear_text_trade_pending",
         "clear_text_close_all_pending",
         "clear_wallet_pending_flow",
     ):
@@ -347,7 +343,6 @@ def test_switch_clean_up_drops_every_preview_and_keeps_live_guards(monkeypatch):
     assert sorted(name for name, _uid in cleared) == [
         "clear_strategy_pending_input",
         "clear_text_close_all_pending",
-        "clear_text_trade_pending",
         "clear_wallet_pending_flow",
     ]
     assert {uid for _name, uid in cleared} == {42}
@@ -357,7 +352,7 @@ def test_switch_clean_up_drops_every_preview_and_keeps_live_guards(monkeypatch):
 def test_switch_clean_up_without_a_context_still_clears_bot_state(monkeypatch):
     cleared, _pooled = _patch_persisted(monkeypatch)
     asyncio.run(state_reset.clear_state_after_network_switch(None, 42))
-    assert len(cleared) == 4
+    assert len(cleared) == 3
 
 
 def test_one_failing_clearer_does_not_stop_the_others(monkeypatch):
@@ -366,12 +361,11 @@ def test_one_failing_clearer_does_not_stop_the_others(monkeypatch):
     def _boom(_uid):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(state_reset, "clear_text_trade_pending", _boom)
+    monkeypatch.setattr(state_reset, "clear_wallet_pending_flow", _boom)
     asyncio.run(state_reset.clear_state_after_network_switch(_Ctx(), 42))
     assert sorted(name for name, _uid in cleared) == [
         "clear_strategy_pending_input",
         "clear_text_close_all_pending",
-        "clear_wallet_pending_flow",
     ]
 
 
@@ -380,10 +374,10 @@ def test_navigation_clean_up_is_unchanged(monkeypatch):
     trade card and the Volume consent survive navigation."""
     cleared, _pooled = _patch_persisted(monkeypatch)
     ctx = _Ctx()
-    ctx.user_data.update({"trade_card_session": {"x": 1}, "vol_fee_quote": ("q",), "pending_trade": {"x": 1}})
+    ctx.user_data.update({"trade_card_session": {"x": 1}, "vol_fee_quote": ("q",), "copy_setup": {"x": 1}})
     state_reset.clear_pending_user_state(ctx, 42)
     assert ctx.user_data == {"trade_card_session": {"x": 1}, "vol_fee_quote": ("q",)}
-    assert len(cleared) == 4
+    assert len(cleared) == 3
     cleared.clear()
     state_reset.clear_pending_user_state(None, 42)
     assert cleared == []

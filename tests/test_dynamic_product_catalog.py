@@ -6,7 +6,7 @@ install_test_stubs()
 
 from src.nadobro.config import PRODUCTS
 from src.nadobro.handlers.intent_parser import parse_trade_intent
-from src.nadobro.handlers.keyboards import trade_product_reply_kb
+from src.nadobro.handlers.keyboards import close_product_kb
 from src.nadobro.venue import product_catalog
 
 
@@ -70,8 +70,8 @@ class DynamicProductCatalogTests(unittest.TestCase):
         self.assertEqual(pid, PRODUCTS["BTC"]["id"])
 
     def test_keyboard_lists_live_perp_labels(self):
-        kb = trade_product_reply_kb(network="mainnet")
-        labels = [btn.text for row in kb.keyboard for btn in row]
+        kb = close_product_kb(network="mainnet")
+        labels = [btn.text for row in kb.inline_keyboard for btn in row]
         sample = product_catalog.list_perp_names(network="mainnet", refresh=False)[:8]
         self.assertTrue(sample)
         self.assertTrue(any(s in labels for s in sample))

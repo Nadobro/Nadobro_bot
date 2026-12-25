@@ -11,17 +11,13 @@ from telegram.error import BadRequest
 from src.nadobro.i18n import localize_text, get_active_language
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.network_guard import (
-    active_network,
     bind_cb,
     network_of,
     network_unknown_message,
     normalize_network,
-    refuse_message,
-    same_network,
 )
 from src.nadobro.handlers.formatters import (
     escape_md,
-    build_trade_preview_text,
     fmt_close_all_confirm,
     fmt_bracket_result,
     fmt_limit_close_result,
@@ -30,30 +26,19 @@ from src.nadobro.handlers.formatters import (
 from src.nadobro.handlers.intent_parser import parse_trade_intent, parse_position_management_intent
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.users.onboarding_service import get_resume_step
-from src.nadobro.users.settings_service import get_user_settings
 from src.nadobro.trading.trade_service import (
     apply_tp_sl_to_open_position,
     close_position,
-    execute_market_order,
-    execute_limit_order,
     get_account_and_performance_snapshot,
     limit_close_position,
     LIMIT_TPSL_REFUSED,
 )
 from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_readonly_client, get_user
-from src.nadobro.config import get_product_id, get_product_max_leverage
 from src.nadobro.venue.nado_tooling_service import tooling_enabled
 from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk
-from src.nadobro.trading.text_trade_pending import (
-    TEXT_TRADE_PENDING_TTL_SECONDS,
-    clear_text_trade_pending,
-    load_text_trade_pending,
-    persist_text_close_all_pending,
-    persist_text_trade_pending,
-)
+from src.nadobro.handlers.taps import trade as trade_tap
+from src.nadobro.trading.text_trade_pending import persist_text_close_all_pending
 
-PENDING_TEXT_TRADE_KEY = "pending_text_trade"
-_TEXT_TRADE_CONFIRMING_KEY = "text_trade_confirming"
 logger = logging.getLogger(__name__)
 
 
@@ -68,214 +53,9 @@ async def _reply_md_safe(message, text: str, reply_markup=None) -> None:
         await message.reply_text(plain_text_fallback(text), **extra)
 
 
-def _settings_for_user(telegram_id: int) -> dict:
-    _, settings = get_user_settings(telegram_id)
-    return settings
-
-
-def _enrich_trade_payload(
-    telegram_id: int, payload: dict, settings: dict, *, network: str | None = None,
-) -> dict:
-    """Price and clamp a parsed trade, and stamp the network it is built on.
-
-    ``network``: the network the caller parsed the intent on. The stamp is
-    never a guess (PREVIEW-NETWORK-BIND): without a caller network it is read
-    here, and when that read fails the payload carries no stamp, so a typed
-    "confirm" fails closed. It used to fall back to "mainnet", and since the
-    executor is handed the stamp explicitly, one failed re-read placed a
-    TESTNET user's auto-executed ("... now") trade on MAINNET."""
-    result = dict(payload)
-    network = normalize_network(network)
-    if network is None:
-        try:
-            network = network_of(get_user(telegram_id))
-        except Exception:  # policy: degrade-ok(unstamped: a typed confirm fails closed; lookups use the catalog default)
-            logger.warning("text trade: could not read the network for uid=%s; leaving the preview unstamped", telegram_id)
-            network = None
-    requested_leverage = int(payload.get("leverage") or settings.get("default_leverage", 3))
-    product = str(result.get("product") or "BTC")
-    max_leverage = get_product_max_leverage(product, network=network)
-    result["leverage"] = max(1, min(requested_leverage, max_leverage))
-    result["slippage_pct"] = float(settings.get("slippage", 1))
-
-    price = 0.0
-    try:
-        if result.get("order_type") == "limit":
-            price = float(result.get("limit_price") or 0)
-        else:
-            client = get_user_readonly_client(telegram_id, network=network)
-            if client:
-                pid = get_product_id(result.get("product", "BTC"), network=network, client=client)
-                if pid is not None:
-                    mp = client.get_market_price(pid)
-                    price = float(mp.get("mid", 0) or 0)
-    except Exception:
-        price = 0.0
-
-    size = float(result.get("size") or 0)
-    leverage = int(result.get("leverage") or 1)
-    est_margin = (size * price) / leverage if leverage > 0 and price else None
-    result["price"] = price
-    result["est_margin"] = est_margin
-    # Stamp the network the preview was built against so a "confirm" typed
-    # after a testnet<->mainnet switch is rejected instead of executing the
-    # trade on the other network (the payload may hydrate from bot_state in a
-    # different process, where the handler-level state reset can't reach).
-    result["network"] = network
-    return result
-
-
-def _preview_text(payload: dict) -> str:
-    direction = payload.get("direction", "long")
-    order_type = payload.get("order_type", "market")
-    product = payload.get("product", "BTC")
-    size = float(payload.get("size") or 0)
-    leverage = int(payload.get("leverage") or 1)
-    price = float(payload.get("price") or 0)
-    est_margin = payload.get("est_margin")
-    action = "limit_long" if (order_type == "limit" and direction == "long") else "limit_short" if order_type == "limit" else direction
-    return build_trade_preview_text(
-        action=action,
-        product=product,
-        size=size,
-        price=price,
-        leverage=leverage,
-        est_margin=est_margin,
-        tp=payload.get("tp"),
-        sl=payload.get("sl"),
-    )
-
-
-def _execute_trade_payload(telegram_id: int, payload: dict, **kwargs) -> dict:
-    direction = payload.get("direction", "long")
-    order_type = payload.get("order_type", "market")
-    product = payload.get("product", "BTC")
-    size = float(payload.get("size") or 0)
-    leverage = int(payload.get("leverage") or 1)
-    slippage_pct = float(payload.get("slippage_pct") or 1)
-
-    # Execute on the network the preview was built on (PREVIEW-NETWORK-BIND).
-    network = payload.get("network")
-    if order_type == "limit":
-        return execute_limit_order(
-            telegram_id,
-            product,
-            size,
-            float(payload.get("limit_price") or 0),
-            is_long=(direction == "long"),
-            leverage=leverage,
-            tp_price=payload.get("tp"),
-            sl_price=payload.get("sl"),
-            network=network,
-        )
-    return execute_market_order(
-        telegram_id,
-        product,
-        size,
-        is_long=(direction == "long"),
-        leverage=leverage,
-        slippage_pct=slippage_pct,
-        tp_price=payload.get("tp"),
-        sl_price=payload.get("sl"),
-        network=network,
-    )
-
-
-_CONFIRM_WORDS = ("confirm", "yes", "y", "execute", "place")
-_CANCEL_WORDS = ("cancel", "no", "n", "abort")
-
-
 def pending_expired(pending: dict, ttl_seconds: float) -> bool:
     """True when an in-memory prompt is too old to act on (or carries no time)."""
     return time.time() - float(pending.get("_ts") or 0) > ttl_seconds
-
-
-async def handle_pending_text_trade_confirmation(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
-    if text.strip().lower() not in _CONFIRM_WORDS:
-        return await _answer_pending_text_trade(update, context, telegram_id, text)
-    # Updates run side by side, and the pending trade is also kept in the database: a
-    # second "confirm" sent while the first one is at work must not place it again.
-    if context.user_data.get(_TEXT_TRADE_CONFIRMING_KEY):
-        return True
-    context.user_data[_TEXT_TRADE_CONFIRMING_KEY] = True
-    try:
-        return await _answer_pending_text_trade(update, context, telegram_id, text)
-    finally:
-        context.user_data.pop(_TEXT_TRADE_CONFIRMING_KEY, None)
-
-
-async def _answer_pending_text_trade(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
-    pending = context.user_data.get(PENDING_TEXT_TRADE_KEY)
-    lang = get_active_language()
-    normalized = text.strip().lower()
-    if pending and pending_expired(pending, TEXT_TRADE_PENDING_TTL_SECONDS):
-        context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
-        await run_blocking(clear_text_trade_pending, int(telegram_id))
-        if normalized not in _CONFIRM_WORDS:
-            return False  # nothing is pending any more: let the message through
-        await _reply_md_safe(
-            update.message,
-            localize_text(
-                "⌛ That trade preview expired\\. Nothing was sent\\. Send the trade again if you still want it\\.",
-                lang,
-            ),
-        )
-        return True
-    if not pending:
-        # Not cached in user_data: the loader enforces the age limit, and a
-        # cached copy would start a new one.
-        pending = await run_blocking(load_text_trade_pending, int(telegram_id))
-    if not pending:
-        return False
-
-    if normalized in _CANCEL_WORDS:
-        context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
-        await run_blocking(clear_text_trade_pending, int(telegram_id))
-        await _reply_md_safe(update.message, localize_text("❌ Trade cancelled\\.", lang))
-        return True
-
-    if normalized not in _CONFIRM_WORDS:
-        await _reply_md_safe(
-            update.message,
-            localize_text("Type `confirm` to execute this trade or `cancel` to discard it\\.", lang),
-        )
-        return True
-
-    # PREVIEW-NETWORK-BIND: the preview was priced and validated on the network
-    # stamped into it. If the user is on another network now (or the stamp is
-    # missing: fail closed), discard it. Never execute a testnet preview as a
-    # real mainnet order, or the other way round. The payload may have been
-    # hydrated from bot_state in a process the switch's clean-up never reached.
-    pending_network = pending.get("network")
-    current_network = await active_network(telegram_id)
-    if not same_network(pending_network, current_network):
-        context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
-        await run_blocking(clear_text_trade_pending, int(telegram_id))
-        await refuse_message(
-            update.message,
-            kind="text_trade",
-            notice="trade",
-            built=pending_network,
-            current=current_network,
-            telegram_id=telegram_id,
-        )
-        return True
-
-    if is_trading_paused():
-        await _reply_md_safe(update.message, localize_text("⏸ Trading is temporarily paused by admin\\.", lang))
-        return True
-    context.user_data.pop(PENDING_TEXT_TRADE_KEY, None)
-    await run_blocking(clear_text_trade_pending, int(telegram_id))
-    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
-    if not wallet_ready:
-        context.user_data[PENDING_TEXT_TRADE_KEY] = pending
-        await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
-        return True
-
-    from src.nadobro.handlers.messages import execute_action_directly
-    payload = {k: v for k, v in pending.items() if k != "_ts"}
-    await execute_action_directly(update, context, telegram_id, {"type": "execute_trade", "payload": payload})
-    return True
 
 
 async def handle_trade_intent_message(update, context: CallbackContext, telegram_id: int, text: str) -> bool:
@@ -324,20 +104,8 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
     )
 
     lang = get_active_language()
-    step = get_resume_step(telegram_id)
-    if step != "complete":
-        await _reply_md_safe(
-            update.message,
-            localize_text("⚠️ Setup incomplete\\. Resume onboarding at *{step}*\\.", lang).format(step=escape_md(step.upper())),
-        )
-        return True
-
-    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
-    if not wallet_ready:
-        await _reply_md_safe(update.message, f"⚠️ {escape_md(wallet_msg)}")
-        return True
-
-    if intent.get("missing"):
+    spot = bool(re.search(r"\bspot\b", normalized_text))
+    if set(intent.get("missing") or ()) - {"size"}:  # without a size the ticket opens, filled in so far
         missing = ", ".join(intent["missing"])
         await _reply_md_safe(
             update.message,
@@ -350,27 +118,12 @@ async def handle_trade_intent_message(update, context: CallbackContext, telegram
         await _reply_md_safe(update.message, f"⚠️ {escape_md(localize_text(LIMIT_TPSL_REFUSED, lang))}")
         return True
 
-    settings = _settings_for_user(telegram_id)
-    # Stamped with the network the intent was parsed on (one read for the whole
-    # preview), never re-read and never guessed (PREVIEW-NETWORK-BIND).
-    payload = await run_blocking_sdk(
-        _enrich_trade_payload, telegram_id, intent, settings, network=network_of(user))
-    if payload.get("network") is None:
-        # No network could be read: neither preview nor auto-execute a trade
-        # that would have to be bound to a guess.
-        await network_unknown_message(update.message, kind="text_trade", telegram_id=telegram_id)
-        return True
-    preview = _preview_text(payload)
-
-    # Every text trade is previewed and confirmed. "now" / "place" / "execute" in
-    # the message used to skip the confirmation ("should I long 2 ETH now?").
-    context.user_data[PENDING_TEXT_TRADE_KEY] = {**payload, "_ts": time.time()}
-    try:
-        await run_blocking(persist_text_trade_pending, int(telegram_id), payload)
-    except Exception:
-        logger.exception("Failed to persist pending text trade for uid=%s", telegram_id)
-    confirm_prompt = localize_text("Type `confirm` to execute or `cancel` to discard\\.", lang)
-    await _reply_md_safe(update.message, f"{preview}\n\n{confirm_prompt}")
+    await trade_tap.review_typed(update, context, telegram_id, {
+        "coin": intent["product"], "spot": spot, "long": intent["direction"] == "long",
+        "usd": intent.get("size_usd"), "size": intent.get("size"), "leverage": intent.get("leverage"),
+        "at": intent.get("limit_price") if intent.get("order_type") == "limit" else None,
+        "sl": intent.get("sl"), "tp": intent.get("tp"),
+    })
     return True
 
 
@@ -465,6 +218,10 @@ async def handle_position_management_intent(update, context: CallbackContext, te
                 lang,
             ),
         )
+        return True
+
+    if action == "close_market" and not intent.get("size") and intent.get("product"):
+        await trade_tap.review_close(update, context, telegram_id, str(intent["product"]))
         return True
 
     if action in ("limit_close", "close_market"):

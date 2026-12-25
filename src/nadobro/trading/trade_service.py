@@ -2476,23 +2476,23 @@ def apply_tp_sl_to_open_position(
     product: str,
     tp_price: float | None = None,
     sl_price: float | None = None,
+    network: str | None = None,
 ) -> dict:
     """
     Place a reduce-only take-profit limit and/or arm the bot stop-loss rule for an existing PERP position.
-    Used by natural-language commands so replies reflect real execution, not LLM text.
+    ``network``: the one the user saw the position on. Replies reflect real execution, not LLM text.
     """
     tp_price = None if tp_price is None else float(tp_price)
     sl_price = None if sl_price is None else float(sl_price)
     if (tp_price is None or tp_price <= 0) and (sl_price is None or sl_price <= 0):
         return {"success": False, "error": "Provide a valid TP and/or SL price greater than zero."}
 
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
+    network = _resolve_user_network(telegram_id, network)
     product_id = get_product_id(product, network=network)
     if product_id is None:
         return {"success": False, "error": f"Unknown product '{product}'."}
 
-    client = get_user_nado_client(telegram_id)
+    client = get_user_nado_client(telegram_id, network=network)
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
 
@@ -3493,6 +3493,7 @@ def close_position(
                 detail.append("could not confirm the order book is clear")
             return {
                 "success": False,
+                "unconfirmed": True,             # sent, and part of it may still be open
                 "error": f"Close verification failed for {product}: {', '.join(detail)}.",
             }
         if not only_side:

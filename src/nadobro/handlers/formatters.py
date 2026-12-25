@@ -395,51 +395,6 @@ def fmt_balance(balance_data, wallet_addr=None):
     return "\n".join(lines)
 
 
-def fmt_trade_preview(action, product, size, price, leverage=1, est_margin=None):
-    action_upper = action.upper()
-    emoji = "🟢" if "LONG" in action_upper else "🔴"
-
-    if est_margin is None and price:
-        est_margin = (size * price) / leverage if leverage > 1 else size * price
-
-    lines = [
-        f"{emoji} *{_loc_md('Trade Preview')}*",
-        escape_md("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"),
-        "",
-        f"📌 *{_loc_md('Action')}:* {escape_md(action_upper)}",
-        f"🪙 *{_loc_md('Product')}:* {escape_md(product)}\\-PERP",
-        f"📏 *{_loc_md('Size')}:* {escape_md(str(size))}",
-        f"💲 *{_loc_md('Price')}:* {escape_md(f'~${fmt_price(price, product)}')}",
-        f"⚡ *{_loc_md('Leverage')}:* {escape_md(f'{leverage}x')}",
-    ]
-
-    if est_margin is not None:
-        lines.append(f"💰 *{_loc_md('Est. Margin')}:* {escape_md(f'${est_margin:,.2f}')}")
-
-    lines.append("")
-    lines.append(escape_md(_loc("Look good? Hit confirm.")))
-
-    return "\n".join(lines)
-
-
-def build_trade_preview_text(
-    action: str,
-    product: str,
-    size: float,
-    price: float,
-    leverage: int = 1,
-    est_margin=None,
-    tp=None,
-    sl=None,
-) -> str:
-    preview = fmt_trade_preview(action, product, size, price, leverage, est_margin)
-    if tp:
-        preview += f"\n\n📈 *{_loc_md('Take Profit')}:* {escape_md(str(tp))}"
-    if sl:
-        preview += f"\n📉 *{_loc_md('Stop Loss')}:* {escape_md(str(sl))}"
-    return preview
-
-
 def humanize_exchange_error(error) -> str:
     """Turn raw JSON / engine errors into user-friendly text (Telegram-safe)."""
     if error is None:
@@ -475,51 +430,6 @@ def order_failure_text(result: dict, failed_header: str) -> str:
     error = humanize_exchange_error(result.get("error") or _loc("Unknown error"))
     header = f"⚠️ *{_loc_md('Order not confirmed')}*" if order_not_confirmed(result) else failed_header
     return f"{header}\n\n{escape_md(error)}"
-
-
-def fmt_trade_result(result):
-    if result.get("success"):
-        r_price = result.get("price", 0)
-        r_product = result.get("product", "BTC")
-        price_str = "$" + fmt_price(r_price, r_product)
-        order_type_u = str(result.get("type", "MARKET") or "MARKET").upper()
-        status_u = str(result.get("status", "") or "").lower()
-        is_limit_pending = order_type_u == "LIMIT" and status_u == "pending"
-        header = _loc("✅ *Limit order's in\\.*") if is_limit_pending else _loc("✅ *Filled\\.*")
-        price_label = _loc_md("Limit price") if is_limit_pending else _loc_md("Fill price")
-        lines = [
-            header,
-            escape_md("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"),
-            "",
-            f"📌 *{_loc_md('Side')}:* {escape_md(result.get('side', '?'))}",
-            f"🪙 *{_loc_md('Product')}:* {escape_md(result.get('product', '?'))}",
-            f"📏 *{_loc_md('Size')}:* {escape_md(str(result.get('size', '?')))}",
-            f"💲 *{price_label}:* {escape_md(price_str)}",
-            "",
-            f"🌐 *{_loc_md('Network:')}* {escape_md(result.get('network', '?'))}",
-        ]
-        if result.get("fee") is not None:
-            try:
-                fee_v = float(result.get("fee") or 0)
-                lines.insert(-2, f"🧾 *{_loc_md('Fee')}:* {escape_md(f'${fee_v:,.4f}')}")
-            except Exception:
-                pass
-        if result.get("tp_requested"):
-            if result.get("tp_set"):
-                lines.append(f"📈 *{_loc_md('Take Profit')}:* {escape_md(str(result.get('tp_price')))}")
-            else:
-                lines.append(f"⚠️ *{_loc_md('Take Profit')}:* {escape_md(str(result.get('tp_error', _loc('Failed to place TP order.'))))}")
-        if result.get("sl_requested"):
-            if result.get("sl_armed"):
-                lines.append(f"🛡 *{_loc_md('Stop Loss')}:* {escape_md(str(result.get('sl_price')))}")
-            else:
-                lines.append(f"⚠️ *{_loc_md('Stop Loss')}:* {escape_md(str(result.get('sl_error', _loc('Failed to arm SL rule.'))))}")
-        order_type = result.get("type", "MARKET")
-        if order_type != "MARKET":
-            lines.insert(3, f"📋 *{_loc_md('Type')}:* {escape_md(order_type)}")
-        return "\n".join(lines)
-    else:
-        return order_failure_text(result, f"❌ *{_loc('Trade Failed')}*")
 
 
 def fmt_bracket_result(result: dict) -> str:
