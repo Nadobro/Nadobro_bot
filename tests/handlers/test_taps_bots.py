@@ -171,6 +171,7 @@ def test_the_green_button_starts_what_it_showed_once(ready, bot):
     (args, given), = ready.started
     assert args == (UID,)
     assert (given["strategy"], given["product"], given["network"]) == (bot, COIN[bot], "mainnet")
+    assert given["settings"] == ready.ss.get_strategy_settings(UID, bot)[1], "or the start refuses it"
     assert given["leverage"] == 1.0, "a default of 5x is no reason to refuse a hedge that runs at 1x"
     assert "Stop bot" in " ".join(ready.buttons), "the running bot is on the screen"
 
@@ -226,6 +227,21 @@ def test_a_switch_of_the_network_during_the_checks_starts_nothing(ready, monkeyp
     monkeypatch.setattr(ready.bots, "_read_saved", switched)
     ready.tap(go)
     assert not ready.started and "Testnet" in ready.text
+
+
+@pytest.mark.parametrize("bot", BOTS)
+def test_the_start_gets_the_settings_of_the_card_when_another_tap_changes_them(ready, monkeypatch, bot):
+    """The start compares them with the saved ones (tests/strategy/test_market_maker_start.py) and refuses."""
+    go, shown = _start_button(ready, bot), ready.conf(bot)["sl_pct"]
+
+    def meanwhile(*_a, **_k):
+        ready.save(bot, sl_pct=80.0)        # the other tap, after the last look at the settings
+        return True, ""
+
+    monkeypatch.setattr(ready.bots, "ensure_active_wallet_ready", meanwhile)
+    ready.tap(go)
+    (_args, given), = ready.started
+    assert given["settings"]["sl_pct"] == shown and given["settings"] != ready.conf(bot)
 
 
 @pytest.mark.parametrize("bot", BOTS)

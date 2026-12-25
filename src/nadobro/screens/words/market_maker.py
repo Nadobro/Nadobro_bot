@@ -315,6 +315,18 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "عندما يندفع السعر في اتجاه واحد  **{count}** في كل اتجاه بقيمة {size} لكل أمر",
         "ru": "Пока цена идёт в одну сторону  **{count}** по {size} в каждую сторону",
         "ko": "가격이 한 방향으로 달리는 동안  매수·매도 각각 **{count}**개, 개당 {size}"},
+    "Orders  **{count}** of {size}, too small. Nado takes {least} or more": {
+        "zh": "挂单  **{count}** 个，每个 {size}，太小。Nado 只接受 {least} 或以上",
+        "fr": "Ordres  **{count}** de {size}, trop petits. Nado accepte {least} ou plus",
+        "ar": "الأوامر  **{count}** بقيمة {size} لكل أمر، أصغر من اللازم. يقبل \u2068Nado\u2069 {least} أو أكثر",
+        "ru": "Ордера  **{count}** по {size}, слишком малы. Nado принимает от {least}",
+        "ko": "주문  **{count}**개, 개당 {size}, 너무 작습니다. Nado는 {least} 이상만 받습니다"},
+    "Orders  **{count}** of {size} each way, too small. Nado takes {least} or more": {
+        "zh": "挂单  买卖各 **{count}** 个，每个 {size}，太小。Nado 只接受 {least} 或以上",
+        "fr": "Ordres  **{count}** de {size} de chaque côté, trop petits. Nado accepte {least} ou plus",
+        "ar": "الأوامر  **{count}** في كل اتجاه بقيمة {size} لكل أمر، أصغر من اللازم. يقبل \u2068Nado\u2069 {least} أو أكثر",
+        "ru": "Ордера  **{count}** по {size} в каждую сторону, слишком малы. Nado принимает от {least}",
+        "ko": "주문  매수·매도 각각 **{count}**개, 개당 {size}, 너무 작습니다. Nado는 {least} 이상만 받습니다"},
     "While the price runs one way  **none**. They would be too small": {
         "zh": "单边行情时  **没有挂单**，因为每个都会太小", "fr": "Quand le prix part dans un seul sens  **aucun**. Ils seraient trop petits",
         "ar": "عندما يندفع السعر في اتجاه واحد  **لا أوامر**. ستكون أصغر من اللازم",
@@ -348,6 +360,12 @@ WORDS: dict[str, dict[str, str]] = {
     "Tap one, or type a number.": {
         "zh": "点选一个，或输入数字。", "fr": "Touchez un choix, ou tapez un nombre.", "ar": "اختر قيمة أو اكتب رقمًا.",
         "ru": "Выберите вариант или введите число.", "ko": "하나를 누르거나 숫자를 입력하세요."},
+    "Your margin is too small for one order. Raise the margin or the leverage first.": {
+        "zh": "你的保证金连一个挂单都不够。请先提高保证金或杠杆。",
+        "fr": "Votre marge est trop petite pour un seul ordre. Augmentez d'abord la marge ou le levier.",
+        "ar": "هامشك أصغر من أن يكفي لأمر واحد. ارفع الهامش أو الرافعة أولًا.",
+        "ru": "Вашей маржи не хватает даже на один ордер. Сначала увеличьте маржу или плечо.",
+        "ko": "증거금이 주문 하나에도 부족합니다. 먼저 증거금이나 레버리지를 올리세요."},
     "Your margin is enough for one order only.": {
         "zh": "你的保证金只够一个挂单。", "fr": "Votre marge ne suffit que pour un seul ordre.", "ar": "هامشك يكفي لأمر واحد فقط.",
         "ru": "Вашей маржи хватает только на один ордер.", "ko": "증거금이 주문 하나에만 충분합니다."},

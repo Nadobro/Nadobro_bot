@@ -80,6 +80,7 @@ class Setup:
     trend_waits: bool = False  # Dynamic Grid: this margin is too small for its Reverse Grid orders
     trend_count: int = 0  # Dynamic Grid: its orders each way then, and the size of one
     trend_order_size: float = 0
+    smallest_order: Optional[float] = None  # the least Nado takes on this market
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,10 @@ def _count_line(s: Setup) -> Html:
     if s.count is None or s.order_size is None or s.count_chosen is None:
         return say("Orders  **{count}**", count=kit.loading())
     values = dict(count=s.count, size=kit.dollars(s.order_size))
+    if s.smallest_order and s.order_size < s.smallest_order * (1 - 1e-9):
+        values["least"] = kit.dollars(s.smallest_order)
+        return (say("Orders  **{count}** of {size} each way, too small. Nado takes {least} or more", **values)
+                if _each_way(s) else say("Orders  **{count}** of {size}, too small. Nado takes {least} or more", **values))
     if not s.count_chosen:
         return (say("Orders  **automatic**, {count} of {size} each way", **values) if _each_way(s)
                 else say("Orders  **automatic**, {count} of {size}", **values))
@@ -502,12 +507,14 @@ def _part_of_advanced(question: Html, where: Html, facts: Html, *rest) -> str:
 
 
 def order_count(s: Setup, *, most: Optional[int], choices: Sequence[int] = (2, 4, 6, 8, 10, 12, 16, 20)) -> Screen:
-    """``most``: the largest number whose orders are still large enough for Nado."""
+    """``most``: the largest number whose orders are still large enough for Nado. 0 = not even one."""
     values = dict(mode=MODES[s.mode], network=kit.network_name(s.network))
-    shown = [c for c in choices if most is None or c <= most]
+    shown = [1] if most == 1 else [c for c in choices if most is None or c <= most]
     if most is None:
         ask = say("Tap one, or type a number.")
-    elif most <= 1:
+    elif not most:
+        ask = say("Your margin is too small for one order. Raise the margin or the leverage first.")
+    elif most == 1:
         ask = say("Your margin is enough for one order only.")
     else:
         ask = say("Tap one, or type a number from 1 to {high}.", high=most)
@@ -713,6 +720,9 @@ def refuse_balance(s: Setup, *, needs, free, fits: Optional[Fit]) -> Screen:
 
 def refuse_small_margin(s: Setup, *, smallest, smallest_order=None) -> Screen:
     """``smallest``: the lowest margin for this market, mode and leverage."""
+    leverage, back = button("Leverage: {value}", LEVERAGE, value=times(s.leverage)), button("Back", CARD)
+    # A number of orders that the user chose can be what makes each one too small.
+    orders = button("Orders: {value}", COUNT, value=s.count_chosen) if s.count_chosen else None
     return Screen(
         _refusal(
             say("**{margin} is too little for {coin}** · {network}", margin=kit.dollars(s.margin), coin=s.coin,
@@ -725,7 +735,7 @@ def refuse_small_margin(s: Setup, *, smallest, smallest_order=None) -> Screen:
         keyboard(
             [button("Use {margin} margin", f"x:mm:use:margin:{plain(smallest)}", BLUE, margin=kit.dollars(smallest))
              if smallest is not None else button("Margin: {value}", MARGIN, BLUE, value=kit.dollars(s.margin))],
-            [button("Leverage: {value}", LEVERAGE, value=times(s.leverage)), button("Back", CARD)],
+            *([[leverage, orders], [back]] if orders else [[leverage, back]]),
         ),
     )
 

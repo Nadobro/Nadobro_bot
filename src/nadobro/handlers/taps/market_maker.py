@@ -90,6 +90,7 @@ class View:
             trigger_orders=self.market.trigger_orders if self.market else True,
             trend_gap_pct=p.trend_gap_pct if p else 0, trend_waits=bool(p and p.trend_waits),
             trend_count=p.trend_count if p else 0, trend_order_size=p.trend_order_size if p else 0,
+            smallest_order=self.market.min_order if self.market else None,
         )
 
     @property
