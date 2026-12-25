@@ -1691,12 +1691,10 @@ def map_strategy_config(
     # PRESENT and 0 is a deliberate disarm, and overriding it re-arms what they
     # switched off — DGRID-TP-DISARM-PHANTOM: an explicit TP of 0 became 0.6, so
     # D-Grid scaled out a third of the position at 0.2% of margin (a ~1bp move)
-    # for a user who had disarmed TP precisely to let a trend run. It also made
-    # dynamic_grid's documented "no TP set keeps the legacy tiers" branch
-    # unreachable from the mapper.
+    # for a user who had disarmed TP precisely to let a trend run.
     _sl_set, _tp_set = sltp_is_explicit(strategy, settings)
     if _tp_pct <= 0 and not _tp_set:
-        _tp_pct = _f(settings, "tp_pct", 0.6)
+        _tp_pct = _f(settings, "tp_pct", 0.0)
     if _sl_pct <= 0 and not _sl_set:
         _sl_pct = _f(settings, "sl_pct", 0.5)
     # UNITS INVARIANT (CLAUDE.md): a user value is either a price-move barrier OR a

@@ -3800,3 +3800,42 @@ def test_a_stop_never_sells_more_than_the_users_part_beside_a_run(monkeypatch, u
     closes, _saved, _notices = _stop_beside_run(monkeypatch, run=0.1, user=user, stop_size=0.1)
     assert [round(c["size"], 9) for c in closes] == ([user] if user else [])
     assert all(c["never_grow"] for c in closes)
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
+def test_a_maker_run_has_no_take_profit_until_the_user_sets_one(strategy):
+    """MM-TP-NOBODY-CHOSE: a default take profit ended runs of users who never asked for one,
+    and Dynamic Grid sold in parts even with it off.
+    Behaviour: tests/engine/controllers/test_dgrid_tier_settles.py."""
+    from src.nadobro.strategy.strategy_registry import (
+        RUNTIME_STRATEGY_DEFAULTS, SETTINGS_STRATEGY_DEFAULTS, effective_sl_tp_pct,
+    )
+
+    for defaults in (SETTINGS_STRATEGY_DEFAULTS, RUNTIME_STRATEGY_DEFAULTS):
+        assert effective_sl_tp_pct(strategy, defaults[strategy])[1] == 0
+    for settings in (SETTINGS_STRATEGY_DEFAULTS[strategy], {"notional_usd": 100.0}):
+        cfg = map_strategy_config(strategy, dict(settings), MID, product=PRODUCT)
+        assert float(cfg.get("tp_pct") or 0) == 0
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
+def test_the_time_limit_ends_a_run_in_every_mode(monkeypatch, strategy):
+    """MM-TIME-LIMIT-ONLY-A-MESSAGE: Grid and Reverse Grid only sent a message and ran on.
+    Behaviour: tests/strategy/test_rail_product_scope.py."""
+    pytest.importorskip("psycopg2")
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from src.nadobro.strategy import bot_runtime
+
+    stops = []
+
+    async def _stop(*_a, reason, **_kw):
+        stops.append(reason)
+
+    state = {"mm_run_duration_minutes": 30,
+             "started_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}
+    monkeypatch.setattr(bot_runtime, "_stop_session", _stop)
+    done = asyncio.run(bot_runtime._evaluate_mm_duration_rail(
+        1, "mainnet", state, strategy, PRODUCT, client=None))
+    assert done == (True, None) and stops == ["duration_reached"]

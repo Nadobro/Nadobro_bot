@@ -55,6 +55,17 @@ DN_SLTP_MIGRATION = "dn_sl_tp_off_2026_12"
 _OLD_DN_SLTP_DEFAULTS: dict[str, float] = {"sl_pct": 0.6, "tp_pct": 0.8}
 
 
+# The four maker modes saved a take profit nobody chose with their other defaults. A stored
+# value that equals the old default becomes 0 (= off); any other value is the user's own.
+MM_TP_MIGRATION = "mm_take_profit_off_2026_12"
+_OLD_MM_TP_DEFAULTS: dict[str, dict[str, float]] = {
+    "grid": {"tp_pct": 0.6},
+    "mid": {"tp_pct": 0.6},
+    "rgrid": {"tp_pct": 1.2, "rgrid_take_profit_pct": 1.2},
+    "dgrid": {"tp_pct": 1.2, "rgrid_take_profit_pct": 1.2},
+}
+
+
 def _migrate_mid_fixed_dollar_limits(strategies: dict) -> bool:
     return _zero_old_defaults(strategies, "mid", _OLD_MID_LIMIT_DEFAULTS)
 
@@ -121,7 +132,8 @@ def _default_settings() -> dict:
         "strategies": _default_strategy_settings(),
         # A brand-new blob already carries the new defaults, so it is born
         # migrated — otherwise a later explicit 0.5% would be "migrated" away.
-        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION, DN_SLTP_MIGRATION],
+        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION, DN_SLTP_MIGRATION,
+                       MM_TP_MIGRATION],
     }
 
 
@@ -204,6 +216,10 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                 if DN_SLTP_MIGRATION not in loaded_migrations:
                     _zero_old_defaults(settings["strategies"], "dn", _OLD_DN_SLTP_DEFAULTS)
                     loaded_migrations.append(DN_SLTP_MIGRATION)
+                if MM_TP_MIGRATION not in loaded_migrations:
+                    for sid, table in _OLD_MM_TP_DEFAULTS.items():
+                        _zero_old_defaults(settings["strategies"], sid, table)
+                    loaded_migrations.append(MM_TP_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
             logger.warning("saved settings of user %s are unreadable, using the defaults", telegram_id, exc_info=True)
