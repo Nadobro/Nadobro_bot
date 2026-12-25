@@ -353,6 +353,7 @@ def test_the_wallet_page():
 
 def test_an_unknown_key_is_not_a_refused_key():
     unknown, refused = _wallet(key_ok=None, free=None), _wallet(key_ok=False)
+    assert "Check again" in buttons_of(unknown), "loading can be asked again"
     assert "Trading key  **loading**" in text_of(unknown) and "can trade" not in text_of(unknown) and "🔴" not in text_of(unknown)
     assert text_of(refused).startswith("**Nado does not accept this trading key** · Mainnet\n🔴 Needs you")
     assert "Check again {blue}" in buttons_of(refused) and "can trade your account" not in text_of(refused)
@@ -361,7 +362,7 @@ def test_an_unknown_key_is_not_a_refused_key():
 def test_disconnect_names_the_stop_losses_that_end():
     s = pf.disconnect(network="testnet", address=WALLET, stop_markets=["ETH", "SOL", "ETH"])
     assert "no longer watches these stop losses: ETH, SOL." in text_of(s)
-    assert action(s, "Disconnect now") == f"x:pf:disconnect:t:{WALLET[-6:]}"
+    assert action(s, "Disconnect now") == f"x:pf:disconnect:t:{WALLET[-6:]}:{pf.stops_code(['SOL', 'ETH'])}"
     assert "stop loss" not in text_of(pf.disconnect(network="mainnet", address=WALLET, stop_markets=[]))
     assert "stop losses." in text_of(pf.disconnect(network="mainnet", address=WALLET, stop_markets=None))
 
@@ -527,6 +528,15 @@ EVERY = {
     "network_refused": (lambda: pf.network_refused(network="mainnet", bot="Market Maker"), ["Market Maker", "Mainnet"]),
     "network_refused_orders": (lambda: pf.network_refused(network="mainnet"), ["Mainnet"]),
     "network_refused_flip": (lambda: pf.network_refused(network="mainnet", stopped=True), ["Mainnet"]),
+    "position_may_be_open": (lambda: pf.position_may_be_open(left="mainnet", markets=["BTC", "", "BTC", "ETH"]),
+                             ["Mainnet", "Testnet", "BTC", "ETH"]),
+    "position_may_be_open_where": (lambda: pf.position_may_be_open(left="testnet", markets=[""]), ["Mainnet", "Testnet"]),
+    "switch_unknown": (lambda: pf.switch_unknown(network="mainnet"), ["Mainnet"]),
+    "wallet_in_use": (lambda: pf.wallet_in_use(network="mainnet", reason="GRID <BTC>", again="wallet:revoke_steps"),
+                      ["Mainnet", "GRID"]),
+    "disconnecting": (lambda: pf.disconnecting(network="mainnet", address=WALLET), ["Mainnet", "0x7a3f…91c2"]),
+    "disconnected": (lambda: pf.disconnected(network="testnet", address=WALLET, still_live="ETH <open>"),
+                     ["Testnet", "0x7a3f…91c2", "ETH"]),
 }
 
 
@@ -549,7 +559,7 @@ def test_every_screen_in_every_language(lang, name):
 def test_every_function_is_in_the_language_test():
     screens = {"portfolio", "orders", "cancel_all", "history", "close_all", "close_all_working", "close_all_result", "more",
                "wallet", "disconnect", "language", "price_limit", "result_cards", "network", "network_working",
-               "network_refused"}
+               "network_refused", "switch_unknown", "position_may_be_open", "disconnecting", "disconnected", "wallet_in_use"}
     public = {n for n, f in vars(pf).items() if callable(f) and getattr(f, "__module__", "") == pf.__name__
               and str(getattr(f, "__annotations__", {}).get("return")) == "Screen"}
     assert public == screens

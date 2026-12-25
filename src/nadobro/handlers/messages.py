@@ -9,8 +9,8 @@ from telegram.ext import CallbackContext
 from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, resolve_reply_button_text
 from src.nadobro.users.user_service import (
-    get_or_create_user, get_user_readonly_client, get_user_wallet_info, get_user,
-    ensure_active_wallet_ready, save_linked_signer, wallet_change_refusal, get_user_nado_client,
+    get_or_create_user, get_user_readonly_client, get_user,
+    ensure_active_wallet_ready, get_user_nado_client,
 )
 from src.nadobro.trading.trade_service import execute_market_order, execute_limit_order
 from src.nadobro.trading.trade_service import close_position, close_all_positions, get_trade_analytics
@@ -19,14 +19,13 @@ from src.nadobro.llm.conversation_intent import classify_conversation_intent
 from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_trading_bro_answer
 from src.nadobro.users.settings_service import get_user_settings, update_user_settings
 from src.nadobro.strategy.bot_runtime import start_user_bot
-from src.nadobro.users.onboarding_service import get_resume_step, evaluate_readiness, is_new_onboarding_complete
-from src.nadobro.core.crypto import encrypt_with_server_key
+from src.nadobro.users.onboarding_service import get_resume_step
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
 from src.nadobro.handlers.formatters import (
     alert_target_text, escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
-    order_failure_text, fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
-    fmt_alert_menu_intro, fmt_close_all_confirm, fmt_mode_view, fmt_strategy_hub_intro,
+    order_failure_text, fmt_trade_result, fmt_portfolio, build_trade_preview_text,
+    fmt_alert_menu_intro, fmt_close_all_confirm, fmt_strategy_hub_intro,
     fmt_bro_answer_card, fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
@@ -34,8 +33,8 @@ from src.nadobro.handlers.keyboards import (
     trade_direction_kb, trade_order_type_kb, trade_product_reply_kb,
     trade_leverage_reply_kb, trade_size_reply_kb, trade_tpsl_kb,
     trade_tpsl_edit_kb, trade_confirm_reply_kb, SIZE_PRESETS,
-    mode_kb, strategy_hub_kb, wallet_kb, positions_kb,
-    alerts_kb, settings_kb, close_product_kb, confirm_close_all_kb,
+    strategy_hub_kb, positions_kb,
+    alerts_kb, close_product_kb, confirm_close_all_kb,
     bro_answer_kb, referral_kb, back_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
@@ -56,13 +55,8 @@ from src.nadobro.handlers.state_reset import (
     pause_trade_card_input,
 )
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
-from src.nadobro.handlers.taps.router import typed
-from src.nadobro.handlers.wallet_view import (
-    build_wallet_view_payload,
-    hydrate_wallet_flow_context,
-    note_key_message,
-    remove_key_messages,
-)
+from src.nadobro.handlers.taps import account, start
+from src.nadobro.handlers.taps.router import Tap, typed
 from src.nadobro.handlers.formatters import fmt_points_dashboard
 from src.nadobro.users.points_service import (
     get_points_dashboard,
@@ -75,8 +69,6 @@ from src.nadobro.strategy.strategy_pending_input import (
     load_strategy_pending_input,
 )
 from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS, sl_tp_field
-from src.nadobro.users.wallet_handover import detach_previous_accounts, read_signer_registration
-from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 from src.nadobro.users.referral_service import (
     auto_generate_referral_code,
     claim_referral_code,
@@ -126,7 +118,7 @@ from src.nadobro.handlers.intent_handlers import (
 )
 from src.nadobro.trading.text_trade_pending import TEXT_CLOSE_ALL_PENDING_TTL_SECONDS
 from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
-from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk, run_blocking_sdk_capped
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
 logger = logging.getLogger(__name__)
@@ -518,13 +510,10 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
                     pass
             return
 
-    # Wallet linking must win over Bro/Strategy/AI handlers. Hydrate from bot_state
-    # when user_data was lost (multi-worker webhooks).
-    if await _handle_wallet_flow(update, context, telegram_id, text):
-        return
-
     # A page that says "or type an amount" takes it; anything else goes on below.
     if await typed(update, context, telegram_id, text):
+        return
+    if await start.unasked(Tap(telegram_id, context, "start", message=update.message), text):
         return
 
     # Strategy Lab / Bro FAQ / support-question text beats trade-card numerics, LOWIQPTS relay,
@@ -661,11 +650,17 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     leave_typed_prompts(context)
     await leave_strategy_prompt(context, telegram_id)
     await leave_typed_confirms(context, telegram_id)
+    if await account.opens(Tap(telegram_id, context, "account", message=update.message), callback_data):
+        return
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
 
-    if callback_data == "nav:main":
+    if callback_data in ("nav:main", "nav:trade", "portfolio:view"):
         clear_pending_user_state(context, telegram_id)
+        if await start.not_connected(Tap(telegram_id, context, "start", message=update.message)):
+            return
+
+    if callback_data == "nav:main":
         if is_trade_card_mode_enabled():
             await open_home_card_view_from_message(update, context, telegram_id, "nav:main")
             return
@@ -679,31 +674,16 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     if is_trade_card_mode_enabled() and callback_data in (
         "pos:view",
         "portfolio:view",
-        "wallet:view",
         "points:view",
         "refer:view",
         "nav:strategy_hub",
         "alert:menu",
-        "settings:view",
-        "nav:mode",
     ):
         clear_pending_user_state(context, telegram_id)
-        target = "home:mode" if callback_data == "nav:mode" else callback_data
-        await open_home_card_view_from_message(update, context, telegram_id, target)
+        await open_home_card_view_from_message(update, context, telegram_id, callback_data)
         return
 
     if callback_data == "nav:trade":
-        clear_pending_user_state(context, telegram_id)
-        if not is_new_onboarding_complete(telegram_id):
-            await _reply_loc(update.message,
-                "⚠️ Complete setup first \\(language \\+ accept terms\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("▶ Complete setup", callback_data="onboarding:resume")],
-                    [InlineKeyboardButton("Exit", callback_data="nav:main")],
-                ]),
-            )
-            return
         if is_trade_card_mode_enabled():
             await open_trade_card_from_message(
                 update,
@@ -742,36 +722,11 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         await _handle_trade_flow_button(update, context, telegram_id, callback_data)
         return
 
-    if callback_data == "nav:mode":
-        user = get_user(telegram_id)
-        current_network = user.network_mode.value if user else "testnet"
-        await _reply_loc(update.message, 
-            fmt_mode_view(current_network),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(mode_kb(current_network), lang),
-        )
-        return
-
     if callback_data == "nav:strategy_hub":
         await _reply_loc(update.message, 
             fmt_strategy_hub_intro(),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(strategy_hub_kb(), lang),
-        )
-        return
-
-    if callback_data == "wallet:view":
-        await update.message.chat.send_action(ChatAction.TYPING)
-        with timed_metric("msg.wallet.view"):
-            msg, reply_markup = await run_blocking(build_wallet_view_payload, telegram_id, context, True)
-        sent = await _reply_loc(update.message,
-            msg,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(reply_markup, lang),
-        )
-        await note_key_message(
-            context, telegram_id, msg,
-            getattr(sent, "chat_id", None), getattr(sent, "message_id", None),
         )
         return
 
@@ -864,18 +819,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
             fmt_alert_menu_intro(),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(alerts_kb(), lang),
-        )
-        return
-
-    if callback_data == "settings:view":
-        user_settings = _get_user_settings(telegram_id, context)
-        msg = fmt_settings(user_settings)
-        lev = user_settings.get("default_leverage", 1)
-        slip = user_settings.get("slippage", 1)
-        await _reply_loc(update.message, 
-            msg,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(settings_kb(lev, slip), lang),
         )
         return
 
@@ -1521,141 +1464,6 @@ async def _handle_pending_trade(update, context, telegram_id, text):
         return True
 
     return False
-
-
-def _is_valid_main_address(text: str) -> bool:
-    t = (text or "").strip()
-    if not t.startswith("0x"):
-        return False
-    t = t[2:]
-    return len(t) == 40 and bool(re.fullmatch(r"[0-9a-fA-F]{40}", t))
-
-
-_SIGNER_CHECK_CEILING_SECONDS = 10.0
-
-
-async def _hand_over_wallet(update, context, telegram_id: int, main_addr: str, network: str) -> None:
-    """Detach the accounts this wallet moved away from, and tell both sides."""
-    try:
-        detached = await run_blocking(detach_previous_accounts, telegram_id, main_addr, network)
-    except Exception:  # policy: degrade-ok(the new link is already saved)
-        logger.warning("wallet handover failed uid=%s", telegram_id, exc_info=True)
-        return
-    for account in detached:
-        try:
-            await context.bot.send_message(
-                chat_id=account["telegram_id"],
-                text=localize_text(
-                    "🔑 The trading key this account used on Nado {network} was replaced from another "
-                    "Telegram account. This account can no longer trade that wallet there, and any "
-                    "strategy it was running there was stopped. If this was not you, check your "
-                    "1-Click Trading settings on Nado now.",
-                    account["language"],
-                ).format(network=network),
-            )
-        except Exception as exc:
-            logger.warning("wallet handover: notice not delivered uid=%s: %s", account["telegram_id"], exc)
-    if any(account["was_running"] for account in detached):
-        await _reply_loc(
-            update.message,
-            "⚠️ Another Telegram account was running a strategy on this wallet. It was stopped, but it could "
-            "not cancel its orders or close its position. Check your open orders and positions now.",
-        )
-
-
-async def _handle_wallet_flow(update, context, telegram_id, text):
-    await run_blocking(hydrate_wallet_flow_context, context, int(telegram_id))
-    flow = context.user_data.get("wallet_flow")
-    if not flow:
-        return False
-
-    if flow == "awaiting_main_address":
-        if not _is_valid_main_address(text):
-            await _reply_loc(update.message, 
-                "❌ That doesn't look right. Send your main wallet address. It starts with 0x followed by 40 hex characters.",
-                parse_mode=ParseMode.MARKDOWN,
-            )
-            return True
-        main_addr = text.strip()
-        if main_addr.startswith("0x"):
-            main_addr = main_addr[:2] + main_addr[2:].lower()
-        context.user_data["wallet_main_address"] = main_addr
-        pk_hex = context.user_data.get("wallet_linked_signer_pk")
-        linked_addr = context.user_data.get("wallet_linked_signer_address")
-        if not pk_hex or not linked_addr:
-            context.user_data.pop("wallet_flow", None)
-            await run_blocking(clear_wallet_pending_flow, int(telegram_id))
-            await _reply_loc(update.message, "⚠️ Session expired. Tap the Wallet button to start again.")
-            return True
-        refusal = await run_blocking(wallet_change_refusal, telegram_id, main_addr)
-        if refusal:
-            # The flow stays open: the same address can be sent again after stopping.
-            await _reply_loc(update.message, "❌ {msg}", msg=refusal)
-            return True
-        # The address is public, so a pasted one proves nothing. Only its owner
-        # can register this bot's signer on Nado. The pending signer is kept on
-        # a refusal, so sending the address again retries.
-        network = await active_network(telegram_id)
-        registered = None
-        if network:
-            registered = await run_blocking_sdk_capped(
-                read_signer_registration, telegram_id, main_addr, linked_addr, network,
-                timeout_seconds=_SIGNER_CHECK_CEILING_SECONDS, default=None,
-            )
-        if registered is None:
-            await _reply_loc(
-                update.message,
-                "⏳ Could not check your trading key on Nado right now. Nothing was linked. "
-                "Send your wallet address again in a minute.",
-            )
-            return True
-        if not registered:
-            await _reply_loc(
-                update.message,
-                "❌ Nado {network} does not show this bot's trading key for that address yet. "
-                "Nothing was linked. Check the address, save the key on Nado and confirm the "
-                "wallet transaction, then send the address again.",
-                network=network,
-            )
-            return True
-        pk_bytes = pk_hex.encode("utf-8")
-        ciphertext = encrypt_with_server_key(pk_bytes)
-        await run_blocking(save_linked_signer, telegram_id, main_addr, linked_addr, ciphertext)
-        # SECURITY: append-only audit trail for a sensitive key event.
-        try:
-            from src.nadobro.users.audit_log import record_audit_event
-
-            await run_blocking(record_audit_event, telegram_id, "wallet_linked", f"signer={linked_addr}")
-        except Exception:
-            pass
-        # SECURITY: the signer is now encrypted at rest and registered on Nado,
-        # so leaving it readable in chat history is pure downside.
-        await remove_key_messages(context.bot, telegram_id)
-        # Previews built on the previous wallet must not trade with this one.
-        await leave_typed_confirms(context, telegram_id)
-        for key in ("wallet_flow", "wallet_linked_signer_pk", "wallet_main_address", "wallet_linked_signer_address",
-                    "trade_card_session", "pending_trade", "vol_fee_quote", "vault_confirm"):
-            context.user_data.pop(key, None)
-        await run_blocking(clear_wallet_pending_flow, int(telegram_id))
-        await _delete_user_message(update)
-        await _reply_loc(update.message,
-            "✅ 1CT linked\\! Your trading key is encrypted and stored\\.\n\n"
-            "You can now trade directly from this bot\\. Revoke anytime with /revoke\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        await _hand_over_wallet(update, context, telegram_id, main_addr, network)
-        return True
-
-    return False
-
-
-async def _delete_user_message(update: Update):
-    try:
-        if update.message:
-            await update.message.delete()
-    except Exception:
-        pass
 
 
 async def _typing_heartbeat(chat, stop_event: asyncio.Event, interval_seconds: float = 3.0):

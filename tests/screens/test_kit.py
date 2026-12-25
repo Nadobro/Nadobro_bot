@@ -123,6 +123,7 @@ def test_the_worth_of_a_short_has_no_minus():
 @pytest.mark.parametrize("sent, secret", [
     ("a" * 64, True), (" 0x" + "1F" * 32 + " ", True), ("apple " * 12, True), ("apple " * 24, True),
     ("0x" + "a" * 40, False), ("long ETH $200 5x", False), ("apple " * 11, False), ("", False),
+    ("how do I open a Nado account with my phone wallet and add money", False),
 ])
 def test_a_private_key_and_a_recovery_phrase_are_noticed(sent, secret):
     assert kit.maybe_secret(sent) is secret

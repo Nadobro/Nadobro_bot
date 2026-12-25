@@ -1,44 +1,37 @@
 import logging
-import os
-from telegram import Update, InlineKeyboardMarkup
+from telegram import BotCommand, Update, InlineKeyboardMarkup
 from telegram.error import BadRequest
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode
-from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language
+from src.nadobro.i18n import LANGUAGE_LABELS, language_context, get_user_language, localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.users.user_service import get_or_create_user, get_user
-
-INTRO_VIDEO_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "intro_video.mov")
 from src.nadobro.handlers.formatters import (
     fmt_dashboard_home,
-    fmt_help,
     fmt_ink_airdrop_card,
     fmt_ops_overview,
-    fmt_revoke_card,
     fmt_status_overview,
     fmt_stop_all_result,
 )
 from src.nadobro.handlers.keyboards import (
     persistent_menu_kb,
-    onboarding_language_kb,
-    onboarding_accept_tos_kb,
     home_card_kb,
     status_kb,
     compose_status_overview_kb,
-    back_kb,
 )
 from src.nadobro.strategy.bot_runtime import get_user_bot_status, stop_all_automation_for_user
 from src.nadobro.venue.nado_tooling_service import get_ops_diagnostics
 from src.nadobro.users.onboarding_service import (
-    is_new_onboarding_complete,
-    get_new_onboarding_state,
     evaluate_readiness,
 )
 from src.nadobro.config import DUAL_MODE_CARD_FLOW
 from src.nadobro.handlers.home_card import (
     open_home_card_from_command,
 )
-from src.nadobro.core.async_utils import run_blocking
+from src.nadobro.handlers.taps import account, start
+from src.nadobro.handlers.taps.router import Tap
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db
+from src.nadobro.screens.start import commands as command_menu
 from src.nadobro.users.referral_service import (
     REFERRAL_LINK_PREFIX,
     normalize_referral_payload,
@@ -109,40 +102,28 @@ def _safe_text(text: str | None, fallback: str) -> str:
     return value or fallback
 
 
-# New onboarding messages (exact copy from spec)
-WELCOME_MSG = """Step 1 of 2 · Language
+async def set_command_menu(bot) -> None:
+    """The seven commands of the menu. Telegram picks the list of the phone's language."""
+    for lang in LANGUAGE_LABELS:
+        with language_context(lang):
+            menu = [BotCommand(name, words) for name, words in command_menu()]
+        await bot.set_my_commands(menu, language_code=None if lang == "en" else lang)
 
-Welcome to Nadobro 👋
-
-Trade perps on Nado straight from Telegram. Type the trade, tap to confirm, done. Automation, portfolio, and AI are all here too.
-
-Pick your language:"""
-
-WELCOME_CARD_MSG = """Step 2 of 2 · Accept terms
-
-🔥 You're in.
-
-Tapping *"Let's Get It"* means you're good with the Terms of Use & Privacy Policy.
-
-🔐 How it works:
-We spin up a secure 1CT signing key for your account. Your main wallet keys are never touched. Revoke whenever you want.
-
-Ready?"""
 
 async def cmd_start(update: Update, context: CallbackContext):
     telegram_id = update.effective_user.id
     username = update.effective_user.username
     language_code = getattr(update.effective_user, "language_code", None)
 
-    user, is_new, _ = get_or_create_user(telegram_id, username, language_code=language_code)
+    await run_blocking_db(get_or_create_user, telegram_id, username, language_code=language_code)
 
     # /start is the universal escape hatch: commands never reach the text
     # pipeline (the MessageHandler filters out bot commands), so any stuck
-    # multi-step flow (referral claim, custom inputs, wallet flow) must be
-    # cleared HERE or the user stays trapped in it.
+    # multi-step flow (referral claim, custom inputs) must be cleared HERE or
+    # the user stays trapped in it. A trading key that waits to be saved stays.
     from src.nadobro.handlers.state_reset import clear_pending_user_state
 
-    clear_pending_user_state(context, telegram_id)
+    await run_blocking_db(clear_pending_user_state, context, telegram_id)
 
     start_arg = context.args[0] if getattr(context, "args", None) else None
     if start_arg:
@@ -173,31 +154,9 @@ async def cmd_start(update: Update, context: CallbackContext):
                         exc,
                     )
 
-    if not is_new_onboarding_complete(telegram_id):
-        state = get_new_onboarding_state(telegram_id)
-        if not state.get("language"):
-            if is_new and os.path.exists(INTRO_VIDEO_PATH):
-                try:
-                    with open(INTRO_VIDEO_PATH, "rb") as vf:
-                        await update.message.reply_video(video=vf)
-                except Exception as e:
-                    logger.warning("Failed to send intro video: %s", e)
-            await update.message.reply_text(
-                WELCOME_MSG,
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=onboarding_language_kb(),
-            )
-            return
-        with language_context(get_user_language(telegram_id)):
-            lang = get_active_language()
-            await update.message.reply_text(
-                localize_text(WELCOME_CARD_MSG, lang),
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=localize_markup(onboarding_accept_tos_kb(), lang),
-            )
-        return
-
     with language_context(get_user_language(telegram_id)):
+        if await start.not_connected(Tap(telegram_id, context, "start", message=update.message)):
+            return
         lang = get_active_language()
         if DUAL_MODE_CARD_FLOW:
             await _send_dashboard_card(update, context, telegram_id)
@@ -237,22 +196,23 @@ async def _send_dashboard_card(update: Update, context: CallbackContext, telegra
 async def cmd_help(update: Update, context: CallbackContext):
     telegram_id = update.effective_user.id
     with language_context(get_user_language(telegram_id)):
-        # Always send a visible reply — same fix as /status. The card-edit
-        # path applied the guide to the remembered home-card bubble, which may
-        # have scrolled far off-screen, so /help looked like a silent no-op.
-        lang = get_active_language()
-        localized = localize_text(fmt_help(), lang)
-        try:
-            await update.message.reply_text(
-                localized,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=localize_markup(back_kb(), lang),
-            )
-        except Exception:
-            await update.message.reply_text(
-                plain_text_fallback(localized),
-                reply_markup=localize_markup(back_kb(), lang),
-            )
+        await start.help_page(Tap(telegram_id, context, "start", message=update.message))
+
+
+async def _open(update: Update, context: CallbackContext, view: str) -> None:
+    from src.nadobro.handlers.messages import _dispatch_reply_button
+
+    telegram_id = update.effective_user.id
+    with language_context(get_user_language(telegram_id)):
+        await _dispatch_reply_button(update, context, telegram_id, view, "")
+
+
+async def cmd_portfolio(update: Update, context: CallbackContext):
+    await _open(update, context, "portfolio:view")
+
+
+async def cmd_trade(update: Update, context: CallbackContext):
+    await _open(update, context, "nav:trade")
 
 
 async def cmd_status(update: Update, context: CallbackContext):
@@ -331,12 +291,7 @@ async def cmd_stop_all(update: Update, context: CallbackContext):
 async def cmd_revoke(update: Update, context: CallbackContext):
     telegram_id = update.effective_user.id
     with language_context(get_user_language(telegram_id)):
-        lang = get_active_language()
-        await update.message.reply_text(
-            localize_text(fmt_revoke_card(), lang),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(persistent_menu_kb(), lang),
-        )
+        await account.disconnect(Tap(telegram_id, context, "account", message=update.message))
 
 
 async def cmd_airdrop(update: Update, context: CallbackContext):

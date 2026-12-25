@@ -49,7 +49,7 @@ def chat(cards, monkeypatch):
     async def _drawn(*_a, **_k):
         return None
 
-    p(messages, "_handle_wallet_flow", _no)
+    p("src.nadobro.handlers.taps.start.unasked", _no)
     p(messages, "handle_pending_text_trade_confirmation", _no)
     p(messages, "_handle_pending_text_close_all_confirmation", _no)
     p(messages, "handle_position_management_intent", _records("position"))

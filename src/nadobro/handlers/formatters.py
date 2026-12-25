@@ -570,131 +570,6 @@ def fmt_limit_close_result(result: dict) -> str:
     return order_failure_text(result, f"❌ *{_loc('Trade Failed')}:* limit close")
 
 
-def fmt_network_switch_result(result) -> str:
-    """MarkdownV2 body for a ``strategy.network_switch.NetworkSwitchResult`` —
-    what the switch stopped, kept, or could not confirm (then the user stays on
-    the old network)."""
-    from src.nadobro.strategy import network_switch as ns
-    from src.nadobro.strategy.strategy_registry import strategy_display_name
-
-    def _label(item) -> str:
-        name = f"{strategy_display_name(item.label)} {item.product}".strip()
-        if item.kind == ns.STRATEGY:
-            return name
-        if item.kind == ns.LEFTOVER_ORDERS:
-            return _loc("leftover orders of {name}").format(name=name)
-        if item.kind == ns.DESK_PLAN:
-            return _loc("desk plan {name}").format(name=item.product or item.label)
-        if item.kind == ns.COPY_MIRROR:
-            return _loc("copy of {trader}").format(trader=item.label)
-        if item.kind == ns.STOP_LOSS_RULE:
-            return _loc("stop-loss on {product}").format(product=item.product)
-        return ""
-
-    def _join(items) -> str:
-        return ", ".join(label for label in (_label(i) for i in items) if label)
-
-    old = result.from_network
-    if result.error == ns.ERR_USER_NOT_FOUND:
-        return _loc_md("User not found. Use /start first.")
-    if result.error == ns.ERR_INVALID_NETWORK:
-        return _loc_md("Unknown network.")
-
-    stopped = _join(result.by_outcome(ns.STOPPED))
-    maybe_open = _join(i for i in result.items if i.warning == ns.POSITION_MAY_BE_OPEN)
-    position_line = (
-        _loc("Check {network} for a position that may still be open: {items}").format(network=old, items=maybe_open)
-        if maybe_open else ""
-    )
-    lines: list[str] = []  # plain text; escaped once below
-    if not result.switched:
-        if result.error == ns.ERR_FLIP_FAILED:
-            lines.append(_loc("Could not save the network change — you are still on {network}. Try again.").format(network=old))
-        else:
-            lines.append(_loc("Network not switched — you are still on {network}. Not confirmed stopped:").format(network=old))
-            for item in result.by_outcome(ns.FAILED):
-                label = _label(item) or item.kind
-                lines.append(f"• {label}" + (f" — {item.error}" if item.error else ""))
-            lines.append(_loc(
-                "Try again in a moment (the venue may be rate-limited), or use Stop, /stop_all or /desk while on {network}."
-            ).format(network=old))
-        if stopped:
-            lines.append(_loc("Already stopped on {network}: {items}").format(network=old, items=stopped))
-        if position_line:
-            lines.append(position_line)
-        return "\n".join(escape_md(line) for line in lines)
-
-    head = escape_md(f"{_loc('Switched to')} {result.to_network} {_loc('mode.')}")
-    if result.wallet_address:
-        head += f"\n{_loc_md('Active wallet:')} `{escape_md_code(result.wallet_address)}`"
-    else:
-        lines.append(_loc("Link your wallet via the Wallet button to trade."))
-    if stopped:
-        lines.append(_loc("Stopped on {network} before switching: {items}").format(network=old, items=stopped))
-    kept = _join(result.by_outcome(ns.KEPT))
-    if kept:
-        lines.append(_loc("Still running on {network} (unaffected by the switch): {items}").format(network=old, items=kept))
-    if position_line:
-        lines.append(position_line)
-    return "\n".join([head, *(escape_md(line) for line in lines)])
-
-
-def fmt_wallet_info(wallet_info):
-    if not wallet_info:
-        return _loc("💼 *Wallet Vault*") + "\n" + md2_rule() + "\n\n" + _loc("Wallet not found\\. Use /start first\\.")
-
-    net = wallet_info.get("network", "testnet")
-    net_emoji = "🧪" if net == "testnet" else "🌐"
-    signer_linked = bool(wallet_info.get("is_linked"))
-
-    lines = [
-        _loc("💼 *Wallet Vault*"),
-        md2_rule(),
-        "",
-        f"📊 *{_loc('Network:')}* {net_emoji} {escape_md(net.upper())}",
-    ]
-
-    addr = wallet_info.get("active_address")
-    if addr:
-        lines.extend(["", f"*{_loc('Main Wallet')}*"])
-        lines.append(f"`{escape_md(addr)}`")
-    else:
-        lines.extend(["", f"*{_loc('Main Wallet')}*"])
-        lines.append(f"📋 *{_loc('Main Wallet:')}* {_loc('Not set')}")
-
-    if signer_linked:
-        lines.extend(["", f"*{_loc('Linked Signer')}*"])
-        lines.append(f"`{escape_md(wallet_info['linked_signer_address'])}`")
-
-    verification = wallet_info.get("signer_verification")
-    if verification:
-        lines.extend(["", f"*{_loc('Verification')}*"])
-        if verification.get("error"):
-            lines.append(f"⚠️ *{_loc('Signer Check')}:* {escape_md(_loc('Could not verify') + ': ' + str(verification['error'])[:60])}")
-        elif verification.get("verified"):
-            lines.append(f"✅ *{_loc('Signer Check')}:* {_loc('1CT key is linked on Nado')}")
-        elif verification.get("current_signer"):
-            current = verification["current_signer"]
-            expected = verification.get("expected_signer", "")
-            lines.append(f"❌ *{_loc('Signer Check')}:* {_loc('MISMATCH')}")
-            lines.append(f"  {_loc('Exchange has')}: `{escape_md(current[:10])}\\.\\.\\.$`")
-            lines.append(f"  {_loc('Bot expects')}: `{escape_md(expected[:10])}\\.\\.\\.$`")
-            lines.append(escape_md(_loc("→ Disable 1-Click Trading on Nado, then re-link using Advanced 1CT with the bot's key.")))
-        else:
-            lines.append(f"❌ *{_loc('Signer Check')}:* {_loc('No signer linked on exchange')}")
-            lines.append(escape_md(_loc("→ Go to Nado Settings → 1-Click Trading → Advanced 1CT → paste bot's key → enable and save.")))
-    elif signer_linked:
-        lines.extend(["", f"*{_loc('Verification')}*"])
-        lines.append(f"🔗 *{_loc('1CT Signer')}:* {escape_md(_loc('LINKED (not verified)'))}")
-    else:
-        lines.extend(["", f"*{_loc('Verification')}*"])
-        lines.append(f"🔗 *{_loc('1CT Signer')}:* {escape_md(_loc('NOT LINKED'))}")
-
-    lines.extend(["", "_Use Wallet actions below to view balance, link, or revoke your trading signer\\._"])
-
-    return "\n".join(lines)
-
-
 def fmt_alerts(alerts):
     if not alerts:
         return (
@@ -781,17 +656,6 @@ def fmt_alert_target_prompt(product: str, label: str, example: str) -> str:
             _ui_section("Trigger", [f"└ {escape_md(label)}"]),
             "Enter the target value in chat\\.\n" + f"{example}",
         ]
-    )
-
-
-def fmt_mode_view(current_network: str) -> str:
-    network_label = "🧪 TESTNET" if current_network == "testnet" else "🌐 MAINNET"
-    return (
-        "🌐 *Execution Mode*\n"
-        f"{md2_rule()}\n\n"
-        "*Quick snapshot*\n"
-        f"└ *Current mode:* {escape_md(network_label)}\n\n"
-        "_Mainnet trades real funds\\. Testnet is your sandbox\\. Flip anytime\\._"
     )
 
 
@@ -1155,10 +1019,6 @@ def _ui_section(title: str, lines: list[str] | None = None, icon: str | None = N
     return "\n".join(body)
 
 
-def _ui_tree_line(prefix: str, label: str, value: str) -> str:
-    return f"{prefix} *{_loc(label)}:* {escape_md(value)}"
-
-
 def _ui_footer_hint(text: str) -> str:
     return f"_{_loc(text)}_"
 
@@ -1258,29 +1118,6 @@ def fmt_dashboard_home() -> str:
             status,
             md2_rule(),
             nxt,
-        ]
-    )
-
-
-def fmt_getting_started() -> str:
-    """First-run guided rail shown right after a user accepts the terms."""
-    return "\n".join(
-        [
-            "🚀 *Getting Started*",
-            md2_rule(),
-            "",
-            "Three quick steps and you're trading:",
-            "",
-            "*1\\. Link your wallet*",
-            escape_md("Open Wallet Vault and connect with the secure 1CT signer. Your main keys never move."),
-            "",
-            "*2\\. Add funds*",
-            escape_md("Deposit USDT0 on Nado so you've got margin to work with."),
-            "",
-            "*3\\. Make your first trade*",
-            "Type something like `Long BTC 0.01 at 5x`, or tap Trade Console\\.",
-            "",
-            "_Tap below to get going\\._",
         ]
     )
 
@@ -1403,35 +1240,6 @@ def fmt_stop_all_result(ok: bool, backend_msg: str, hint: str) -> str:
     )
 
 
-def _revoke_steps() -> list[str]:
-    """Turning 1CT off, in the order that is safe: the bot signs its cancels and
-    closes with that key, so whatever still runs afterwards is out of its reach."""
-    steps = (
-        "Stop everything here first: send /stop\\_all, then cancel open orders and close positions in 📁 Portfolio",
-        "Open Nado → Settings",
-        "1\\-Click Trading → Advanced 1CT",
-        "Disable the toggle and save",
-    )
-    return [f"{n}\\. {_loc(step)}" for n, step in enumerate(steps, start=1)]
-
-
-def _revoke_warning() -> str:
-    return _loc(
-        "⚠️ Once 1\\-Click Trading is off, Nadobro can no longer cancel orders or close positions for you\\."
-    )
-
-
-def fmt_revoke_card() -> str:
-    """1CT revoke steps (MarkdownV2)."""
-    return (
-        f"🔄 *{_loc('Revoke 1CT Key')} \\(Nado\\)*\n"
-        f"{md2_rule()}\n\n"
-        + "\n".join(_revoke_steps())
-        + f"\n\n{_revoke_warning()}\n\n"
-        + _ui_footer_hint("Your main wallet never moves\\. Re\\-link anytime from Wallet Vault\\.")
-    )
-
-
 def fmt_managed_agent_enabled() -> str:
     return (
         "🧠 *Managed AI* is *ON*\n"
@@ -1469,92 +1277,6 @@ def fmt_managed_agent_status(effective_on: bool, global_enabled: bool, updated_a
         f"*Effective mode:* {escape_md(eff)}\n"
         f"*Global ops switch:* {escape_md(glob)}\n"
         f"*Last update:* {escape_md(updated_at)}"
-    )
-
-
-def fmt_settings(user_data):
-    leverage = user_data.get("default_leverage", 1)
-    slippage = user_data.get("slippage", 1)
-    risk_profile = str(user_data.get("risk_profile", "balanced")).upper()
-
-    lines = [
-        _ui_header("Settings", icon="⚙️"),
-        md2_rule(),
-        "",
-        _ui_section(
-            "Right now",
-            [
-                _ui_tree_line("├", "Risk Profile", risk_profile),
-                _ui_tree_line("├", "Default Leverage", f"{leverage}x"),
-                _ui_tree_line("└", "Slippage", f"{slippage}%"),
-            ],
-        ),
-        "",
-        _ui_footer_hint("Buttons below change language, leverage, slippage, and risk preset\\."),
-    ]
-
-    return "\n".join(lines)
-
-
-def fmt_wallet_connect_card(pk_hex: str) -> str:
-    # A fenced ``pre`` block, not an inline code span: Telegram renders it with
-    # an explicit COPY button, where inline code relies on the user knowing to
-    # tap it. Same tap-to-copy semantics, a visible affordance. Escaped with
-    # escape_md_code — inside a code entity only ` and \\ are special, and using
-    # the general escaper would put literal backslashes into the copied key.
-    key_line = f"```\n{escape_md_code(pk_hex)}\n```"
-    return "\n\n".join(
-        [
-            _ui_header("Wallet Connect", icon="👛"),
-            md2_rule(),
-            _ui_section(
-                "Setup steps",
-                [
-                    "├ 1\\. Open https://app\\.nado\\.xyz\\?join\\=FzpOSwX, connect your wallet, and deposit at least $5 USDT0\\.",
-                    "├ 2\\. Go to *Settings → 1\\-Click Trading → Advanced 1CT*\\.",
-                    "├ 3\\. Paste the trading key below into *1CT Private Key* \\(tap to copy\\):",
-                    "├ 4\\. Enable the toggle, save, and confirm the wallet transaction\\.",
-                    "└ 5\\. Reply here with your main wallet address \\(`0x...`\\)\\.",
-                ],
-            ),
-            key_line,
-            _ui_footer_hint("This signer is for trading only and cannot withdraw funds\\."),
-        ]
-    )
-
-
-def fmt_wallet_balance_card(amount: float) -> str:
-    return "\n\n".join(
-        [
-            _ui_header("Wallet Balance", icon="💰"),
-            md2_rule(),
-            _ui_section("Quick snapshot", [f"└ *Available USDT0:* {escape_md(f'${amount:,.2f}')}"]),
-        ]
-    )
-
-
-def fmt_wallet_balance_error() -> str:
-    return "\n\n".join(
-        [
-            _ui_header("Wallet Balance", icon="💰"),
-            md2_rule(),
-            "⚠️ Could not fetch balance right now\\. Try again shortly\\.",
-        ]
-    )
-
-
-def fmt_wallet_revoke_steps_card() -> str:
-    return "\n\n".join(
-        [
-            _ui_header("Revoke 1CT Key", icon="🔄"),
-            md2_rule(),
-            _ui_section(
-                "Steps",
-                [f"{'└' if step.startswith('4') else '├'} {step}" for step in _revoke_steps()],
-            ),
-            _revoke_warning(),
-            _ui_footer_hint("You can also reset Nadobro's stored signer below if you want to link a new key\\."),
-        ]
     )
 
 
@@ -1599,76 +1321,6 @@ def fmt_ink_airdrop_card(address: str, amount: Decimal) -> str:
             "been loaded by Nado won't show here."
         ))
     return "\n".join(lines)
-
-
-def fmt_help():
-    _HELP_TEXT = (
-        "📖 *Nadobro Guide*\n"
-        "_Your trading bro, right here in chat\\._\n"
-        + escape_md("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━") + "\n"
-        "\n"
-        "*Commands*\n"
-        "/start \\- Open your home dashboard\n"
-        "/help \\- This guide\n"
-        "/status \\- Bot health, setup, and live strategies\n"
-        "/ops \\- Order flow and runtime diagnostics\n"
-        "/desk \\- Talk a trade out loud, preview it, then confirm\n"
-        "/brief \\- Your full morning market brief\n"
-        "/news \\- Latest market news \\(add a category to filter\\)\n"
-        "/airdrop \\- Ink airdrop allocation for your wallet \\(or any 0x address\\)\n"
-        "/mm\\_status \\- Live market\\-making dashboard \\(GRID / RGRID / DGRID / Mid\\)\n"
-        "/mm\\_fills \\- Recent fills on your active MM strategy\n"
-        "/stop\\_all \\- Stop every running strategy and flatten bot exposure\n"
-        "/revoke \\- How to revoke your 1CT signer\n"
-        "/agent\\_on \\- Turn on managed AI chat\n"
-        "/agent\\_off \\- Turn off managed AI chat\n"
-        "/agent\\_status \\- Check managed AI chat status\n"
-        "\n"
-        "*What's inside*\n"
-        "\n"
-        "💼 *Wallet Vault*\n"
-        "Link your wallet with the secure 1CT flow, check balances, manage your signer\\.\n"
-        "\n"
-        "🤖 *Trade Console*\n"
-        "Market and limit orders\\. Tap through the guided flow or just type the trade\\.\n"
-        "\n"
-        "🧠 *Strategy Lab*\n"
-        "Market making \\(GRID, Reverse GRID, Dynamic GRID, Mid Mode\\), plus Volume Bot, Copy Trading, and Delta Neutral — all live\\.\n"
-        "Every strategy opens with controls, safety defaults, and a pre\\-trade readout\\.\n"
-        "\n"
-        "📁 *Portfolio Deck*\n"
-        "Open positions, realized and unrealized PnL, trade history, and analytics in one place\\.\n"
-        "\n"
-        "💰 *Nado Vault*\n"
-        "One\\-tap deposit and withdraw on Nado's market\\-making LP vault\\. We ping you when a slot opens\\.\n"
-        "\n"
-        "🔔 *Alerts*\n"
-        "Set price and funding triggers, get pinged instantly\\.\n"
-        "\n"
-        "🏆 *Nado Points \\+ Market Radar*\n"
-        "Track your Season 1 points, volume, and cost\\-per\\-point in real time, plus a live market read\\.\n"
-        "\n"
-        "🎁 *Referrals*\n"
-        "Claim your code \\(live now\\) and bring traders in\\.\n"
-        "\n"
-        "🌐 *Execution Mode*\n"
-        "Flip between Testnet and Mainnet anytime\\. Practice risk\\-free, then go live\\.\n"
-        "\n"
-        "🔒 *Security*\n"
-        "• Your 1CT signer can trade but can never withdraw\n"
-        "• Never share a private key or seed phrase\n"
-        "• Use a dedicated wallet for automation\n"
-        "\n"
-        "*Just type it*\n"
-        "  • `Long BTC 0.01 at 5x`\n"
-        "  • `Short ETH 0.05 limit 2400`\n"
-        "  • `Show my portfolio`\n"
-        "  • `Close all positions`\n"
-        "  • `What's unified margin?`\n"
-        "\n"
-        "Stuck? Tell me what you tapped and paste the error\\. I'll sort it\\."
-    )
-    return _loc(_HELP_TEXT)
 
 
 def _fmt_action_label(action: str) -> str:

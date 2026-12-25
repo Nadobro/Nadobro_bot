@@ -48,8 +48,11 @@ def _wipe():
 @pytest.fixture
 def handover(monkeypatch):
     from src.nadobro.db import execute, init_db, query_one
-    from src.nadobro.handlers import messages
+    from src.nadobro.handlers.taps import start
+    from src.nadobro.handlers.taps.router import Tap
     from src.nadobro.strategy import bot_runtime
+    from src.nadobro.users.onboarding_service import set_new_onboarding_tos_accepted
+    from src.nadobro.users.wallet_pending_flow import persist_wallet_pending_flow
     from src.nadobro.venue import nado_client
 
     init_db()
@@ -75,25 +78,32 @@ def handover(monkeypatch):
         return SimpleNamespace(verify_linked_signer=verify)
 
     monkeypatch.setattr(nado_client, "get_or_create_readonly_client", _client)
-    monkeypatch.setattr(messages, "encrypt_with_server_key", lambda raw: raw)
+    monkeypatch.setattr(start, "encrypt_with_server_key", lambda raw: raw)
+    monkeypatch.setattr("src.nadobro.users.wallet_pending_flow.encrypt_with_server_key", lambda raw: raw)
+    monkeypatch.setattr("src.nadobro.users.wallet_pending_flow.decrypt_with_server_key", lambda raw: raw)
     said: dict[int, list[str]] = {uid: [] for uid in UIDS}
 
     async def _send(chat_id, text, **_kw):
         said[chat_id].append(text)
 
-    async def _reply(text, **_kw):
-        said[NEW].append(text)
+    async def _draw(_message, screen):
+        said[NEW].append(screen.plain)
+        return SimpleNamespace(chat_id=NEW, message_id=7)
 
-    async def _delete():
-        return None
+    async def _no_figures(_uid):
+        return {"balance": None, "positions": None, "updated_at": None}
+
+    for name in ("show", "redraw", "send"):
+        monkeypatch.setattr(f"src.nadobro.handlers.taps.show.{name}", _draw)
+    monkeypatch.setattr(start, "_first_figures", _no_figures)
 
     def link():
-        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=_send), user_data={
-            "wallet_flow": "awaiting_main_address", "wallet_linked_signer_pk": "pk",
-            "wallet_linked_signer_address": NEW_SIGNER,
-        })
-        update = SimpleNamespace(message=SimpleNamespace(reply_text=_reply, delete=_delete))
-        assert asyncio.run(messages._handle_wallet_flow(update, ctx, NEW, WALLET))
+        """'I have saved it' of the new account, whose waiting key is NEW_SIGNER's."""
+        persist_wallet_pending_flow(NEW, pk_hex="pk", linked_signer_address=NEW_SIGNER, main_address=WALLET)
+        set_new_onboarding_tos_accepted(NEW)
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=_send), user_data={})
+        message = SimpleNamespace(chat_id=NEW, message_id=7)
+        asyncio.run(start.tap(Tap(NEW, ctx, "start", ("key", "m", WALLET[-4:]), object(), message)))
 
     def run_strategy():
         bot_runtime._save_state(OLD, "mainnet", {"running": True, "strategy": "mid", "product": "BTC"})
@@ -121,7 +131,7 @@ def test_the_old_account_is_unlinked_and_no_longer_synced(handover):
     assert _polled() == {NEW, BYSTANDER}, "only the account whose signer is registered reads the wallet"
     assert handover.row(BYSTANDER)["linked_signer_address"] == OTHER_SIGNER
     assert any("was replaced from another" in text for text in handover.said[OLD])
-    assert not any("open orders" in text for text in handover.said[NEW])
+    assert not any("Another Telegram account" in text for text in handover.said[NEW])
 
 
 def test_the_old_accounts_strategy_is_stopped_first(handover, monkeypatch):
@@ -137,7 +147,7 @@ def test_the_old_accounts_strategy_is_stopped_first(handover, monkeypatch):
     handover.link()
     assert handover.old_state()["running"] is False
     assert handover.row(OLD)["main_address"] is None
-    assert any("Check your open orders and positions" in text for text in handover.said[NEW])
+    assert any("Check your orders and positions on Nado now" in text for text in handover.said[NEW])
 
 
 @pytest.mark.parametrize("on_testnet", [OLD_SIGNER, None], ids=["still_registered", "unreadable"])
@@ -213,7 +223,7 @@ def test_copies_and_desk_plans_do_not_keep_the_old_account_linked(handover, auto
     old = handover.row(OLD)
     assert (old["main_address"], old["linked_signer_address"], old["encrypted_linked_signer_pk"]) == (None,) * 3
     assert _polled() == {NEW, BYSTANDER}
-    assert any("Check your open orders and positions" in text for text in handover.said[NEW])
+    assert any("Check your orders and positions on Nado now" in text for text in handover.said[NEW])
 
 
 def test_only_the_network_of_the_dead_key_is_stood_down(handover, automation):

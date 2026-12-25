@@ -30,26 +30,6 @@ class TelegramUiFormatterTests(unittest.TestCase):
         self.assertIn("├ Pick a strategy and I'll open its cockpit", text)
         self.assertIn("pre\\-trade readout", text)
 
-    def test_wallet_connect_card_renders_the_key_verbatim_and_copyable(self):
-        """Renamed from ..._escapes_private_key, which pinned the OPPOSITE of
-        the correct behaviour: it asserted the key came out as `0xabc\\_def`,
-        i.e. with a literal backslash injected by escape_md. Inside a
-        MarkdownV2 code entity only ` and \\ are special, so that backslash was
-        rendered verbatim and would have been COPIED as part of the key.
-
-        The key now sits in a ``pre`` block (Telegram draws a copy button) and
-        must appear byte-for-byte, unescaped."""
-        text = formatters.fmt_wallet_connect_card("0xabc_def")
-        self.assertIn("*Setup steps*", text)
-        self.assertIn("```\n0xabc_def\n```", text)
-        self.assertNotIn("0xabc\\_def", text)
-        self.assertIn("tap to copy", text)
-        self.assertIn("1\\-Click Trading", text)
-        # '=' is MarkdownV2-reserved. Unescaped, Telegram rejected the whole
-        # card and the plain-text fallback stripped the backticks — which is
-        # what removed the key's copy affordance in the first place.
-        self.assertIn("app\\.nado\\.xyz\\?join\\=FzpOSwX", text)
-
     def test_alert_menu_intro_uses_new_toolkit_copy(self):
         text = formatters.fmt_alert_menu_intro()
         self.assertIn("*What you can set*", text)
@@ -85,13 +65,6 @@ class TelegramUiFormatterTests(unittest.TestCase):
         self.assertTrue(any(t == "🔔 Alerts" for t in texts))
         self.assertTrue(any(t == "⚙️ Settings" for t in texts))
         self.assertFalse(any("Alert Engine" in t or "Control Panel" in t for t in texts))
-
-    def test_getting_started_rail_links_wallet(self):
-        cbs = [b.callback_data for b in self._buttons(keyboards.getting_started_kb())]
-        self.assertIn("wallet:view", cbs)
-        self.assertIn("card:trade:start", cbs)
-        self.assertIn("nav:main", cbs)
-        self.assertIn("🚀 *Getting Started*", formatters.fmt_getting_started())
 
     def test_empty_positions_offers_next_step_and_back(self):
         cbs = [b.callback_data for b in self._buttons(keyboards.positions_kb([], network="mainnet"))]

@@ -9,6 +9,8 @@ from src.nadobro.screens.kit import Screen
 
 logger = logging.getLogger(__name__)
 
+_NOT_EDITABLE = ("no text in the message", "can't be edited", "to edit not found")
+
 
 async def _deliver(call, screen: Screen):
     """HTML first; the same words without formatting when Telegram cannot read it."""
@@ -39,6 +41,19 @@ async def show(query, screen: Screen):
         reason = str(exc).lower()
         if "not modified" in reason:
             return None
-        if any(x in reason for x in ("no text in the message", "can't be edited", "to edit not found")):
+        if any(x in reason for x in _NOT_EDITABLE):
+            return await send(message, screen)
+        raise
+
+
+async def redraw(message, screen: Screen):
+    """Draw ``screen`` over a message the bot sent earlier. Returns the message that shows it."""
+    try:
+        return await _deliver(message.edit_text, screen)
+    except BadRequest as exc:
+        reason = str(exc).lower()
+        if "not modified" in reason:
+            return message
+        if any(x in reason for x in _NOT_EDITABLE):
             return await send(message, screen)
         raise

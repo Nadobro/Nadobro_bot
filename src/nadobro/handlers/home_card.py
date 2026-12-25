@@ -10,29 +10,21 @@ from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.formatters import (
     fmt_alert_menu_intro,
     fmt_home_command_center_card,
-    fmt_mode_view,
     fmt_strategy_hub_intro,
     fmt_positions,
-    fmt_settings,
-    fmt_wallet_info,
     fmt_points_dashboard,
     fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
     home_card_kb,
-    mode_kb,
     strategy_hub_kb,
-    wallet_kb,
     positions_kb,
     alerts_kb,
-    settings_kb,
     referral_kb,
     persistent_menu_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
-from src.nadobro.handlers.wallet_view import build_wallet_view_payload, note_key_message
-from src.nadobro.users.settings_service import get_user_settings
-from src.nadobro.users.user_service import get_user, get_user_readonly_client, get_user_wallet_info
+from src.nadobro.users.user_service import get_user, get_user_readonly_client
 from src.nadobro.users.points_service import get_points_dashboard
 from src.nadobro.users.referral_service import get_referral_dashboard
 from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk_capped
@@ -276,18 +268,8 @@ async def _edit_or_send_card(
     _remember_home_card(context, chat_id, message.message_id)
 
 
-def _view_mode_text(telegram_id: int):
-    user = get_user(telegram_id)
-    current_network = user.network_mode.value if user else "testnet"
-    return fmt_mode_view(current_network), mode_kb(current_network)
-
-
 def _view_strategy_text():
     return fmt_strategy_hub_intro(), strategy_hub_kb()
-
-
-def _view_wallet_text(telegram_id: int):
-    return build_wallet_view_payload(telegram_id, context=None, verify_signer=True)
 
 
 def _view_positions_text(telegram_id: int):
@@ -354,14 +336,6 @@ def _view_alerts_text():
     return fmt_alert_menu_intro(), alerts_kb()
 
 
-def _view_settings_text(telegram_id: int):
-    _, settings = get_user_settings(telegram_id)
-    msg = fmt_settings(settings)
-    lev = settings.get("default_leverage", 1)
-    slip = settings.get("slippage", 1)
-    return msg, settings_kb(lev, slip)
-
-
 def _refreshing_placeholder(message_key: str):
     return (
         localize_text(message_key, get_active_language()),
@@ -372,18 +346,8 @@ def _refreshing_placeholder(message_key: str):
 async def resolve_home_view(callback_data: str, telegram_id: int):
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
-    if callback_data == "home:mode":
-        return _view_mode_text(telegram_id)
     if callback_data == "nav:strategy_hub":
         return _view_strategy_text()
-    if callback_data == "wallet:view":
-        # SDK pool + bounded cap: keep the live signer/balance read off the misc
-        # pool and never let a hung gateway freeze the tap.
-        return await run_blocking_sdk_capped(
-            _view_wallet_text, telegram_id,
-            timeout_seconds=_DATA_VIEW_CEILING_SECONDS,
-            default=_refreshing_placeholder("⏳ Refreshing wallet… tap again in a sec\\."),
-        )
     if callback_data == "portfolio:view":
         return await _view_portfolio_text(telegram_id)
     if callback_data == "pos:view":
@@ -398,22 +362,10 @@ async def resolve_home_view(callback_data: str, telegram_id: int):
         return await run_blocking(_view_referral_text, telegram_id)
     if callback_data == "alert:menu":
         return _view_alerts_text()
-    if callback_data == "settings:view":
-        return await run_blocking(_view_settings_text, telegram_id)
     return await build_home_card_text_async(telegram_id), home_card_kb()
 
 
 async def open_home_card_view_from_message(update, context: CallbackContext, telegram_id: int, callback_data: str):
-    if callback_data == "wallet:view":
-        text, kb = await run_blocking_sdk_capped(
-            build_wallet_view_payload, telegram_id, context, True,
-            timeout_seconds=_DATA_VIEW_CEILING_SECONDS,
-            default=_refreshing_placeholder("⏳ Refreshing wallet… tap again in a sec\\."),
-        )
-        await _edit_or_send_card(update, context, text, kb, prefer_reply_to_message=True)
-        card = context.user_data.get(HOME_CARD_KEY) or {}
-        await note_key_message(context, telegram_id, text, card.get("chat_id"), card.get("message_id"))
-        return
     text, kb = await resolve_home_view(callback_data, telegram_id)
     parse_mode = ParseMode.HTML if callback_data == "portfolio:view" else ParseMode.MARKDOWN_V2
     await _edit_or_send_card(

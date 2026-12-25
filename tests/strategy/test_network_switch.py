@@ -446,30 +446,3 @@ def test_stop_all_now_unregisters_the_scheduler_like_stop(env):
     ok, _msg = br.stop_all_user_bots(UID, cancel_orders=True)
     assert ok
     assert env.unregistered == [(UID, "testnet")]
-
-
-# -- rendering -----------------------------------------------------------------
-
-def test_the_refusal_names_what_is_live_and_where_the_user_still_is(env):
-    from src.nadobro.handlers.formatters import fmt_network_switch_result
-
-    env.put(running=True, strategy="grid", product="BTC")
-    env.cleanup = {"success": False, "error": "rate limited"}
-    text = fmt_network_switch_result(env.switch())
-    assert "still on testnet" in text
-    assert "GRID BTC" in text and "rate limited" in text
-    assert "Switched to" not in text
-
-
-def test_the_confirmation_lists_stopped_kept_and_possibly_open_positions(env):
-    from src.nadobro.handlers.formatters import fmt_network_switch_result
-
-    env.put(running=True, strategy="grid", product="BTC")
-    env.plans = [_plan(status="running", product="ETH")]
-    env.copies = [{"mirror_id": 3, "trader_label": "whale"}]
-    env.agent_enabled = True
-    text = fmt_network_switch_result(env.switch())
-    assert text.startswith("Switched to mainnet mode\\.")  # MarkdownV2, escaped
-    assert "Stopped on testnet before switching: GRID BTC, desk plan ETH" in text
-    assert "Still running on testnet \\(unaffected by the switch\\): copy of whale" in text
-    assert "desk plan ETH" in text.split("open position")[-1]

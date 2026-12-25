@@ -49,30 +49,3 @@ def test_the_positions_card_renders(lang, position):
         text = i18n.localize_text(
             formatters.fmt_positions([p, p], prices={"BTC": {"mid": 95100.0}}, mode_label="MAINNET"), lang)
     assert not find_problems(text)
-
-
-@pytest.mark.parametrize("lang", LANGS)
-def test_the_language_change_is_confirmed_in_the_new_language(lang):
-    import inspect
-
-    from src.nadobro.handlers import settings_handler
-
-    key = "✅ *Language updated* to *{lang}*\\."
-    assert f'"{key}"'.replace("\\", "\\\\") in inspect.getsource(settings_handler)
-    assert i18n.localize_text(key, lang) != key
-
-
-# The /revoke card told people to switch 1-Click Trading off first. From then on the
-# bot can neither cancel their orders nor close their positions.
-@pytest.mark.parametrize("card", ["fmt_revoke_card", "fmt_wallet_revoke_steps_card"])
-@pytest.mark.parametrize("lang", ("en",) + LANGS)
-def test_revoking_says_to_stop_everything_in_the_bot_first(lang, card):
-    with i18n.language_context(lang):
-        text = getattr(formatters, card)()
-    assert not find_problems(text)
-    first = text.index("1\\.")
-    assert first < text.index("/stop\\_all") < text.index("2\\.") < text.index("Nado →")
-    warning = "Nadobro can no longer cancel orders or close positions"
-    assert (warning in text) is (lang == "en")
-    if lang != "en":
-        assert "Disable the toggle" not in text and "Settings" not in text

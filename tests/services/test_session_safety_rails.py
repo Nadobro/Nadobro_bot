@@ -762,9 +762,12 @@ class _BotStateFake:
 
 
 def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cleanup_result: dict):
-    """Tap Execution Mode -> ``to_network`` through the real handler and return
-    (network_mode UPDATE params seen, the rendered edit call, the bot_state fake)."""
-    from src.nadobro.handlers import callbacks
+    """Tap the button that switches to ``to_network`` and return
+    (network_mode UPDATE params seen, the pages drawn, the bot_state fake)."""
+    from types import SimpleNamespace
+
+    from src.nadobro.handlers.taps import account
+    from src.nadobro.handlers.taps.router import Tap
     from src.nadobro.llm import managed_agent_state
     from src.nadobro.models.database import UserRow
     from src.nadobro.trading import copy_service, desk_store, stop_loss_service
@@ -789,10 +792,17 @@ def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cl
     async def _run_blocking(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
-    edit = AsyncMock()
-    query = AsyncMock()
-    with patch.object(callbacks, "run_blocking", _run_blocking), \
-         patch.object(callbacks, "_edit_loc", edit), \
+    drawn = []
+
+    async def _draw(_message, screen):
+        drawn.append(screen.plain)
+
+    reviewed = {"bots": [], "plans": 0, "positions": [], "stop_markets": [], "copying": False}
+    tap = Tap(uid, SimpleNamespace(user_data={}), "pf", ("switchretry", from_network[0]), object(), object())
+    with patch.object(account, "run_blocking", _run_blocking), \
+         patch.object(account, "_leaving", return_value=reviewed), \
+         patch.object(account.show, "show", _draw), \
+         patch.object(account.show, "redraw", _draw), \
          patch.object(user_service, "execute", side_effect=_execute), \
          patch.object(user_service, "_invalidate_user_caches"), \
          patch.object(bot_runtime, "query_all", side_effect=fake.query_all), \
@@ -808,17 +818,17 @@ def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cl
          patch.object(stop_loss_service, "query_all", return_value=[]), \
          patch.object(managed_agent_state, "get_managed_agent_state", return_value={"enabled": False}):
         try:
-            asyncio.run(callbacks._handle_mode(query, f"mode:{to_network}", uid))
+            asyncio.run(account.switch(tap))
         finally:
             user_service.invalidate_user_cache(uid)
-    return flips, edit, fake
+    return flips, drawn, fake
 
 
 def test_network_switch_does_not_flip_when_old_network_teardown_fails():
     # NETSWITCH-FAIL-OPEN — fixed: was a strict xfail until the fail-closed switch
     # (strategy/network_switch.py) landed.
     key = f"{bot_runtime.STATE_PREFIX}4242:testnet"
-    flips, edit, fake = _drive_mode_switch(
+    flips, drawn, fake = _drive_mode_switch(
         from_network="testnet",
         to_network="mainnet",
         bot_rows={key: {"running": True, "strategy": "grid", "product": "BTC", "strategy_session_id": 7}},
@@ -827,8 +837,7 @@ def test_network_switch_does_not_flip_when_old_network_teardown_fails():
     # Fail-closed: the venue could not confirm the old network is clean, so the
     # user must stay on it (where Stop / /status can still reach the leftovers).
     assert flips == [], f"network_mode flipped despite a failed teardown: {flips}"
-    template = str(edit.call_args.args[1]) if edit.call_args else ""
-    assert "Switched to" not in template, template
+    assert "Still on Testnet" in drawn[-1], drawn
     # ...and the unconfirmed cleanup stays retriable instead of looking clean.
     assert fake.state(key).get("running") is False
     from src.nadobro.strategy import pending_cleanup

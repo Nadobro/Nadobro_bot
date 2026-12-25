@@ -319,7 +319,6 @@ def _patch_persisted(monkeypatch) -> tuple[list, list]:
         "clear_strategy_pending_input",
         "clear_text_trade_pending",
         "clear_text_close_all_pending",
-        "clear_wallet_pending_flow",
     ):
         monkeypatch.setattr(state_reset, name, lambda uid, _n=name: cleared.append((_n, uid)))
 
@@ -348,7 +347,6 @@ def test_switch_clean_up_drops_every_preview_and_keeps_live_guards(monkeypatch):
         "clear_strategy_pending_input",
         "clear_text_close_all_pending",
         "clear_text_trade_pending",
-        "clear_wallet_pending_flow",
     ]
     assert {uid for _name, uid in cleared} == {42}
     assert pooled == ["_clear_persisted_pending"], "the bot_state deletes must run on the DB pool, not the loop"
@@ -357,7 +355,7 @@ def test_switch_clean_up_drops_every_preview_and_keeps_live_guards(monkeypatch):
 def test_switch_clean_up_without_a_context_still_clears_bot_state(monkeypatch):
     cleared, _pooled = _patch_persisted(monkeypatch)
     asyncio.run(state_reset.clear_state_after_network_switch(None, 42))
-    assert len(cleared) == 4
+    assert len(cleared) == 3
 
 
 def test_one_failing_clearer_does_not_stop_the_others(monkeypatch):
@@ -371,7 +369,6 @@ def test_one_failing_clearer_does_not_stop_the_others(monkeypatch):
     assert sorted(name for name, _uid in cleared) == [
         "clear_strategy_pending_input",
         "clear_text_close_all_pending",
-        "clear_wallet_pending_flow",
     ]
 
 
@@ -383,7 +380,7 @@ def test_navigation_clean_up_is_unchanged(monkeypatch):
     ctx.user_data.update({"trade_card_session": {"x": 1}, "vol_fee_quote": ("q",), "pending_trade": {"x": 1}})
     state_reset.clear_pending_user_state(ctx, 42)
     assert ctx.user_data == {"trade_card_session": {"x": 1}, "vol_fee_quote": ("q",)}
-    assert len(cleared) == 4
+    assert len(cleared) == 3
     cleared.clear()
     state_reset.clear_pending_user_state(None, 42)
     assert cleared == []

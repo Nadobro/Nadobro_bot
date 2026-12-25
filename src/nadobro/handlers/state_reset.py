@@ -8,7 +8,6 @@ from src.nadobro.trading.text_trade_pending import (
     clear_text_close_all_pending,
     clear_text_trade_pending,
 )
-from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 
 logger = logging.getLogger(__name__)
 
@@ -24,10 +23,6 @@ _TRANSIENT_USER_DATA_KEYS = (
     "pending_admin_copy_wallet",
     "pending_copy_exit",
     "pending_referral_claim",
-    "wallet_flow",
-    "wallet_linked_signer_pk",
-    "wallet_main_address",
-    "wallet_linked_signer_address",
     "pending_text_trade",
     "pending_text_close_all",
     "trade_flow",
@@ -63,7 +58,6 @@ def _clear_persisted_pending(telegram_user_id: int) -> None:
         clear_strategy_pending_input,
         clear_text_trade_pending,
         clear_text_close_all_pending,
-        clear_wallet_pending_flow,
     ):
         try:
             clearer(uid)
@@ -122,13 +116,9 @@ def pause_trade_card_input(context: CallbackContext | None, paused: bool = True)
 # Agent's budget, and a typed trade became a wallet address.
 _TYPED_PROMPT_KEYS = (
     "pending_alert", "pending_question", "pending_bro_input", "pending_copy_wallet",
-    "pending_admin_copy_wallet", "pending_copy_exit", "vault_pending_amount", "x_wait",
+    "pending_admin_copy_wallet", "pending_copy_exit", "pending_referral_claim", "vault_pending_amount",
+    "x_wait",
 )
-
-
-# A network switch clears the previews itself, once it has happened. A refused one
-# leaves them valid (see clear_state_after_network_switch).
-_NETWORK_SWITCH_BUTTONS = ("mode:", "wallet:network:")
 
 
 def leave_typed_prompts(context: CallbackContext | None, callback_data: str = "") -> None:
@@ -137,8 +127,7 @@ def leave_typed_prompts(context: CallbackContext | None, callback_data: str = ""
     arms its own prompt after this."""
     if context is None:
         return
-    switching = callback_data.startswith(_NETWORK_SWITCH_BUTTONS)
-    for key in _TYPED_PROMPT_KEYS[:1] if switching else _TYPED_PROMPT_KEYS:
+    for key in _TYPED_PROMPT_KEYS:
         context.user_data.pop(key, None)
     pause_trade_card_input(context, paused=not callback_data.startswith("card:trade:"))
 
@@ -146,16 +135,14 @@ def leave_typed_prompts(context: CallbackContext | None, callback_data: str = ""
 _TYPED_CONFIRMS_SYNCED = "_typed_confirms_synced"
 
 
-async def leave_typed_confirms(
-    context: CallbackContext | None, telegram_user_id: int, callback_data: str = "",
-) -> None:
+async def leave_typed_confirms(context: CallbackContext | None, telegram_user_id: int) -> None:
     """Forget the typed trade and the typed close-all that wait for "confirm".
 
     They outlived the screen they were shown on: "confirm" typed under a newer trade
     preview closed every position. Called for every button and slash command, and when
     the trade card takes a number. Both are also kept in bot_state (see
     ``_STRATEGY_PROMPT_SYNCED``)."""
-    if context is None or callback_data.startswith(_NETWORK_SWITCH_BUTTONS):
+    if context is None:
         return
     armed = [key for key in ("pending_text_trade", "pending_text_close_all")
              if context.user_data.pop(key, None)]

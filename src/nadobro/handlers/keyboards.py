@@ -113,31 +113,6 @@ for preset_product, presets in SIZE_PRESETS.items():
 
 
 # --- New onboarding (language + ToS) ---
-def onboarding_language_kb():
-    """2 columns: 🇬🇧 English, 🇨🇳 Chinese; 🇫🇷 Français, 🇸🇦 العربية; 🇷🇺 Русский, 🇰🇷 Korean"""
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🇬🇧 English", callback_data="onb:lang:en"),
-            InlineKeyboardButton("🇨🇳 Chinese", callback_data="onb:lang:zh"),
-        ],
-        [
-            InlineKeyboardButton("🇫🇷 Français", callback_data="onb:lang:fr"),
-            InlineKeyboardButton("🇸🇦 العربية", callback_data="onb:lang:ar"),
-        ],
-        [
-            InlineKeyboardButton("🇷🇺 Русский", callback_data="onb:lang:ru"),
-            InlineKeyboardButton("🇰🇷 Korean", callback_data="onb:lang:ko"),
-        ],
-    ])
-
-
-def onboarding_accept_tos_kb():
-    """Big green Let's Get It button"""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Let's Get It 🔥", callback_data="onb:accept_tos")],
-    ])
-
-
 def persistent_menu_kb():
     if DUAL_MODE_CARD_FLOW:
         return ReplyKeyboardMarkup(
@@ -156,18 +131,6 @@ def persistent_menu_kb():
         resize_keyboard=True,
         is_persistent=True,
     )
-
-
-def getting_started_kb():
-    """First-run rail: link wallet, then jump straight into trading."""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💼 Link Wallet", callback_data="wallet:view")],
-        [
-            InlineKeyboardButton("🤖 Trade Console", callback_data="card:trade:start"),
-            InlineKeyboardButton("💬 Ask Nadobro", callback_data="desk:view"),
-        ],
-        [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
-    ])
 
 
 def home_card_kb():
@@ -632,30 +595,6 @@ def positions_kb(positions, *, network: str):
     return InlineKeyboardMarkup(rows)
 
 
-def wallet_kb():
-    """Default wallet keyboard (linked-signer model)."""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💰 Balance", callback_data="wallet:balance")],
-        [InlineKeyboardButton("🔄 Revoke", callback_data="wallet:revoke_steps")],
-        [InlineKeyboardButton("◀ Back", callback_data="nav:main")],
-    ])
-
-
-def wallet_revoke_confirm_kb():
-    """Confirm revoke: reset the bot's stored signer and clear data."""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Yes, Reset My Key", callback_data="wallet:revoke_confirm")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="wallet:view")],
-    ])
-
-
-def wallet_kb_not_linked():
-    """When wallet is not linked — only Back (user replies DONE in chat)."""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("◀ Back", callback_data="nav:main")],
-    ])
-
-
 def alerts_kb():
     return InlineKeyboardMarkup([
         [
@@ -725,103 +664,6 @@ def alert_delete_kb(alerts):
         )])
     rows.append([
         InlineKeyboardButton("◀ Back", callback_data="alert:menu"),
-        InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def settings_kb(leverage=1, slippage=1):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🛡 Risk Profile", callback_data="settings:risk_menu"),
-        ],
-        [
-            InlineKeyboardButton("🌐 Language", callback_data="settings:language_menu"),
-        ],
-        [
-            InlineKeyboardButton(f"⚡ Leverage: {leverage}x", callback_data="settings:leverage_menu"),
-        ],
-        [
-            InlineKeyboardButton(f"📊 Slippage: {slippage}%", callback_data="settings:slippage_menu"),
-        ],
-        [
-            InlineKeyboardButton("◀ Back", callback_data="nav:main"),
-        ],
-    ])
-
-
-def settings_leverage_kb():
-    leverages = [1, 2, 3, 5, 10, 20, 40]
-    rows = []
-    row = []
-    for lev in leverages:
-        row.append(InlineKeyboardButton(f"{lev}x", callback_data=f"settings:leverage:{lev}"))
-        if len(row) == 4:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([
-        InlineKeyboardButton("◀ Back", callback_data="settings:view"),
-        InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def settings_slippage_kb():
-    slippages = [0.5, 1, 2, 3, 5]
-    row = []
-    for s in slippages:
-        label = f"{s}%"
-        row.append(InlineKeyboardButton(label, callback_data=f"settings:slippage:{s}"))
-    return InlineKeyboardMarkup([
-        row,
-        [
-            InlineKeyboardButton("◀ Back", callback_data="settings:view"),
-            InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-        ],
-    ])
-
-
-def risk_profile_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🛡 Conservative", callback_data="settings:risk:conservative"),
-            InlineKeyboardButton("⚖️ Balanced", callback_data="settings:risk:balanced"),
-        ],
-        [
-            InlineKeyboardButton("🔥 Aggressive", callback_data="settings:risk:aggressive"),
-        ],
-        [
-            InlineKeyboardButton("◀ Back", callback_data="settings:view"),
-            InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-        ],
-    ])
-
-
-def settings_language_kb(current_language: str = "en"):
-    current = (current_language or "en").lower()
-    options = [
-        ("en", "🇬🇧 English"),
-        ("zh", "🇨🇳 Chinese"),
-        ("fr", "🇫🇷 Français"),
-        ("ar", "🇸🇦 العربية"),
-        ("ru", "🇷🇺 Русский"),
-        ("ko", "🇰🇷 Korean"),
-    ]
-
-    rows = []
-    row = []
-    for code, label in options:
-        suffix = " ✅" if current == code else ""
-        row.append(InlineKeyboardButton(f"{label}{suffix}", callback_data=f"settings:language:{code}"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([
-        InlineKeyboardButton("◀ Back", callback_data="settings:view"),
         InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
     ])
     return InlineKeyboardMarkup(rows)
@@ -1133,18 +975,6 @@ def confirm_close_all_kb(*, network: str):
             InlineKeyboardButton("✅ Yes, Close All", callback_data=bind_cb("pos:confirm_close_all", network)),
             InlineKeyboardButton("❌ Cancel", callback_data="nav:main"),
         ],
-    ])
-
-
-def mode_kb(current_network="testnet"):
-    testnet_label = "🧪 Testnet ✅" if current_network == "testnet" else "🧪 Testnet"
-    mainnet_label = "🌐 Mainnet ✅" if current_network == "mainnet" else "🌐 Mainnet"
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(testnet_label, callback_data="mode:testnet"),
-            InlineKeyboardButton(mainnet_label, callback_data="mode:mainnet"),
-        ],
-        [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
     ])
 
 
