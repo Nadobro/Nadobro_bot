@@ -56,8 +56,7 @@ def test_a_start_asked_for_in_chat_opens_the_start_card(h, monkeypatch):  # noqa
     p(ma, "check_trading_readiness", lambda *_a, **_k: NS(ok=True, code="", reason=""))
     p(ma, "get_perp_products", lambda *_a, **_k: ["BTC", "ETH"])
     asyncio.run(h.say("start grid on ETH 4x"))
-    assert h.button("strategy:preview:grid")
-    assert h.ctx.user_data["strategy_pair:grid"] == "ETH"
+    assert h.button("strategy:pair:grid:ETH")
     assert "Nothing is running yet" in "\n".join(h.screen.texts(0))
 
 

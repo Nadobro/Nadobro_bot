@@ -451,8 +451,8 @@ class Harness:
             return h.snapshot(h.network)
 
         mp.setattr(portfolio_deck, "snapshot_for_user", _snapshot_for_user)
-        mp.setattr(strategy_handler, "_render_strategy_preview_card",
-                   lambda _tid, sid, product, *_a, **_k: (f"🧪 *{sid.upper()} {product} preview*", None))
+        mp.setattr(strategy_handler, "_build_strategy_preview_text",
+                   lambda _tid, sid, product, *_a, **_k: f"🧪 *{sid.upper()} {product} preview*")
         mp.setattr(strategy_handler, "_vol_fee_estimate", lambda *_a, **_k: estimate_vol_fees(
             margin_usd=100, target_volume_usd=10_000,
             taker_fee_rate=Decimal("0.0004"), builder_fee_rate=Decimal("0.0001"),
@@ -720,8 +720,8 @@ def test_trade_card_half_built_on_testnet_cannot_continue_on_mainnet(h, step):
 # S7 + H1 - strategy start (the start button and the Volume fee consent)      #
 # --------------------------------------------------------------------------- #
 async def _build_strategy_start(h: Harness):
-    await h.tap("strategy:preview:grid")
-    start = h.button("strategy:start:grid:")
+    await h.tap("strategy:preview:dn")
+    start = h.button("strategy:start:dn:")
     return lambda: h.tap(start)
 
 
@@ -734,7 +734,7 @@ async def _build_vol_fee_consent(h: Harness):
 
 @pytest.mark.parametrize("cross_network", _same_and_cross("strategy:start:<sid>:<product> (strategy card Start)"))
 def test_strategy_start_button_is_bound_to_the_network_it_was_rendered_on(h, cross_network):
-    """A GRID card rendered on TESTNET (showing testnet settings) is tapped
+    """A Delta Neutral card rendered on TESTNET (showing testnet settings) is tapped
     after the switch: no run starts, least of all a MAINNET run with mainnet
     settings the card never showed."""
     mark = _drive(h, _build_strategy_start, cross_network=cross_network)
@@ -1676,7 +1676,7 @@ def test_a_card_built_after_the_switch_trades_on_the_new_network(h):
         "portfolio:cancel_all_yes",
         "pos:close:BTC",
         "portfolio:cancel_order:0",
-        "strategy:start:grid:BTC",
+        "strategy:start:dn:BTC",
         "strategy:startok:vol:KBTC",
         "vault:deposit:confirm:100.0",
         "vault:withdraw:confirm:10.0",

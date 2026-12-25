@@ -2854,45 +2854,31 @@ def _needs_the_handlers():
 
 
 @pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
+def test_the_margin_the_user_chose_is_the_one_deployed_and_measured(strategy):
     """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
-    a $3.75 stop while the card said 5% of $250."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
+    a $3.75 stop while the card said 5% of $250. One margin feeds both now."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import market_maker as mm
     from src.nadobro.trading.live_session import _resolve_margin
 
-    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
-    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
-    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
+    conf = mm.engine_settings(mm.MarketMaker(coin="BTC", mode=strategy, margin=250.0, leverage=5, stop_pct=5))
+    assert _resolve_margin(conf, None) == 250.0
+    assert map_risk_limits(conf, strategy, leverage=5).max_single_order_quote == Decimal(1250)
+    assert effective_sl_tp_pct(strategy, conf)[0] == 5.0
 
 
-def test_a_ladder_card_names_the_spread_key_its_engine_reads():
-    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
-    the engine quoted ``dgrid_spread_bp``."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
-    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
-
-    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
-    for strategy, key in keys.items():
-        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
-        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
-
-
-def test_only_mid_dn_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero():
-    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path refused it.
-    Exactly 0 is "off" on Mid, on Delta Neutral and on Volume's take profit (the last two are
-    off by default); everything else keeps its minimum. A Volume run always has a stop loss."""
+def test_only_dn_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero():
+    """Exactly 0 is "off" on Delta Neutral and on Volume's take profit (both off by
+    default); everything else keeps its minimum. A Volume run always has a stop loss.
+    The Market Maker's own pages: tests/handlers/test_market_maker_taps.py."""
     _needs_the_handlers()
     from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
 
     for field in ("sl_pct", "tp_pct"):
-        for sid in ("mid", "dn"):
-            assert _zero_turns_it_off(sid, field, 0.0)
-            assert not _zero_turns_it_off(sid, field, 0.01)
-        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid"))
+        assert _zero_turns_it_off("dn", field, 0.0)
+        assert not _zero_turns_it_off("dn", field, 0.01)
     assert _zero_turns_it_off("vol", "tp_pct", 0.0) and not _zero_turns_it_off("vol", "sl_pct", 0.0)
-    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
+    assert not _zero_turns_it_off("dn", "fixed_margin_usd", 0.0)
     assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
 

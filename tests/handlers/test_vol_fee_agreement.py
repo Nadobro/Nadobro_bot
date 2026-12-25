@@ -73,19 +73,11 @@ def test_out_of_band_margin_is_shown_clamped_not_as_requested():
     assert "$5,000" not in text
 
 
-def test_margin_band_matches_between_button_input_and_chat_input():
-    """The two validators disagreed before v4 (handler floor 100 vs chat floor
-    10). A user could type a size the buttons forbid."""
-    import re
+def test_the_margin_band_is_the_one_of_the_engine():
+    """Tapped and typed sizes are both checked with it."""
+    from src.nadobro.handlers.strategy_handler import _LIMITS
 
-    from src.nadobro.handlers import messages as msg_mod
-    import src.nadobro.handlers.strategy_handler as sh_mod
-
-    handler_src = open(sh_mod.__file__).read()
-    messages_src = open(msg_mod.__file__).read()
-    pattern = r'"session_margin_usd":\s*\((\d+),\s*(\d+)\)'
-    assert re.search(pattern, handler_src).groups() == ("100", "500")
-    assert re.search(pattern, messages_src).groups() == ("100", "500")
+    assert _LIMITS["vol"]["session_margin_usd"] == (100, 500)
 
 
 # --------------------------------------------------------------------------

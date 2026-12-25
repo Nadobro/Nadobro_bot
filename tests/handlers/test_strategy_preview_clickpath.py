@@ -55,7 +55,7 @@ def test_preview_skips_on_chain_signer_check(monkeypatch):
     ro.verify_linked_signer.assert_not_called()
 
 
-def test_strategy_preview_price_and_funding_are_cache_only(monkeypatch):
+def test_strategy_preview_balance_and_funding_are_cache_only(monkeypatch):
     strategy_handler._balance_cache.clear()
     client = MagicMock()
     client.get_balance.return_value = {"exists": True, "balances": {0: 50.0}}
@@ -71,7 +71,7 @@ def test_strategy_preview_price_and_funding_are_cache_only(monkeypatch):
     monkeypatch.setattr(
         strategy_handler,
         "get_user_settings",
-        lambda tid: ("mainnet", {"strategies": {"grid": {}}, "default_leverage": 3}),
+        lambda tid: ("mainnet", {"strategies": {"dn": {}}, "default_leverage": 3}),
     )
     monkeypatch.setattr(strategy_handler, "get_user_bot_status", lambda tid: {})
     monkeypatch.setattr(
@@ -85,42 +85,10 @@ def test_strategy_preview_price_and_funding_are_cache_only(monkeypatch):
         lambda *a, **k: {"active_address": "0xabc"},
     )
     monkeypatch.setattr(strategy_handler, "get_product_id", lambda *a, **k: 2)
-    monkeypatch.setattr(
-        "src.nadobro.models.database.get_strategy_sessions_by_user",
-        lambda *a, **k: [],
-    )
+    monkeypatch.setattr(strategy_handler, "get_dn_pair", lambda *a, **k: {})
 
-    text = strategy_handler._build_strategy_preview_text(1, "grid", "BTC")
-    assert "GRID" in text
+    text = strategy_handler._build_strategy_preview_text(1, "dn", "BTC")
+    assert "Delta Neutral" in text
     client.get_balance.assert_called_with(cache_only=True)
-    client.get_market_price.assert_called_with(2, cache_only=True)
+    client.get_market_price.assert_not_called()
     client.get_funding_rate.assert_called_with(2, cache_only=True)
-
-
-def test_mm_breakdown_volume_is_cache_only(monkeypatch):
-    volume = MagicMock(return_value=None)
-    monkeypatch.setattr(
-        strategy_handler,
-        "get_user_settings",
-        lambda tid: ("mainnet", {
-            "strategies": {"grid": {"participation_preset": "medium"}},
-            "default_leverage": 3,
-        }),
-    )
-    monkeypatch.setattr(strategy_handler, "_cached_user_balance", lambda tid: {})
-    monkeypatch.setattr(strategy_handler, "get_product_id", lambda *a, **k: 2)
-    monkeypatch.setattr(
-        "src.nadobro.venue.nado_archive.get_pair_24h_volume_usd",
-        volume,
-    )
-    monkeypatch.setattr(
-        "src.nadobro.strategy.mm_dashboard.build_pretrade_breakdown",
-        lambda **k: {},
-    )
-    monkeypatch.setattr(
-        "src.nadobro.strategy.mm_dashboard.render_pretrade_card_lines",
-        lambda breakdown: ["ok"],
-    )
-    strategy_handler._append_mm_pretrade_breakdown(1, "grid", "BTC", "BASE")
-    volume.assert_called_once()
-    assert volume.call_args.kwargs.get("cache_only") is True

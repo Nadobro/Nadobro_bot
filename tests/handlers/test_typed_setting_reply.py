@@ -1,7 +1,6 @@
 """What a typed strategy setting answers.
 
-config-mid-typed-zero-sltp-rejected / ui-mid-zero-tpsl-typed-rejected: Mid's prompt
-says "or 0 to disable" and typing 0 was refused.
+ui-mid-zero-tpsl-typed-rejected: a prompt said "or 0 to disable" and typing 0 was refused.
 ui-update-confirmation-wrong-field: the reply never named the changed setting and
 printed another key's value as the margin of the Volume bot and Delta Neutral.
 """
@@ -23,16 +22,15 @@ def _type(cards, sid, field, text):
 
 
 @pytest.mark.parametrize("field,label", [("tp_pct", "TP"), ("sl_pct", "SL")])
-def test_mid_takes_the_zero_its_prompt_offers(cards, field, label):
-    assert "or 0 to disable" in plain(cards.tap(f"strategy:input:mid:{field}"))
-    reply = _type(cards, "mid", field, "0")
-    assert cards.conf("mid")[field] == 0.0
+def test_delta_neutral_takes_the_zero_its_prompt_offers(cards, field, label):
+    assert "or 0 to disable" in plain(cards.tap(f"strategy:input:dn:{field}"))
+    reply = _type(cards, "dn", field, "0")
+    assert cards.conf("dn")[field] == 0.0
     assert f"{label}: off" in reply and "0.00%" not in reply
 
 
 @pytest.mark.parametrize("sid,field,text", [
-    ("mid", "sl_pct", "0.01"), ("mid", "tp_pct", "-1"), ("grid", "sl_pct", "0"), ("vol", "sl_pct", "0"),
-    ("rgrid", "rgrid_stop_loss_pct", "0"),
+    ("dn", "sl_pct", "0.01"), ("dn", "tp_pct", "-1"), ("vol", "sl_pct", "0"),
 ])
 def test_nothing_else_opened_up(cards, sid, field, text):
     before = cards.conf(sid)[field]
@@ -45,16 +43,6 @@ def test_nothing_else_opened_up(cards, sid, field, text):
     ("vol", "target_volume_usd", "25000", "Target volume: $25,000.00"),
     ("dn", "fixed_margin_usd", "500", "Size (per leg): $500.00"),
     ("dn", "dn_hold_seconds", "7200", "Minimum hold: 2h"),
-    ("mid", "mm_leverage_override", "20", "Leverage: 20x"),
-    ("mid", "inventory_soft_limit_usd", "0", "Inventory soft limit: auto"),
-    ("mid", "spread_bp", "7.5", "Spread: 7.5 bp"),
-    ("grid", "levels", "6", "Levels: 6"),
-    ("grid", "notional_usd", "150", "Margin: $150.00"),
-    ("grid", "mm_duration_minutes", "0", "Run duration: until stopped"),
-    ("grid", "mm_duration_minutes", "90", "Run duration: 1h30m"),
-    ("grid", "twap_pause_move_bp", "150", "Fast-move pause: 1.50%"),
-    ("rgrid", "rgrid_stop_pct", "0", "Stop distance: auto"),
-    ("dgrid", "dgrid_flip_confirm_ticks", "3", "Confirm ticks: 3"),
 ])
 def test_the_reply_leads_with_the_setting_that_changed(cards, sid, field, text, shown):
     reply = _type(cards, sid, field, text)
@@ -71,21 +59,13 @@ def test_the_volume_and_neutral_replies_name_only_what_those_bots_use(cards):
     assert "SL: off" in dn and "TP: off" in dn          # both work now, and are off until set
 
 
-def test_a_spread_the_engine_raises_says_so(cards):
-    cards.tap("strategy:input:dgrid:dgrid_spread_bp")
-    reply = _type(cards, "dgrid", "dgrid_spread_bp", "1")
-    card = plain(cards.tap("strategy:config_section:dgrid:setup"))
-    runs = re.search(r"\(runs at [\d.]+ bp, the minimum step\)", card).group(0)
-    assert f"Spread: 1.0 bp {runs}" in reply
-
-
 @pytest.mark.parametrize("lang", ("en", "zh", "fr", "ar", "ru", "ko"))
 def test_every_typed_setting_renders_in_every_language(cards, lang):
     from src.nadobro.handlers import strategy_handler as sh
 
     inputs = {
         tuple(b.callback_data.split(":")[2:4])
-        for sid in ("grid", "rgrid", "dgrid", "mid", "dn", "vol")
+        for sid in ("dn", "vol")
         for section, _label in sh._strategy_config_sections(sid)
         for row in sh._strategy_config_section_kb(sid, section).inline_keyboard
         for b in row if b.callback_data.startswith("strategy:input:")
@@ -105,4 +85,4 @@ def test_every_typed_setting_renders_in_every_language(cards, lang):
             if lang != "en":
                 english.add(first) if first == plain(
                     fmt_strategy_update(sid, "mainnet", conf, field)).split("\n\n")[1].split("\n")[0] else None
-    assert all(re.match(r"(TP|SL|Spread): ", line) for line in english), english
+    assert all(re.match(r"(TP|SL): ", line) for line in english), english

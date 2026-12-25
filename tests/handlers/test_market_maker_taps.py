@@ -526,13 +526,15 @@ def test_a_sentence_typed_for_an_old_setting_is_read_as_a_sentence(app):
     assert "Market Maker" not in app.text
 
 
+async def _dgrid_on_eth(**_k):
+    return {"handled": True, "response": "Here is the start card.", "route": "strategy_start_card",
+            "strategy": "dgrid", "product": "ETH"}
+
+
 def test_the_card_offered_in_the_chat_opens_with_its_mode_and_coin(app):
-    async def turn(**_k):
-        return {"handled": True, "response": "Here is the start card.", "route": "strategy_start_card",
-                "strategy": "dgrid", "product": "ETH"}
     app.mp.setattr(messages, "_handle_managed_agent_message", CHAT)
     app.mp.setattr(messages, "is_managed_agent_enabled", lambda *_a: True)
-    app.mp.setattr(messages, "handle_managed_agent_turn", turn)
+    app.mp.setattr(messages, "handle_managed_agent_turn", _dgrid_on_eth)
     app.say("run dgrid ETH")
     app.tap(app.buttons["▶ Open start card"])
     assert (app.record.mode, app.record.coin) == ("dgrid", "ETH") and "Market Maker" in app.text

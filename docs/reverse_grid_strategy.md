@@ -13,8 +13,8 @@ reconciled — never re-quoted every cycle.
 Live controller: `engine/controllers/reverse_grid.py::ReverseGridController`
 (routed for `rgrid` by `NADO_REVGRID_TRIGGER_ENABLED=1`; also D-Grid's trend
 phase). Sizing + geometry: `quant/rgrid_sizing.py::trigger_ladder_plan`, shared
-by the engine mapping (`engine_runtime._map_revgrid_config`) and the strategy
-card (`strategy_handler.rgrid_trigger_plan`) so they can never disagree.
+by the engine mapping (`engine_runtime._map_revgrid_config`) and the plan the
+review screen shows (`strategy/market_maker_plan.py`) so they can never disagree.
 
 ## What one run does
 
@@ -67,7 +67,11 @@ card (`strategy_handler.rgrid_trigger_plan`) so they can never disagree.
   cancelled yet)`. A ladder of which the venue took no rung shows
   `Quoting: PAUSED (the exchange is not accepting orders for this market)`.
 
-## Settings (all wired end-to-end; the card shows the effective values)
+## Settings
+
+The user sets margin, leverage, gap, stop loss, take profit and time on the Market
+Maker screens (one set of numbers for all four modes); the review shows the
+effective values. The other settings run at their defaults.
 
 | Setting | Key | Engine use |
 |---|---|---|
@@ -89,22 +93,18 @@ When the budget wants less than the venue minimum the rung is **floored** at it
 - The controller rounds the rung UP to the smallest whole lot that clears the
   minimum at the price the order is sent at (a SELL rung's IOC limit, floored to
   the tick) — at most `REVGRID_RUNG_ROUND_UP_MAX_FRAC` (10%) over the plan; a
-  coarser lot is refused (`Quoting: PAUSED`, `venue_min_notional`). The card
-  labels such a rung "(+≤10% lot rounding)".
+  coarser lot is refused (`Quoting: PAUSED`, `venue_min_notional`).
 - A floored pyramid can cost more than the stop budget to reach the ladder's own
-  stop (e.g. the old 0.8% default: ~$4.14 worst case vs $0.80). The card says so
-  ("Thin"); the session PnL rail — the user's SL — ends such a failed breakout.
+  stop (e.g. the old 0.8% default: ~$4.14 worst case vs $0.80); the session PnL rail — the user's SL — ends such a failed breakout.
   At the 5% default (2026-09-27) the default ladder is NOT floored: $120.66 per
   rung at $100 margin, and a full pyramid reaching its stop costs the $5.00
   budget.
-- If one pyramid round trip's taker fees alone meet the budget ("Stop too tight
-  to trade"), the mapper sets `stop_budget_unfundable` and the ladder HOLDS
-  (`stop_budget_too_tight`) until the user raises the stop or adds margin.
+- If one pyramid round trip's taker fees alone meet the budget, the mapper sets `stop_budget_unfundable` and the ladder HOLDS
+  (`stop_budget_too_tight`) until the user raises the stop. The review refuses such a start.
   D-Grid's trend phase mirrors either hold onto its own card.
 
 Retired: the maker-only `RGridController` keys `rgrid_discretion` and
-`rgrid_reset_threshold_pct` are not read by the trigger engine and are no longer
-offered on the card.
+`rgrid_reset_threshold_pct` are not read by the trigger engine.
 
 ## Cleanup guarantees
 

@@ -856,7 +856,6 @@ def strategy_action_kb(
     available_products: list[str] | None = None,
     is_running: bool = False,
     vol_market: str = "spot",  # retained for signature compatibility; volume is spot-only.
-    mid_bias: float | None = None,  # Mid Mode: current directional bias for the ✅ marker
     *,
     network: str,  # the network this card was rendered on; Start is bound to it
 ):
@@ -905,33 +904,13 @@ def strategy_action_kb(
             ],
             [
                 InlineKeyboardButton("🎯 Choose Asset", callback_data=f"strategy:custom:{strategy_id}:0"),
-                # Mid's config card is a plain setup card (margin/leverage/spread/
-                # ladder), so it reads "Setup" rather than "Advanced"; the route
-                # is unchanged. Other strategies keep the "Advanced" label.
                 InlineKeyboardButton(
-                    "⚙️ Setup" if strategy_id == "mid" else "⚙️ Advanced",
+                    "⚙️ Advanced",
                     callback_data=f"strategy:config:{strategy_id}",
                 ),
             ],
             [*pair_buttons],
         ]
-        if strategy_id == "mid":
-            # BIAS-ON-CARD (2026-07-31): direction was only reachable via
-            # Advanced → Core (row 7 of 13) and users reported Mid had "no
-            # long/short setting". Surface it on the start card. ✅ marks the
-            # active lean; taps route through strategy:bias which saves and
-            # re-renders this card (not the Advanced section).
-            def _bias_btn(label: str, value: str, active: bool):
-                return InlineKeyboardButton(
-                    f"{'✅ ' if active else ''}{label}",
-                    callback_data=f"strategy:bias:mid:{value}",
-                )
-
-            rows.insert(1, [
-                _bias_btn("📉 Short", "-0.5", mid_bias is not None and mid_bias < 0),
-                _bias_btn("⚖ Neutral", "0", mid_bias is not None and mid_bias == 0),
-                _bias_btn("📈 Long", "0.5", mid_bias is not None and mid_bias > 0),
-            ])
         if strategy_id == "dn":
             # Rank DN pairs by perp funding so users can pick the best short carry
             # before sizing margin (callback handled in strategy_handler).

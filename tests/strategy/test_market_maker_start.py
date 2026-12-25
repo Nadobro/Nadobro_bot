@@ -94,3 +94,29 @@ def test_the_time_limit_closes_and_stops_a_run_started_from_the_record(rig, star
     rig.venue.pos = {2: 0.01}
     asyncio.run(rig.job(strategy=mode, safety_only=True))
     assert rig.venue.pos == {} and rig.sessions[1]["stop_reason"] == "duration_reached"
+
+
+@pytest.mark.parametrize("state,stopping,want", [
+    ({}, False, None),
+    ({"running": False, "strategy": "grid", "product": "BTC-PERP"}, False, None),
+    ({"running": True, "strategy": "vol", "product": "BTC-PERP"}, False, ("vol", "BTC", False)),
+    ({"running": False, "strategy": "grid", "product": "ETH"}, True, ("grid", "ETH", True)),
+])
+def test_what_keeps_a_new_run_from_starting(monkeypatch, state, stopping, want):
+    from src.nadobro.strategy import bot_runtime as br
+
+    monkeypatch.setattr(br, "_load_state", lambda *_a: state)
+    monkeypatch.setattr(br, "is_stop_in_progress", lambda *_a: stopping)
+    found = br.run_in_the_way(1, "mainnet")
+    assert (found and tuple(found.values())) == want
+
+
+def test_an_unread_run_state_is_not_taken_for_nothing_running(monkeypatch):
+    from src.nadobro.strategy import bot_runtime as br
+
+    def down(*_a):
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(br, "_load_state", down)
+    with pytest.raises(RuntimeError):
+        br.run_in_the_way(1, "mainnet")

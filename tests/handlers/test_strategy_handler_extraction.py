@@ -36,8 +36,6 @@ def test_strategy_domain_lives_only_in_strategy_handler():
         "_strategy_config_section_kb",
         "_strategy_config_section_text",
         "_build_strategy_preview_text",
-        "_mm_cycle_budget_preflight",
-        "_fmt_strategy_config_text",
     ):
         assert callable(getattr(strategy_handler, name)), name
     # ...and not as separate copies in callbacks (the shim is the only
@@ -45,7 +43,6 @@ def test_strategy_domain_lives_only_in_strategy_handler():
     src = open("src/nadobro/handlers/callbacks.py").read()
     assert "def _strategy_config_section_kb" not in src
     assert "def _build_strategy_preview_text" not in src
-    assert "def _fmt_strategy_config_text" not in src
 
 
 def test_shared_utils_are_the_same_objects():

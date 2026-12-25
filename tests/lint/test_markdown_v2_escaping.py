@@ -82,24 +82,8 @@ def markdown_v2_errors(text: str) -> list[tuple[int, str, str]]:
     return errors
 
 
-# One config per strategy, deliberately chosen to exercise the interpolated
-# branches: a curve that makes rungs unequal, a bias that renders a signed
-# number, thresholds that trip the "inactive" and "capped" warnings.
+# One config per strategy that still has these cards.
 _CONFS = {
-    "grid": {
-        "notional_usd": 400.0, "levels": 4, "spread_bp": 5.0, "size_curve": "geometric",
-        "fill_anchored": 1, "directional_bias": 0.5, "grid_reset_threshold_pct": 0.25,
-        "min_spread_bp": 2.0, "max_spread_bp": 20.0, "product": "BTC-PERP",
-    },
-    "rgrid": {
-        "notional_usd": 100.0, "levels": 4, "spread_bp": 10.0, "rgrid_spread_bp": 10.0,
-        "rgrid_reset_threshold_pct": 0.1, "rgrid_discretion": 0.06, "fill_anchored": 1,
-    },
-    "mid": {
-        "notional_usd": 100.0, "levels": 8, "spread_bp": 5.0, "size_curve": "linear",
-        "directional_bias": -0.5, "product": "BTC-PERP",
-    },
-    "dgrid": {"notional_usd": 100.0, "levels": 4, "spread_bp": 8.0},
     "vol": {"notional_usd": 100.0, "session_margin_usd": 100.0, "tp_pct": 1.0, "sl_pct": 1.0},
     "dn": {"notional_usd": 100.0, "fixed_margin_usd": 100.0, "dn_max_drift_pct": 5.0},
 }
@@ -121,15 +105,6 @@ def test_strategy_config_cards_are_valid_markdown_v2(sid, section, conf):
     )
 
 
-def test_legacy_fallback_card_is_valid_markdown_v2():
-    """``_fmt_strategy_config_text`` is what any strategy without a sectioned
-    card falls through to — it carried one of the three DN hyphens."""
-    for sid, conf in _CONFS.items():
-        text = sh._fmt_strategy_config_text(sid, conf, "mainnet")
-        errors = markdown_v2_errors(text)
-        assert not errors, f"legacy card {sid}: {errors[:5]}"
-
-
 def test_the_validator_actually_catches_a_bad_string():
     """A validator that never fires is worse than none — pin that it fires."""
     assert markdown_v2_errors("Auto-close on maintenance")          # bare hyphen
@@ -138,52 +113,6 @@ def test_the_validator_actually_catches_a_bad_string():
     assert markdown_v2_errors("_dangling")                           # dangling italic
     assert markdown_v2_errors("visit x?join=y")                      # bare = (the wallet bug)
     assert not markdown_v2_errors(r"Auto\-close: *ON* at 1\.5%")     # correct
-
-
-# ==========================================================================
-# Validator parity (self-audit 2026-08-03)
-# ==========================================================================
-def _limit_table(source: str) -> dict:
-    """Parse a ``limits = { "field": (lo, hi), ... }`` block."""
-    import re as _re
-
-    body = source.split("limits = {", 1)[1]
-    out = {}
-    for line in body.splitlines():
-        m = _re.match(r'\s*"([a-z0-9_]+)":\s*\(([^)]+)\)\s*,', line)
-        if m:
-            try:
-                lo, hi = (float(x.strip()) for x in m.group(2).split(","))
-            except ValueError:
-                continue
-            out[m.group(1)] = (lo, hi)
-        elif line.strip().startswith("}"):
-            break
-    return out
-
-
-def test_button_and_typed_validators_agree_on_every_shared_field():
-    """A strategy setting has TWO independent validators: the inline-button path
-    in strategy_handler and the typed-reply path in messages.py. When they
-    disagree, a value you can TAP is rejected when TYPED (or the reverse) — and
-    both failures are silent, the input is simply dropped with no feedback.
-
-    Found by this check: ``interval_seconds`` allowed 5 by button and 10 by
-    typing, which defeated the button path's own documented reason for the
-    floor ("so Turbo's 5s cadence can be re-entered manually").
-    """
-    from src.nadobro.handlers import messages as msg
-    from src.nadobro.handlers import strategy_handler as sh_
-
-    buttons = _limit_table(open(sh_.__file__).read())
-    typed = _limit_table(open(msg.__file__).read())
-    shared = set(buttons) & set(typed)
-    assert len(shared) > 20, f"parser drifted — only {len(shared)} shared fields found"
-    mismatched = {k: (buttons[k], typed[k]) for k in sorted(shared) if buttons[k] != typed[k]}
-    assert not mismatched, (
-        "validators disagree (button bounds vs typed bounds):\n"
-        + "\n".join(f"  {k}: {v[0]} vs {v[1]}" for k, v in mismatched.items())
-    )
 
 
 # ==========================================================================

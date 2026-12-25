@@ -339,13 +339,14 @@ Each cell is `[label] → callback_data`.
 [🏠 Home] → nav:main
 ```
 
-## strategy_action_kb__grid
+## strategy_action_kb__dn
 `strategy_action_kb`
 
 ```
-[▶ Start GRID] → strategy:start:grid:BTC:mainnet
-[🎯 Choose Asset] → strategy:custom:grid:0  |  [⚙️ Advanced] → strategy:config:grid
-[✅ BTC] → strategy:pair:grid:BTC  |  [ETH] → strategy:pair:grid:ETH  |  [SOL] → strategy:pair:grid:SOL
+[▶ Start DN] → strategy:start:dn:BTC:mainnet
+[🎯 Choose Asset] → strategy:custom:dn:0  |  [⚙️ Advanced] → strategy:config:dn
+[💹 Funding Rates] → strategy:funding:dn
+[✅ BTC] → strategy:pair:dn:BTC  |  [ETH] → strategy:pair:dn:ETH
 [◀ Back] → nav:strategy_hub  |  [🏠 Home] → nav:main
 ```
 

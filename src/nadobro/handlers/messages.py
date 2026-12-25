@@ -75,7 +75,7 @@ from src.nadobro.strategy.strategy_pending_input import (
     clear_strategy_pending_input,
     load_strategy_pending_input,
 )
-from src.nadobro.strategy.strategy_registry import MARKET_MAKING_STRATEGIES, SL_LIMITS, TP_LIMITS
+from src.nadobro.strategy.strategy_registry import MARKET_MAKING_STRATEGIES
 from src.nadobro.users.wallet_handover import detach_previous_accounts, read_signer_registration
 from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 from src.nadobro.users.referral_service import (
@@ -1844,11 +1844,13 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     strategy = pending.get("strategy")
     field = pending.get("field")
     section = pending.get("section")
-    supported_fields = {
-        "vol": ("session_margin_usd", "target_volume_usd", "tp_pct", "sl_pct"),
-        "dn": ("fixed_margin_usd", "dn_hold_seconds", "dn_cycles", "tp_pct", "sl_pct"),
-    }
-    if field not in supported_fields.get(strategy, ()):
+    from src.nadobro.strategy.engine_runtime import running_terms
+    from src.nadobro.handlers.strategy_handler import (
+        _LIMITS, _QUESTIONS, _WHOLE, _conf_for_card, _next_start_note, _vol_exits_usd, _vol_live_exits_note,
+        _vol_run_margin_usd, _zero_turns_it_off,
+    )
+
+    if field not in _QUESTIONS.get(strategy, {}):
         context.user_data.pop("pending_strategy_input", None)
         await run_blocking(clear_strategy_pending_input, int(telegram_id))
         if strategy not in MARKET_MAKING_STRATEGIES or not re.fullmatch(r"\$?\d[\d.,]*\s*%?", text.strip()):
@@ -1873,23 +1875,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         )
         return True
 
-    # The same bounds as the buttons in strategy_handler.
-    limits = {
-        "tp_pct": TP_LIMITS,
-        "sl_pct": SL_LIMITS,
-        "session_margin_usd": (100, 500),       # docs/volume_bot_taker_v4.md
-        "target_volume_usd": (100, 100000000),
-        "fixed_margin_usd": (1, 1000000),
-        "dn_hold_seconds": (60, 86400),
-        "dn_cycles": (1, 100),
-    }
-    lo, hi = limits[field]
-    from src.nadobro.strategy.engine_runtime import running_terms
-    from src.nadobro.handlers.strategy_handler import (
-        _conf_for_card, _next_start_note, _vol_exits_usd, _vol_live_exits_note,
-        _vol_run_margin_usd, _zero_turns_it_off,
-    )
-
+    lo, hi = _LIMITS[strategy][field]
     if (value < lo or value > hi) and not _zero_turns_it_off(strategy, field, value):
         await _reply_loc(update.message,
             f"⚠️ Value out of range\\. Allowed: {escape_md(str(lo))} to {escape_md(str(hi))}",
@@ -1900,10 +1886,10 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     def _mutate(s):
         strategies = s.setdefault("strategies", {})
         cfg = strategies.setdefault(strategy, {})
-        cfg[field] = int(value) if field in ("dn_hold_seconds", "dn_cycles") else value
+        cfg[field] = int(value) if field in _WHOLE else value
 
     network, settings = update_user_settings(telegram_id, _mutate)
-    conf = _conf_for_card(settings, strategy, context, network)
+    conf = _conf_for_card(settings, strategy, context)
     context.user_data.pop("pending_strategy_input", None)
     await run_blocking(clear_strategy_pending_input, int(telegram_id))
     continue_callback = f"strategy:config:{strategy}"

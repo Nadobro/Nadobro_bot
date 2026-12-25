@@ -1,66 +1,21 @@
-"""Static guard: every whitelisted strategy field has a limits entry.
+"""Every setting a Volume or Delta Neutral button offers can be saved, and every one the
+user can type has bounds. A button whose field had none was a dead button once
+(AUDIT-MM-2026-07-14 #1)."""
+import pytest
 
-AUDIT-MM-2026-07-14 #1: ``mm_cross_after_seconds`` was added to
-``allowed_numeric_fields`` without a ``limits`` entry — every Cross button
-then crashed on ``limits[field]``. The handler now rejects such fields
-defensively, but a silent reject is still a dead button, so this test pins
-the invariant at the source level: the whitelist must be a subset of the
-limits keys (and of the custom-input help so ✍️ paths stay reachable).
-"""
-import ast
-import pathlib
-
-SRC = pathlib.Path("src/nadobro/handlers/strategy_handler.py").read_text()
-TREE = ast.parse(SRC)
+from src.nadobro.handlers import strategy_handler as sh
 
 
-def _string_elts(node) -> set[str]:
-    return {e.value for e in getattr(node, "elts", []) if isinstance(e, ast.Constant)}
-
-
-def _collect():
-    allowed: set[str] = set()
-    limit_keys: set[str] = set()
-    input_allowed: set[str] = set()
-    help_keys: set[str] = set()
-    for node in ast.walk(TREE):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            target = node.targets[0]
-            name = getattr(target, "id", "")
-            if name == "allowed_numeric_fields" and isinstance(node.value, ast.Set):
-                allowed = _string_elts(node.value)
-            elif name == "limits" and isinstance(node.value, ast.Dict):
-                limit_keys = {
-                    k.value for k in node.value.keys
-                    if isinstance(k, ast.Constant) and isinstance(k.value, str)
-                }
-            elif name == "allowed_inputs" and isinstance(node.value, ast.Tuple):
-                input_allowed = _string_elts(node.value)
-            elif name == "help_text" and isinstance(node.value, ast.Dict):
-                help_keys = {
-                    k.value for k in node.value.keys
-                    if isinstance(k, ast.Constant) and isinstance(k.value, str)
-                }
-    return allowed, limit_keys, input_allowed, help_keys
-
-
-def test_every_whitelisted_numeric_field_has_a_limits_entry():
-    allowed, limit_keys, _, _ = _collect()
-    assert allowed, "failed to locate allowed_numeric_fields in source"
-    assert limit_keys, "failed to locate limits dict in source"
-    missing = allowed - limit_keys
-    assert not missing, (
-        f"whitelisted fields with no limits entry (buttons would be dead): {sorted(missing)}"
-    )
-
-
-def test_every_custom_input_field_is_numeric_whitelisted():
-    allowed, _, input_allowed, _ = _collect()
-    assert input_allowed, "failed to locate allowed_inputs in source"
-    # A ✍️ input for a field the set-path rejects can never be saved.
-    orphans = input_allowed - allowed
-    assert not orphans, f"custom-input fields missing from allowed_numeric_fields: {sorted(orphans)}"
-
+@pytest.mark.parametrize("sid", ["vol", "dn"])
+def test_every_offered_setting_has_bounds_that_take_it(sid):
+    assert set(sh._QUESTIONS[sid]) <= set(sh._LIMITS[sid])
+    offered = [b.callback_data.split(":") for section, _label in sh._strategy_config_sections(sid)
+               for row in sh._strategy_config_section_kb(sid, section).inline_keyboard for b in row]
+    values = [(p[3], float(p[4])) for p in offered if p[1] == "set"]
+    assert values and {p[3] for p in offered if p[1] == "input"} <= set(sh._QUESTIONS[sid])
+    for field, value in values:
+        low, high = sh._LIMITS[sid][field]
+        assert low <= value <= high or sh._zero_turns_it_off(sid, field, value), (field, value)
 
 
 # ── VOL-DIRECTION-TAB (reported 2026-07-28, resolved round 3) ───
@@ -97,12 +52,8 @@ def test_vol_exposes_no_direction_control_anywhere():
 
 
 def test_vol_default_section_is_reachable_and_has_the_real_controls():
-    from src.nadobro.handlers.strategy_handler import (
-        _strategy_config_default_section, _strategy_config_sections)
-    default = _strategy_config_default_section("vol")
-    assert default in [k for k, _l in _strategy_config_sections("vol")], (
-        "vol opens on a tab that is not in its own section list"
-    )
+    from src.nadobro.handlers.strategy_handler import _strategy_config_sections
+    default = _strategy_config_sections("vol")[0][0]
     cbs = " ".join(_callbacks(_vol_kb(default)))
     for field in ("tp_pct", "sl_pct", "session_margin_usd", "target_volume_usd"):
         assert field in cbs, f"{field} unreachable from the default vol tab"
@@ -231,12 +182,8 @@ def test_conf_for_card_tolerates_a_missing_selection_and_a_bad_context():
     from src.nadobro.handlers.strategy_handler import _conf_for_card
     assert "product" not in _conf_for_card({"strategies": {"dn": {}}}, "dn",
                                            SimpleNamespace(user_data={}))
-    # A bad context still degrades to "no selection" rather than raising. The only
-    # key the overlay adds unconditionally is the effective leverage (CARD-LEV-
-    # DIVERGE) — display-only, and never a product it cannot know.
-    bad_ctx = _conf_for_card({"strategies": {"dn": {}}}, "dn", object())
-    assert "product" not in bad_ctx
-    assert set(bad_ctx) == {"leverage"}
+    # A bad context degrades to "no selection" rather than raising.
+    assert _conf_for_card({"strategies": {"dn": {}}}, "dn", object()) == {}
 
 
 def test_the_dn_core_card_disclosure_is_LIVE_end_to_end(monkeypatch):
@@ -257,20 +204,16 @@ def test_the_dn_core_card_disclosure_is_LIVE_end_to_end(monkeypatch):
 def test_every_card_conf_site_uses_the_helper():
     """Guard against a new card being wired to the bare settings dict again.
 
-    Exactly TWO sites may read it directly — _append_mm_pretrade_breakdown and
-    _build_strategy_preview_text — because neither takes `context`; the preview
-    already passes a real symbol (dn_spot_symbol) of its own. Every card rendered
+    Only _build_strategy_preview_text may read it directly: it takes no `context`
+    and passes a real symbol (dn_spot_symbol) of its own. Every card rendered
     from _handle_strategy must go through _conf_for_card or its disclosure is dead.
     """
     import pathlib
     src = pathlib.Path("src/nadobro/handlers/strategy_handler.py").read_text()
     bare = src.count('conf = settings.get("strategies", {}).get(strategy_id, {})')
-    assert bare <= 2, (
-        f"{bare} sites read the stored config directly (expected <= 2). A card "
+    assert bare <= 1, (
+        f"{bare} sites read the stored config directly (expected <= 1). A card "
         f"wired that way does not carry the selected product, so its "
         f"effective-size disclosure silently renders the pre-floor number."
     )
-    # Prefix match, no closing paren: the helper grew a `network` argument for the
-    # effective-leverage overlay and a literal-with-paren guard broke on it. Match
-    # the call, not its arity.
-    assert src.count("_conf_for_card(settings, strategy_id, context") >= 7
+    assert src.count("_conf_for_card(settings, strategy_id, context") == 4

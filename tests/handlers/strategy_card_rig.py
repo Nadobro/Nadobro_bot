@@ -53,7 +53,6 @@ class CardRig:
         for m in (sh, messages):
             p(m, "run_blocking", _run)
             p(m, "get_user", lambda *_a: self.user)
-            p(m, "get_product_max_leverage", lambda *a, **k: self.max_leverage)
         p("src.nadobro.config.get_product_max_leverage", lambda *a, **k: self.max_leverage)
         p(ss, "get_user", lambda *_a: self.user)
         p(ss, "get_bot_state_raw", self.kv.get)

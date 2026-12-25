@@ -983,11 +983,11 @@ Key: *NOT SET* · link via Wallet Vault to continue
 `fmt_strategy_update`
 
 ```
-✅ *GRID updated* \(MAINNET\)
+✅ *DN updated* \(MAINNET\)
 
-Margin: $100\.00
-Spread: 8\.0 bp
-Interval: 60s
+*Minimum hold: 2h*
+Size \(per leg\): $250\.00
+Cycles: 3
 TP: 1\.50%
 SL: 0\.75%
 ```

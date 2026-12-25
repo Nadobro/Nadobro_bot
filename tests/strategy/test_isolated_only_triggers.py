@@ -55,15 +55,3 @@ def test_a_cross_margin_market_starts_as_before(rig, start, strategy):  # noqa: 
     cfg = rig.er.map_strategy_config(
         "dgrid", dict(rig.br._load_state(UID, "mainnet")), Decimal("100"), product="BTC")
     assert cfg["dgrid_trend_follow"] is True
-
-
-def test_the_dgrid_card_does_not_promise_the_trend_phase(monkeypatch):
-    from src.nadobro.handlers import strategy_handler as sh
-
-    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
-    conf = {"notional_usd": 100.0, "levels": 4, "product": "BTC", "dgrid_trend_follow": 1}
-    for isolated in (True, False):
-        monkeypatch.setattr(product_catalog, "is_product_isolated_only", lambda *_a, _i=isolated, **_k: _i)
-        text = sh._strategy_config_section_text("dgrid", conf, "mainnet", "setup").replace("\\", "")
-        assert ("Auto-switch" not in text) is isolated, text
-        assert ("isolated margin" in text) is isolated, text
