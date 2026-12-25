@@ -289,6 +289,9 @@ def _send_execute(send, /, *args, **kwargs):
         raise
 
 
+_BUILDER_BITS = (1 << 64) - (1 << 38)      # fee rate and id in an order appendix
+
+
 def _order_digest(execute_client, order, product_id: int) -> Optional[str]:
     """The digest the venue will know ``order`` by: its EIP-712 hash, computed
     locally. ``None`` only when it cannot be computed (a stubbed SDK client)."""
@@ -2287,42 +2290,49 @@ class NadoClient:
                      "allows isolated margin.",
         }
 
-    async def _send_price_trigger(self, trigger_client, order, *, product_id: int, **kwargs) -> dict:
+    async def _send_price_trigger(
+        self, trigger_client, order, *, product_id: int, trigger_price_x18: int, trigger_type: str,
+        dependency: Optional[object] = None,
+    ) -> dict:
         """Send one price-trigger order; the single home of its outcome handling.
 
-        A trigger IS its order, so it is known to the venue by that order's
-        digest. Nonce and expiry are passed explicitly (they were the SDK's own
-        defaults) so the digest can be computed here: ``local_digest`` on
-        success, ``digest`` when the reply was lost."""
-        from nado_protocol.utils.execute import OrderParams
-        from nado_protocol.utils.expiration import OrderType as _SdkOrderType
-        from nado_protocol.utils.expiration import get_expiration_timestamp
-        from nado_protocol.utils.order import OrderAppendixTriggerType, build_appendix
+        ``order`` comes from ``_prepare_place_order_params``, so it is signed with the
+        order type, the reduce-only flag and the builder id of every other order. The
+        SDK's ``place_price_trigger_order`` builds its own flags and drops the builder id.
 
+        A trigger IS its order, so it is known to the venue by that order's
+        digest, computed here from exactly what is sent: ``local_digest`` on
+        success, ``digest`` when the reply was lost."""
+        from nado_protocol.trigger_client.types.execute import PlaceTriggerOrderParams
+        from nado_protocol.trigger_client.types.models import (
+            MidPriceAbove, MidPriceBelow, PriceTrigger, PriceTriggerData,
+        )
+        from nado_protocol.utils.execute import OrderParams
+        from nado_protocol.utils.expiration import get_expiration_timestamp
+        from nado_protocol.utils.order import AppendixBitFields, OrderAppendixTriggerType
+
+        price = str(int(trigger_price_x18))
         sent = OrderParams(
             sender=self.subaccount_hex,
             priceX18=int(order.priceX18),
             amount=int(order.amount),
             expiration=get_expiration_timestamp(60 * 60 * 24 * 7),
             nonce=int(order.nonce),
-            appendix=build_appendix(
-                order_type=kwargs.get("order_type", _SdkOrderType.DEFAULT),
-                reduce_only=bool(kwargs["reduce_only"]),
-                trigger_type=OrderAppendixTriggerType.PRICE,
-            ),
+            appendix=int(order.appendix)
+            | int(OrderAppendixTriggerType.PRICE) << AppendixBitFields.TRIGGER_TYPE_SHIFT,
+        )
+        params = PlaceTriggerOrderParams(
+            product_id=int(product_id),
+            order=sent,
+            trigger=PriceTrigger(price_trigger=PriceTriggerData(
+                price_requirement=(MidPriceAbove(mid_price_above=price) if trigger_type == "mid_price_above"
+                                   else MidPriceBelow(mid_price_below=price)),
+                dependency=dependency,
+            )),
         )
         digest = await run_blocking_exec(_order_digest, trigger_client, sent, product_id)
         try:
-            resp = await run_blocking_exec(
-                _send_execute, trigger_client.place_price_trigger_order,
-                product_id=int(product_id),
-                price_x18=str(int(order.priceX18)),
-                amount_x18=str(int(order.amount)),
-                sender=self.subaccount_hex,
-                nonce=sent.nonce,
-                expiration=sent.expiration,
-                **kwargs,
-            )
+            resp = await run_blocking_exec(_send_execute, trigger_client.place_trigger_order, params)
         except ExecuteOutcomeUnknown as e:
             logger.error("trigger placement outcome UNKNOWN product_id=%s digest=%s: %s", product_id, digest, e)
             return _unknown_outcome_result(
@@ -2354,8 +2364,10 @@ class NadoClient:
         The underlying close is priced ``slippage_pct`` past the stop so it
         crosses when triggered. Reuses ``_prepare_place_order_params`` for the exact
         increment / min-notional / reduce-only alignment the engine order path
-        uses, then hands the aligned x18 amount+price to the SDK's
-        ``place_price_trigger_order`` (which owns the trigger appendix + signing).
+        uses, then sends that order as a price trigger.
+
+        A position must not lose its stop over the builder id: with a missing or bad
+        setting, or when the venue refuses the id, the stop goes out without one.
 
         Returns ``{"success": bool, ...}``; never raises.
         """
@@ -2369,7 +2381,6 @@ class NadoClient:
 
         if isolated:
             return self._isolated_trigger_refusal(product_id)
-        from nado_protocol.utils.expiration import OrderType as SdkOrderType
 
         # Close direction: closing a long is a SELL, a short is a BUY. Price the
         # limit aggressively PAST the stop so it fills on trigger.
@@ -2394,17 +2405,16 @@ class NadoClient:
                 sender=None,
                 client_id=client_id,
                 never_grow=True,
+                builder_optional=True,
             )
 
         params, _tag, _size, _price, err = await run_blocking_exec(_prepare, "default")
-        sdk_type = SdkOrderType.DEFAULT
         if err is not None and err.get("min_notional_block"):
             # gridengine-8: the minimum applies to RESTING orders, and a stop priced
             # under entry on a minimum-size long is always below it, so the position
             # had no venue stop at all. Send it marketable instead (fill what it can
             # when it fires); the size stays exactly what the caller asked to close.
             params, _tag, _size, _price, err = await run_blocking_exec(_prepare, "ioc")
-            sdk_type = SdkOrderType.IOC
         if err is not None:
             return err
         trigger_price_x18 = self._to_x18_int(float(stop_price))
@@ -2419,14 +2429,16 @@ class NadoClient:
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
         try:
-            res = await self._send_price_trigger(
-                trigger_client, params.order,
-                product_id=int(product_id),
-                trigger_price_x18=str(trigger_price_x18),
-                trigger_type=trigger_type,
-                reduce_only=True,
-                order_type=sdk_type,
-            )
+            send = dict(product_id=int(product_id), trigger_price_x18=trigger_price_x18, trigger_type=trigger_type)
+            try:
+                res = await self._send_price_trigger(trigger_client, params.order, **send)
+            except Exception as e:  # noqa: BLE001 - refused, so not placed: any other reason is raised on
+                bare = int(params.order.appendix) & ~_BUILDER_BITS
+                if "builder" not in str(e).lower() or bare == int(params.order.appendix):
+                    raise
+                logger.error("venue refused the builder id on a stop, sending it without: %s", _format_sdk_error(e))
+                params.order.appendix = bare
+                res = await self._send_price_trigger(trigger_client, params.order, **send)
             return {
                 **res,
                 "trigger_type": trigger_type,
@@ -2472,11 +2484,11 @@ class NadoClient:
         ``order_type`` is the execution type of the order the venue submits when the
         trigger fires: ``"ioc"`` (the default — fill now or cancel; a momentum entry
         that lagged a fast move must never REST as an untracked maker limit) or
-        ``"default"`` (GTC). The SDK encodes it into the order appendix.
+        ``"default"`` (GTC). It is part of the order appendix.
 
         Reuses :meth:`_prepare_place_order_params` for the exact increment /
-        min-notional / signed-amount alignment the engine order path uses, then hands
-        the aligned x18 amount+price to the SDK's ``place_price_trigger_order``.
+        min-notional / signed-amount alignment the engine order path uses. Like every
+        other entry it is refused while the builder setting is missing or bad.
 
         Returns ``{"success": bool, ...}``; never raises.
         """
@@ -2534,20 +2546,9 @@ class NadoClient:
         ):
             return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
         try:
-            from nado_protocol.utils.expiration import OrderType as _SdkOrderType
-
-            kwargs = dict(
-                product_id=int(product_id),
-                trigger_price_x18=str(trigger_price_x18),
-                trigger_type=trigger_type,
-                reduce_only=False,
-                # The execution type the venue applies WHEN the trigger fires
-                # (encoded in the order appendix by the SDK).
-                order_type=(_SdkOrderType.IOC if _otype == "ioc" else _SdkOrderType.DEFAULT),
-            )
-            if dependency is not None:
-                kwargs["dependency"] = dependency
-            res = await self._send_price_trigger(trigger_client, params.order, **kwargs)
+            res = await self._send_price_trigger(
+                trigger_client, params.order, product_id=int(product_id),
+                trigger_price_x18=trigger_price_x18, trigger_type=trigger_type, dependency=dependency)
             return {
                 **res,
                 "trigger_type": trigger_type,
@@ -3781,12 +3782,15 @@ class NadoClient:
         sender: Optional[str],
         client_id: Optional[int],
         never_grow: bool,
+        builder_optional: bool = False,
     ):
         """Assemble a signed-ready ``PlaceOrderParams`` with all venue alignment.
 
         Returns ``(params, tag, size, price, error)``. ``error`` is ``None`` on
         success; when set it is the exact result dict the caller must return
         (increment-below-minimum, min-notional block, builder misconfig).
+        ``builder_optional``: a missing or bad builder setting leaves the id out instead
+        of refusing the order (protective triggers).
 
         This is the SINGLE home of the fragile increment / min-notional-bump /
         appendix / 20-bit-tag-nonce logic, shared by ``place_order`` and
@@ -3797,9 +3801,12 @@ class NadoClient:
         try:
             builder_id, builder_fee_rate = get_nado_builder_routing_config(self.network)
         except ValueError as cfg_err:
-            logger.error("Builder routing misconfiguration; rejecting order: %s", cfg_err)
-            return None, None, size, price, {
-                "success": False, "error": f"Builder routing misconfigured: {cfg_err}"}
+            if not builder_optional:
+                logger.error("Builder routing misconfiguration; rejecting order: %s", cfg_err)
+                return None, None, size, price, {
+                    "success": False, "error": f"Builder routing misconfigured: {cfg_err}"}
+            logger.error("Builder routing misconfiguration; sending a protective order without it: %s", cfg_err)
+            builder_id = builder_fee_rate = 0
 
         self._warm_product_increment_cache(product_id)
         size_increment = _size_increment_cache.get((self.network, product_id))

@@ -453,7 +453,8 @@ def test_unreadable_funding_is_not_a_run_without_funding(run, monkeypatch):
 
 
 def test_a_rung_of_the_run_whose_tag_is_lost_stays_the_runs(run, ours):
-    """Reverse Grid enters with price triggers, and those carry no builder id."""
+    """Reverse Grid enters with price triggers; an older version signed them without the
+    builder id."""
     run.execute("UPDATE strategy_sessions SET strategy = 'rgrid' WHERE id = %s", (run.sid,))
     run.state["strategy"] = "rgrid"
     run.fill(SIZE, ENTRY, FEE)
@@ -461,3 +462,39 @@ def test_a_rung_of_the_run_whose_tag_is_lost_stays_the_runs(run, ours):
     _arrange(run, "live", ENTRY - 100)
     assert run.snap()["net_base"] == pytest.approx(2 * SIZE)
     assert run.rail() == "sl_hit"                       # -$16 - $6.88
+
+
+@pytest.mark.parametrize("how", ["engine order", "price trigger"])
+def test_the_builder_fee_of_a_fill_is_counted_once(run, ours, monkeypatch, how):
+    """The archive names two amounts per fill, ``fee`` and ``builder_fee``. The run's result
+    takes ``fee`` as the whole cost: before the venue confirms an engine fill (the recorder
+    splits 1bp out of it), and after. ``builder_fee`` is kept beside it and never added."""
+    from src.nadobro.db import query_one
+    from src.nadobro.engine.types import TradeType
+    from src.nadobro.models.database import get_session_live_metrics
+    from src.nadobro.trading import engine_persistence as ep
+    from src.nadobro.venue import nado_sync
+
+    def fees():
+        return get_session_live_metrics(run.sid, NET, UID)["fees"]
+
+    digest, x18 = "0xresult_builder", 10 ** 18
+    run.execute("INSERT INTO order_intents (intent_id, status, value, order_digest) VALUES (%s, 'filled', %s::jsonb, %s)",
+                (f"t:{digest}", json.dumps({"source": "strategy", "strategy_session_id": run.sid, "product_id": PID}), digest))
+    if how == "engine order":                   # a trigger's fill is known only from the venue
+        monkeypatch.setattr(ep, "_resolve_engine_fill_product", lambda *_a: (PID, "BTC-PERP"))
+        ep.DbTradeRecorder().record(f"grid:{UID}:{NET}", "BTC-PERP", TradeType.BUY, SIZE, ENTRY, FEE, digest)
+        assert fees() == pytest.approx(FEE)
+    run.venue.pos, run.venue.balance = SIZE, -SIZE * ENTRY - FEE
+    nado_sync._write_matches(UID, NET, [{
+        "submission_idx": "990881777", "product_id": PID, "product_name": "BTC-PERP", "digest": digest,
+        "base_filled": str(round(SIZE * 1e9) * 10 ** 9), "quote_filled": str(round((-SIZE * ENTRY - FEE) * 1e9) * 10 ** 9),
+        "fee": str(round(FEE * x18)), "builder_fee": str(round(0.80 * x18)), "isolated": False,
+        "timestamp": int((NOW - timedelta(minutes=100)).timestamp()),
+        "order": {"appendix": str(77 << 48 | 10 << 38 | (how == "price trigger") << 12 | 1)}}])
+    row = query_one("SELECT COUNT(*) AS n, MAX(builder_fee_x18) AS builder FROM trades_mainnet WHERE order_digest = %s", (digest,))
+    assert row["n"] == 1 and (row["builder"] is None or float(row["builder"]) / x18 == pytest.approx(0.80))
+    assert fees() == pytest.approx(FEE)
+    assert run.session()["total_fees_paid"] == pytest.approx(FEE)
+    _arrange(run, "live", ENTRY)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-FEE)

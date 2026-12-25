@@ -1929,9 +1929,10 @@ def _appendix_of(match: dict[str, Any]) -> int | None:
 
 def _placed_outside(match: dict[str, Any], network: str) -> bool:
     """Whether an order is PROVEN not to be the bot's: it was signed without our builder id,
-    which ``NadoClient`` puts in every order but its price triggers. A price trigger
-    without one can be a ladder rung or a stop of a run, so it proves nothing; nor does a
-    missing appendix, or a network where we have no builder id (testnet)."""
+    which ``NadoClient`` puts in every order. A price trigger without one can be a rung or
+    a stop of a version that left it out (or a stop placed while the setting was bad), so
+    it proves nothing here (see ``_no_trigger_of_the_runs``); nor does a missing appendix,
+    or a network where we have no builder id (testnet)."""
     from src.nadobro.quant.user_analytics import our_builder_id
 
     ours, appendix = our_builder_id(network), _appendix_of(match)
@@ -1944,14 +1945,34 @@ def _placed_outside(match: dict[str, Any], network: str) -> bool:
 def _no_trigger_of_the_runs(match: dict[str, Any], network: str, session_id: int) -> bool:
     """Whether an untagged price trigger is to be judged by what it closed, like any order
     from the Nado site: it can only close (a take profit or stop the user set there for the
-    whole position), or the run beside it has no trigger ladder that could have opened it."""
+    whole position), or the run beside it has no trigger ladder that could have opened it,
+    or none that opens without our builder id."""
+    from src.nadobro.quant.user_analytics import our_builder_id
+
     appendix = _appendix_of(match)
     if appendix is None or (appendix >> 12) & 3 != 1 or _routed_by_the_bot(match, network):
         return False
     if (appendix >> 11) & 1:
         return True
-    run = query_one("SELECT strategy FROM strategy_sessions WHERE id = %s", (int(session_id),)) or {}
-    return str(run.get("strategy") or "rgrid").lower() not in ("rgrid", "dgrid")
+    run = query_one(
+        "SELECT strategy, config_snapshot->>'triggers_carry_builder' AS marked, "
+        "EXTRACT(EPOCH FROM started_at) AS started FROM strategy_sessions WHERE id = %s", (int(session_id),)) or {}
+    if str(run.get("strategy") or "rgrid").lower() not in ("rgrid", "dgrid"):
+        return True
+    # A rung an older version left behind can fill for up to 7 days, also beside a later
+    # run: only an order signed after this run started is certain not to be one.
+    signed = _signed_at(match)
+    return bool(run.get("marked") == "true" and our_builder_id(network) is not None
+                and signed is not None and signed >= float(run["started"]))
+
+
+def _signed_at(match: dict[str, Any]) -> float | None:
+    """When the bot would have signed this order: its nonce holds the time until which the
+    venue takes it, 90 seconds later. None when missing or unreadable."""
+    try:
+        return (int(str(match["order"]["nonce"])) >> 20) / 1000 - 90
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _session_of_outside_order(

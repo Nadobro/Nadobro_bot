@@ -1749,23 +1749,28 @@ def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
     assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")
 
 
+@pytest.mark.parametrize("builder_set", [True, False])
 @pytest.mark.parametrize("is_long", [True, False])
-def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypatch):
+def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, builder_set, monkeypatch):
     """gridengine-8: a long opened by one $100 rung has a stop worth ~$99. Our own
     client applied the RESTING-order minimum to it and refused it on every tick,
     so the position had no venue stop. It must be sent, at the size asked, and it
-    may not be grown to reach the minimum either."""
+    may not be grown to reach the minimum either.
+
+    TRIGGER-BUILDER-ID: it carries the builder id of the other orders, and a missing or bad
+    builder setting refused it. Behaviour: tests/test_trigger_builder_id.py."""
     pytest.importorskip("nado_protocol")
     import asyncio
     from types import SimpleNamespace
 
     from src.nadobro.venue import nado_client as nc
+    from tests._trigger_capture import trigger_call
 
     sent: dict = {}
 
     class _Triggers:
-        def place_price_trigger_order(self, **kw):
-            sent.update(kw)
+        def place_trigger_order(self, params):
+            sent.update(trigger_call(params))
             return SimpleNamespace(digest="0xstop")
 
     client = nc.NadoClient.from_address("0x" + "9f3c" * 10, "testnet")
@@ -1773,7 +1778,13 @@ def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypa
     client.client = SimpleNamespace(context=SimpleNamespace(trigger_client=_Triggers()))
     monkeypatch.setattr(client, "_gateway_allowed", lambda **_k: True)
     monkeypatch.setattr(client, "_warm_product_increment_cache", lambda _pid: None)
-    monkeypatch.setattr(nc, "get_nado_builder_routing_config", lambda _n: (1, 10))
+
+    def routing(_network):
+        if not builder_set:
+            raise ValueError("NADO_BUILDER_ID is required for order placement.")
+        return 1, 10
+
+    monkeypatch.setattr(nc, "get_nado_builder_routing_config", routing)
     for cache, value in (
         (nc._size_increment_cache, 0.00005), (nc._size_increment_x18_cache, 5 * 10 ** 13),
         (nc._price_increment_cache, 1.0), (nc._price_increment_x18_cache, 10 ** 18),
@@ -1785,7 +1796,7 @@ def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypa
         product_id=2, close_size=0.001, stop_price=99200.0 if is_long else 100800.0,
         position_is_long=is_long))
     assert res["success"] is True, res
-    assert sent["reduce_only"] is True
+    assert sent["reduce_only"] is True and sent["builder"] == ((1, 10) if builder_set else None)
     assert abs(int(sent["amount_x18"])) == 10 ** 15, "a protective stop never changes size"
 
 
@@ -3816,7 +3827,7 @@ def test_an_order_from_the_nado_site_is_never_the_runs_to_close(monkeypatch):
     monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: 77)
     ours, trigger = 77 << 48, 1 << 12
     assert outside("1") and outside(str(5 << 48 | 1)) and outside(str(5 << 48 | trigger | 1))
-    # The bot's own price triggers carry no builder id; without flags nothing is known.
+    # A price trigger without one can be a rung of an older version; without flags nothing is known.
     assert not any(outside(a) for a in (str(ours | 1), str(trigger | 1), None, "", "x"))
     monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: None)
     assert not outside("1")

@@ -62,6 +62,17 @@ card (`strategy_handler.rgrid_trigger_plan`) so they can never disagree.
   longer lists them. While the trigger list cannot be read, growth up to the size
   of the armed rungs counts as the run's, because an unprotected fill is the worse
   mistake. So trading by hand on a market where R-Grid runs still pauses it.
+- Every trigger (rung, exit, protective stop) is signed with Nadobro's **builder id**
+  and its 1bp fee, like the bot's other orders (since 2026-12-25; before, the SDK call
+  dropped it). The costs above always counted that 1bp. A missing or bad builder setting,
+  or a builder id the venue refuses, never blocks an exit or a stop: it goes out without
+  the id. A rung is refused then, as every entry is. Testnet has no builder registry, so
+  nothing carries an id there.
+- The builder id also proves whose a fill is when its tag was lost. With it, the fill is
+  the bot's. An entry trigger without it, set on the Nado site while R-Grid or D-Grid
+  runs, is the user's when the run was started by a version that signs its rungs with the
+  id and the order was signed after that start. Otherwise it may be a rung an older
+  version left (orders live 7 days): it counts in the run's result and is never sold.
 - A trigger whose cancel failed stays tracked and is retried. No new ladder arms
   until it is gone: `Quoting: PAUSED (old orders on this market are not confirmed
   cancelled yet)`. A ladder of which the venue took no rung shows

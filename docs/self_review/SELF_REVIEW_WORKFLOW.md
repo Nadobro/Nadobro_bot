@@ -210,7 +210,7 @@ Answered, and the answer is a naming collision rather than a defect:
 
 ### Remaining before enabling (`NADO_VENUE_STOP_ENABLED=1`) — testnet validation only
 The lifecycle code is fixed + unit-tested against a mock client. The live trigger-service round-trip **cannot be validated off-venue** and is the sole remaining gate:
-- [ ] `place_price_trigger_order` actually rests a reduce-only trigger (confirm via `get_trigger_orders` at the expected `mid_price_{below,above}` + size).
+- [ ] `place_trigger_order` actually rests a reduce-only trigger (confirm via `get_trigger_orders` at the expected `mid_price_{below,above}` + size).
 - [ ] `_extract_digest` matches the real place-response shape (else replace/cancel-by-digest is a no-op — refine the key list).
 - [ ] `_row_is_reduce_only_stop` matches the real `get_trigger_orders` row shape (else the orphan sweep can't identify our stops).
 - [ ] A crossed trigger flattens reduce-only (never grows/flips) and the software rail reconciles.
@@ -219,6 +219,7 @@ The lifecycle code is fixed + unit-tested against a mock client. The live trigge
 | ID | Sev | Where / what |
 |---|---|---|
 | `SLTP-RUN-MARGIN` | Owner rule 2026-12-24 | A run's SL and TP are a percentage of the margin of THAT run (`run_margin_usd`, fixed at Start), judged on realized + unrealized PnL - fees - funding, the closing fee included. Only the user moves the two numbers: the overshoot buffer, the overlay barriers and the 10% overlay stop over a user's own SL were removed. Guarded in `tests/strategy/test_sltp_rule_perp.py`. |
+| `TRIGGER-BUILDER-ID` | 2026-12-25 | Price triggers (rungs, reduce-only exits, the venue stop) went out without the builder id because the SDK's price-trigger call cannot carry one, and a bad builder setting refused a stop. They now carry it; a protective trigger is never blocked by it. Guarded in `tests/test_trigger_builder_id.py`, `tests/strategy/test_site_orders.py` and `test_sltp_invariants.py`. |
 
 ---
 
