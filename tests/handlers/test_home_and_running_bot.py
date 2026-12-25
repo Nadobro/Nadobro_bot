@@ -431,7 +431,7 @@ def test_a_stop_whose_progress_cannot_be_drawn_is_not_called_an_error(daily, mon
         return await draw(*a, **k)
 
     monkeypatch.setattr(daily.message, "edit_text", edit)
-    shown = daily.tap(STOP)
+    shown = daily.tap(STOP)      # drives edit() through asyncio.run()
     assert not daily.running and not any("error" in words(s).lower() for s in shown)
 
 
@@ -669,7 +669,7 @@ def test_stop_all_stops_without_waiting_for_telegram_or_for_its_records(daily, m
         return await reply(*a, **k)
 
     monkeypatch.setattr(daily.message, "reply_text", slow)
-    text = words(daily.type("/stop_all")[-1])
+    text = words(daily.type("/stop_all")[-1])      # drives slow() through asyncio.run()
     assert stopped_first[0] and not daily.running
     assert "Nothing was changed" not in text and "not confirmed" in text
 
