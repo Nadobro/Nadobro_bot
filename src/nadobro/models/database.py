@@ -2004,7 +2004,8 @@ def get_session_turnover(
     the "accumulated position value" the user expects as Session Volume. Unlike
     the strict session-tagged volume (which undercounts because position closes
     flow through a separate archive path and not every fill is tagged), this
-    reflects what Nado shows: every fill on the product in the run's window.
+    reflects what Nado shows: every fill on the product in the run's window, but
+    those of orders tagged as somebody else's (the user's own, a copy's, the Desk's).
 
     Scoped to user_id + product_id + the session time window, so it never mixes
     in another user or another product. Returns {volume, fills}."""
@@ -2021,10 +2022,13 @@ def get_session_turnover(
                 ABS(NULLIF(quote_filled_x18, 0)) / 1e18,
                 ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
               )), 0) AS volume
-            FROM {table}
+            FROM {table} t
             WHERE user_id = %s AND product_id = %s
               AND COALESCE(filled_at, created_at) >= %s
               AND (%s IS NULL OR COALESCE(filled_at, created_at) <= %s)
+              AND (strategy_session_id IS NOT NULL OR NOT EXISTS (
+                    SELECT 1 FROM order_intents oi WHERE oi.order_digest = t.order_digest
+                       AND oi.value->>'source' IN ('manual', 'copy', 'desk')))
             """,
             (int(user_id), int(product_id), started_at, stopped_at, stopped_at),
         )

@@ -88,20 +88,31 @@ def test_the_opposite_side_is_never_increased(shared):
     assert ok and shared.venue.closes == [] and "SHORT 0.095" in msg
 
 
-@pytest.mark.parametrize("why", ["untagged", "ledger_unreadable", "closed_outside_the_bot"])
-def test_the_run_is_always_closed_when_nothing_foreign_is_proven(shared, why):
-    if why == "untagged":
-        shared.foreign_fills = []
-    elif why == "closed_outside_the_bot":
-        shared.venue.pos = {2: RUN}
-    else:
-        def _boom(*_a, **_k):
-            raise RuntimeError("db down")
-        shared.mp.setattr(ls, "_load_foreign_fills", _boom)
+def test_the_run_is_closed_when_the_user_closed_theirs_outside_the_bot(shared):
+    shared.venue.pos = {2: RUN}
     _run(shared)
     ok, msg = shared.br.stop_user_bot(UID)
     assert ok, msg
     assert 2 not in shared.venue.pos
+
+
+def test_a_part_nobody_can_place_is_not_closed_and_the_user_is_told(shared):
+    """No tag says whose the 0.1 is: only what the run's own orders filled is closed."""
+    shared.foreign_fills = []
+    _run(shared)
+    ok, msg = shared.br.stop_user_bot(UID)
+    assert ok and shared.venue.pos[2] == pytest.approx(USER)
+    assert "could not be confirmed" in msg and "LONG 0.1 BTC-PERP" in msg
+
+
+def test_nothing_is_closed_while_the_ledger_is_unreadable(shared):
+    def _boom(*_a, **_k):
+        raise RuntimeError("db down")
+
+    shared.mp.setattr(ls, "_load_foreign_fills", _boom)
+    _run(shared)
+    ok, _msg = shared.br.stop_user_bot(UID)
+    assert not ok and shared.venue.closes == []
 
 
 def test_an_unreadable_position_never_falls_back_to_closing_everything(shared):
@@ -215,3 +226,15 @@ def test_only_orders_tagged_as_somebody_elses_count():
     assert float(by["0xf0re_manual"]["base"]) == 0.5 and float(by["0xf0re_manual"]["price"]) == 101
     assert by["0xf0re_desk_close"]["close_row"] is True and by["0xf0re_desk_close"]["reduce_only"] is True
     assert by["0xf0re_manual"]["close_row"] is False and by["0xf0re_manual"]["reduce_only"] is False
+
+
+@pytest.mark.parametrize("lang", ["zh", "fr", "ar", "ru", "ko"])
+@pytest.mark.parametrize("unsure", [False, True])
+def test_the_note_about_what_is_left_open_is_translated(monkeypatch, lang, unsure):
+    from src.nadobro import i18n
+    from src.nadobro.strategy import bot_runtime as br
+
+    text = br._left_open_text({"left_unsure": unsure})
+    fields = {"side": "LONG", "size": "0.1", "product": "BTC-PERP", "network": NET, "strategy": "GRID"}
+    shown = i18n.localize_text(text, lang)
+    assert shown != text and "0.1 BTC-PERP" in shown.format(**fields)
