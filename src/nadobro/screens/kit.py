@@ -90,8 +90,8 @@ def say(key: str, **values) -> Html:
 
 
 def quote(*lines: Optional[str]) -> Html:
-    """The indented block of facts. Empty lines (a fact that does not apply) are left out."""
-    return Html("<blockquote>" + "\n".join(x for x in lines if x) + "</blockquote>")
+    """Facts, one per line. Empty lines (a fact that does not apply) are left out."""
+    return Html("\n".join(x for x in lines if x))
 
 
 def block(*lines: Optional[str]) -> Html:
@@ -349,6 +349,11 @@ def _known(network: str) -> str:
 def network_name(network: str) -> str:
     """"Mainnet" / "Testnet": names, the same in every language."""
     return _known(network).capitalize()
+
+
+def test_note(network: str) -> Optional[Html]:
+    """The one line that marks test money. Real money is the normal case and is not labelled."""
+    return None if is_real(network) else Html(network_name(network))
 
 
 def is_real(network: str) -> bool:

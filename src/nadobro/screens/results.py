@@ -29,10 +29,9 @@ from decimal import Decimal
 from typing import Optional, Sequence
 
 from src.nadobro.screens.kit import (
-    BLUE, HISTORY, HOME, NEEDS_YOU, PORTFOLIO, RED, STOPPED, WAITING, Html, Screen, address, block, button, cents,
-    clock, close_action, close_sides_action, coins, exit_action, is_real, keyboard, net, network_name, open_nado, page,
-    plain, position_action,
-    price, quote, say, sentences, signed, usd, word, worth,
+    BLUE, HISTORY, HOME, NEEDS_YOU, PORTFOLIO, RED, Html, Screen, address, block, button, cents, clock, close_action,
+    close_sides_action, coins, exit_action, keyboard, loading, net, network_name, open_nado, page, plain,
+    position_action, price, quote, say, signed, test_note, usd, word, worth,
 )
 
 TRADE = "card:trade:start"
@@ -93,35 +92,52 @@ def _dot(dot: str, line: str) -> Html:
     return Html(f"{dot} {line}")
 
 
+def _red(line: Optional[str]) -> Optional[Html]:
+    return _dot(NEEDS_YOU, line) if line else None
+
+
+def _bold(line: Html) -> Html:
+    return Html(f"<b>{line}</b>")
+
+
+@dataclass(frozen=True)
+class _Caption(Screen):
+    """``bare``: the first line where no card is shown, with the fees the card would print."""
+
+    bare: Optional[str] = None
+
+
 def _after_fees(before_fees, fees) -> Optional[Decimal]:
     """From rounded cents, so the figure adds up with the ones printed on the card."""
     return None if before_fees is None or fees is None else cents(before_fees) - abs(cents(fees))
 
 
-def _headline(before_fees, fees, what: str) -> Html:
+def _headline(before_fees, fees) -> tuple[Html, Html]:
+    """The first line under a card, and the same line where there is no card."""
     if before_fees is None:
-        return say("**Result loading** · {what}", what=what)
+        return (say("**Result loading**"),) * 2
     if fees is None:
-        return say("**{result} before fees** · {what}", result=signed(before_fees), what=what)
-    return say("**{result} after {fees} in fees** · {what}",
-               result=signed(_after_fees(before_fees, fees)), fees=worth(fees), what=what)
+        return (say("**{result}** before fees", result=signed(before_fees)),) * 2
+    result = signed(_after_fees(before_fees, fees))
+    return (say("**{result}** after fees", result=result),
+            say("**{result}** after {fees} in fees", result=result, fees=worth(fees)))
 
 
-def _testnet(network: str) -> Optional[Html]:
-    return None if is_real(network) else say("Testnet, not real money")
-
-
-def _ended(ended: str, strategy: str) -> Html:
-    bot = _bot(strategy)
-    return _dot(STOPPED, {
+def _ended(ended: str, bot: str, stop_loss=None, take_profit=None) -> Html:
+    """What ended and why, in one line. ``bot`` is the name of the run: "BTC Grid"."""
+    if ended == "stop_loss" and stop_loss is not None:
+        return say("{bot} stopped at your stop loss of {limit}", bot=bot, limit=usd(-abs(cents(stop_loss))))
+    if ended == "take_profit" and take_profit is not None:
+        return say("{bot} stopped at your take profit of {amount}", bot=bot, amount=signed(abs(cents(take_profit))))
+    return {
         "user": say("{bot} stopped by you", bot=bot),
-        "stop_loss": say("{bot} stopped, stop loss reached", bot=bot),
-        "take_profit": say("{bot} stopped, take profit reached", bot=bot),
-        "time_limit": say("{bot} finished, time limit reached", bot=bot),
-        "target": say("{bot} finished, target reached", bot=bot),
-        "liquidated": say("{bot} stopped, liquidated by Nado", bot=bot),
-        "near_liquidation": say("{bot} stopped, too close to liquidation", bot=bot),
-        "safety_limit": say("{bot} stopped, safety limit reached", bot=bot),
+        "stop_loss": say("{bot} stopped at your stop loss", bot=bot),
+        "take_profit": say("{bot} stopped at your take profit", bot=bot),
+        "time_limit": say("{bot} reached its time limit", bot=bot),
+        "target": say("{bot} reached its target", bot=bot),
+        "liquidated": say("{bot} was liquidated by Nado", bot=bot),
+        "near_liquidation": say("{bot} stopped close to liquidation", bot=bot),
+        "safety_limit": say("{bot} stopped at its safety limit", bot=bot),
         "order_failed": say("{bot} stopped, it could not place its next order", bot=bot),
         "funding": say("{bot} stopped, funding turned against you", bot=bot),
         "uneven": say("{bot} stopped, its two sides no longer matched", bot=bot),
@@ -137,30 +153,7 @@ def _ended(ended: str, strategy: str) -> Html:
         "wallet": say("{bot} stopped, its wallet is no longer linked", bot=bot),
         "replaced": say("{bot} stopped, a new bot took its place", bot=bot),
         "not_started": say("{bot} could not start", bot=bot),
-    }[ended])
-
-
-def _why(ended: str, result=None, stop_loss=None, take_profit=None, held: bool = True) -> Optional[Html]:
-    """The sentence that explains an ending the user did not choose."""
-    if ended == "stop_loss" and stop_loss is not None:
-        limit = -abs(cents(stop_loss))
-        if not held:
-            return say("Your stop loss was {limit}.", limit=usd(limit))
-        if result is not None and result < limit:
-            return say("Your stop loss was {limit}. The position closed at the market price, {more} further down.",
-                       limit=usd(limit), more=usd(limit - result))
-        return say("Your stop loss was {limit}. The position closed at the market price.", limit=usd(limit))
-    if ended == "take_profit" and take_profit is not None:
-        amount = signed(abs(cents(take_profit)))
-        return (say("Your take profit was {amount}. The position closed at the market price.", amount=amount) if held
-                else say("Your take profit was {amount}.", amount=amount))
-    if ended == "liquidated":
-        return say("The margin no longer covered the position, so Nado closed it.")
-    if ended == "near_liquidation":
-        return say("The position was close to liquidation, so the bot closed it first.")
-    if ended == "restart":
-        return say("Nadobro restarted, and a restart never starts a bot for you.")
-    return None
+    }[ended]
 
 
 def _still_open(names: Sequence[str]) -> Optional[Html]:
@@ -185,11 +178,15 @@ def _run_buttons(strategy: str, run: int, lost: bool):
 def card_on_tap(screen: Screen, *, run: Optional[int] = None, trade: Optional[int] = None,
                 copied: Optional[int] = None) -> Screen:
     """A result without its picture, and the button that sends the PnL card of the run, the trade or the
-    copied position."""
+    copied position. Without the picture the first line carries the fees."""
     rows = list(screen.keyboard.inline_keyboard) if screen.keyboard else []
     card = (_card(trade) if trade is not None else f"portfolio:share_pnl:copy:{int(copied)}" if copied is not None
             else f"portfolio:share_pnl:{int(run or 0)}")
-    return replace(screen, keyboard=keyboard([button("See the card", card)], *rows))
+    text, bare = screen.text, getattr(screen, "bare", None)
+    if bare:
+        _, gap, rest = text.partition("\n")
+        text = f"{bare}{gap}{rest}"
+    return replace(screen, text=text, keyboard=keyboard([button("See the card", card)], *rows))
 
 
 # ── finished bots ───────────────────────────────────────────────
@@ -202,28 +199,21 @@ def bot_result(*, strategy: str, coin: str, network: str, run: int, before_fees,
     ``others``: coins of the user's other open positions. ``yours``: the user's own part in this coin.
     ``unsure``: that part was left open because nobody could tell whether the bot opened it."""
     result = _after_fees(before_fees, fees)
-    why = _why(ended, result, stop_loss, take_profit, held)
-    if why and held:
-        done = sentences(say("Its orders are cancelled."),
-                     None if ended == "restart" else say("It stays off until you start it."))
-    elif held:
-        done = say("Its orders are cancelled and its position is closed.")
-    else:
-        done = sentences(say("Its orders are cancelled.") if unsure else
-                         say("Its orders are cancelled. It held no position when it stopped."),
-                         say("It stays off until you start it.") if why and ended != "restart" else None)
-    own = say("Your own {size} position is still open. All {coin} orders were cancelled, yours too.",
-              size=coins(yours, coin), coin=coin) if yours else None
+    head, bare = _headline(before_fees, fees)
     buttons = _run_buttons(strategy, run, ended == "stop_loss" or (result is not None and result < 0))
+    own = None
     if yours and unsure:
-        own = say("**{size} is still open.** Nadobro could not confirm that the bot opened it, so it was not closed. "
-                  "Check it in Portfolio and close it there if you do not want it. All {coin} orders were cancelled, "
-                  "yours too.", size=coins(yours, coin), coin=coin)
+        own = block(_red(say("{size} is still open, Nadobro could not confirm that the bot opened it",
+                             size=coins(yours, coin))),
+                    say("All {coin} orders were cancelled, yours too.", coin=coin))
         buttons = keyboard([button("Portfolio", PORTFOLIO)], *buttons.inline_keyboard)
-    return Screen(
-        page(block(_headline(before_fees, fees, _run(strategy, coin)), _ended(ended, strategy), _testnet(network)),
-             why, sentences(done, _still_open(others)), own),
-        buttons,
+    elif yours:
+        own = _red(say("Your own {size} position is still open. All {coin} orders were cancelled, yours too.",
+                       size=coins(yours, coin), coin=coin))
+    return _Caption(
+        page(block(head, test_note(network), _ended(ended, _run(strategy, coin), stop_loss, take_profit),
+                   _still_open(others)), own),
+        buttons, bare=bare,
     )
 
 
@@ -232,21 +222,20 @@ def volume_result(*, coin: str, network: str, run: int, traded, before_fees, fee
     """A Volume run that has sold everything it bought. The headline is what the volume cost.
     ``own_orders``: the user has orders of their own on this market, which were left alone."""
     result = _after_fees(before_fees, fees)
-    what = _run("vol", coin)
     volume = usd(traded, 0)
+    bare = None
     if traded is None:
-        head = _headline(before_fees, fees, what)
+        head, bare = _headline(before_fees, fees)
     elif result is None:
-        head = say("**{volume} traded, cost loading** · {what}", volume=volume, what=what)
+        head = say("**{volume} traded, cost loading**", volume=volume)
     elif result > 0:
-        head = say("**{volume} traded, {result} after fees** · {what}", volume=volume, result=signed(result), what=what)
+        head = say("**{volume} traded, {result} after fees**", volume=volume, result=signed(result))
     else:
-        head = say("**{volume} traded for {cost}** · {what}", volume=volume, cost=usd(-result), what=what)
-    return Screen(
-        page(block(head, _ended(ended, "vol"), _testnet(network)),
-             _why(ended, result, stop_loss, take_profit), say("Everything it bought is sold."),
-             say("Your own {coin} orders stay on Nado.", coin=coin) if own_orders else None),
-        _run_buttons("vol", run, ended == "stop_loss"),
+        head = say("**{volume} traded for {cost}**", volume=volume, cost=usd(-result))
+    return _Caption(
+        block(head, test_note(network), _ended(ended, _run("vol", coin), stop_loss, take_profit),
+              say("Your own {coin} orders stay on Nado.", coin=coin) if own_orders else None),
+        _run_buttons("vol", run, ended == "stop_loss"), bare=bare,
     )
 
 
@@ -255,20 +244,18 @@ def delta_neutral_result(*, coin: str, network: str, run: int, before_fees, fees
     """Both sides are closed. ``before_fees`` is price PnL plus ``funding``; the card of this bot
     prints the result after fees."""
     result = _after_fees(before_fees, fees)
-    return Screen(
-        page(block(_headline(before_fees, fees, _run("dn", coin)), _ended(ended, "dn"), _testnet(network)),
-             quote(say("Funding included  **{amount}**", amount=signed(funding))),
-             _why(ended, result, stop_loss, take_profit, held=False), say("Both sides are closed.")),
-        _run_buttons("dn", run, result is not None and result < 0),
+    head, bare = _headline(before_fees, fees)
+    return _Caption(
+        block(head, test_note(network), _ended(ended, _run("dn", coin), stop_loss, take_profit),
+              say("Funding included  {amount}", amount=signed(funding))),
+        _run_buttons("dn", run, result is not None and result < 0), bare=bare,
     )
 
 
 def nothing_traded(*, strategy: str, coin: str, network: str, ended: str) -> Screen:
     """A run that ended before any order filled. No card: there is no result to show."""
     return Screen(
-        page(block(say("**Nothing was traded** · {what}", what=_run(strategy, coin)),
-                   Html(f"{_ended(ended, strategy)} · {network_name(network)}")),
-             sentences(say("No order filled, so there are no fees."), say("Its orders are cancelled."))),
+        block(say("**Nothing was traded**"), test_note(network), _ended(ended, _run(strategy, coin))),
         keyboard([button("Set up again", _setup(strategy)), button("Home", HOME)]),
     )
 
@@ -277,14 +264,11 @@ def wallet_unlinked(*, strategy: str, network: str, wallet: str, coin_names: Seq
     """The bot ended because its wallet is not the linked one any more: nothing could be closed."""
     short = address(wallet)
     names = ", ".join(dict.fromkeys(coin_names))
-    check = (say("Open Nado with {wallet} and check {coins}: positions and orders may still be open.",
-                 wallet=short, coins=names) if names else
-             say("Open Nado with {wallet}: positions and orders may still be open.", wallet=short))
+    check = (say("Open Nado with {wallet} and check {coins}", wallet=short, coins=names) if names else
+             say("Open Nado with {wallet} and check what is open", wallet=short))
     return Screen(
-        page(block(say("**{bot} ended, its wallet is no longer linked** · {network}",
-                       bot=_bot(strategy), network=network_name(network)),
-                   _dot(NEEDS_YOU, say("Needs you · it ran on {wallet}", wallet=short))),
-             sentences(say("Nothing was closed or cancelled."), check)),
+        block(_bold(_ended("wallet", _bot(strategy))), test_note(network),
+              _red(say("Nothing was closed or cancelled")), check),
         keyboard([open_nado(network, BLUE)], [button("Home", HOME)]),
     )
 
@@ -295,25 +279,22 @@ def _is_long(side: str) -> bool:
     return {"long": True, "short": False}[str(side).lower()]
 
 
+def _position(coin: str, side: str) -> Html:
+    return say("{ticker} long", ticker=coin) if _is_long(side) else say("{ticker} short", ticker=coin)
+
+
 def trade_result(*, coin: str, side: str, network: str, before_fees, fees, closed_by: str = "you",
                  stop_loss_cancelled: bool = False, take_profit_cancelled: bool = False) -> Screen:
-    """A trade of the user's own that is closed. ``*_cancelled`` only when that is confirmed."""
-    what = say("{coin} long closed", coin=coin) if _is_long(side) else say("{coin} short closed", coin=coin)
-    reason = {"you": "", "stop_loss": word("Stop loss reached"), "take_profit": word("Take profit reached"),
-              "liquidated": word("Liquidated by Nado")}[closed_by]
-    stop_loss_cancelled = stop_loss_cancelled and closed_by != "stop_loss"
-    take_profit_cancelled = take_profit_cancelled and closed_by != "take_profit"
-    also = None
-    if stop_loss_cancelled and take_profit_cancelled:
-        also = say("Your {coin} stop loss and take profit are cancelled too.", coin=coin)
-    elif stop_loss_cancelled:
-        also = say("Your {coin} stop loss is cancelled too.", coin=coin)
-    elif take_profit_cancelled:
-        also = say("Your {coin} take profit is cancelled too.", coin=coin)
-    return Screen(
-        page(block(_headline(before_fees, fees, what), reason, _testnet(network)),
-             _why(closed_by), also),
-        keyboard([button("History", HISTORY), button("Trade", TRADE)], [button("Home", HOME)]),
+    """A trade of the user's own that is closed. The caption does not list the exits that were cancelled."""
+    position = _position(coin, side)
+    what = {"you": say("{coin} long closed", coin=coin) if _is_long(side) else say("{coin} short closed", coin=coin),
+            "stop_loss": say("{position} closed at your stop loss", position=position),
+            "take_profit": say("{position} closed at your take profit", position=position),
+            "liquidated": say("{position} liquidated by Nado", position=position)}[closed_by]
+    head, bare = _headline(before_fees, fees)
+    return _Caption(
+        block(head, test_note(network), what),
+        keyboard([button("History", HISTORY), button("Trade", TRADE)], [button("Home", HOME)]), bare=bare,
     )
 
 
@@ -322,19 +303,15 @@ def copy_result(*, coin: str, trader: str, network: str, before_fees, fees, clos
     """A copied position that is closed. ``closed_by``: trader, trader_mostly (the rest was too small to
     keep), trade_stop_loss or trade_take_profit (of this position), nado."""
     who = address(trader)
-    if closed_by == "trader":
-        body = (say("{trader} closed {coin}, so yours closed too. Still copying.", trader=who, coin=coin) if copying
-                else say("{trader} closed {coin}, so yours closed too.", trader=who, coin=coin))
-    else:
-        body = sentences(
-            {"trader_mostly": say("{trader} closed almost all of their {coin}, so yours closed too.", trader=who, coin=coin),
-             "trade_stop_loss": say("The stop loss of this position was reached."),
-             "trade_take_profit": say("The take profit of this position was reached."),
-             "nado": say("This position was closed on Nado.")}[closed_by],
-            say("{coin} is not copied again until {trader} has closed it.", coin=coin, trader=who) if copying else None)
-    return Screen(
-        page(block(_headline(before_fees, fees, say("{coin} copy closed", coin=coin)), _testnet(network)), body),
-        keyboard([button("Copy trading", COPY), button("History", HISTORY)], [button("Home", HOME)]),
+    why = {"trader": say("{trader} closed {coin}, so yours closed too.", trader=who, coin=coin),
+           "trader_mostly": say("{trader} closed almost all of their {coin}, so yours closed too.", trader=who, coin=coin),
+           "trade_stop_loss": say("{coin} copy closed at its stop loss", coin=coin),
+           "trade_take_profit": say("{coin} copy closed at its take profit", coin=coin),
+           "nado": say("{coin} copy closed on Nado", coin=coin)}[closed_by]
+    head, bare = _headline(before_fees, fees)
+    return _Caption(
+        block(head, test_note(network), why),
+        keyboard([button("Copy trading", COPY), button("History", HISTORY)], [button("Home", HOME)]), bare=bare,
     )
 
 
@@ -350,16 +327,16 @@ def history_card(*, coin: str, side: str, network: str, before_fees, fees, opene
                  newer: Optional[int] = None, older: Optional[int] = None) -> Screen:
     """A finished trade opened from History. ``newer`` and ``older`` are venue position ids, None at an end.
     The times carry their date unless the whole trade is from the last 24 hours."""
-    what = say("{ticker} long", ticker=coin) if _is_long(side) else say("{ticker} short", ticker=coin)
     first = closed_at if opened_at is None else opened_at
     when = clock if first is not None and now - first < _DAY else _dated
-    return Screen(
-        block(_headline(before_fees, fees, what),
-              say("Opened {opened}, closed {closed}", opened=when(opened_at), closed=when(closed_at)),
-              _testnet(network)),
+    head, bare = _headline(before_fees, fees)
+    return _Caption(
+        block(head, test_note(network),
+              say("{what}, {opened} to {closed}", what=_position(coin, side), opened=when(opened_at),
+                  closed=when(closed_at))),
         keyboard([button("Newer", _card(newer)) if newer is not None else None,
                   button("Older", _card(older)) if older is not None else None],
-                 [button("Close this card", HIDE)]),
+                 [button("Close this card", HIDE)]), bare=bare,
     )
 
 
@@ -367,24 +344,18 @@ def run_card(*, strategy: str, coin: str, network: str, run: int, before_fees, f
              ended: Optional[str] = None) -> Screen:
     """A bot run opened from History. ``ended`` None: it still runs, or its ending has no wording."""
     when = clock if started_at is not None and now - started_at < _DAY else _dated
-    return Screen(
-        block(_headline(before_fees, fees, run_title(strategy, coin)), _ended(ended, strategy) if ended else None,
-              say("Started {opened}", opened=when(started_at)) if stopped_at is None else
-              say("Started {opened}, stopped {closed}", opened=when(started_at), closed=when(stopped_at)),
-              _testnet(network)),
-        keyboard([button("Trades", _trades(run))], [button("Close this card", HIDE)]),
+    title = run_title(strategy, coin)
+    what = _ended(ended, title) if ended else title
+    head, bare = _headline(before_fees, fees)
+    return _Caption(
+        block(head, test_note(network),
+              say("{what}, started {opened}", what=what, opened=when(started_at)) if stopped_at is None else
+              say("{what}, {opened} to {closed}", what=what, opened=when(started_at), closed=when(stopped_at))),
+        keyboard([button("Trades", _trades(run))], [button("Close this card", HIDE)]), bare=bare,
     )
 
 
 # ── endings that need the user ──────────────────────────────────
-
-def _state(fact: Optional[bool]) -> str:
-    return word("not confirmed") if fact is None else word("yes") if fact else word("no")
-
-
-def _needs_you(strategy: str) -> Html:
-    return _dot(NEEDS_YOU, say("Needs you · {bot} has stopped", bot=_bot(strategy)))
-
 
 def _close(strategy: str, coin: str, network: str, run: int):
     """Opens a review. Volume holds coins, which Nadobro cannot sell once the run is over."""
@@ -398,32 +369,25 @@ def _close(strategy: str, coin: str, network: str, run: int):
 def close_both(*, coin: str, network: str, run: int, bought, bought_value, short, short_value) -> Screen:
     """The review for the open sides of a finished Delta Neutral run. A side of size 0 is closed
     already. Closes nothing by itself."""
-    where, both = {"coin": coin, "network": network_name(network)}, bool(bought and short)
+    both = bool(bought and short)
     amounts = f"{plain(bought)}:{plain(short)}"
     return Screen(
-        page(say("**Close both sides of your {coin} Delta Neutral?** · {network}", **where) if both else
-             say("**Close the open side of your {coin} Delta Neutral?** · {network}", **where),
-             quote(say("Sells  **{size}**, about {value}", size=coins(bought, coin), value=worth(bought_value))
+        page(block(say("**Close both sides of your {coin} Delta Neutral?**", coin=coin) if both else
+                   say("**Close the open side of your {coin} Delta Neutral?**", coin=coin), test_note(network)),
+             quote(say("Sells  {size}, about {value}", size=coins(bought, coin), value=worth(bought_value))
                    if bought else None,
-                   say("Closes the short of  **{size}**, about {value}", size=coins(short, coin), value=worth(short_value))
+                   say("Closes the short of  {size}, about {value}", size=coins(short, coin), value=worth(short_value))
                    if short else None),
-             _at_market(both)),
+             say("Both close at the market price.") if both else say("It closes at the market price.")),
         keyboard([button("Close both now" if both else "Close now", f"x:res:bothok:{net(network)}:{int(run)}:{amounts}", RED)],
                  [_check(network, run, None)], [button("Home", HOME)]),
     )
 
 
-def _at_market(both: bool) -> Html:
-    return (say("Both close at the market price. The result comes to this chat.") if both else
-            say("It closes at the market price. The result comes to this chat."))
-
-
 def closing_both(*, coin: str, network: str, both: bool = True) -> Screen:
-    where = {"coin": coin, "network": network_name(network)}
     return Screen(
-        page(block(say("**Closing both sides of your {coin} Delta Neutral** · {network}", **where) if both else
-                   say("**Closing the open side of your {coin} Delta Neutral** · {network}", **where),
-                   _dot(WAITING, say("In progress"))), _at_market(both)),
+        block(say("**Closing both sides of your {coin} Delta Neutral**", coin=coin) if both else
+              say("**Closing the open side of your {coin} Delta Neutral**", coin=coin), test_note(network)),
         keyboard([button("Home", HOME)]),
     )
 
@@ -436,50 +400,43 @@ def _cancel(network: str, run: int):
     return button("Cancel its orders", f"x:res:cancel:{net(network)}:{int(run)}", RED)
 
 
+def _orders_left(coin: str, cancelled: Optional[bool]) -> Optional[Html]:
+    if cancelled:
+        return None
+    return _red(say("{coin} orders may still be open", coin=coin) if cancelled is None
+                else say("{coin} orders are still open", coin=coin))
+
+
 def stop_unconfirmed(*, strategy: str, coin: str, network: str, run: int, size=None, closed: Optional[bool],
                      cancelled: Optional[bool], ended: str = "user", result=None) -> Screen:
     """A stop that is not finished. ``closed`` and ``cancelled``: True, False or None (Nado did not say).
     ``result`` is the estimate after fees and is shown only when the bot stopped by itself."""
     if closed and cancelled:
         raise ValueError("everything is confirmed: show the result instead")
-    name = network_name(network)
+    name = run_title(strategy, coin)
+    try:
+        head = _ended(ended, name)
+    except KeyError:
+        head = say("{bot} has stopped", bot=name)
     amount = coins(size, coin) if size else None
-    why = {"stop_loss": word("Stop loss reached"), "take_profit": word("Take profit reached"),
-           "time_limit": word("Time limit reached"), "near_liquidation": word("Liquidation near"),
-           "target": word("Target reached")}.get(ended)
     if closed:
-        head = (say("**{coin} orders may still be open** · {network}", coin=coin, network=name) if cancelled is None
-                else say("**{coin} orders are still open** · {network}", coin=coin, network=name))
-    elif why:
-        head = (say("**{why}, close not confirmed** · {network}", why=why, network=name) if closed is None
-                else say("**{why}, not closed yet** · {network}", why=why, network=name))
+        left = None
     elif closed is None:
-        head = (say("**{size} may still be open** · {network}", size=amount, network=name) if amount
-                else say("**Your {coin} position may still be open** · {network}", coin=coin, network=name))
+        left = (say("{size} may still be open", size=amount) if amount
+                else say("Your {coin} position may still be open", coin=coin))
     else:
-        head = (say("**{size} is still open** · {network}", size=amount, network=name) if amount
-                else say("**Your {coin} position is still open** · {network}", coin=coin, network=name))
-    state = _state(closed)
-    facts = quote(
-        say("Result after fees  about **{result}**", result=signed(result)) if why else None,
-        say("Position  **{size}**", size=amount or coin) if why and not closed else None,
-        say("Coins sold  **{state}**", state=state) if strategy == "vol" else
-        say("Both sides closed  **{state}**", state=state) if strategy == "dn" else
-        say("Position closed  **{state}**", state=state),
-        say("Orders cancelled  **{state}**", state=_state(cancelled)),
-    )
+        left = (say("{size} is still open", size=amount) if amount
+                else say("Your {coin} position is still open", coin=coin))
+    estimate = None
+    if ended in ("stop_loss", "take_profit", "time_limit", "near_liquidation", "target"):
+        estimate = (say("Result  {state}", state=loading()) if result is None
+                    else say("Result  about {result} after fees", result=signed(result)))
     unread = closed is None or cancelled is None
-    if unread:
-        body = say("Nado did not answer in time. Checking again is safe: it only reads.")
-    elif closed:
-        body = say("If one of them fills, it opens a position that no bot is watching.")
-    else:
-        body = say("No bot is watching this position.")
     # Closing goes through a review that also cancels. Volume has no such button here.
     only_orders = closed or (strategy == "vol" and cancelled is False)
     act = _cancel(network, run) if only_orders else _close(strategy, coin, network, run)
     return Screen(
-        page(block(head, _needs_you(strategy)), facts, body),
+        page(block(_bold(head), test_note(network), _red(left), _orders_left(coin, cancelled)), estimate),
         keyboard([_check(network, run) if unread else None], [act, open_nado(network)], [button("Home", HOME)]),
     )
 
@@ -491,33 +448,23 @@ def restart_notice(*, strategy: str, coin: str, network: str, run: int, position
     ``cancelled``: its orders are confirmed cancelled. ``side`` is needed when the position is open.
     ``stop_kept``: its stop order is still on Nado. None: that could not be read.
     ``sides`` (Delta Neutral only): both, bought or short, the ones still open. ``value`` is per side."""
-    name = network_name(network)
-    orders = say("Bot orders  cancelled") if cancelled else say("Bot orders  **not confirmed**")
-    restarted = say("Nadobro restarted, and a restart never starts a bot for you.")
-    first = say("Nadobro restarted, and a restart never starts a bot for you. "
-                "To run a bot on {coin} again, close this first.", coin=coin)
+    head = block(_bold(_ended("restart", run_title(strategy, coin))), test_note(network))
+    orders = _orders_left(coin, None if not cancelled else True)
     home = button("Home", HOME)
     check = _check(network, run)
     look = button("View position", position_action(network, coin))
-    status = _needs_you(strategy)
-    watch = say("**No bot is watching your {coin}** · {network}", coin=coin, network=name)
+    no_stop = _red(say("Stop loss  none"))
 
     if position == "flat" and cancelled:
-        return Screen(
-            page(block(say("**No {coin} position is open** · {network}", coin=coin, network=name),
-                       _ended("restart", strategy)), sentences(restarted, say("Its orders are cancelled."))),
-            keyboard([button("Set up again", _setup(strategy), BLUE), home]))
+        return Screen(block(head, say("No {coin} position is open", coin=coin)),
+                      keyboard([button("Set up again", _setup(strategy), BLUE), home]))
     if position == "flat":
-        return Screen(
-            page(block(say("**{coin} orders may still be open** · {network}", coin=coin, network=name), status),
-                 quote(orders), sentences(say("If one of them fills, it opens a position that no bot is watching."), restarted)),
-            keyboard([check], [_cancel(network, run), open_nado(network)], [home]))
+        return Screen(block(head, orders),
+                      keyboard([check], [_cancel(network, run), open_nado(network)], [home]))
     if position == "unknown":
         return Screen(
-            page(block(say("**Your {coin} position may still be open** · {network}", coin=coin, network=name), status),
-                 quote(say("Position  **not checked**"),
-                       say("Stop loss  **still on Nado**") if stop_kept else None, orders),
-                 sentences(restarted, say("Nado did not answer in time. Checking again is safe: it only reads."))),
+            block(head, _red(say("Your {coin} position may still be open", coin=coin)),
+                  say("Stop loss  still on Nado") if stop_kept else None, orders),
             keyboard([check], [_close(strategy, coin, network, run), open_nado(network)], [home]))
     if position != "open":
         raise ValueError(f"unknown position state {position!r}")
@@ -525,49 +472,43 @@ def restart_notice(*, strategy: str, coin: str, network: str, run: int, position
     again = None if cancelled else _check(network, run, None)
     if strategy == "vol":
         return Screen(
-            page(block(say("**You still hold {size} from this bot** · {network}", size=coins(size, coin), network=name),
-                       status),
-                 quote(say("Worth  **{value}**", value=worth(value)), orders),
-                 sentences(restarted, say("You can sell the coins on Nado."))),
+            block(head, _red(say("You still hold {size}, worth {value}", size=coins(size, coin), value=worth(value))),
+                  orders),
             keyboard([open_nado(network, BLUE)], [again], [button("Portfolio", PORTFOLIO), home]))
     if strategy == "dn":
         lone = sides != "both"
         held = {
-            "both": say("Still open  **{coin} bought and {coin} short**, about {value} each", coin=coin, value=worth(value)),
-            "bought": say("Still open  **{coin} bought**, about {value}", coin=coin, value=worth(value)),
-            "short": say("Still open  **{coin} short**, about {value}", coin=coin, value=worth(value)),
+            "both": say("Still open  {coin} bought and {coin} short, about {value} each", coin=coin, value=worth(value)),
+            "bought": say("Still open  {coin} bought, about {value}", coin=coin, value=worth(value)),
+            "short": say("Still open  {coin} short, about {value}", coin=coin, value=worth(value)),
         }[sides]
         close = button("Close position" if lone else "Close both sides", close_sides_action(network, run), RED)
         return Screen(
-            page(block(watch, status), quote(held, say("Stop loss  **none**"), orders),
-                 say("The other side is closed, so a price move now counts in full.") if lone else None, first),
+            block(head, _red(held), say("The other side is closed.") if lone else None, no_stop, orders),
             keyboard([close], [again], [button("Portfolio", PORTFOLIO), home]))
 
     held_now = {"size": coins(size, coin), "worth": worth(value)}
-    held = (say("Still open  **{size}** long, {worth}", **held_now) if _is_long(side)
-            else say("Still open  **{size}** short, {worth}", **held_now))
+    held = (say("Still open  {size} long, {worth}", **held_now) if _is_long(side)
+            else say("Still open  {size} short, {worth}", **held_now))
     if stop_kept is None:
-        stop = say("Stop loss  **not confirmed**")
+        stop = _red(say("Stop loss  not confirmed"))
     elif not stop_kept:
-        stop = say("Stop loss  **none**")
+        stop = no_stop
     elif stop_price is None:
-        stop = say("Stop loss  **still on Nado**")
+        stop = say("Stop loss  still on Nado")
     else:
-        stop = say("Stop loss  **{price}**, still on Nado", price=price(stop_price))
+        stop = say("Stop loss  {price}, still on Nado", price=price(stop_price))
     close = _close(strategy, coin, network, run)
     rows = ([[close], [again], [look, home]] if stop_kept else
             [[button("Set a stop loss", exit_action(network, coin, "sl"), BLUE), close], [again], [look, home]])
-    return Screen(page(block(watch, status), quote(held, stop, orders), first), keyboard(*rows))
+    return Screen(block(head, _red(held), stop, orders), keyboard(*rows))
 
 
 # ── /stop_all ───────────────────────────────────────────────────
+# The one place that names both networks: it stops the bots of both at once.
 
 def stopping_all() -> Screen:
-    return Screen(
-        page(block(say("**Stopping all bots**"), _dot(WAITING, say("In progress · Mainnet and Testnet"))),
-             say("Their positions close at the market price. The result comes to this chat.")),
-        keyboard([button("Home", HOME)]),
-    )
+    return Screen(say("**Stopping all bots on Mainnet and Testnet**"), keyboard([button("Home", HOME)]))
 
 
 def _all_buttons(unsure: Sequence[StoppedBot], network: str):
@@ -588,18 +529,18 @@ def _unsure(bot: StoppedBot) -> bool:
 def _bot_line(b: StoppedBot) -> Html:
     who = {"bot": _bot(b.strategy), "network": network_name(b.network)}
     if b.closed is False:
-        return (say("{bot}, {network}  **stopped**, {coin} still open", coin=b.coin, **who) if b.coin
-                else say("{bot}, {network}  **stopped**, a position is still open", **who))
+        return _red(say("{bot}, {network}  stopped, {coin} still open", coin=b.coin, **who) if b.coin
+                    else say("{bot}, {network}  stopped, a position is still open", **who))
     if b.closed is None:
-        return (say("{bot}, {network}  **not confirmed**, {coin} may still be open", coin=b.coin, **who) if b.coin
-                else say("{bot}, {network}  **not confirmed**, a position may still be open", **who))
+        return _red(say("{bot}, {network}  not confirmed, {coin} may still be open", coin=b.coin, **who) if b.coin
+                    else say("{bot}, {network}  not confirmed, a position may still be open", **who))
     if not b.cancelled:
-        return say("{bot}, {network}  **not confirmed**, orders may still be open", **who)
+        return _red(say("{bot}, {network}  not confirmed, orders may still be open", **who))
     if not b.held:
-        return say("{bot}, {network}  **stopped**, no position open", **who)
+        return say("{bot}, {network}  stopped, no position open", **who)
     if b.strategy == "copy":
-        return say("{bot}, {network}  **stopped**, its copies are closed", **who)
-    return say("{bot}, {network}  **stopped**, position closed", **who)
+        return say("{bot}, {network}  stopped, its copies are closed", **who)
+    return say("{bot}, {network}  stopped, position closed", **who)
 
 
 def stop_all_result(*, bots: Sequence[StoppedBot], network: str, plans: Optional[str] = None,
@@ -614,22 +555,18 @@ def stop_all_result(*, bots: Sequence[StoppedBot], network: str, plans: Optional
         head = say("**All bots stopped**")
     else:
         head = say("**No bot was running**")
-    status = (_dot(STOPPED, say("Stopped · Mainnet and Testnet")) if ok
-              else _dot(NEEDS_YOU, say("Needs you · Mainnet and Testnet")))
     lines = [_bot_line(b) for b in bots]
     if plans is not None:
-        lines.append({"none": say("Typed plans  **none**"), "cancelled": say("Typed plans  **cancelled**"),
-                      "unconfirmed": say("Typed plans  **not confirmed**")}[plans])
+        lines.append({"none": say("Typed plans  none"), "cancelled": say("Typed plans  cancelled"),
+                      "unconfirmed": _red(say("Typed plans  not confirmed"))}[plans])
     if own_positions is None:
         own = say("Positions you opened yourself stay open.")
     elif own_positions:
-        names = ", ".join(say("{ticker} long", ticker=c) if _is_long(s) else say("{ticker} short", ticker=c)
-                          for c, s in own_positions)
-        own = say("Your own positions stay open on {network}: **{positions}**.",
-                  network=network_name(network), positions=Html(names))
+        own = say("Your own positions stay open on {network}: {positions}.", network=network_name(network),
+                  positions=Html(", ".join(_position(c, s) for c, s in own_positions)))
     else:
         own = None
     return Screen(
-        page(block(head, status), quote(*lines) if lines else None, own),
+        block(head, *lines, own),
         keyboard([button("Portfolio", PORTFOLIO), button("Home", HOME)]) if ok else _all_buttons(unsure, network),
     )

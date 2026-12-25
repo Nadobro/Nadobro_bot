@@ -1,4 +1,4 @@
-"""The start screens: word for word as approved, and honest when a figure or a fact is missing."""
+"""The start screens: word for word as written here, and honest when a figure or a fact is missing."""
 from __future__ import annotations
 
 import html
@@ -10,7 +10,6 @@ import pytest
 from src.nadobro import i18n
 from src.nadobro.handlers.intent_parser import parse_trade_intent
 from src.nadobro.screens import start
-from tests.screens.approved import APPROVED
 from tests.screens.design import buttons_of, text_of
 
 LANGS = ("en", "zh", "fr", "ar", "ru", "ko")
@@ -18,6 +17,49 @@ WALLET = "0x7a3f" + "0" * 32 + "91c2"
 KEY = "9c2e47b1…(full key here)…d08841af"
 REAL_KEY = "0x" + "9c2e47b1" * 8
 AT = datetime(2026, 12, 24, 11, 5, tzinfo=timezone.utc).timestamp()
+
+KEY_BUTTONS = ["Check again {blue}", "Copy key|Open Nado", "Change address"]
+HOME_BUTTONS = ["Market Maker {blue}", "Trade|Portfolio", "Other bots|More"]
+HELP = """**To trade, type a line like this**
+`long ETH $1000 10x sl 3920`
+$1000 is the position size. At 10x it uses $100 of margin.
+sl is the stop loss price, tp the take profit price.
+
+/stop stops your bot and asks first.
+`/stop_all` stops every bot without asking and closes their positions at the market price.
+
+Outside Testnet the money is real. You can lose it.
+Nadobro can trade your money. It cannot withdraw it.
+If Nadobro restarts, a bot stops and its position stays open.
+The stop loss of a trade works only while Nadobro is online."""
+
+# The exact text and button rows of the main screens, in the notation of tests/screens/design.py.
+EXPECTED = {
+    "welcome": (
+        "**Trade your Nado account from this chat**\nNadobro can trade your money. It cannot withdraw it.",
+        ["Connect my Nado account {blue}", "Use test money|Language"]),
+    "connect1": (
+        "**Send the wallet address you use on Nado**\n"
+        "It starts with 0x. Never send a password or a recovery phrase.\n"
+        "No account yet? Open Nado and add USDT0.",
+        ["Open Nado", "Back"]),
+    "connect2": (
+        "**Save this trading key on Nado**\n\n"
+        f"`{KEY}`\n\n"
+        "1  Copy the key\n2  On Nado: Settings, 1-Click Trading, Advanced\n3  Paste it, switch it on, save\n"
+        "4  Confirm in wallet 0x7a3f…91c2\n\n"
+        "Keep the key private.",
+        ["Copy key|Open Nado", "I have saved it {blue}", "Finish later"]),
+    "connect_failed": (
+        "**Nado does not show this key yet**\n🔴 Press save on Nado and confirm in wallet 0x7a3f…91c2.",
+        KEY_BUTTONS),
+    "home_idle": ("**$1,240.50** free\nNo positions. No bot running.", HOME_BUTTONS),
+    "home_unfinished": (
+        "**Your Nado account is not connected yet**\n"
+        "Two steps left: send your wallet address, then save a trading key on Nado.",
+        ["Continue connecting {blue}", "Help|Language"]),
+    "help": (HELP, ["Trade {blue}", "Home"]),
+}
 
 
 def home(**over):
@@ -34,10 +76,18 @@ def actions(screen):
     ("connect2", lambda: start.connect2(network="mainnet", address=WALLET, key=KEY)),
     ("connect_failed", lambda: start.connect_failed(network="mainnet", address=WALLET, key=KEY)),
     ("home_idle", home),
+    ("home_unfinished", lambda: start.home_unfinished(network="mainnet")),
+    ("help", start.help_screen),
 ])
-def test_approved(sid, screen):
-    assert text_of(screen()) == APPROVED[sid][0]
-    assert buttons_of(screen()) == APPROVED[sid][1]
+def test_word_for_word(sid, screen):
+    assert text_of(screen()) == EXPECTED[sid][0]
+    assert buttons_of(screen()) == EXPECTED[sid][1]
+
+
+def test_the_first_message_names_the_first_step():
+    for network in ("mainnet", "testnet"):
+        first = start.welcome(network=network).keyboard.inline_keyboard[0][0]
+        assert (first.text, first.callback_data) == ("Connect my Nado account", "x:start:connect")
 
 
 # ── the trading key ─────────────────────────────────────────────
@@ -64,9 +114,9 @@ def test_the_checks_carry_the_network_and_the_address():
 def test_no_answer_from_nado_is_not_reported_as_a_missing_key():
     screen = start.connect_failed(network="mainnet", address=WALLET, key=REAL_KEY, answered=False)
     assert text_of(screen) == (
-        "**Your key is not checked yet**\n🟡 Waiting for Nado · Mainnet\n\n"
-        "Nado did not answer, so 0x7a3f…91c2 is not connected. Your key is still the same. Check again in a minute.")
-    assert buttons_of(screen) == APPROVED["connect_failed"][1]
+        "**Your key is not checked yet**\n🟡 Nado did not answer about 0x7a3f…91c2. Check again in a minute.")
+    assert "does not show" not in text_of(screen) and "🔴" not in text_of(screen)
+    assert buttons_of(screen) == KEY_BUTTONS
 
 
 # ── Testnet ─────────────────────────────────────────────────────
@@ -78,9 +128,13 @@ def test_testnet_is_never_called_real_money():
         start.connect_failed(network="testnet", address=WALLET, key=REAL_KEY),
         start.no_account(network="testnet", address=WALLET), start.address_not_valid(network="testnet"),
         home(network="testnet"), home(network="testnet", balance=0), start.home_unfinished(network="testnet"),
+        start.address_not_valid(network="testnet", maybe_secret=True), start.maybe_key_sent(network="testnet"),
+        start.checking(network="testnet", address=WALLET), start.key_expired(network="testnet"),
+        start.other_account_stopped(network="testnet"), start.replaced_by_another_account(network="testnet"),
+        home(network="testnet", just_connected=WALLET), home(network="testnet", balance=None, positions=None),
     ]
     for screen in screens:
-        assert "Testnet" in text_of(screen)
+        assert text_of(screen).split("\n")[1] == "Testnet"  # directly under the first line
         assert "real money" not in text_of(screen).lower()
         opens = [b.url for row in screen.keyboard.inline_keyboard for b in row if b.url]
         assert all(url.startswith("https://testnet.nado.xyz") for url in opens)
@@ -88,7 +142,8 @@ def test_testnet_is_never_called_real_money():
 
 def test_welcome_on_testnet_offers_real_money():
     screen = start.welcome(network="testnet")
-    assert text_of(screen).endswith("|This is **Testnet**. The money is not real")
+    assert text_of(screen) == ("**Trade your Nado account from this chat**\nTestnet\n"
+                               "Nadobro can trade your money. It cannot withdraw it.")
     assert actions(screen)["Use real money"] == "x:start:net:m"
     assert actions(start.welcome(network="mainnet"))["Use test money"] == "x:start:net:t"
 
@@ -103,21 +158,24 @@ def test_step_one_on_testnet_points_to_the_faucet():
 
 def test_an_address_that_is_not_valid():
     screen = start.address_not_valid(network="mainnet")
-    assert text_of(screen).startswith("**That is not a wallet address**\nStep 1 of 2 · Mainnet\n\n")
+    assert text_of(screen) == ("**That is not a wallet address**\n"
+                               "An address starts with 0x and has 42 characters. Send it again.")
     assert buttons_of(screen) == ["Open Nado", "Back"]
 
 
 def test_a_possible_private_key_gets_a_warning():
     text = text_of(start.address_not_valid(network="mainnet", maybe_secret=True))
-    assert text.startswith("**That may be a private key or a recovery phrase**\n🔴 Needs you · Mainnet")
-    assert "Delete your message" in text and "send only the wallet address" in text
+    assert text == ("**That may be a private key or a recovery phrase**\n"
+                    "🔴 Delete your message now. If it was one, move your money to a new wallet.\n"
+                    "Then send only the wallet address: 0x and 42 characters.")
+    connected = text_of(start.maybe_key_sent(network="mainnet"))
+    assert "Delete your message" in connected and "wallet address" not in connected
 
 
 def test_a_wallet_without_an_account():
     screen = start.no_account(network="mainnet", address=WALLET)
     assert text_of(screen) == (
-        "**This wallet has no Nado account yet**\n🔴 Needs you · Mainnet\n\n"
-        "Open Nado with 0x7a3f…91c2 and add USDT0. If you use another wallet on Nado, change the address.")
+        "**This wallet has no Nado account yet**\n🔴 Open Nado with 0x7a3f…91c2 and add USDT0.")
     assert buttons_of(screen) == ["Check again {blue}", "Open Nado|Change address"]
 
 
@@ -125,74 +183,74 @@ def test_a_wallet_without_an_account():
 
 def test_home_right_after_connecting_says_so_first():
     text = text_of(home(just_connected=WALLET))
-    assert text == "**Connected: 0x7a3f…91c2**\n\n" + APPROVED["home_idle"][0]
+    assert text == "**Connected: 0x7a3f…91c2**\n\n" + EXPECTED["home_idle"][0]
+    assert text_of(home(just_connected=WALLET, network="testnet")) == (
+        "**Connected: 0x7a3f…91c2**\nTestnet\n\n" + EXPECTED["home_idle"][0])
 
 
 def test_an_unknown_balance_is_loading_and_never_zero():
     screen = home(balance=None)
-    assert text_of(screen).startswith("**Your account is loading** · Mainnet")
-    assert "$0" not in text_of(screen) and "need money" not in text_of(screen)
-    assert buttons_of(screen) == APPROVED["home_idle"][1] + ["Refresh"]
+    assert text_of(screen) == "**Your account is loading**\nNo positions. No bot running."
+    assert "$" not in text_of(screen) and "USDT0" not in text_of(screen)
+    assert buttons_of(screen) == HOME_BUTTONS + ["Refresh"]
 
 
 def test_unknown_positions_are_not_reported_as_none():
     screen = home(positions=None)
     assert "Your positions are loading. No bot running." in text_of(screen)
-    assert "No positions open" not in text_of(screen)
+    assert "No positions." not in text_of(screen)
     assert buttons_of(screen)[-1] == "Refresh"
-    assert "need money" not in text_of(home(positions=None, balance=0))
+    assert "USDT0" not in text_of(home(positions=None, balance=0))
 
 
 def test_open_positions_are_counted():
     text = text_of(home(positions=2))
-    assert "Open positions: **2**" in text and "No positions open" not in text
-    assert "need money" not in text_of(home(positions=2, balance=0))
+    assert text == "**$1,240.50** free\nOpen positions: 2. No bot running."
+    assert "USDT0" not in text_of(home(positions=2, balance=0))
 
 
 @pytest.mark.parametrize("network, words, url", [
-    ("mainnet", "add USDT0", start.NADO_MAINNET), ("testnet", "take test USDT0 from the faucet", start.NADO_FAUCET)])
+    ("mainnet", "Add USDT0 on Nado to trade.", start.NADO_MAINNET),
+    ("testnet", "Take test USDT0 from the Nado faucet to trade.", start.NADO_FAUCET)])
 def test_an_empty_account_is_told_what_to_do(network, words, url):
     screen = home(network=network, balance=0)
-    assert text_of(screen).startswith("**$0.00** in your account") and words in text_of(screen)
+    assert text_of(screen).startswith("**$0.00** free\n") and text_of(screen).endswith("\n" + words)
     assert buttons_of(screen) == ["Open Nado {blue}|Refresh", "Market Maker", "Trade|Portfolio", "Other bots|More"]
     assert actions(screen)["Open Nado"] == url
 
 
 def test_a_negative_account_keeps_its_sign():
-    assert text_of(home(balance=-12.4, positions=1)).startswith("**−$12.40** in your account")
+    assert text_of(home(balance=-12.4, positions=1)).startswith("**−$12.40** free")
 
 
-def test_no_time_is_shown_when_it_is_unknown():
-    assert "Updated" not in text_of(home(updated_at=None))
+def test_no_time_is_shown():
+    assert text_of(home(updated_at=None)) == text_of(home()) == EXPECTED["home_idle"][0]
+    assert "tg-time" not in home().text and "11:05" not in home().text
 
 
 def test_an_unfinished_connection_can_be_continued():
     first, second = start.home_unfinished(network="mainnet"), start.home_unfinished(network="mainnet", address=WALLET)
-    assert "Two steps are left" in text_of(first)
-    assert "One step is left" in text_of(second) and "0x7a3f…91c2" in text_of(second)
+    assert "Two steps left" in text_of(first)
+    assert text_of(second).endswith("\nOne step left: save the trading key on Nado for 0x7a3f…91c2.")
     for screen in (first, second):
-        assert text_of(screen).startswith("**Your Nado account is not connected yet** · Mainnet")
+        assert text_of(screen).startswith("**Your Nado account is not connected yet**\n")
         assert buttons_of(screen) == ["Continue connecting {blue}", "Help|Language"]
 
 
 # ── Help ────────────────────────────────────────────────────────
 
-def test_help():
-    screen = start.help_screen()
-    assert text_of(screen) == """**To trade, type a line like this**
-`long ETH $1000 10x sl 3920`
+RISKS = (
+    "Outside Testnet the money is real. You can lose it.",
+    "Nadobro can trade your money. It cannot withdraw it.",
+    "If Nadobro restarts, a bot stops and its position stays open.",
+    "The stop loss of a trade works only while Nadobro is online.",
+)
 
-|$1000 is the position size, not the margin. At 10x it uses $100 of margin
-|sl is the stop loss price, tp the take profit price
-|Write short instead of long if you expect the price to fall
 
-You see the trade and confirm it before it is sent.
-
-**To stop your bots**
-
-|/stop asks first and shows what will be closed
-|`/stop_all` stops every bot at once, without asking, and closes their positions at the market price"""
-    assert buttons_of(screen) == ["Trade {blue}", "Home"]
+@pytest.mark.parametrize("connected", [True, False])
+def test_help_states_the_four_risks(connected):
+    text = text_of(start.help_screen(connected=connected, support_url="https://example.com"))
+    assert text == HELP and not [risk for risk in RISKS if risk not in text.split("\n")]
 
 
 def test_help_before_connecting_and_with_a_support_link():
@@ -212,47 +270,67 @@ def test_stop_all_cannot_be_sent_by_a_tap_and_copies_clean(lang):
 
 
 def test_the_typed_examples_are_read_the_way_the_screens_explain_them():
-    order = parse_trade_intent("long ETH $200 5x")
-    assert (order["direction"], order["size_usd"], order["leverage"], order["sl"]) == ("long", 200.0, 5, None)
     order = parse_trade_intent("long ETH $1000 10x sl 3920")
-    assert (order["size_usd"], order["leverage"], order["sl"]) == (1000.0, 10, 3920.0)
+    assert (order["direction"], order["size_usd"], order["leverage"], order["sl"]) == ("long", 1000.0, 10, 3920.0)
 
 
 # ── every language ──────────────────────────────────────────────
 
-EVERY = [
-    (lambda: start.welcome(network="mainnet"), ["Mainnet", "long ETH $200 5x"]),
-    (lambda: start.welcome(network="testnet"), ["Testnet", "long ETH $200 5x"]),
-    (lambda: start.connect1(network="mainnet"), ["Mainnet", "0x", "USDT0"]),
-    (lambda: start.connect1(network="testnet"), ["Testnet", "0x", "USDT0"]),
-    (lambda: start.address_not_valid(network="mainnet"), ["Mainnet", "0x", "42"]),
-    (lambda: start.address_not_valid(network="testnet", maybe_secret=True), ["Testnet", "0x", "42"]),
-    (lambda: start.maybe_key_sent(network="mainnet"), ["Mainnet"]),
-    (lambda: start.no_account(network="mainnet", address=WALLET), ["Mainnet", "0x7a3f…91c2", "USDT0"]),
-    (lambda: start.no_account(network="testnet", address=WALLET), ["Testnet", "0x7a3f…91c2", "USDT0"]),
-    (lambda: start.connect2(network="mainnet", address=WALLET, key=REAL_KEY),
-     ["Mainnet", "0x7a3f…91c2", REAL_KEY, "Settings, 1-Click Trading, Advanced"]),
-    (lambda: start.connect_failed(network="mainnet", address=WALLET, key=REAL_KEY), ["Mainnet", "0x7a3f…91c2"]),
-    (lambda: start.connect_failed(network="testnet", address=WALLET, key=REAL_KEY, answered=False),
-     ["Testnet", "0x7a3f…91c2"]),
-    (home, ["$1,240.50", "Mainnet", "long ETH $200 5x", "11:05 UTC"]),
-    (lambda: home(just_connected=WALLET, network="testnet"), ["0x7a3f…91c2", "$1,240.50", "Testnet"]),
-    (lambda: home(balance=None, positions=None, updated_at=None), ["Mainnet"]),
-    (lambda: home(balance=0), ["$0.00", "USDT0"]),
-    (lambda: home(balance=0, network="testnet"), ["$0.00", "USDT0", "Testnet"]),
-    (lambda: home(positions=3), ["3"]),
-    (lambda: start.home_unfinished(network="mainnet"), ["Mainnet"]),
-    (lambda: start.home_unfinished(network="testnet", address=WALLET), ["Testnet", "0x7a3f…91c2"]),
+def every(network):
+    """Every state of every screen on one network, with the figures each language must keep."""
+    usdt0 = ["USDT0"]
+    return [
+        (lambda: start.welcome(network=network), []),
+        (lambda: start.connect1(network=network), ["0x", "USDT0"]),
+        (lambda: start.address_not_valid(network=network), ["0x", "42"]),
+        (lambda: start.address_not_valid(network=network, maybe_secret=True), ["0x", "42"]),
+        (lambda: start.maybe_key_sent(network=network), []),
+        (lambda: start.no_account(network=network, address=WALLET), ["0x7a3f…91c2", "USDT0"]),
+        (lambda: start.connect2(network=network, address=WALLET, key=REAL_KEY),
+         ["0x7a3f…91c2", REAL_KEY, "1  ", "2  ", "3  ", "4  ", "Settings, 1-Click Trading, Advanced"]),
+        (lambda: start.connect_failed(network=network, address=WALLET, key=REAL_KEY), ["0x7a3f…91c2"]),
+        (lambda: start.connect_failed(network=network, address=WALLET, key=REAL_KEY, answered=False),
+         ["0x7a3f…91c2"]),
+        (lambda: home(network=network), ["$1,240.50"]),
+        (lambda: home(network=network, just_connected=WALLET), ["0x7a3f…91c2", "$1,240.50"]),
+        (lambda: home(network=network, balance=None, positions=None, updated_at=None), []),
+        (lambda: home(network=network, balance=0), ["$0.00"] + usdt0),
+        (lambda: home(network=network, balance=-12.4, positions=3), ["−$12.40", "3"]),
+        (lambda: start.home_unfinished(network=network), []),
+        (lambda: start.home_unfinished(network=network, address=WALLET), ["0x7a3f…91c2"]),
+        (lambda: start.checking(network=network, address=WALLET), ["0x7a3f…91c2"]),
+        (lambda: start.key_expired(network=network), []),
+        (lambda: start.other_account_stopped(network=network), ["Nado"]),
+        (lambda: start.replaced_by_another_account(network=network), ["1-Click Trading"]),
+    ]
+
+
+NO_NETWORK = [
     (lambda: start.help_screen(support_url="https://example.com"),
-     ["long ETH $1000 10x sl 3920", "$1000", "$100", "sl", "tp", "/stop", "/stop_all"]),
+     ["long ETH $1000 10x sl 3920", "$1000", "$100", "10x", "sl", "tp", "/stop", "/stop_all", "Testnet"]),
     (lambda: start.help_screen(connected=False), ["/stop_all"]),
-    (lambda: start.checking(network="mainnet", address=WALLET), ["Mainnet", "0x7a3f…91c2"]),
-    (lambda: start.key_expired(network="testnet"), ["Testnet"]),
     (start.key_removed, []),
     (start.key_left_in_chat, []),
-    (lambda: start.other_account_stopped(network="mainnet"), []),
-    (lambda: start.replaced_by_another_account(network="mainnet"), ["Mainnet"]),
 ]
+EVERY = every("mainnet") + every("testnet") + NO_NETWORK
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_no_separators_no_dots_and_no_network_name_for_real_money(lang):
+    with i18n.language_context(lang):
+        for network in ("mainnet", "testnet"):
+            for make, _ in every(network) + NO_NETWORK:
+                screen = make()
+                labels = [b.text for row in (screen.keyboard.inline_keyboard if screen.keyboard else []) for b in row]
+                for written in [screen.text, screen.plain, *labels]:
+                    assert not [bad for bad in ("·", "|", "<blockquote", "🟢", "⚪", "Mainnet") if bad in written]
+                    assert "Updated" not in written and "tg-time" not in written
+                # Word order differs per language, so the bold news is anywhere in the first line.
+                assert "<b>" in screen.text.split("\n")[0] and screen.text.count("<b>") <= 2
+        for make, _ in every("testnet"):
+            assert make().plain.split("\n")[1] == "Testnet"
+        for make, _ in every("mainnet"):
+            assert "Testnet" not in make().plain
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -272,7 +350,7 @@ def test_every_language_shows_every_value(lang, make, values):
 
 def test_a_balance_that_shows_as_zero_is_an_empty_account():
     screen = start.home_idle(network="mainnet", balance=0.001, positions=0, updated_at=None)
-    assert "**$0.00** in your account" in text_of(screen) and "You need money on Nado to trade." in text_of(screen)
+    assert text_of(screen) == "**$0.00** free\nNo positions. No bot running.\nAdd USDT0 on Nado to trade."
 
 
 def test_the_market_maker_button_opens_its_start_card():

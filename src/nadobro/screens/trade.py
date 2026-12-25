@@ -44,7 +44,7 @@ from typing import Optional, Sequence, Union
 from src.nadobro.screens import kit
 from src.nadobro.screens.kit import (
     BLUE, GREEN, HISTORY, HOME, OPEN_BOT, PORTFOLIO, RED, Html, Screen, block, button, close_action, exit_action, keyboard,
-    level as _level, net as _net, open_nado, page, plain, position_action, price as _price, quote, say, word,
+    level as _level, net as _net, open_nado, page, plain, position_action, price as _price, say, word,
 )
 
 OFF = "off"  # no stop loss, no take profit. ``None`` is different: it could not be read.
@@ -129,8 +129,9 @@ def cancel_draft(ticket_id: str) -> str:
 
 # ── words and figures ───────────────────────────────────────────
 
-def _title(text: str, network: str) -> Html:
-    return Html(f"{text} · {kit.network_name(network)}")
+def _head(title: str, network: str, *under: Optional[str]) -> Html:
+    """The first line, the Testnet line directly under it, then what belongs to the title."""
+    return block(title, kit.test_note(network), *under)
 
 
 def _fee(value) -> str:
@@ -158,40 +159,38 @@ def _label(level: ExitOrOff) -> str:
     return kit.percent(level.chosen) if level.chosen is not None else _level(level.price)
 
 
-def _stop_fact(stop: ExitOrOff) -> Html:
-    if stop is None or _off(stop):
-        return say("Stop loss  **{price}**", price=kit.loading() if stop is None else word("off"))
-    return say("Stop loss  **{price}**, about {result} after fees" if stop.result is not None
-               else "Stop loss  **{price}**, result loading",
-               price=_level(stop.price), result=kit.signed(stop.result))
+def _stop_fact(stop: ExitOrOff, *, result_due: bool = True) -> Html:
+    """``result_due=False``: a missing result was never asked for, so it is not called loading."""
+    if _off(stop):
+        return say("No stop loss")
+    if stop is None:
+        return say("Stop loss  {price}", price=kit.loading())
+    if stop.result is None:
+        return say("Stop loss  {price}, result loading" if result_due else "Stop loss  {price}", price=_level(stop.price))
+    return say("Stop loss  {price}, about {result}", price=_level(stop.price), result=kit.signed(stop.result))
 
 
-def _profit_fact(level: ExitOrOff) -> Html:
-    if level is None or _off(level):
-        return say("Take profit  **{price}**", price=kit.loading() if level is None else word("off"))
-    return say("Take profit  **{price}**, about {result} after fees" if level.result is not None
-               else "Take profit  **{price}**, result loading",
-               price=_level(level.price), result=kit.signed(level.result))
+def _profit_fact(level: ExitOrOff, *, result_due: bool = True) -> Html | None:
+    """Nothing when there is no take profit: only a missing stop loss needs the user."""
+    if _off(level):
+        return None
+    if level is None:
+        return say("Take profit  {price}", price=kit.loading())
+    if level.result is None:
+        return say("Take profit  {price}, result loading" if result_due else "Take profit  {price}",
+                   price=_level(level.price))
+    return say("Take profit  {price}, about {result}", price=_level(level.price), result=kit.signed(level.result))
 
 
 def _waits_at(order: Order) -> Html:
-    return say("Buys at  **{price}** or lower" if order.long else "Sells at  **{price}** or higher",
-               price=_price(order.at))
+    return say("Buys at  {price} or lower" if order.long else "Sells at  {price} or higher", price=_level(order.at))
 
 
 def _unprotected(margin, isolated: bool) -> Html:
     if margin is None:
-        return say("**No stop loss.** The loss can grow until Nado closes the position.")
-    return say("**No stop loss.** This trade can lose its whole {margin} margin." if isolated else
-               "**No stop loss.** This trade can lose more than its {margin} margin, up to your whole account.",
-               margin=kit.dollars(margin))
-
-
-def _side_at(order: Order) -> Html:
-    if order.spot:
-        return _named(_market(order.coin, True))
-    return say("{coin} long at {leverage}" if order.long else "{coin} short at {leverage}",
-               coin=order.coin, leverage=kit.times(order.leverage))
+        return say("No stop loss. The loss can grow until Nado closes the position.")
+    return say("No stop loss. It can lose its whole {margin} margin." if isolated else
+               "No stop loss. It can lose more than its {margin} margin.", margin=kit.dollars(margin))
 
 
 # ── ticket and review ───────────────────────────────────────────
@@ -200,23 +199,21 @@ def ticket(order: Order, *, ticket_id: str, free, held=None, updated_at: float |
     """``held``: how much of the coin the account has, for a spot sale."""
     o = order
     if o.spot:
-        about = say("Spot buys and sells the coin itself. It has no leverage, no short and no stop loss.")
-        facts = quote(
-            say("You pay  about **{amount}** ({size})" if o.long else "You get  about **{amount}** ({size})",
+        facts = block(
+            say("You pay  about {amount} for {size}" if o.long else "You get  about {amount} for {size}",
                 amount=kit.dollars(o.position), size=kit.coins(o.size, o.coin)),
             _waits_at(o) if o.at is not None else None,
-            say("Free to use  **{amount}**", amount=kit.usd(free)) if o.long
-            else say("You have  **{size}**", size=kit.coins(held, o.coin)),
+            say("Free  {amount}", amount=kit.usd(free)) if o.long
+            else say("You have  {size}", size=kit.coins(held, o.coin)),
         )
     else:
-        about = say("Long earns when {coin} rises. Short earns when it falls.", coin=o.coin)
         waits = o.at is not None
-        facts = quote(
-            say("Position  **{position}** ({size})", position=kit.dollars(o.position), size=kit.coins(o.size, o.coin)),
+        facts = block(
+            say("Position  {position}", position=kit.dollars(o.position)),
             _waits_at(o) if waits else None,
-            say("Stop loss  **set it after the order fills**") if waits else _stop_fact(o.stop),
+            say("Stop loss  set it after the order fills") if waits else _stop_fact(o.stop),
             None if waits else _profit_fact(o.take_profit),
-            say("Free to use  **{amount}**", amount=kit.usd(free)),
+            say("Free  {amount}", amount=kit.usd(free)),
         )
 
     unknown = None in (o.price, o.size, o.position, free if o.long or not o.spot else held)
@@ -226,7 +223,7 @@ def ticket(order: Order, *, ticket_id: str, free, held=None, updated_at: float |
 
     buy, sell = draft_action("side", ticket_id, "long"), draft_action("side", ticket_id, "short")
     return Screen(
-        page(_title(f"<b>{html.escape(o.coin)} {_price(o.price)}</b>", o.network), about, facts, kit.updated(updated_at)),
+        page(_head(Html(f"<b>{html.escape(o.coin)} {_price(o.price)}</b>"), o.network), facts),
         keyboard(
             [button("Buy" if o.spot else "Long", buy, chosen=o.long),
              button("Sell" if o.spot else "Short", sell, chosen=not o.long)],
@@ -256,50 +253,43 @@ def review(order: Order, *, ticket_id: str, isolated: bool = False, held=None, e
     smaller = reduces(o, held)  # then it has no exits of its own
     title = say("**Buy {size}?**" if o.long else "**Sell {size}?**",
                 size=o.coin if o.size is None else kit.coins(o.size, o.coin))
-    kind = say("{money} · {market}", money=kit.money_kind(o.network), market=_named(o.coin) if smaller else _side_at(o))
     if smaller:
-        amount = say("Your order  **{amount}**", amount=kit.dollars(o.position))
+        kind = say("Your order  {amount}", amount=kit.dollars(o.position))
     elif o.spot:
-        amount = say("You pay  about **{amount}**" if o.long else "You get  about **{amount}**",
-                     amount=kit.dollars(o.position))
+        kind = say("Spot, you pay about {amount}" if o.long else "Spot, you get about {amount}",
+                   amount=kit.dollars(o.position))
     else:
-        amount = say("Position  **{position}**, margin {margin}", position=kit.dollars(o.position),
-                     margin=kit.dollars(o.margin))
+        kind = say("Long at {leverage}, {margin} margin" if o.long else "Short at {leverage}, {margin} margin",
+                   leverage=kit.times(o.leverage), margin=kit.dollars(o.margin))
+    # The size in the title says how large it is. Its value is a line only while it is unknown.
+    unsized = say("Position  {position}", position=kit.loading()) if o.position is None and not (o.spot or smaller) else None
     if waits:
-        prices = [_waits_at(o), say("{coin} now  **{price}**", coin=o.coin, price=_price(o.price))]
+        prices = [_waits_at(o), say("{coin} now  {price}", coin=o.coin, price=_level(o.price))]
     else:
-        prices = [say("Price  **{price}**" if o.price is None else "Price  about **{price}**", price=_price(o.price)),
-                  _worst_fact(o.coin, o.long, o.worst)]
-    exits = [] if o.spot or smaller else [say("Stop loss  **set it after the order fills**")] if waits else [
-        _stop_fact(o.stop), None if _off(o.take_profit) else _profit_fact(o.take_profit)]
+        prices = [_price_fact(o)]
+    if o.spot or smaller:
+        exits = []
+    elif waits:
+        exits = [say("Stop loss  set it after the order fills")]
+    else:
+        exits = [_unprotected(o.margin, isolated) if _off(o.stop) else _stop_fact(o.stop), _profit_fact(o.take_profit)]
 
     notes = []
     if _against(o, held):
-        notes.append(say("You already hold {size} long. This sale makes that position smaller first."
-                         if kit._dec(held) > 0 else
-                         "You already hold {size} short. This purchase makes that position smaller first.",
+        long_held = kit._dec(held) > 0
+        notes.append(say(("This makes your {size} long smaller." if long_held else "This makes your {size} short smaller.")
+                         if smaller else
+                         ("This closes your {size} long first." if long_held else "This closes your {size} short first."),
                          size=kit.coins(held, o.coin)))
     elif held and not o.spot:
-        notes.append(say("You already hold {size} long. Nado joins both into one position." if kit._dec(held) > 0
-                         else "You already hold {size} short. Nado joins both into one position.",
+        notes.append(say("Adds to your {size} long." if kit._dec(held) > 0 else "Adds to your {size} short.",
                          size=kit.coins(held, o.coin)))
     if waits:
-        there = o.price is not None and (kit._dec(o.at) >= kit._dec(o.price) if o.long
-                                         else kit._dec(o.at) <= kit._dec(o.price))
-        notes.append(say("The price is already there, so this order can fill at once." if there
-                         else "This order can fill at any time, also while you are away. You get a message then."))
-        if not o.spot and not smaller:
-            notes.append(say("The position has **no stop loss** until you set one."))
+        if o.price is not None and (kit._dec(o.at) >= kit._dec(o.price) if o.long
+                                    else kit._dec(o.at) <= kit._dec(o.price)):
+            notes.append(say("The price is already there, so this order can fill at once."))
         if expires_in is not None:
             notes.append(say("If it does not fill, Nado cancels it after {time}.", time=kit.lasted(expires_in)))
-    elif smaller:
-        pass
-    elif o.spot:
-        notes.append(say("Spot has no stop loss."))
-    elif _off(o.stop):
-        notes.append(_unprotected(o.margin, isolated))
-    else:
-        notes.append(say("Nadobro watches the stop loss, so it works only while Nadobro is online."))
 
     known = [o.size, o.position, o.price, o.fee, o.nadobro_fee, *([] if waits else [o.worst])]
     if not o.spot:
@@ -317,23 +307,26 @@ def review(order: Order, *, ticket_id: str, isolated: bool = False, held=None, e
         else:
             go = button("Open {coin} long" if o.long else "Open {coin} short", action, GREEN, coin=o.coin)
     return Screen(
-        page(block(_title(title, o.network), kind), quote(amount, *prices, *exits, _fee_fact(o)), *notes,
-             kit.updated(updated_at)),
+        page(_head(title, o.network), block(kind, unsized, *prices, *exits, _fee_fact(o)), block(*notes)),
         keyboard([go], [button("Change", draft_action("open", ticket_id, "ticket")),
                         button("Cancel", cancel_draft(ticket_id))]),
     )
 
 
-def _worst_fact(coin: str, long: bool, worst) -> Html:
-    return say("You pay at most  **{price}** per {coin}" if long
-               else "You sell at no less than  **{price}** per {coin}", price=_price(worst), coin=coin)
+def _price_fact(o: Order) -> Html:
+    """The market price and the limit sent with the order."""
+    if o.price is None:
+        return say("Price  {price}", price=kit.loading())
+    if o.worst is None:
+        return say("Price  about {price}, limit loading", price=_level(o.price))
+    return say("Price  about {price}, at most {worst}" if o.long else "Price  about {price}, at least {worst}",
+               price=_level(o.price), worst=_level(o.worst))
 
 
 def _fee_fact(o: Order) -> Html:
     if o.fee is None or o.nadobro_fee is None:
-        return say("Fee  **{fee}**", fee=kit.loading())
-    return say("Fee  about **{fee}**, Nadobro's {part} included" if o.nadobro_fee else "Fee  about **{fee}**",
-               fee=_fee(o.fee), part=_fee(o.nadobro_fee))
+        return say("Fee  {fee}", fee=kit.loading())
+    return say("Fee  about {fee}", fee=_fee(o.fee))
 
 
 # ── the pages of a ticket ───────────────────────────────────────
@@ -343,9 +336,8 @@ def market_page(order: Order, *, ticket_id: str, spot: bool, coins: Sequence[str
     o, kind = order, "s" if spot else "p"
     cells = [kit.pick(c, draft_action("coin", ticket_id, kind, c), chosen=c == o.coin and spot == o.spot) for c in coins]
     return Screen(
-        page(_title(say("**Which coin do you want to trade?**"), o.network),
-             say("Spot buys and sells the coin itself. It has no leverage, no short and no stop loss.") if spot else None,
-             None if missing is None else say("Nado has no market called {name}.", name=missing),
+        page(_head(say("**Which coin do you want to trade?**"), o.network,
+                   None if missing is None else say("Nado has no market called {name}.", name=missing)),
              say("Tap a coin, or type its name.")),
         keyboard(*kit.rows(cells, 3),
                  [button("Long and short", draft_action("open", ticket_id, "market")) if spot
@@ -359,11 +351,9 @@ def price_page(order: Order, *, ticket_id: str, choices: Sequence = ()) -> Scree
     cells = [kit.pick(_level(c), draft_action("at", ticket_id, plain(c)), chosen=o.at is not None and
                       kit._dec(o.at) == kit._dec(c)) for c in choices]
     return Screen(
-        page(block(_title(say("**At which price?**"), o.network), _side_at(o)),
-             quote(say("{coin} now  **{price}**", coin=o.coin, price=_price(o.price)),
+        page(_head(say("**At which price?**"), o.network),
+             block(say("{coin} now  {price}", coin=o.coin, price=_price(o.price)),
                    _waits_at(o) if o.at is not None else None),
-             say("Now means at the market price. With a price of your own, the order waits on Nado until {coin} "
-                 "gets there.", coin=o.coin),
              say("Tap one, or type a price like {example}.", example=plain(choices[0])) if choices
              else say("Tap one, or type a price.")),
         keyboard([button("Now", draft_action("at", ticket_id, "now"), chosen=o.at is None)], *kit.rows(cells, 3),
@@ -382,12 +372,10 @@ def margin_page(order: Order, *, ticket_id: str, free, smallest=None, largest=No
              say("**How much {coin} do you want to buy?**" if o.long else "**How much {coin} do you want to sell?**",
                  coin=o.coin))
     return Screen(
-        page(block(_title(title, o.network), _side_at(o)),
-             quote(None if o.spot else say("Position  **{position}**, margin {margin}", position=kit.dollars(o.position),
-                                           margin=kit.dollars(o.margin)),
-                   say("Free to use  **{amount}**", amount=kit.usd(free)) if o.long or not o.spot else None),
-             say("Tap an amount, or type one from {low} to {high}.", low=kit.dollars(kit.cents(smallest, ROUND_UP)),
-                 high=kit.dollars(kit.cents(largest, ROUND_DOWN))) if known else say("Tap an amount, or type one.")),
+        page(_head(title, o.network),
+             say("Free  {amount}", amount=kit.usd(free)) if o.long or not o.spot else None,
+             say("Tap one, or type {low} to {high}.", low=kit.dollars(kit.cents(smallest, ROUND_UP)),
+                 high=kit.dollars(kit.cents(largest, ROUND_DOWN))) if known else say("Tap one, or type an amount.")),
         keyboard(*kit.rows([kit.pick(kit.dollars(c), draft_action("put", ticket_id, what, plain(c)),
                                      chosen=now is not None and kit._dec(now) == kit._dec(c)) for c in shown], 2),
                  [_back(ticket_id)]),
@@ -399,11 +387,10 @@ def leverage_page(order: Order, *, ticket_id: str, highest, choices: Sequence = 
     o = order
     shown = sorted({c for c in choices if c <= highest} | {highest}) if highest is not None else []
     return Screen(
-        page(block(_title(say("**How much leverage on {coin}?**", coin=o.coin), o.network), _side_at(o)),
-             quote(say("At {leverage}, {margin} trades as **{size}**. Gains, losses and fees grow with it",
-                       leverage=kit.times(o.leverage), margin=kit.dollars(o.margin), size=kit.dollars(o.position))),
-             say("Tap one. The limit for {coin} is loading.", coin=o.coin) if highest is None
-             else say("Tap one, or type a number from 1 to {high}.", high=plain(highest))),
+        page(_head(say("**How much leverage on {coin}?**", coin=o.coin), o.network),
+             say("Position  {position}", position=kit.dollars(o.position)),
+             say("Tap one. The limit is loading.") if highest is None
+             else say("Tap one, or type 1 to {high}.", high=plain(highest))),
         keyboard(*kit.rows([kit.pick(kit.times(c), draft_action("put", ticket_id, "lev", plain(c)),
                                      chosen=o.leverage is not None and kit._dec(o.leverage) == c) for c in shown], 4),
                  [_back(ticket_id)]),
@@ -412,7 +399,7 @@ def leverage_page(order: Order, *, ticket_id: str, highest, choices: Sequence = 
 
 def outdated() -> Screen:
     """A button of a ticket that is gone: used, replaced, or from before a restart."""
-    return Screen(page(say("**This ticket is out of date**"), say("Nothing was sent.")),
+    return Screen(block(say("**This ticket is out of date**"), say("Nothing was sent.")),
                   keyboard([button("Trade", START, BLUE)], [button("Home", HOME)]))
 
 
@@ -428,22 +415,15 @@ def _use(order: Order, ticket_id: str, fits):
                   amount=kit.dollars(fits))
 
 
-def _fits(order: Order, fits, position) -> Html:
-    if order.spot:
-        return say("It fits with {amount}.", amount=kit.dollars(fits))
-    return say("It fits with {margin} margin: a {position} position.", margin=kit.dollars(fits),
-               position=kit.dollars(position))
-
-
 def not_enough(order: Order, *, ticket_id: str, need, free, fits=None, fits_position=None) -> Screen:
-    """``fits``: the largest margin (spot: amount) that would go through, None if there is none."""
+    """``fits``: the largest margin (spot: amount) that would go through, None if there is none.
+    It is offered on the button; ``fits_position`` is no longer written out."""
     fits = None if fits is None else kit.cents(fits, ROUND_DOWN)
     return Screen(
-        page(block(_title(say("**Not enough free for this trade**"), order.network), _side_at(order)),
-             quote(say("Needs  **{need}** free, fees included", need=kit.dollars(need)),
-                   say("Free to use  **{amount}**", amount=kit.usd(free))),
-             say("Nothing was sent. Add USDT0 to your Nado account first.") if fits is None
-             else _fits(order, fits, fits_position)),
+        page(_head(say("**Not enough free for this trade**"), order.network),
+             block(say("Needs  {need}, fees included", need=kit.dollars(need)),
+                   say("Free  {amount}", amount=kit.usd(free))),
+             say("Add USDT0 to your Nado account.") if fits is None else None),
         keyboard([_use(order, ticket_id, fits)] if fits is not None else [],
                  [open_nado(order.network, BLUE if fits is None else None), _back(ticket_id)]),
     )
@@ -453,10 +433,9 @@ def not_enough_coins(order: Order, *, ticket_id: str, held, fits=None) -> Screen
     """A spot sale of more than the account has. ``fits``: the dollar amount that sells all of it."""
     fits = None if fits is None else kit.cents(fits, ROUND_DOWN)
     return Screen(
-        page(block(_title(say("**You have less {coin} than that**", coin=order.coin), order.network), _side_at(order)),
-             quote(say("Your order  **{amount}**", amount=kit.coins(order.size, order.coin)),
-                   say("You have  **{size}**", size=kit.coins(held, order.coin))),
-             say("Nothing was sent.")),
+        page(_head(say("**You have less {coin} than that**", coin=order.coin), order.network),
+             block(say("Your order  {amount}", amount=kit.coins(order.size, order.coin)),
+                   say("You have  {size}", size=kit.coins(held, order.coin)))),
         keyboard([_use(order, ticket_id, fits) if fits is not None else _another_amount(order, ticket_id)],
                  [_back(ticket_id)]),
     )
@@ -469,14 +448,14 @@ def _another_amount(order: Order, ticket_id: str):
 
 
 def too_small(order: Order, *, ticket_id: str, smallest, fits=None, fits_position=None) -> Screen:
-    """``fits``: the smallest margin (spot: amount) that reaches the market's smallest order."""
+    """``fits``: the smallest margin (spot: amount) that reaches the market's smallest order.
+    It is offered on the button; ``fits_position`` is no longer written out."""
     fits = None if fits is None else kit.cents(fits, ROUND_UP)
     fix = _another_amount(order, ticket_id) if fits is None else _use(order, ticket_id, fits)
     return Screen(
-        page(block(_title(say("**Too small for {coin}**", coin=order.coin), order.network), _side_at(order)),
-             quote(say("Your order  **{amount}**", amount=kit.usd(order.position)),
-                   say("Smallest order  **{amount}**", amount=kit.usd(smallest))),
-             say("Nothing was sent.") if fits is None else _fits(order, fits, fits_position)),
+        page(_head(say("**Too small for {coin}**", coin=order.coin), order.network),
+             block(say("Your order  {amount}", amount=kit.usd(order.position)),
+                   say("Smallest order  {amount}", amount=kit.usd(smallest)))),
         keyboard([fix], [_back(ticket_id)]),
     )
 
@@ -485,25 +464,20 @@ def price_moved(order: Order, *, ticket_id: str) -> Screen:
     """``order.worst`` is the limit the user confirmed, ``order.price`` the market now."""
     o = order
     return Screen(
-        page(block(say("**{coin} moved, so nothing was bought**" if o.long else "**{coin} moved, so nothing was sold**",
-                       coin=o.coin), kit.network_name(o.network)),
-             quote(_worst_short(o), say("{coin} now  **{price}**", coin=o.coin, price=_price(o.price)))),
+        page(_head(say("**{coin} moved, so nothing was bought**" if o.long else "**{coin} moved, so nothing was sold**",
+                       coin=o.coin), o.network),
+             block(say("Your limit  {price}", price=_price(o.worst)),
+                   say("{coin} now  {price}", coin=o.coin, price=_price(o.price)))),
         keyboard([button("Review at the new price", draft_action("review", ticket_id), BLUE)],
                  [button("Cancel", cancel_draft(ticket_id))]),
     )
 
 
-def _worst_short(o: Order) -> Html:
-    return say("You pay at most  **{price}**" if o.long else "You sell at no less than  **{price}**",
-               price=_price(o.worst))
-
-
 def shared(*, network: str, coin: str, bot: str, ticket_id: str) -> Screen:
     """``bot``: the name of the bot on that market, as shown elsewhere."""
     return Screen(
-        page(_title(say("**{bot} is trading {coin}**", bot=bot, coin=coin), network),
-             say("Nado keeps one {coin} position per account. Your trade would change what the bot holds, "
-                 "so it was not sent.", coin=coin)),
+        _head(say("**{bot} is trading {coin}**", bot=bot, coin=coin), network,
+              say("Your trade would change what the bot holds, so it was not sent.")),
         keyboard([button("Choose another market", draft_action("open", ticket_id, "market"), BLUE)],
                  [button("Open bot", OPEN_BOT), _back(ticket_id)]),
     )
@@ -512,8 +486,8 @@ def shared(*, network: str, coin: str, bot: str, ticket_id: str) -> Screen:
 def not_sent(network: str, *, ticket_id: str | None = None, reason: str | None = None) -> Screen:
     """The order was refused, or a check before it could not be made. ``reason``: in the user's language."""
     return Screen(
-        page(_title(say("**Your order did not go through**"), network),
-             quote(_named(reason)) if reason else say("Nothing opened, so you can send it again.")),
+        _head(say("**Your order did not go through**"), network,
+              _named(reason) if reason else say("Nothing opened, so you can send it again.")),
         keyboard([button("Trade", START, BLUE)] if ticket_id is None
                  else [button("Review", draft_action("review", ticket_id), BLUE), _back(ticket_id)],
                  [button("Home", HOME)]),
@@ -524,33 +498,27 @@ def not_checked(network: str, coin: str, *, ticket_id: str, bots: bool = False) 
     """What must be known before an order could not be read: the account, or (``bots``) who trades there."""
     return not_sent(network, ticket_id=ticket_id, reason=html.unescape(
         say("Nadobro could not check if a bot is trading {coin}.", coin=coin) if bots
-        else say("Nado did not answer, so your balance and positions could not be checked.")))
+        else say("Nado did not answer, so your balance could not be checked.")))
 
 
 # ── after the tap ───────────────────────────────────────────────
 
-def _on_its_way() -> Html:
-    return say("The result comes to this chat when Nado confirms. You can leave now.")
-
-
 def opening(order: Order, *, held=None) -> Screen:
-    """``held``: the position on that market before the order, as on the review."""
+    """``held``: the position on that market before the order, as on the review. Nothing here
+    promises a position: an order can also only make one smaller."""
     o = order
-    if o.spot or o.at is not None or reduces(o, held):
-        status = say("🟡 Sending your order to Nado")
-    else:
-        status = say("🟡 {coin} long opening" if o.long else "🟡 {coin} short opening", coin=o.coin)
     return Screen(
-        page(block(_title(say("**Buying {size}**" if o.long else "**Selling {size}**",
-                              size=kit.coins(o.size, o.coin)), o.network), status), _on_its_way()),
+        _head(say("**Buying {size}**" if o.long else "**Selling {size}**", size=kit.coins(o.size, o.coin)), o.network,
+              say("🟡 Sending your order to Nado")),
         keyboard([button("Home", HOME)]),
     )
 
 
 def closing(*, network: str, coin: str, long: bool, size) -> Screen:
     return Screen(
-        page(block(_title(say("**Closing {size}**", size=coin if size is None else kit.coins(size, coin)), network),
-                   say("🟡 {coin} long closing" if long else "🟡 {coin} short closing", coin=coin)), _on_its_way()),
+        _head(say("**Closing {size} long**" if long else "**Closing {size} short**",
+                  size=coin if size is None else kit.coins(size, coin)), network,
+              say("🟡 Sending your order to Nado")),
         keyboard([button("Home", HOME)]),
     )
 
@@ -562,15 +530,12 @@ def order_placed(order: Order, *, digest: Optional[str], expires_in=None, update
     cancel = button("Cancel order", f"portfolio:cancel_order:d:{short}:{str(o.network).lower()}") if short else None
     size = kit.coins(o.size, o.coin)
     return Screen(
-        page(block(_title(say("**Your order to buy {size} is placed**" if o.long
-                              else "**Your order to sell {size} is placed**", size=size), o.network),
-                   say("🟡 Waiting for the price")),
-             quote(_waits_at(o), say("{coin} now  **{price}**", coin=o.coin, price=_price(o.price)),
-                   None if o.spot else say("Stop loss  **set it after the order fills**")),
-             say("You get a message when it fills."),
+        page(_head(say("**Your order to buy {size} is placed**" if o.long
+                       else "**Your order to sell {size} is placed**", size=size), o.network),
+             block(_waits_at(o), say("{coin} now  {price}", coin=o.coin, price=_price(o.price)),
+                   None if o.spot else say("Stop loss  set it after the order fills")),
              None if expires_in is None
-             else say("If it does not fill, Nado cancels it after {time}.", time=kit.lasted(expires_in)),
-             kit.updated(updated_at)),
+             else say("If it does not fill, Nado cancels it after {time}.", time=kit.lasted(expires_in))),
         keyboard([cancel, button("Portfolio", PORTFOLIO)], [button("Home", HOME)]),
     )
 
@@ -589,55 +554,45 @@ def filled(*, network: str, coin: str, long: bool, size, price, position=None, s
                     **shown)
         rest = kit.coins(kit._dec(asked) - kit._dec(size), coin)
         left = (say("The other {size} still waits at {price}.", size=rest, price=_price(rest_at)) if rest_at is not None
-                else say("The other {size} did not fill and is cancelled.", size=rest))
+                else say("The other {size} is cancelled.", size=rest))
     else:
         title = say("**Bought {size} at {price}**" if long else "**Sold {size} at {price}**", **shown)
         left = None
 
     if spot:
-        return Screen(
-            page(_title(title, network), left,
-                 say("The {coin} is in your Nado account.", coin=coin) if long
-                 else say("The USDT0 is in your Nado account.")),
-            keyboard([button("Portfolio", PORTFOLIO), button("Home", HOME)]))
+        return Screen(_head(title, network, left), keyboard([button("Portfolio", PORTFOLIO), button("Home", HOME)]))
 
     if stays is not None:
-        now = (say("Position closed  **{state}**", state=word("yes")) if not stays else
-               say("Stays open  **{size}** long" if kit._dec(stays) > 0 else "Stays open  **{size}** short",
+        now = (say("Your {coin} position is closed.", coin=coin) if not stays else
+               say("Stays open  {size} long" if kit._dec(stays) > 0 else "Stays open  {size} short",
                    size=kit.coins(stays, coin)))
         return Screen(
-            page(_title(title, network), left, quote(now)),
+            _head(title, network, left, now),
             keyboard([button("View position", position_action(network, coin), BLUE) if stays else
                       button("Portfolio", PORTFOLIO), button("Home", HOME)]))
 
-    status = None
+    held = {"coin": coin, "position": kit.dollars(position)}
     if stop is None:
-        status = say("🔴 Needs you · {where}", where=kit.network_name(network))
-        guard = say("Your {coin} long is **{position}**. Its stop loss is **not confirmed**." if long
-                    else "Your {coin} short is **{position}**. Its stop loss is **not confirmed**.",
-                    coin=coin, position=kit.dollars(position))
+        guard = say("🔴 {coin} long  {position}, stop loss not confirmed" if long
+                    else "🔴 {coin} short  {position}, stop loss not confirmed", **held)
     elif _off(stop):
-        guard = say("Your {coin} long is **{position}** and has **no stop loss**." if long
-                    else "Your {coin} short is **{position}** and has **no stop loss**.",
-                    coin=coin, position=kit.dollars(position))
+        guard = say("{coin} long  {position}, no stop loss" if long else "{coin} short  {position}, no stop loss", **held)
     else:
-        guard = say("Your stop loss is set at **{price}**, about {result} after fees." if stop.result is not None
-                    else "Your stop loss is set at **{price}**.",
-                    price=_level(stop.price), result=kit.signed(stop.result))
-    if take_profit is None:
-        profit = say("Your take profit is **not confirmed**.")
-    elif _off(take_profit):
-        profit = None
-    else:
-        profit = say("Your take profit is set at **{price}**.", price=_level(take_profit.price))
+        guard = _stop_fact(stop, result_due=False)
+    profit = say("Take profit not confirmed") if take_profit is None else _profit_fact(take_profit, result_due=False)
 
     view = position_action(network, coin)
     safe = isinstance(stop, Exit)
     return Screen(
-        page(block(title, status) if status else _title(title, network), left, block(guard, profit)),
+        _head(title, network, left, guard, profit),
         keyboard([button("View position", view, BLUE)], [button("Home", HOME)]) if safe else
         keyboard([button("Set a stop loss", exit_action(network, coin, "sl"), BLUE)], [button("View position", view)]),
     )
+
+
+def _check_first() -> Html:
+    """The one line of a screen about something Nado did not confirm."""
+    return say("🔴 Check before sending it again.")
 
 
 def order_unknown(*, network: str, coin: str, long: bool, size, ref: str, stop_wanted: bool = True,
@@ -645,15 +600,13 @@ def order_unknown(*, network: str, coin: str, long: bool, size, ref: str, stop_w
     """``ref``: names the order for the read-only check: the ticket, or the order's digest.
     ``spot`` also fits an order that only makes a position smaller: nothing opens then."""
     if spot:
-        asked = say("Asked to buy  **{size}**" if long else "Asked to sell  **{size}**", size=kit.coins(size, coin))
+        asked = say("Asked to buy  {size}" if long else "Asked to sell  {size}", size=kit.coins(size, coin))
     else:
-        asked = say("Asked for  **{size}** long" if long else "Asked for  **{size}** short", size=kit.coins(size, coin))
+        asked = say("Asked for  {size} long" if long else "Asked for  {size} short", size=kit.coins(size, coin))
     return Screen(
-        page(block(say("**Your {coin} order may have gone through**" if spot
-                       else "**Your {coin} order may have opened**", coin=coin),
-                   say("🔴 Needs you · {where}", where=kit.network_name(network))),
-             quote(asked, None if spot else say("Stop loss  **not set yet**") if stop_wanted else _stop_fact(OFF)),
-             say("Nado did not answer. Do not send it again before you check.")),
+        page(_head(say("**Your {coin} order may have gone through**" if spot
+                       else "**Your {coin} order may have opened**", coin=coin), network, _check_first()),
+             block(asked, say("Stop loss  not set yet") if stop_wanted and not spot else None)),
         keyboard([button("Check again", f"x:tr:check:{_net(network)}:{kit.short_digest(ref)}", BLUE)],
                  [button("Portfolio", PORTFOLIO), open_nado(network)]),
     )
@@ -662,8 +615,7 @@ def order_unknown(*, network: str, coin: str, long: bool, size, ref: str, stop_w
 def order_not_read(network: str, ref: str) -> Screen:
     """The check of ``order_unknown`` found nothing: that says nothing about the order."""
     return Screen(
-        page(_title(say("**Your order could not be checked**"), network),
-             say("Nado did not answer. Do not send it again before you check.")),
+        _head(say("**Your order could not be checked**"), network, _check_first()),
         keyboard([button("Check again", f"x:tr:check:{_net(network)}:{ref}", BLUE)],
                  [button("Portfolio", PORTFOLIO), open_nado(network)]))
 
@@ -677,33 +629,22 @@ def position(*, network: str, coin: str, long: bool, size, entry, price, result,
     title = say("**{coin} long, {result}**" if long else "**{coin} short, {result}**", coin=coin,
                 result=kit.signed(result))
     if keep is None:
-        after = say("After fees  **{result}**", result=kit.loading())
+        after = say("After fees  {result}", result=kit.loading())
     elif kit.signed(keep).startswith(kit.MINUS):
-        after = say("Close now and you lose about **{result}** after fees.", result=kit.usd(abs(kit._dec(keep))))
+        after = say("Closing now loses about {result} after fees", result=kit.usd(abs(kit._dec(keep))))
     else:
-        after = say("Close now and you keep about **{result}** after fees.", result=kit.signed(keep))
-    levels = [
-        say("**{price}**  price now", price=_price(price)),
-        say("**{price}**  you bought {size}" if long else "**{price}**  you sold {size}", price=_price(entry),
-            size=kit.coins(size, coin)),
-    ]
-    if isinstance(stop, Exit):
-        levels.append(say("**{price}**  stop loss, about {result}" if stop.result is not None
-                          else "**{price}**  stop loss, result loading",
-                          price=_price(stop.price), result=kit.signed(stop.result)))
-    if isinstance(take_profit, Exit):
-        levels.append(say("**{price}**  take profit, about {result}" if take_profit.result is not None
-                          else "**{price}**  take profit, result loading",
-                          price=_price(take_profit.price), result=kit.signed(take_profit.result)))
-    if liquidation is not None:
-        levels.append(say("**{price}**  Nado closes it here (liquidation)", price=_price(liquidation)))
-    missing = [
-        say("**No stop loss** set.") if _off(stop) else say("Stop loss not checked.") if stop is None else None,
-        say("No take profit set.") if _off(take_profit)
-        else say("Take profit not checked.") if take_profit is None else None,
-    ]
+        after = say("Closing now keeps about {result} after fees", result=kit.signed(keep))
+    if size is None or entry is None:
+        opened = say("Bought  {size}" if long else "Sold  {size}", size=kit.loading())
+    else:
+        opened = say("Bought  {size} at {price}" if long else "Sold  {size} at {price}", size=kit.coins(size, coin),
+                     price=_price(entry))
     return Screen(
-        page(block(_title(title, network), after), quote(*levels), block(*missing), kit.updated(updated_at)),
+        page(_head(title, network, after),
+             block(say("Now  {price}", price=_price(price)), opened,
+                   say("Stop loss  not checked") if stop is None else _stop_fact(stop),
+                   say("Take profit  not checked") if take_profit is None else _profit_fact(take_profit),
+                   None if liquidation is None else say("Liquidation  {price}", price=_price(liquidation)))),
         keyboard(
             [button("Stop loss", exit_action(network, coin, "sl")),
              button("Take profit", exit_action(network, coin, "tp"))],
@@ -724,13 +665,9 @@ def _typing_hint(sl: bool, long: bool, price, margin) -> Html:
         example = near.quantize(Decimal(1).scaleb(near.adjusted() - figures + 1), rounding=ROUND_HALF_UP)
         if example != now and (example < now) == below:
             break
-    values = {"example": plain(example), "margin": kit.dollars(margin)}
     if margin is None:
-        return say("Tap one, or type a price like {example}.", **values)
-    return say("Tap one, or type a price like {example} or a percent like 15%. Percent means how much of your "
-               "{margin} margin you can lose, before fees." if sl else
-               "Tap one, or type a price like {example} or a percent like 15%. Percent means how much you make "
-               "on your {margin} margin, before fees.", **values)
+        return say("Tap one, or type a price like {example}.", example=plain(example))
+    return say("Tap one, or type a price like {example} or a percent like 15%.", example=plain(example))
 
 
 def _exit_page(kind: str, *, network, coin, long, price, level, margin, choices, entry, ticket_id, wrong_side,
@@ -742,27 +679,18 @@ def _exit_page(kind: str, *, network, coin, long, price, level, margin, choices,
                     if sl else
                     ("**A take profit here must be above {price}**" if above
                      else "**A take profit here must be below {price}**"), price=_price(price))
+    elif sl:
+        title = say("**{coin} long stop loss**" if long else "**{coin} short stop loss**", coin=coin)
     else:
-        title = say("**Where should {coin} close?**" if sl else "**Where should {coin} take its profit?**", coin=coin)
-    if sl:
-        about = say("Stop loss · {coin} long, now {price}" if long else "Stop loss · {coin} short, now {price}",
-                    coin=coin, price=_price(price))
-    else:
-        about = say("Take profit · {coin} long, now {price}" if long else "Take profit · {coin} short, now {price}",
-                    coin=coin, price=_price(price))
+        title = say("**{coin} long take profit**" if long else "**{coin} short take profit**", coin=coin)
 
-    facts, warning, save = None, None, None
+    save = None
     if _off(level):
-        facts = quote(_stop_fact(level) if sl else _profit_fact(level))
-        warning = _unprotected(margin, isolated) if sl else None
-    elif level is not None:
-        if level.result is None:
-            ends = say("After fees  **{result}**", result=kit.loading())
-        elif kit.signed(level.result).startswith(kit.MINUS):
-            ends = say("You lose  about **{amount}** after fees", amount=kit.usd(abs(kit._dec(level.result))))
-        else:
-            ends = say("You make  about **{amount}** after fees", amount=kit.usd(level.result))
-        facts = quote(say("At  **{price}**", price=_level(level.price)), ends)
+        fact = _unprotected(margin, isolated) if sl else say("No take profit")
+    elif level is None:
+        fact = None
+    else:
+        fact = _stop_fact(level) if sl else _profit_fact(level)
 
     if ticket_id is not None:
         def picks(choice): return draft_action("pick", ticket_id, kind, choice)
@@ -794,7 +722,8 @@ def _exit_page(kind: str, *, network, coin, long, price, level, margin, choices,
                           and kit._dec(level.price) == kit._dec(entry))
     none = button("No stop loss" if sl else "No take profit", picks(OFF), chosen=_off(level))
     return Screen(
-        page(block(_title(title, network), about), facts, warning, _typing_hint(sl, long, price, margin)),
+        page(_head(title, network), block(say("Now  {price}", price=_price(price)), fact),
+             _typing_hint(sl, long, price, margin)),
         keyboard(*kit.rows(cells, 3), [at_entry, none], [save],
                  [button("Back", back)]),
     )
@@ -819,15 +748,14 @@ def take_profit(*, network: str, coin: str, long: bool, price, level: ExitOrOff,
 
 
 def no_position(network: str, coin: str) -> Screen:
-    return Screen(page(_title(say("**No {coin} position is open**", coin=coin), network)),
+    return Screen(_head(say("**No {coin} position is open**", coin=coin), network),
                   keyboard([button("History", HISTORY), button("Trade", START)], [button("Home", HOME)]))
 
 
 def not_read(network: str, coin: str) -> Screen:
     """The position could not be read: that says nothing about whether it is open."""
     return Screen(
-        page(_title(say("**Your {coin} position could not be read**", coin=coin), network),
-             say("Nado did not answer in time. Checking again is safe: it only reads.")),
+        _head(say("**Your {coin} position could not be read**", coin=coin), network, say("Nado did not answer.")),
         keyboard([button("Check again", position_action(network, coin), BLUE)],
                  [open_nado(network), button("Home", HOME)]))
 
@@ -837,13 +765,13 @@ def exit_not_saved(kind: str, *, network: str, coin: str, reason: str | None = N
     sl = kind == "sl"
     if unsure:
         title = say("**Your {coin} stop loss is not confirmed**" if sl else "**Your {coin} take profit is not confirmed**", coin=coin)
-        then = say("Look at the position before you change it again.")
+        then = say("🔴 Check the position before changing it again.")
     else:
         title = say("**Your {coin} stop loss did not change**" if sl else "**Your {coin} take profit did not change**", coin=coin)
         then = None
     again = button("Try again", exit_action(network, coin, kind), None if unsure else BLUE)
     view = button("View position", position_action(network, coin), BLUE if unsure else None)
-    return Screen(page(_title(title, network), quote(_named(reason)) if reason else None, then),
+    return Screen(_head(title, network, then, _named(reason) if reason else None),
                   keyboard([view, again] if unsure else [again, view], [button("Home", HOME)]))
 
 
@@ -858,32 +786,33 @@ def close_all(*, network: str, coin: str, long: bool, size, value, result, stop:
                "Also cancels  its stop loss and all {coin} orders" if sl else
                "Also cancels  its take profit and all {coin} orders" if tp else
                "Also cancels  all {coin} orders", coin=coin)
-    return _close(network, coin, long, size, value, ALL, updated_at,
+    return _close(network, coin, long, size, value, ALL,
                   title=say("**Close your {coin} long?**" if long else "**Close your {coin} short?**", coin=coin),
-                  facts=[say("You end at  **{result}**" if result is None else
-                             "You end at  about **{result}** after fees", result=kit.signed(result)), also],
-                  end=block(say("It closes at the market price."), _bots_part(bot, coin, bot_unread)))
+                  facts=[say("You end at  {result}" if result is None else
+                             "You end at  about {result} after fees", result=kit.signed(result)), also],
+                  end=_bots_part(bot, coin, bot_unread))
+
+
+def _rest_guard(stop: ExitOrOff) -> Html:
+    if isinstance(stop, Exit):
+        return say("Stop loss  {price} stays for the rest", price=_level(stop.price))
+    return say("Stop loss  not checked") if stop is None else say("No stop loss for the rest")
 
 
 def close_half(*, network: str, coin: str, long: bool, size, left, value, result, stop: ExitOrOff,
                take_profit: ExitOrOff = OFF, bot: str | None = None, bot_unread: bool = False,
                updated_at: float | None = None) -> Screen:
     """``size``, ``value`` and ``result`` are of the part that closes, ``left`` is what stays."""
-    if isinstance(stop, Exit):
-        guard = say("Stop loss  **{price}** stays for the rest", price=_level(stop.price))
-    else:
-        guard = say("Stop loss  **not checked**") if stop is None else say("Stop loss  **none** for the rest")
-    profit = say("Take profit  **{price}** stays for the rest", price=_level(take_profit.price)) \
-        if isinstance(take_profit, Exit) else say("Take profit  **not checked**") if take_profit is None else None
-    return _close(network, coin, long, size, value, HALF, updated_at,
+    profit = say("Take profit  {price} stays for the rest", price=_level(take_profit.price)) \
+        if isinstance(take_profit, Exit) else say("Take profit  not checked") if take_profit is None else None
+    return _close(network, coin, long, size, value, HALF,
                   title=say("**Close half of your {coin} long?**" if long else "**Close half of your {coin} short?**",
                             coin=coin),
-                  facts=[say("This half ends at  **{result}**" if result is None else
-                             "This half ends at  about **{result}** after fees", result=kit.signed(result)),
-                         say("Stays open  **{size}** long" if long else "Stays open  **{size}** short",
-                             size=kit.coins(left, coin)), guard, profit],
-                  end=block(say("It closes at the market price. Your other {coin} orders stay.", coin=coin),
-                            _bots_part(bot, coin, bot_unread)))
+                  facts=[say("This half ends at  {result}" if result is None else
+                             "This half ends at  about {result} after fees", result=kit.signed(result)),
+                         say("Stays open  {size} long" if long else "Stays open  {size} short",
+                             size=kit.coins(left, coin)), _rest_guard(stop), profit],
+                  end=_bots_part(bot, coin, bot_unread))
 
 
 def _bots_part(bot: str | None, coin: str, unread: bool) -> Html | None:
@@ -892,8 +821,8 @@ def _bots_part(bot: str | None, coin: str, unread: bool) -> Html | None:
     return None if bot is None else say("{bot} is trading {coin}. This also closes what the bot holds.", bot=bot, coin=coin)
 
 
-def _close(network, coin, long, size, value, part, updated_at, *, title, facts, end) -> Screen:
-    closes = say("Closes  **{size}**" if value is None else "Closes  **{size}**, about {worth}",
+def _close(network, coin, long, size, value, part, *, title, facts, end) -> Screen:
+    closes = say("Closes  {size}" if value is None else "Closes  {size}, about {worth}",
                  size=kit.coins(size, coin), worth=kit.worth(value))
     if size is None and part == HALF:
         go = button("Refresh", close_action(network, coin, HALF), BLUE)
@@ -901,7 +830,7 @@ def _close(network, coin, long, size, value, part, updated_at, *, title, facts, 
         code = close_code(network, coin, long, size, part)
         go = button("Close now" if part == ALL else "Close half now", f"x:tr:shut:{_net(network)}:{coin}:{part}:{code}", RED)
     return Screen(
-        page(_title(title, network), quote(closes, *facts), end, kit.updated(updated_at)),
+        page(_head(title, network), block(closes, *facts), end),
         keyboard([go], [button("Keep it", position_action(network, coin))]),
     )
 
@@ -909,11 +838,10 @@ def _close(network, coin, long, size, value, part, updated_at, *, title, facts, 
 def half_too_small(*, network: str, coin: str, long: bool, value, smallest) -> Screen:
     """Half of the position is less than the market takes."""
     return Screen(
-        page(_title(say("**Half of your {coin} long is too small to close**" if long
-                        else "**Half of your {coin} short is too small to close**", coin=coin), network),
-             quote(say("Half  **{amount}**", amount=kit.usd(value)),
-                   say("Smallest order  **{amount}**", amount=kit.usd(smallest))),
-             say("Nothing was closed. You can close all of it.")),
+        page(_head(say("**Half of your {coin} long is too small to close**" if long
+                       else "**Half of your {coin} short is too small to close**", coin=coin), network),
+             block(say("Half  {amount}", amount=kit.usd(value)),
+                   say("Smallest order  {amount}", amount=kit.usd(smallest)))),
         keyboard([button("Close all", close_action(network, coin, ALL), RED)],
                  [button("Keep it", position_action(network, coin))]),
     )
@@ -922,25 +850,21 @@ def half_too_small(*, network: str, coin: str, long: bool, value, smallest) -> S
 def closed(*, network: str, coin: str, long: bool, reported: bool = True, orders_unsure: bool = False) -> Screen:
     """The whole position is closed. Its figures follow as a card, once Nado reports them.
     ``reported=False``: they did not come in time. ``orders_unsure``: its orders may still wait on Nado."""
-    title = Html(f"<b>{say('{coin} long closed' if long else '{coin} short closed', coin=coin)}</b>")
     return Screen(
-        page(_title(title, network),
-             say("The result comes to this chat when Nado reports it.") if reported
-             else say("Nado has not reported the result yet. You find it in History."),
-             say("Some {coin} orders may still be open. Check them in Portfolio.", coin=coin) if orders_unsure else None),
+        _head(say("**{coin} long closed**" if long else "**{coin} short closed**", coin=coin), network,
+              None if reported else say("Nado has not reported the result yet. See History."),
+              say("🔴 Some {coin} orders may still be open. Check Portfolio.", coin=coin) if orders_unsure else None),
         keyboard([button("Portfolio", PORTFOLIO, BLUE)] if orders_unsure else [],
                  [button("History", HISTORY), button("Trade", START)], [button("Home", HOME)]),
     )
 
 
 def half_closed(*, network: str, coin: str, long: bool, left, stop: ExitOrOff) -> Screen:
-    guard = (say("Stop loss  **{price}** stays for the rest", price=_level(stop.price)) if isinstance(stop, Exit)
-             else say("Stop loss  **not checked**") if stop is None else say("Stop loss  **none** for the rest"))
     return Screen(
-        page(_title(say("**Half of your {coin} long is closed**" if long else "**Half of your {coin} short is closed**",
-                        coin=coin), network),
-             quote(say("Stays open  **{size}** long" if long else "Stays open  **{size}** short",
-                       size=kit.coins(left, coin)), guard)),
+        page(_head(say("**Half of your {coin} long is closed**" if long else "**Half of your {coin} short is closed**",
+                       coin=coin), network),
+             block(say("Stays open  {size} long" if long else "Stays open  {size} short", size=kit.coins(left, coin)),
+                   _rest_guard(stop))),
         keyboard([button("View position", position_action(network, coin), BLUE)], [button("Home", HOME)]),
     )
 
@@ -948,8 +872,8 @@ def half_closed(*, network: str, coin: str, long: bool, left, stop: ExitOrOff) -
 def not_closed(*, network: str, coin: str, long: bool, part: str, reason: str) -> Screen:
     """The close was refused. ``reason``: in the user's language."""
     return Screen(
-        page(_title(say("**Your {coin} long is still open**" if long else "**Your {coin} short is still open**",
-                        coin=coin), network), quote(_named(reason))),
+        _head(say("**Your {coin} long is still open**" if long else "**Your {coin} short is still open**",
+                  coin=coin), network, _named(reason)),
         keyboard([button("Close position", close_action(network, coin, part), RED)],
                  [button("View position", position_action(network, coin)), open_nado(network)]),
     )
@@ -957,12 +881,9 @@ def not_closed(*, network: str, coin: str, long: bool, part: str, reason: str) -
 
 def close_unknown(*, network: str, coin: str, size) -> Screen:
     """Nado did not confirm the close. ``size``: what was asked to close."""
-    where = kit.network_name(network)
     return Screen(
-        page(say("**Your {coin} position may still be open** · {network}", coin=coin, network=where) if size is None
-             else say("**{size} may still be open** · {network}", size=kit.coins(size, coin), network=where),
-             quote(say("Position closed  **{state}**", state=word("not confirmed"))),
-             say("Nado did not answer in time. Checking again is safe: it only reads.")),
+        _head(say("**Your {coin} position may still be open**", coin=coin) if size is None
+              else say("**{size} may still be open**", size=kit.coins(size, coin)), network, _check_first()),
         keyboard([button("Check again", position_action(network, coin), BLUE)],
                  [button("Close position", close_action(network, coin, ALL), RED), open_nado(network)],
                  [button("Home", HOME)]),
