@@ -936,36 +936,6 @@ def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
     state["target_volume_usd"] = min(target, _f(state, "target_volume_usd", target))
 
 
-_SIZE_FIELDS = ("notional_usd", "cycle_notional_usd", "session_margin_usd", "fixed_margin_usd")
-
-
-def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dict[str, Any]]:
-    """What a live run of ``strategy`` is held to, or None when none is live."""
-    from src.nadobro.strategy.bot_runtime import RUN_MARGIN_KEY, _load_state
-
-    try:
-        state = _load_state(telegram_id, network)
-    except Exception:  # noqa: BLE001 - the edit is saved: a failed read only costs the note
-        logger.warning("run state of user %s unreadable for the settings note", telegram_id, exc_info=True)
-        return None
-    if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
-        return None
-    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd"),
-            "run_margin_usd": state.get(RUN_MARGIN_KEY)}
-
-
-def edit_waits_for_next_start(field: str, value: object, running: Optional[Dict[str, Any]]) -> bool:
-    """Does the live run ignore this edit? Its size is fixed at Start, and a Volume
-    run's target may only come down."""
-    if not running:
-        return False
-    if field in _SIZE_FIELDS:
-        return True
-    if running["strategy"] != "vol" or field != "target_volume_usd" or running.get(field) is None:
-        return False            # None: the run has not had its first cycle and takes the edit
-    return float(value or 0) > float(running[field])  # type: ignore[arg-type]
-
-
 def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:
     """Hand a running Volume / Delta Neutral controller the terms that may change
     during a run. Never the size: what is open was sized at the start."""
@@ -1422,6 +1392,55 @@ def resolve_vol_fee_rates(product: str, network: str = "mainnet") -> tuple[float
     except Exception:  # noqa: BLE001  # policy: degrade-ok(assume the locked 1bps policy rate)
         builder = float(DEFAULT_BUILDER_FEE_RATE)
     return float(taker), builder
+
+
+def smallest_side_usd(product: str, network: str, strategy: str) -> tuple[float, float]:
+    """``(Nado's minimum, the smallest size that can also be closed again)`` for a Volume order or
+    one side of Delta Neutral. ``run_engine_cycle`` raises a smaller size to the second. 0 = unknown."""
+    from src.nadobro.config import get_dn_pair
+    from src.nadobro.quant.mm_quote_math import min_closeable_entry_notional
+    from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd, get_spot_min_notional_usd
+
+    if strategy == "dn":
+        pair = get_dn_pair(product, network=network) or {}
+        spot = get_spot_min_notional_usd(str(pair.get("spot_symbol") or product), network=network)
+        perp = get_product_min_quote_notional_usd(product, network=network)
+        low = max(float(spot or 0), float(perp or 0))
+    else:
+        low, spot = (float(get_spot_min_notional_usd(product, network=network) or 0),) * 2
+    # The raise follows the spot minimum: only a coin can be left over.
+    return low, max(low, float(min_closeable_entry_notional(float(spot or 0))))
+
+
+def volume_run_costs(product: str, network: str, target_usd: float, quote: Optional[dict]):
+    """``VolumeCosts`` for the target, at the rates the run trades at and the price gap of
+    ``quote`` ({"bid", "ask"}). None while there is no live price: then nobody may agree to it."""
+    from src.nadobro.quant.vol_fee_estimator import price_gap, volume_costs
+    from src.nadobro.venue.product_catalog import get_spot_maker_fee_rate
+
+    gap = price_gap(quote)
+    if gap is None:
+        return None
+    taker, builder = resolve_vol_fee_rates(product, network)
+    return volume_costs(target_usd, maker=get_spot_maker_fee_rate(product, network=network),
+                        taker=taker, builder=builder, gap=gap)
+
+
+def dn_round_costs(product: str, network: str, side_usd: float, spot_quote: Optional[dict],
+                   perp_quote: Optional[dict]) -> Optional[Decimal]:
+    """Fees and price gap of one Delta Neutral round. None while a price is missing."""
+    from src.nadobro.config import get_dn_pair
+    from src.nadobro.quant.vol_fee_estimator import DEFAULT_SPOT_TAKER_FEE_RATE, hedge_round_costs, price_gap
+    from src.nadobro.venue.product_catalog import get_product_taker_fee_rate
+
+    spot_gap, perp_gap = price_gap(spot_quote), price_gap(perp_quote)
+    if spot_gap is None or perp_gap is None:
+        return None
+    pair = get_dn_pair(product, network=network) or {}
+    spot_taker, builder = resolve_vol_fee_rates(str(pair.get("spot_symbol") or product), network)
+    perp_taker = get_product_taker_fee_rate(product, network=network) or DEFAULT_SPOT_TAKER_FEE_RATE
+    return hedge_round_costs(side_usd, spot_taker=spot_taker, perp_taker=perp_taker, builder=builder,
+                             spot_gap=spot_gap, perp_gap=perp_gap)
 
 
 # Cap on the auto-derived minimum quote lifetime. Grid's 60s cadence would
@@ -2009,6 +2028,7 @@ def map_strategy_config(
             DEFAULT_BUILDER_FEE_RATE as _VOL_DEFAULT_BUILDER_RATE,
             DEFAULT_SPOT_TAKER_FEE_RATE as _VOL_DEFAULT_TAKER_RATE,
             clamp_margin_usd as _vol_clamp_margin,
+            round_trips as _vol_round_trips,
         )
 
         interval = max(1.0, _f(settings, "interval_seconds", 60))
@@ -2066,7 +2086,10 @@ def map_strategy_config(
             # VOL-LOOP / VOL-NO-CAP: cumulative volume target (0 = single
             # round-trip) and a hard cycle ceiling so the loop can't run away.
             "target_volume_usd": Decimal(str(_f(settings, "target_volume_usd", 0.0))),
-            "max_cycles": int(max(1, _f(settings, "vol_max_cycles", 100))),
+            # Enough for the target the user agreed to: at 100 cycles a $100 order stopped
+            # near $20k of a $100k target. Double, because a cycle can fill in part.
+            "max_cycles": int(max(1, _f(settings, "vol_max_cycles", max(
+                100, 2 * _vol_round_trips(_f(settings, "target_volume_usd", 0.0), vol_notional))))),
             # v3 quoting: passive distance below the touch for the buy
             # (0 = join/improve the best bid — the v2 5bp-under-mid default
             # rested BELOW the best bid on tight books and stalled for hours).

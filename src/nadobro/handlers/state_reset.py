@@ -20,9 +20,7 @@ _TRANSIENT_USER_DATA_KEYS = (
     "pending_alert",
     "pending_strategy_input",
     "pending_bro_input",
-    "pending_copy_wallet",
     "pending_admin_copy_wallet",
-    "pending_copy_exit",
     "pending_referral_claim",
     "wallet_flow",
     "wallet_linked_signer_pk",
@@ -42,7 +40,7 @@ _TRANSIENT_USER_DATA_KEYS = (
 )
 
 # Previews that survive ordinary navigation (the guided trade card owns its own
-# Home/Cancel exits; the Volume fee consent is re-checked at ack time) but are
+# Home/Cancel exits) but are
 # meaningless after a testnet<->mainnet switch. PREVIEW-NETWORK-BIND: every
 # confirm is also bound to its network at confirm time (handlers/
 # network_guard.py), so this clear is hygiene, not the safety control.
@@ -50,7 +48,6 @@ _TRANSIENT_USER_DATA_KEYS = (
 # and the home card's own message key (``home_card.HOME_CARD_KEY``).
 _NETWORK_SWITCH_EXTRA_KEYS = (
     "trade_card_session",
-    "vol_fee_quote",
 )
 
 
@@ -121,8 +118,8 @@ def pause_trade_card_input(context: CallbackContext | None, paused: bool = True)
 # Prompts that take the next message, whatever it is. An alert price became the Alpha
 # Agent's budget, and a typed trade became a wallet address.
 _TYPED_PROMPT_KEYS = (
-    "pending_alert", "pending_question", "pending_bro_input", "pending_copy_wallet",
-    "pending_admin_copy_wallet", "pending_copy_exit", "vault_pending_amount", "x_wait",
+    "pending_alert", "pending_question", "pending_bro_input",
+    "pending_admin_copy_wallet", "vault_pending_amount", "x_wait",
 )
 
 

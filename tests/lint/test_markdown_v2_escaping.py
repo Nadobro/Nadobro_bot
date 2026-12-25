@@ -10,19 +10,13 @@ plain-text fallback in ``_edit_loc``, so the failure is not a dead card — it i
 worse in a quieter way: the user silently gets an unformatted card and nothing
 in the logs says the text was wrong.
 
-Found by exactly this check: the Delta Neutral safety card had shipped an
-unescaped hyphen in "Auto-close on maintenance" (three call sites, present on
-main), so that card had been degrading to plain text.
-
-The strategy cards are rendered for real here rather than parsed as source,
-because the escaping bug that matters is in the *interpolated result*, not in
-any single literal.
+The cards are rendered for real here rather than parsed as source, because the
+escaping bug that matters is in the *interpolated result*, not in any single
+literal. The pages in ``src/nadobro/screens`` are HTML: see ``tests/screens``.
 """
 from __future__ import annotations
 
 import pytest
-
-from src.nadobro.handlers import strategy_handler as sh
 
 # Telegram MarkdownV2 reserved characters.
 SPECIAL = set(r"_*[]()~`>#+-=|{}.!")
@@ -80,29 +74,6 @@ def markdown_v2_errors(text: str) -> list[tuple[int, str, str]]:
     if italic_open:
         errors.append((-1, "_", "unbalanced italic delimiter"))
     return errors
-
-
-# One config per strategy that still has these cards.
-_CONFS = {
-    "vol": {"notional_usd": 100.0, "session_margin_usd": 100.0, "tp_pct": 1.0, "sl_pct": 1.0},
-    "dn": {"notional_usd": 100.0, "fixed_margin_usd": 100.0, "dn_max_drift_pct": 5.0},
-}
-
-
-def _cases():
-    for sid, conf in _CONFS.items():
-        for section, _label in sh._strategy_config_sections(sid):
-            yield sid, section, conf
-
-
-@pytest.mark.parametrize("sid,section,conf", list(_cases()), ids=lambda v: v if isinstance(v, str) else "")
-def test_strategy_config_cards_are_valid_markdown_v2(sid, section, conf):
-    text = sh._strategy_config_section_text(sid, conf, "mainnet", section)
-    errors = markdown_v2_errors(text)
-    assert not errors, (
-        f"{sid}/{section}: {len(errors)} unescaped MarkdownV2 character(s)\n"
-        + "\n".join(f"  {ch!r} at {idx}: …{ctx}…" for idx, ch, ctx in errors[:8])
-    )
 
 
 def test_the_validator_actually_catches_a_bad_string():

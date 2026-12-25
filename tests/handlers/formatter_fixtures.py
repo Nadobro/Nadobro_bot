@@ -318,7 +318,6 @@ LIMIT_CLOSE_FAIL = {
 BALANCE = {"exists": True, "balances": {"0": 2481.09}}
 BALANCE_MISSING = {"exists": False, "balances": {}}
 
-STRATEGY_CONF = {"fixed_margin_usd": 250.0, "dn_hold_seconds": 7200, "dn_cycles": 3, "tp_pct": 1.5, "sl_pct": 0.75}
 
 
 def _network_switch_results():
@@ -372,7 +371,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("managed_agent_enabled", "fmt_managed_agent_enabled", (), {}),
     ("managed_agent_globally_disabled", "fmt_managed_agent_globally_disabled", (), {}),
     ("revoke_card", "fmt_revoke_card", (), {}),
-    ("strategy_hub_intro", "fmt_strategy_hub_intro", (), {}),
     ("wallet_balance_error", "fmt_wallet_balance_error", (), {}),
     ("wallet_revoke_steps_card", "fmt_wallet_revoke_steps_card", (), {}),
 
@@ -431,7 +429,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     # --- strategy / status / ops ---
     ("status_overview__running", "fmt_status_overview", (STATUS_RUNNING, ONBOARDING_DONE), {}),
     ("status_overview__stopped", "fmt_status_overview", (STATUS_STOPPED, ONBOARDING_TODO), {}),
-    ("strategy_update", "fmt_strategy_update", ("dn", "mainnet", STRATEGY_CONF, "dn_hold_seconds"), {}),
     ("ops_overview", "fmt_ops_overview", (STATUS_RUNNING, OPS), {}),
 
     # --- points / referrals ---

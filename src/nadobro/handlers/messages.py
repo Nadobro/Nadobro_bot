@@ -18,15 +18,14 @@ from src.nadobro.notify.alert_service import create_alert
 from src.nadobro.llm.conversation_intent import classify_conversation_intent
 from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_trading_bro_answer
 from src.nadobro.users.settings_service import get_user_settings, update_user_settings
-from src.nadobro.strategy.bot_runtime import start_user_bot
 from src.nadobro.users.onboarding_service import get_resume_step, evaluate_readiness, is_new_onboarding_complete
 from src.nadobro.core.crypto import encrypt_with_server_key
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
 from src.nadobro.handlers.formatters import (
-    alert_target_text, escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
+    alert_target_text, escape_md, format_ai_response, fmt_positions, fmt_trade_preview,
     order_failure_text, fmt_trade_result, fmt_wallet_info, fmt_settings, fmt_portfolio, build_trade_preview_text,
-    fmt_alert_menu_intro, fmt_close_all_confirm, fmt_mode_view, fmt_strategy_hub_intro,
+    fmt_alert_menu_intro, fmt_close_all_confirm, fmt_mode_view,
     fmt_bro_answer_card, fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
@@ -34,7 +33,7 @@ from src.nadobro.handlers.keyboards import (
     trade_direction_kb, trade_order_type_kb, trade_product_reply_kb,
     trade_leverage_reply_kb, trade_size_reply_kb, trade_tpsl_kb,
     trade_tpsl_edit_kb, trade_confirm_reply_kb, SIZE_PRESETS,
-    mode_kb, strategy_hub_kb, wallet_kb, positions_kb,
+    mode_kb, wallet_kb, positions_kb,
     alerts_kb, settings_kb, close_product_kb, confirm_close_all_kb,
     bro_answer_kb, referral_kb, back_kb,
 )
@@ -56,7 +55,7 @@ from src.nadobro.handlers.state_reset import (
     pause_trade_card_input,
 )
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
-from src.nadobro.handlers.taps import market_maker
+from src.nadobro.handlers.taps import bots, market_maker
 from src.nadobro.handlers.taps.router import Tap, typed
 from src.nadobro.handlers.wallet_view import (
     build_wallet_view_payload,
@@ -318,101 +317,6 @@ async def _execute_authorized_action(message, context, telegram_id: int, action_
         )
         return bool(result.get("success")), str(result.get("error", ""))
 
-    if action_type == "start_copy":
-        trader_id = action_data.get("trader_id")
-        budget_usd = float(action_data.get("budget_usd", 100))
-        risk_factor = float(action_data.get("risk_factor", 1.0))
-        max_leverage = float(action_data.get("max_leverage", 10))
-        cumulative_stop_loss_pct = action_data.get("cumulative_stop_loss_pct")
-        cumulative_take_profit_pct = action_data.get("cumulative_take_profit_pct")
-        from src.nadobro.trading.copy_service import (
-            MAX_MARGIN_PER_TRADE,
-            MIN_MARGIN_PER_TRADE,
-            start_copy,
-        )
-        # The copy wizard's own network (PREVIEW-NETWORK-BIND), verified at
-        # confirm. Never resolved here: a payload without it fails closed.
-        network = normalize_network(action_data.get("network"))
-        if network is None:
-            await refuse_message(
-                message,
-                kind="start_copy",
-                built=None,
-                current=None,
-                telegram_id=telegram_id,
-                reply_markup=persistent_menu_kb(),
-            )
-            return False, "copy payload carries no network"
-        if budget_usd < MIN_MARGIN_PER_TRADE:
-            reply = (
-                f"⚠️ Copy trading needs a margin of at least "
-                f"${MIN_MARGIN_PER_TRADE:,.0f}\\."
-            )
-            await _reply_loc(message,
-                reply,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=persistent_menu_kb(),
-            )
-            return False, f"margin below ${MIN_MARGIN_PER_TRADE:,.0f} minimum"
-        # Risk factor scales the per-trade budget slice inside the user's total
-        # allocation, floored at the product's $100 minimum margin.
-        margin_per_trade = max(
-            MIN_MARGIN_PER_TRADE,
-            min(MAX_MARGIN_PER_TRADE, budget_usd, budget_usd * max(risk_factor, 0.1)),
-        )
-        start_kwargs = {
-            "network": network,
-            "margin_per_trade": margin_per_trade,
-            "max_leverage": max_leverage,
-            "total_allocated_usd": budget_usd,
-        }
-        start_kwargs["cumulative_stop_loss_pct"] = float(cumulative_stop_loss_pct or 0.0)
-        start_kwargs["cumulative_take_profit_pct"] = float(cumulative_take_profit_pct or 0.0)
-        ok, msg = await run_blocking(start_copy, telegram_id, trader_id, **start_kwargs)
-        if ok:
-            reply = f"🔁 {escape_md(msg)}"
-        else:
-            reply = f"⚠️ {escape_md(msg)}"
-        await _reply_loc(message,
-            reply,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return bool(ok), "" if ok else str(msg)
-
-    if action_type == "start_strategy":
-        strategy = action_data.get("strategy")
-        product = action_data.get("product")
-        leverage = float(action_data.get("leverage", 3))
-        slippage_pct = float(action_data.get("slippage_pct", 1))
-        direction = str(action_data.get("direction") or "long")
-        start_kwargs = {
-            "direction": direction,
-        }
-        if str(strategy or "").lower() == "vol":
-            # Volume is spot-only; stale NLP payloads may omit vol_market or carry
-            # the retired perp value from older prompts.
-            start_kwargs["vol_market"] = "spot"
-        ok, msg = await run_blocking(
-            start_user_bot,
-            telegram_id,
-            strategy=strategy,
-            product=product,
-            leverage=leverage,
-            slippage_pct=slippage_pct,
-            **start_kwargs,
-        )
-        if ok:
-            reply = f"🚀 {escape_md(msg)}\n\nUse /status to monitor live loop health\\."
-        else:
-            reply = f"❌ {escape_md(msg)}"
-        await _reply_loc(message, 
-            reply,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return bool(ok), "" if ok else str(msg)
-
     await _reply_loc(message, 
         "⚠️ Unknown action\\. Please try again\\.",
         parse_mode=ParseMode.MARKDOWN_V2,
@@ -555,13 +459,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_pending_alert(update, context, telegram_id, text):
         return
 
-    if await _handle_pending_copy_wallet(update, context, telegram_id, text):
-        return
-
     if await _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
-        return
-
-    if await _handle_pending_copy_exit(update, context, telegram_id, text):
         return
 
     relay_result = await relay_user_reply_to_lowiqpts(context, update.effective_chat.id, text)
@@ -683,7 +581,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         "wallet:view",
         "points:view",
         "refer:view",
-        "nav:strategy_hub",
         "alert:menu",
         "settings:view",
         "nav:mode",
@@ -754,11 +651,8 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         return
 
     if callback_data == "nav:strategy_hub":
-        await _reply_loc(update.message, 
-            fmt_strategy_hub_intro(),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(strategy_hub_kb(), lang),
-        )
+        clear_pending_user_state(context, telegram_id)
+        await bots.other_bots(Tap(telegram_id, context, "vol", message=update.message))
         return
 
     if callback_data == "wallet:view":
@@ -1833,82 +1727,23 @@ def _is_chat_command(text: str, network: str) -> bool:
 
 
 async def _handle_pending_strategy_input(update, context, telegram_id, text):
+    """A number for a question of the old setup cards: the page of today shows what is saved."""
     pending = context.user_data.get("pending_strategy_input")
     if not pending:
         pending = await run_blocking(load_strategy_pending_input, int(telegram_id))
-        if pending:
-            context.user_data["pending_strategy_input"] = pending
     if not pending:
         return False
-
-    strategy = pending.get("strategy")
-    field = pending.get("field")
-    section = pending.get("section")
-    from src.nadobro.strategy.engine_runtime import running_terms
-    from src.nadobro.handlers.strategy_handler import (
-        _LIMITS, _QUESTIONS, _WHOLE, _conf_for_card, _next_start_note, _vol_exits_usd, _vol_live_exits_note,
-        _vol_run_margin_usd, _zero_turns_it_off,
-    )
-
-    if field not in _QUESTIONS.get(strategy, {}):
-        context.user_data.pop("pending_strategy_input", None)
-        await run_blocking(clear_strategy_pending_input, int(telegram_id))
-        if strategy not in MARKET_MAKING_STRATEGIES or not re.fullmatch(r"\$?\d[\d.,]*\s*%?", text.strip()):
-            return False
-        # The question came from a screen that is gone. The new one shows what is saved.
-        await market_maker.old_button(Tap(telegram_id, context, "mm", message=update.message), "input", strategy)
-        return True
-
-    try:
-        value = float(text.strip().removesuffix("%" if field.endswith("_pct") else ""))   # "5%" is 5
-        if not math.isfinite(value):     # "nan" passes every range check below
-            raise ValueError(text)
-    except (TypeError, ValueError):
-        _cmd_user = await run_blocking(get_user, telegram_id)
-        _cmd_net = _cmd_user.network_mode.value if _cmd_user else "mainnet"
-        if await run_blocking(_is_chat_command, str(text or "").strip(), _cmd_net):
-            await leave_strategy_prompt(context, telegram_id)
-            return False
-        await _reply_loc(update.message,
-            "⚠️ Invalid value\\. Please enter a number\\. Example: `1\\.2`",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-        return True
-
-    lo, hi = _LIMITS[strategy][field]
-    if (value < lo or value > hi) and not _zero_turns_it_off(strategy, field, value):
-        await _reply_loc(update.message,
-            f"⚠️ Value out of range\\. Allowed: {escape_md(str(lo))} to {escape_md(str(hi))}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-        return True
-
-    def _mutate(s):
-        strategies = s.setdefault("strategies", {})
-        cfg = strategies.setdefault(strategy, {})
-        cfg[field] = int(value) if field in _WHOLE else value
-
-    network, settings = update_user_settings(telegram_id, _mutate)
-    conf = _conf_for_card(settings, strategy, context)
     context.user_data.pop("pending_strategy_input", None)
     await run_blocking(clear_strategy_pending_input, int(telegram_id))
-    continue_callback = f"strategy:config:{strategy}"
-    if section:
-        continue_callback = f"strategy:config_section:{strategy}:{section}"
-    running = await run_blocking(running_terms, telegram_id, network, strategy)
-    exits = ""
-    if strategy == "vol" and field in ("sl_pct", "tp_pct"):
-        exits = "\n\n" + _vol_exits_usd(
-            _vol_run_margin_usd(conf), conf["sl_pct"], conf.get("tp_pct") or 0.0
-        ) + _vol_live_exits_note(field, conf, running)
-    await _reply_loc(update.message, 
-        fmt_strategy_update(strategy, network, conf, field) + exits + _next_start_note(field, value, running),
-        parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("⚙️ Continue Editing", callback_data=continue_callback)],
-            [InlineKeyboardButton("🧠 Strategy Lab", callback_data="nav:strategy_hub")],
-        ]),
-    )
+    strategy = pending.get("strategy")
+    if not re.fullmatch(r"\$?\d[\d.,]*\s*%?", text.strip()):
+        return False
+    if strategy in ("vol", "dn"):
+        await bots.open_setup(Tap(telegram_id, context, strategy, message=update.message), strategy)
+    elif strategy in MARKET_MAKING_STRATEGIES:
+        await market_maker.old_button(Tap(telegram_id, context, "mm", message=update.message), "input", strategy)
+    else:
+        return False
     return True
 
 
@@ -2326,45 +2161,6 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
     return False
 
 
-async def _handle_pending_copy_wallet(update, context, telegram_id, text):
-    if not context.user_data.get("pending_copy_wallet"):
-        return False
-    context.user_data.pop("pending_copy_wallet", None)
-
-    import re
-    wallet = text.strip()
-    if not re.match(r'^0x[0-9a-fA-F]{40}$', wallet):
-        await _reply_loc(update.message,
-            "⚠️ Invalid wallet address\\. Must be 42 characters starting with `0x`\\.\n\nPlease try again from the Copy Trading menu\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return True
-
-    from src.nadobro.trading.copy_service import add_trader
-    ok, msg, trader_id = add_trader(
-        wallet,
-        label=wallet[:10],
-        is_curated=False,
-        owner_user_id=int(telegram_id),
-    )
-    if ok and trader_id:
-        from src.nadobro.handlers.keyboards import copy_trader_preview_kb
-        wallet_snip = wallet[:6] + "..." + wallet[-4:]
-        await _reply_loc(update.message,
-            f"✅ {escape_md(msg)}\n\nWallet: `{escape_md(wallet_snip)}`\n\nTap Start Copying to configure your copy settings\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=copy_trader_preview_kb(trader_id),
-        )
-    else:
-        await _reply_loc(update.message,
-            f"⚠️ {escape_md(msg)}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-    return True
-
-
 async def _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
     if not context.user_data.get("pending_admin_copy_wallet"):
         return False
@@ -2394,43 +2190,6 @@ async def _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
         f"{prefix} {escape_md(msg)}",
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=persistent_menu_kb(),
-    )
-    return True
-
-
-async def _handle_pending_copy_exit(update, context, telegram_id, text):
-    """A typed SL or TP percentage for one running copy (armed by copy:exits)."""
-    pending = context.user_data.get("pending_copy_exit")
-    if not pending:
-        return False
-    try:
-        pct = float(text.strip().removesuffix("%"))
-    except ValueError:
-        if await run_blocking(_is_chat_command, text, "mainnet"):
-            context.user_data.pop("pending_copy_exit", None)
-            return False
-        await _reply_loc(update.message,
-            "⚠️ Invalid value\\. Please enter a number\\. Example: `1\\.2`",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-        return True
-
-    from src.nadobro.handlers.copy_handler import copy_exits_text
-    from src.nadobro.handlers.keyboards import copy_dashboard_kb, copy_exits_kb
-    from src.nadobro.trading.copy_service import get_user_copies, set_copy_exit
-
-    mirror_id = pending["mirror_id"]
-    ok, msg = await run_blocking(set_copy_exit, telegram_id, mirror_id, pending["field"], pct)
-    mirrors = await run_blocking(get_user_copies, telegram_id)
-    copy = next((m for m in mirrors if m["mirror_id"] == mirror_id and not m["stop_requested"]), None)
-    if ok or copy is None:       # a wrong number may be typed again
-        context.user_data.pop("pending_copy_exit", None)
-    note = f"{'✅' if ok else '⚠️'} {escape_md(msg)}"
-    await _reply_loc(update.message,
-        f"{note}\n\n{copy_exits_text(copy)}" if ok and copy else note,
-        parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=copy_exits_kb(copy) if ok and copy else (
-            None if copy else copy_dashboard_kb(mirrors, lang=get_active_language())),
     )
     return True
 

@@ -1373,24 +1373,6 @@ def fmt_referral_dashboard(payload: dict) -> str:
     )
 
 
-def fmt_strategy_hub_intro() -> str:
-    return "\n\n".join(
-        [
-            _ui_header("Nadobro Strategy Lab", icon="🧠"),
-            md2_rule(),
-            _ui_section(
-                "How it works",
-                [
-                    "├ Pick a strategy and I'll open its cockpit",
-                    "├ Tune the parameters \\(safe defaults are already in\\)",
-                    "└ Launch with a pre\\-trade readout so nothing's a surprise",
-                ],
-            ),
-            _ui_footer_hint("Pick one below\\."),
-        ]
-    )
-
-
 def fmt_stop_all_result(ok: bool, backend_msg: str, hint: str) -> str:
     """Stop\\_all command reply (MarkdownV2)."""
     icon = "🛑" if ok else "⚠️"
@@ -1776,6 +1758,18 @@ def _fmt_signed_usd(value: float | int | None) -> str:
     return "$0.00"
 
 
+def _dn_limits_line(conf: dict) -> str:
+    """Delta Neutral's stop loss and take profit, in percent and in dollars of its size."""
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct, session_margin_usd
+
+    size = session_margin_usd(conf, "dn")
+    sl, tp = effective_sl_tp_pct("dn", conf)
+    return _loc("Stop loss: *{sl}* · Take profit: *{tp}*").format(
+        sl=escape_md(f"{sl:g}% (-${size * sl / 100.0:,.2f})" if sl > 0 else _loc("off")),
+        tp=escape_md(f"{tp:g}% (+${size * tp / 100.0:,.2f})" if tp > 0 else _loc("off")),
+    )
+
+
 def fmt_status_overview(status: dict, onboarding: dict):
     running = status.get("running")
     complete = onboarding.get("onboarding_complete")
@@ -2063,9 +2057,7 @@ def fmt_status_overview(status: dict, onboarding: dict):
             f"{_loc('Hold')}: *{escape_md(hold_lbl)}* \\| "
             f"{_loc('Cycles')}: *{escape_md(cycles_lbl)}*"
         )
-        from src.nadobro.handlers.strategy_handler import dn_limits_line    # it imports this module
-
-        lines.append(dn_limits_line({**status, "fixed_margin_usd": status.get("dn_size_usd")}))
+        lines.append(_dn_limits_line({**status, "fixed_margin_usd": status.get("dn_size_usd")}))
         if funding_earned is not None:
             lines.append(
                 f"{_loc('Funding earned')}: *{escape_md(_fmt_signed_usd(float(funding_earned)))}* \\| "
@@ -2304,49 +2296,3 @@ def fmt_ops_overview(status: dict, ops: dict) -> str:
             )
 
     return "\n".join(lines)
-
-
-# The settings a user can type, as (name shown, kind of value). ``*_off``: a stored 0 is off.
-_STRATEGY_SETTINGS = {
-    "session_margin_usd": ("Session margin", "usd"),
-    "fixed_margin_usd": ("Size (per leg)", "usd"),
-    "target_volume_usd": ("Target volume", "usd"),
-    "tp_pct": ("TP", "pct_off"),
-    "sl_pct": ("SL", "pct_off"),
-    "dn_hold_seconds": ("Minimum hold", "hold"),
-    "dn_cycles": ("Cycles", "count"),
-}
-
-
-def _strategy_setting_line(conf: dict, field: str) -> str:
-    """``Size (per leg): $100.00`` for one stored setting, escaped, in the user's language."""
-    from src.nadobro.handlers.strategy_handler import _fmt_hold_duration     # it imports this module
-
-    label, kind = _STRATEGY_SETTINGS[field]
-    value = float(conf.get(field) or 0.0)
-    if kind == "pct_off":
-        shown = f"{value:.2f}%" if value else _loc("off")
-    elif kind == "hold":
-        shown = _fmt_hold_duration(int(value))
-    else:
-        shown = f"${value:,.2f}" if kind == "usd" else f"{value:.0f}"
-    return f"{_loc_md(label)}: {escape_md(shown)}"
-
-
-def fmt_strategy_update(strategy: str, network: str, conf: dict, field: str) -> str:
-    """Reply to a typed setting of Volume or Delta Neutral: the one that changed, then the
-    others that ITS engine reads. ``field`` is the key the user just set."""
-    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS, effective_sl_tp_pct
-
-    values = {"dn_hold_seconds": 3600, "dn_cycles": 1, **SETTINGS_STRATEGY_DEFAULTS[strategy], **conf}
-    values["sl_pct"], values["tp_pct"] = effective_sl_tp_pct(strategy, values)
-    shown = ["session_margin_usd", "target_volume_usd", "tp_pct", "sl_pct"]
-    if strategy == "dn":
-        shown = ["fixed_margin_usd", "dn_hold_seconds", "dn_cycles", "tp_pct", "sl_pct"]
-        values["fixed_margin_usd"] = values.get("fixed_margin_usd") or values["notional_usd"]
-    changed = _strategy_setting_line(values, field)
-    lines = [f"*{changed}*"] + [line for key in shown if (line := _strategy_setting_line(values, key)) != changed]
-    return (
-        f"✅ *{escape_md(strategy.upper())} {_loc_md('updated')}* \\({escape_md(network.upper())}\\)\n\n"
-        + "\n".join(lines)
-    )

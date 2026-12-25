@@ -106,7 +106,6 @@ class WalletOnboardingFlowTests(unittest.TestCase):
                 "pending_strategy_input": {"strategy": "grid", "field": "spread_bp"},
                 "pending_bro_input": {"field": "tp_sl"},
                 "trade_flow": {"state": "size"},
-                "pending_copy_wallet": True,
                 "pending_admin_copy_wallet": True,
                 "vault_pending_amount": "deposit",
             }

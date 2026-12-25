@@ -23,7 +23,6 @@ from src.nadobro.models.database import (
     get_active_copy_traders,
     get_curated_copy_traders,
     deactivate_copy_trader,
-    clear_saved_copy_trader_selections,
     get_copy_mirror,
     stop_copy_mirror,
     request_copy_mirror_stop,
@@ -345,7 +344,7 @@ def _short_wallet(address) -> str:
     return f"{text[:6]}...{text[-4:]}" if len(text) > 12 else text
 
 
-def _on_other_wallet(user_id: int, recorded) -> bool:
+def on_other_wallet(user_id: int, recorded) -> bool:
     """Whether ``recorded`` (a mirror's wallet) is not the one linked now. Compares the
     main address, never the signer: a new key for the same wallet is the same wallet.
     Nothing recorded (older rows) is unknown: False. Raises when the user is unreadable."""
@@ -361,7 +360,7 @@ def _end_if_wallet_changed(mirror: dict) -> Optional[str]:
     """End a mirror whose wallet is no longer linked: nothing is sent, no PnL is booked.
     Returns the message for the user, or None when the wallet is still the right one."""
     user_id, wallet = mirror["user_id"], mirror.get("follower_address")
-    if not _on_other_wallet(user_id, wallet):
+    if not on_other_wallet(user_id, wallet):
         return None
     mirror_id = int(mirror["id"])
     left = []
@@ -514,16 +513,6 @@ def remove_trader(trader_id: int, requester_user_id: int | None = None, is_admin
         )
     deactivate_copy_trader(trader_id)
     return True, f"Trader {label} removed. {stopped} mirror(s) stopped.{notes}"
-
-
-def clear_saved_copy_traders(telegram_id: int) -> tuple[int, int]:
-    """Clear only dormant personal selections, never active copy exposure.
-
-    This is intentionally separate from ``remove_trader``: removing a trader
-    stops and flattens mirrors, while the user-facing clear button is a safe
-    housekeeping action for abandoned selections.
-    """
-    return clear_saved_copy_trader_selections(int(telegram_id))
 
 
 def start_copy(
@@ -787,7 +776,7 @@ def resume_copy(telegram_id: int, mirror_id: int) -> tuple[bool, str]:
     if is_trading_paused():
         return False, "Trading is temporarily paused by admin controls."
     wallet = mirror.get("follower_address")
-    if _on_other_wallet(telegram_id, wallet):
+    if on_other_wallet(telegram_id, wallet):
         return False, _user_text(
             telegram_id,
             "This copy was started on wallet {wallet} and a different wallet is linked now. "
@@ -875,10 +864,14 @@ def get_user_copies(telegram_id: int, network: str = None) -> list[dict]:
             ),
             "strategy_session_id": m.get("strategy_session_id"),
             "open_positions": len(open_positions),
+            # The fee of closing them now, as the SL and TP rail counts it.
+            "close_fee_usd": close_fee_rate() * sum(
+                float(p.get("size") or 0.0) * float(p.get("entry_price") or 0.0) for p in open_positions or []),
             "paused": bool(m.get("paused")),
             "stop_requested": bool(m.get("stop_requested")),
             "network": m.get("network", "mainnet"),
             "created_at": m.get("created_at"),
+            "checked_at": m.get("last_rail_checked_at"),      # when the open part was last valued
         })
     return result
 
@@ -892,7 +885,7 @@ def _flatten_mirror_positions(
 ) -> tuple[int, float, float, list[str]]:
     """Close every tracked copy. ``venue``: the positions read of this poll, if there is one."""
     mirror = get_copy_mirror(mirror_id) or {}
-    if _on_other_wallet(user_id, mirror.get("follower_address")):
+    if on_other_wallet(user_id, mirror.get("follower_address")):
         # Re-linked since the caller looked; the next poll ends the mirror.
         return 0, 0.0, 0.0, ["a different wallet is linked now — nothing was closed"]
     session_id = mirror.get("strategy_session_id")
@@ -954,9 +947,6 @@ def get_available_traders(user_id: int | None = None) -> list[dict]:
             "label": t.get("label") or t["wallet_address"][:10],
             "is_curated": t.get("is_curated", False),
             "owner_user_id": t.get("owner_user_id"),
-            # Snapshot of public leader performance at selection time. It is
-            # deliberately separate from get_trader_stats(), which is the
-            # viewer's own copy result and must stay private.
             "leader_pnl_usd": t.get("total_pnl_usd"),
             "leader_volume_usd": t.get("total_volume_usd"),
             "leader_win_rate": t.get("win_rate"),
@@ -969,103 +959,6 @@ def get_available_traders(user_id: int | None = None) -> list[dict]:
         }
         for t in traders
     ]
-
-
-def get_trader_stats(trader_id: int, user_id: int | None = None) -> dict:
-    """Aggregate display metrics for a copy trader across active mirrors.
-
-    ``user_id`` scopes the aggregation to THAT user's mirrors — the hub and
-    preview must show each viewer their own results with a trader, never a
-    pool of every follower's PnL (curated traders are shared; results are
-    not). ``None`` keeps the global aggregate for admin/ops callers.
-    """
-    mirrors = get_mirrors_for_trader(trader_id) or []
-    if user_id is not None:
-        mirrors = [m for m in mirrors if int(m.get("user_id") or 0) == int(user_id)]
-    stats = {
-        "pnl_usd": 0.0,
-        "volume_usd": 0.0,
-        "win_rate": 0.0,
-        "total_trades": 0,
-        "filled": 0,
-        "failed": 0,
-    }
-    if not mirrors:
-        return stats
-
-    # v2 accounting: the legacy copy_trades table (Hyperliquid-era) is never
-    # written by this path, so aggregate from what the mirrors actually track —
-    # derived realized PnL net of fees, execution volume, and closed copy
-    # positions (win = positive derived PnL on the closed row).
-    from src.nadobro.db import query_all as _query_all
-
-    for mirror in mirrors:
-        mirror_id = int(mirror.get("id") or 0)
-        if mirror_id <= 0:
-            continue
-        stats["pnl_usd"] += (
-            float(mirror.get("cumulative_pnl") or 0.0)
-            - float(mirror.get("cumulative_fees_usd") or 0.0)
-        )
-        stats["volume_usd"] += float(mirror.get("cumulative_volume_usd") or 0.0)
-        try:
-            rows = _query_all(
-                """SELECT pnl FROM copy_positions
-                   WHERE mirror_id = %s AND status = 'closed'""",
-                (mirror_id,),
-            ) or []
-        except Exception:  # policy: degrade-ok(stats query; dashboard tolerates undercount)
-            rows = []
-        for r in rows:
-            stats["total_trades"] += 1
-            stats["filled"] += 1
-            if float(r.get("pnl") or 0.0) > 0:
-                stats["wins"] = stats.get("wins", 0) + 1
-
-    if stats["total_trades"] > 0:
-        stats["win_rate"] = (stats.get("wins", 0) / stats["total_trades"]) * 100.0
-    return stats
-
-
-def get_trader_preview(trader_id: int, network: str = "mainnet", requester_user_id: int | None = None) -> dict:
-    trader = get_copy_trader(trader_id)
-    if not trader:
-        return {"found": False}
-    owner_id = trader.get("owner_user_id")
-    if owner_id is not None and (requester_user_id is None or int(owner_id) != int(requester_user_id)):
-        return {"found": False}
-    wallet = str(trader.get("wallet_address") or "")
-    # NO_ORDERS_AUDIT-FIX-R6b: cached.
-    from src.nadobro.venue.nado_client import get_or_create_readonly_client
-    client = get_or_create_readonly_client(wallet, network)
-    try:
-        positions = client.get_all_positions() or []
-    except Exception as exc:  # DENIED-vs-EMPTY: an unreadable book is UNKNOWN, never a flat preview
-        logger.warning("copy preview: leader positions unavailable trader=%s: %s", trader_id, exc)
-        return {"found": False, "error": "leader positions unavailable right now — please retry"}
-    balance = client.get_balance() or {}
-    balances = balance.get("balances", {}) or {}
-    usdt_balance = float(balances.get(0, balances.get("0", 0.0)) or 0.0)
-    total_notional = 0.0
-    for pos in positions:
-        try:
-            size = abs(float(pos.get("amount", 0) or 0.0))
-            entry = float(
-                pos.get("entry_price") or pos.get("avg_entry_price")
-                or pos.get("price") or 0.0
-            )
-            total_notional += size * entry
-        except Exception:  # policy: degrade-ok(malformed position row; preview tolerates undercount)
-            continue
-    return {
-        "found": True,
-        "wallet": wallet,
-        "label": trader.get("label") or wallet[:10],
-        "equity_usd": usdt_balance,
-        "open_positions": len([p for p in positions if abs(float(p.get("amount", 0) or 0.0)) > 0]),
-        "gross_notional_usd": total_notional,
-        "network": network,
-    }
 
 
 # ─── Position Monitoring Loop ─────────────────────────────────
@@ -1309,7 +1202,7 @@ async def _poll_all_mirrors():
                 continue
             await _resolve_pending_maker_opens_for_mirror(mirror)
             if any(o["mirror_id"] == mirror_id for o in list(_ROW_ORDERS.values())) and not await run_blocking(
-                _on_other_wallet, mirror["user_id"], mirror.get("follower_address")
+                on_other_wallet, mirror["user_id"], mirror.get("follower_address")
             ):
                 rows = {cp["product_id"]: cp for cp in await run_blocking(get_open_copy_positions, mirror_id) or []}
                 client, venue = await run_blocking(
@@ -2749,7 +2642,7 @@ async def _resolve_pending_maker_opens_for_mirror(mirror: dict) -> bool:
             continue
         pid = key[1]
         wallet = pending.get("follower_address") or mirror.get("follower_address")
-        if await run_blocking(_on_other_wallet, user_id, wallet):
+        if await run_blocking(on_other_wallet, user_id, wallet):
             # The order is on a wallet this key cannot act for.
             await run_blocking(_pop_pending_maker_open, mirror_id, pid)
             await _tell_open_unresolved(user_id, pending, pid, wallet)

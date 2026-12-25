@@ -2867,18 +2867,43 @@ def test_the_margin_the_user_chose_is_the_one_deployed_and_measured(strategy):
     assert effective_sl_tp_pct(strategy, conf)[0] == 5.0
 
 
-def test_only_dn_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero():
+def test_only_dn_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero(monkeypatch):
     """Exactly 0 is "off" on Delta Neutral and on Volume's take profit (both off by
     default); everything else keeps its minimum. A Volume run always has a stop loss.
     The Market Maker's own pages: tests/handlers/test_market_maker_taps.py."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
+    import asyncio
+    from types import SimpleNamespace
 
-    for field in ("sl_pct", "tp_pct"):
-        assert _zero_turns_it_off("dn", field, 0.0)
-        assert not _zero_turns_it_off("dn", field, 0.01)
-    assert _zero_turns_it_off("vol", "tp_pct", 0.0) and not _zero_turns_it_off("vol", "sl_pct", 0.0)
-    assert not _zero_turns_it_off("dn", "fixed_margin_usd", 0.0)
+    _needs_the_handlers()
+    from src.nadobro.handlers.taps import bots
+
+    saved, asked = [], []
+
+    async def _open(_t, _strategy, **_k):
+        return SimpleNamespace(margin=200.0)
+
+    async def _save(_t, _s, **values):
+        saved.append(values)
+
+    async def _shown(*_a, **_k):
+        return None
+
+    async def _ask(_t, strategy, what):
+        asked.append((strategy, what))
+
+    for name, fake in (("_open", _open), ("_save", _save), ("open_setup", _shown), ("ask", _ask)):
+        monkeypatch.setattr(bots, name, fake)
+
+    def answer(strategy, what, value):
+        saved.clear(), asked.clear()
+        asyncio.run(bots.set_exit(None, strategy, what, value, percent=True))
+        assert bool(saved) != bool(asked)
+        return saved[0] if saved else None
+
+    for what, field in (("sl", "sl_pct"), ("tp", "tp_pct")):
+        assert answer("dn", what, 0.0) == {field: 0.0}
+        assert answer("dn", what, 0.01) is None
+    assert answer("vol", "tp", 0.0) == {"tp_pct": 0.0} and answer("vol", "sl", 0.0) is None
     assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
 

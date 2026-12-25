@@ -1,15 +1,14 @@
 """Volume Bot (spot, v4 taker) fee estimation — pure math, no venue calls.
 
-The user agrees to real charges off this output, so the contract is strict:
-never under-quote. Every rate is resolved live-first with a measured fallback,
-and the caller is told which basis was used so the card can say so.
+The user agrees to real charges off this output. The rates come from the venue
+with a measured fallback (``engine_runtime.resolve_vol_fee_rates``).
 
 Volume accounting (the reason this is a clean product, not a 2x guess):
 ``VolumeBotController`` books BOTH legs into ``session_volume_usd`` — the buy
 notional at fill and the sell notional at close. So the user's target volume
 is exactly the fee-bearing notional::
 
-    fee = target_volume_usd x (venue_taker_rate + builder_rate)
+    cost at once = target_volume_usd x (venue_taker_rate + builder_rate + price gap / 2)
 
 Doubling that (once per leg) would double-count; using only the sell leg would
 halve it. See docs/volume_bot_taker_v4.md.
@@ -85,95 +84,53 @@ def clamp_margin_usd(value: object) -> Decimal:
 
 
 @dataclass(frozen=True)
-class VolFeeEstimate:
-    """What the user is agreeing to when they press Start."""
+class VolumeCosts:
+    """What a Volume run costs for its whole target, in dollars. The setup, the review the
+    user agrees to and the stored agreement all show these numbers."""
 
-    margin_usd: Decimal
-    target_volume_usd: Decimal
-    taker_fee_rate: Decimal          # venue, per leg, as a fraction
-    builder_fee_rate: Decimal        # builder, per leg, as a fraction
-    rate_source: str                 # "venue" | "measured_default"
-
-    @property
-    def total_rate(self) -> Decimal:
-        """All-in cost per unit of traded notional (venue + builder)."""
-        return self.taker_fee_rate + self.builder_fee_rate
-
-    @property
-    def total_rate_bp(self) -> Decimal:
-        return self.total_rate * Decimal(10000)
-
-    @property
-    def estimated_fee_usd(self) -> Decimal:
-        """Fees for the whole run.
-
-        Both legs count toward ``session_volume_usd``, so the target volume IS
-        the fee-bearing notional — no per-leg multiplier.
-        """
-        if self.target_volume_usd <= 0:
-            return Decimal(0)
-        return self.target_volume_usd * self.total_rate
-
-    @property
-    def estimated_cycles(self) -> int:
-        """Round trips needed: each cycle trades ~margin on the buy and ~margin
-        on the sell, i.e. ~2x margin of counted volume."""
-        if self.margin_usd <= 0 or self.target_volume_usd <= 0:
-            return 0
-        cycles = self.target_volume_usd / (self.margin_usd * Decimal(2))
-        # Round UP: a partial final cycle still trades and still pays fees.
-        # ROUND_CEILING explicitly — Decimal's // truncates toward zero, so the
-        # usual -(-x // 1) ceil idiom silently under-counts here.
-        return int(cycles.to_integral_value(rounding=ROUND_CEILING))
-
-    @property
-    def fee_pct_of_margin(self) -> Decimal:
-        """Total fees as a % of the margin at risk — the number that tells a
-        user whether the run is affordable at their size."""
-        if self.margin_usd <= 0:
-            return Decimal(0)
-        return self.estimated_fee_usd / self.margin_usd * Decimal(100)
+    waiting: Decimal                 # every order rests and fills as maker
+    at_once: Decimal                 # every order crosses: taker fee and half the price gap
+    nadobro: Decimal                 # Nadobro's part of both
 
 
-def estimate_vol_fees(
-    *,
-    margin_usd: object,
-    target_volume_usd: object,
-    taker_fee_rate: Optional[object] = None,
-    builder_fee_rate: Optional[object] = None,
-) -> VolFeeEstimate:
-    """Build the estimate the agreement card renders.
+_CENT = Decimal("0.01")
 
-    ``taker_fee_rate`` is the venue rate when the caller resolved one from the
-    product catalog; ``None`` (or a non-positive value) falls back to the
-    measured production default and marks the source accordingly, so the card
-    can be honest about the basis.
-    """
-    resolved_taker = _dec(taker_fee_rate, "0") if taker_fee_rate is not None else Decimal(0)
-    if resolved_taker > 0:
-        source = "venue"
-    else:
-        resolved_taker = DEFAULT_SPOT_TAKER_FEE_RATE
-        source = "measured_default"
 
-    resolved_builder = (
-        _dec(builder_fee_rate, "0") if builder_fee_rate is not None
-        else DEFAULT_BUILDER_FEE_RATE
+def price_gap(quote: Optional[dict]) -> Optional[Decimal]:
+    """(ask - bid) / mid of a ``{"bid", "ask"}`` quote. None without a live price."""
+    bid, ask = _dec((quote or {}).get("bid")), _dec((quote or {}).get("ask"))
+    if bid <= 0 or not bid <= ask < 2 * bid:
+        return None
+    return (ask - bid) * 2 / (ask + bid)
+
+
+def volume_costs(target_usd: object, *, maker: object, taker: object, builder: object, gap: Decimal) -> VolumeCosts:
+    """``target_usd`` is the traded amount of both legs, so no rate counts twice (module docstring)."""
+    target, share = max(Decimal(0), _dec(target_usd)), max(Decimal(0), _dec(builder))
+    taker_rate = _dec(taker)
+    if taker_rate <= 0:
+        taker_rate = DEFAULT_SPOT_TAKER_FEE_RATE     # never quote a free trade
+    maker_rate = DEFAULT_MAKER_FEE_RATE if maker is None else _dec(maker)
+    return VolumeCosts(
+        waiting=max(Decimal(0), target * (maker_rate + share)).quantize(_CENT),
+        at_once=(target * (taker_rate + share + gap / 2)).quantize(_CENT),
+        nadobro=(target * share).quantize(_CENT),
     )
-    if resolved_builder < 0:
-        resolved_builder = Decimal(0)
 
-    target = _dec(target_volume_usd, "0")
-    if target < 0:
-        target = Decimal(0)
 
-    return VolFeeEstimate(
-        margin_usd=clamp_margin_usd(margin_usd),
-        target_volume_usd=target,
-        taker_fee_rate=resolved_taker,
-        builder_fee_rate=resolved_builder,
-        rate_source=source,
-    )
+def hedge_round_costs(side_usd: object, *, spot_taker: object, perp_taker: object, builder: object,
+                      spot_gap: Decimal, perp_gap: Decimal) -> Decimal:
+    """Opening and closing both sides of a hedge of ``side_usd``: four market orders."""
+    fees = 2 * (_dec(spot_taker) + _dec(perp_taker) + 2 * max(Decimal(0), _dec(builder)))
+    return (_dec(side_usd) * (fees + spot_gap + perp_gap)).quantize(_CENT)
+
+
+def round_trips(target_usd: object, order_usd: object) -> int:
+    """Each one trades the order size twice. A last partial one still trades and still pays."""
+    target, order = _dec(target_usd), _dec(order_usd)
+    if target <= 0 or order <= 0:
+        return 0
+    return int((target / (2 * order)).to_integral_value(rounding=ROUND_CEILING))
 
 
 def taker_breakeven_price(

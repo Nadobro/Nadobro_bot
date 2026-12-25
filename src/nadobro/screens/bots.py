@@ -6,27 +6,30 @@ again from the current values with the function named here. If it differs, start
 and draw the review again. The last value of x:vol:go and x:dn:go is the quoted cost or
 result, which moves with the market: compare that one with a margin, the rest exactly.
 
-  x:vol:sl                     ask for Volume's stop loss: volume_stop_loss + a typed dollar amount
-  x:vol:sl:<usd>               save it as dollars (sl_pct = usd / per order * 100), then volume
+  x:vol:<sl|tp>                ask for Volume's stop loss or take profit: its page + a typed dollar amount
+  x:vol:<sl|tp>:<usd>          save it (percent = usd / per order * 100), then volume. tp:0 = none
   x:vol:go:<n>:<values>        volume_start_action  record the fee consent, start Volume
   x:vol:stop:<n>:<run>         volume_stop (a review, stops nothing)
   x:vol:stopok:<n>:<run>       stop that run: cancel its orders, sell what it bought
   x:dn:time                    ask for the time limit: dn_time_limit + typed hours
+  x:dn:<sl|tp>[:<usd>]         the same for Delta Neutral, a percent of one side. 0 = none
   x:dn:review:<n>              read fresh figures, then dn_review
   x:dn:go:<n>:<values>         dn_start_action      start Delta Neutral
   x:dn:stop:<n>:<run>          dn_stop (a review, stops nothing)
   x:dn:stopok:<n>:<run>        stop that run: close both sides
   x:dn:close:<n>:<market>:<side>:<size>   the close review for the side that is still open
   x:copy:setup                 draw copy_setup again and drop a waiting typed value
-  x:copy:<total|trade|lev|sl>  ask for one value: its page + a typed number
-  x:copy:<field>:<value>       save it in the open setup, then copy_setup. sl:0 = no stop loss
+  x:copy:who                   copy_who, also beside running copies
+  x:copy:<total|trade|lev|sl|tp>  ask for one value: its page + a typed number
+  x:copy:<field>:<value>       save it in the open setup, then copy_setup. sl:0 and tp:0 = none
   x:copy:go:<n>:<values>       copy_start_action    start copying with these limits
   x:copy:run:<id>              copy_running or copy_paused for that copy
   x:copy:set:<id>              copy_settings
+  x:copy:exit:<n>:<id>:<sl|tp>[:<usd>]  the stop loss or take profit of that running copy. 0 = none
+  x:copy:pause:<n>:<id>        pause that copy
   x:copy:resume:<n>:<id>       resume that copy: it opens and closes trades again
   x:copy:stop:<n>:<id>         copy_stop (a review, stops nothing)
-  x:copy:stopok:<n>:<id>:<open>  stop that copy and close its positions. More open now
-                               than shown: draw the review again
+  x:copy:stopok:<n>:<id>       stop that copy and close its positions, however many there are by now
 """
 from __future__ import annotations
 
@@ -62,8 +65,10 @@ SIDE_SIZES = (200, 500, 1000, 2000)
 HOLD_HOURS = (1, 4, 8, 24)
 ROUNDS = (1, 2, 3, 5)
 COPY_TOTALS = (250, 500, 1000, 2500)
-COPY_TRADES = (50, 100, 250, 500)
+COPY_TRADES = (100, 250, 500, 1000)
 COPY_STOPS = (50, 100, 250)
+COPY_PROFITS = (100, 250, 500, 1000)
+DN_EXIT_PERCENTS = (2, 5, 10, 20)  # of one side
 COPY_LEVERAGES = (3, 5, 10, 20)
 
 
@@ -77,6 +82,8 @@ class VolumeSetup:
     fast: bool
     cost_waiting: object       # dollars for the whole target
     cost_at_once: object
+    take_profit: object = 0    # dollars, positive. 0 = none, None = unknown
+    smallest: object = None    # the smallest order that Nado takes and that can be sold again
 
 
 @dataclass(frozen=True)
@@ -87,6 +94,10 @@ class DnSetup:
     funding: object            # one round, signed: negative when the short pays
     costs: object              # one round, positive
     rounds: int = 1
+    stop_loss: object = 0      # dollars, positive. 0 = none, None = unknown
+    take_profit: object = 0
+    smallest: object = None    # the smallest side that Nado takes and that can be closed again
+    minimum: object = None     # Nado's own minimum: below it nothing starts
 
 
 @dataclass(frozen=True)
@@ -96,6 +107,23 @@ class CopySetup:
     per_trade: object
     leverage: object
     stop_loss: object          # dollars, positive. 0 = no stop loss, None = unknown
+    take_profit: object = 0    # the same
+
+
+@dataclass(frozen=True)
+class CopyLine:
+    """One copy in the list of all of them."""
+    trader: str
+    copy_id: int
+    result: object
+    open_positions: Optional[int]
+    state: str = "running"     # running, paused or stopping
+
+
+@dataclass(frozen=True)
+class DnMarket:
+    market: str
+    funding: object            # percent a day, signed. None = unknown
 
 
 @dataclass(frozen=True)
@@ -121,6 +149,23 @@ def _stop_button(limit, action: str):
     return button("Stop loss: {value}", action, value=kit.dollars(limit))
 
 
+def _profit_button(limit, action: str):
+    if limit is not None and not limit:
+        return button("Take profit: Off", action)
+    return button("Take profit: {value}", action, value=kit.dollars(limit))
+
+
+def _profit_fact(limit) -> Optional[Html]:
+    """Nothing when there is none: a take profit is an extra, and its button says Off."""
+    if limit is not None and not limit:
+        return None
+    return say("Take profit  **{profit}**", profit=kit.signed(limit))
+
+
+def _raised(size, smallest) -> bool:
+    return None not in (size, smallest) and Decimal(str(size)) < Decimal(str(smallest))
+
+
 def _count(value) -> str:
     return kit.loading() if value is None else f"{int(value):,}"
 
@@ -134,6 +179,25 @@ def _hours(seconds) -> str:
 
 def _sum(*values):
     return None if any(v is None for v in values) else sum((Decimal(str(v)) for v in values), Decimal(0))
+
+
+def not_read(retry: str) -> Screen:
+    """Nadobro could not read its own records or the network of the user."""
+    return Screen(kit.page(
+        say("**Your data could not be read**"),
+        say("Nothing was changed. Try again in a moment."),
+    ), keyboard([button("Try again", retry, BLUE)], [button("Home", HOME)]))
+
+
+def _short_of(free, need) -> Optional[Html]:
+    if None in (free, need) or Decimal(str(free)) >= Decimal(str(need)):
+        return None
+    return say("This needs {need} and you have {free} free. Add USDT0 or choose a smaller size.",
+               need=kit.dollars(need), free=kit.usd(free))
+
+
+def _changed(changed: bool) -> Optional[Html]:
+    return say("The numbers changed, so nothing was started. Check them again.") if changed else None
 
 
 def _start(network: str, action: str):
@@ -178,12 +242,12 @@ def _holding(size, value, market: str) -> Html:
 
 
 def _choices(options: Sequence, chosen, low, high, show: Callable[[object], str], action: str,
-             off: str | None = None) -> list[list]:
+             off: str | None = None, off_label: str = "Without stop loss") -> list[list]:
     """Two amounts to a row, only the ones that can be used now."""
     cells = [pick(show(o), f"{action}{plain(o)}", chosen=chosen is not None and Decimal(str(chosen)) == o)
              for o in options if (low is None or o >= low) and (high is None or o <= high)]
     if off:
-        cells.append(button("Without stop loss", off, chosen=chosen is not None and not chosen))
+        cells.append(button(off_label, off, chosen=chosen is not None and not chosen))
     return rows(cells, 2)
 
 
@@ -191,6 +255,21 @@ def _type_amount(low, high, show: Callable[[object], str] = kit.dollars) -> Html
     if low is not None and high is not None and high < low:
         return say("The smallest amount here is {low}, and you can use {high} now.", low=show(low), high=show(high))
     return say("Tap an amount or type one, from {low} to {high}.", low=show(low), high=show(high))
+
+
+def _at_once(live: bool) -> Optional[Html]:
+    return say("The bot is running, so a change counts at once.") if live else None
+
+
+def _profit_page(head: Html, name: Html, facts: list, back: str, *, limit, options: Sequence, low, high,
+                 action: str, live: bool = False) -> Screen:
+    """The take profit of Volume, Delta Neutral or a copy."""
+    now = _profit_fact(limit) or say("Take profit  **not set**")
+    return Screen(kit.page(kit.block(head, name), kit.quote(now, *facts), _at_once(live), _type_amount(low, high)), keyboard(
+        *_choices(options, limit, low, high, kit.dollars, f"{action}:", off=f"{action}:0",
+                  off_label="Without take profit"),
+        [button("Back", back)],
+    ))
 
 
 # ── the list ────────────────────────────────────────────────────
@@ -214,9 +293,9 @@ def other_bots(*, network: str) -> Screen:
 # ── Volume ──────────────────────────────────────────────────────
 
 def volume_start_action(setup: VolumeSetup, network: str) -> str:
-    speed = "fast" if setup.fast else "slow"
-    values = (setup.product[:10], speed, plain(setup.per_order), plain(setup.target), _cents(setup.stop_loss),
-              _cents(setup.cost_at_once))
+    speed = "f" if setup.fast else "s"
+    values = (setup.product[:10], speed, _cents(setup.per_order), _cents(setup.target), _cents(setup.stop_loss),
+              _cents(setup.take_profit), _cents(setup.cost_at_once))
     return f"x:vol:go:{net(network)}:" + ":".join(values)
 
 
@@ -245,6 +324,18 @@ def _stop_comes_first(s: VolumeSetup) -> Optional[Html]:
                volume=kit.usd(reach, 0))
 
 
+def _volume_raised(s: VolumeSetup) -> Optional[Html]:
+    if not _raised(s.per_order, s.smallest):
+        return None
+    return say("The smallest order here is {low}, so every order will be {low_again}, not {amount}.",
+               low=kit.dollars(s.smallest), low_again=kit.dollars(s.smallest), amount=kit.dollars(s.per_order))
+
+
+def _volume_size(s: VolumeSetup):
+    """What each order is when it runs."""
+    return s.smallest if _raised(s.per_order, s.smallest) else s.per_order
+
+
 def _volume_price(s: VolumeSetup) -> Html:
     return say("**{target}** of volume costs  about **{cost}**", target=kit.dollars(s.target), cost=_volume_cost(s))
 
@@ -260,15 +351,18 @@ def volume(setup: VolumeSetup, *, free, network: str) -> Screen:
         say("Slow waits for a better price and costs less. Fast trades at once."),
         kit.quote(
             _stop_fact(s.stop_loss),
+            _profit_fact(s.take_profit),
             say("Free to use  **{amount}**", amount=kit.usd(free)),
         ),
+        _volume_raised(s),
+        _short_of(free, _volume_size(s)),
         _stop_comes_first(s),
     ), keyboard(
         [button("Market: {value}", VOLUME_MARKET, value=s.market),
          button("Speed: Fast", VOLUME_SPEED + "twap") if s.fast else button("Speed: Slow", VOLUME_SPEED + "taker")],
         [button("Per order: {amount}", VOLUME_PER_ORDER, amount=kit.dollars(s.per_order)),
          button("Target: {amount}", VOLUME_TARGET, amount=kit.dollars(s.target))],
-        [_stop_button(s.stop_loss, "x:vol:sl")],
+        [_stop_button(s.stop_loss, "x:vol:sl"), _profit_button(s.take_profit, "x:vol:tp")],
         # Without a price for it there is nothing to agree to yet.
         [button("Review", f"strategy:start:vol:{s.product}:{network.lower()}", BLUE) if ready
          else button("Refresh", VOLUME, BLUE)],
@@ -276,10 +370,12 @@ def volume(setup: VolumeSetup, *, free, network: str) -> Screen:
     ))
 
 
-def volume_consent(setup: VolumeSetup, *, nadobro_part, network: str, updated_at: float | None) -> Screen:
-    """The review of Volume. ``nadobro_part`` is 0 where Nadobro charges nothing (Testnet)."""
+def volume_consent(setup: VolumeSetup, *, nadobro_part, network: str, updated_at: float | None,
+                   changed: bool = False) -> Screen:
+    """The review of Volume. ``nadobro_part`` is 0 where Nadobro charges nothing (Testnet).
+    ``changed``: the tapped start button showed other numbers."""
     s = setup
-    ready = _volume_cost_known(s) and None not in (s.per_order, s.target, s.stop_loss, nadobro_part)
+    ready = _volume_cost_known(s) and None not in (s.per_order, s.target, s.stop_loss, s.take_profit, nadobro_part)
     if s.fast:
         costs = [say("Every order trades at once  about **{cost}**", cost=kit.usd(s.cost_at_once))]
     else:
@@ -290,13 +386,16 @@ def volume_consent(setup: VolumeSetup, *, nadobro_part, network: str, updated_at
             say("**Pay about {cost} for this?**", cost=_volume_cost(s)),
             say("{money} · {net}", money=kit.money_kind(network), net=network_name(network)),
         ),
+        _changed(changed),
         kit.quote(
             say("Volume  **{target}** on {market} spot", target=kit.dollars(s.target), market=s.market),
             *costs,
             None if nadobro_part == 0 else
             say("Nadobro's part  **{amount}**, already included", amount=kit.usd(nadobro_part)),
             _stop_fact(s.stop_loss),
+            _profit_fact(s.take_profit),
         ),
+        _volume_raised(s),
         say("These costs include fees and the price gap. The gap moves, so the real cost can be higher."),
         _stop_comes_first(s),
         kit.updated(updated_at),
@@ -315,7 +414,8 @@ def _agree(network: str, action: str):
 
 def volume_per_order(setup: VolumeSetup, *, low, high, network: str) -> Screen:
     s = setup
-    rounds = math.ceil(Decimal(str(s.target)) / (2 * Decimal(str(s.per_order)))) if s.target and s.per_order else None
+    size = _volume_size(s)
+    rounds = math.ceil(Decimal(str(s.target)) / (2 * Decimal(str(size)))) if s.target and size else None
     return Screen(kit.page(
         kit.block(
             say("**How big should each order be?**"),
@@ -325,7 +425,11 @@ def volume_per_order(setup: VolumeSetup, *, low, high, network: str) -> Screen:
             say("Each order  **{amount}**", amount=kit.dollars(s.per_order)),
             say("Rounds of buying and selling  about **{rounds}**", rounds=_count(rounds)),
             _volume_price(s),
+            _stop_fact(s.stop_loss),
+            _profit_fact(s.take_profit),
         ),
+        _volume_raised(s),
+        say("The stop loss and the take profit are a percent of this amount, so they change with it."),
         _type_amount(low, high),
     ), keyboard(
         *_choices(ORDER_SIZES, s.per_order, low, high, kit.dollars, "strategy:set:vol:session_margin_usd:"),
@@ -348,7 +452,8 @@ def volume_target(setup: VolumeSetup, *, low, high, network: str) -> Screen:
     ))
 
 
-def volume_stop_loss(setup: VolumeSetup, *, low, high, network: str) -> Screen:
+def volume_stop_loss(setup: VolumeSetup, *, low, high, network: str, live: bool = False) -> Screen:
+    """``live``: Volume runs now, and the dollars are of the margin it runs with."""
     return Screen(kit.page(
         kit.block(
             say("**How much may Volume lose before it stops?**"),
@@ -356,17 +461,40 @@ def volume_stop_loss(setup: VolumeSetup, *, low, high, network: str) -> Screen:
         ),
         kit.quote(
             say("Stops at  **{limit}**, fees counted", limit=_loss(setup.stop_loss)),
-            _volume_price(setup),
+            None if live else _volume_price(setup),
         ),
-        _stop_comes_first(setup),
+        _at_once(live) or _stop_comes_first(setup),
         _type_amount(low, high),
     ), keyboard(
         *_choices(VOLUME_STOPS, setup.stop_loss, low, high, kit.dollars, "x:vol:sl:"),
+        [button("Back", OPEN_BOT if live else VOLUME)],
+    ))
+
+
+def volume_take_profit(setup: VolumeSetup, *, low, high, network: str, live: bool = False) -> Screen:
+    return _profit_page(
+        say("**At what profit should Volume stop?**"),
+        say("Take profit · Volume · {net}", net=network_name(network)),
+        [] if live else [_volume_price(setup)], OPEN_BOT if live else VOLUME, limit=setup.take_profit,
+        options=VOLUME_STOPS, low=low, high=high, action="x:vol:tp", live=live)
+
+
+def volume_market(setup: VolumeSetup, markets: Sequence[tuple[str, str]], *, network: str) -> Screen:
+    """``markets``: (as shown, as traded)."""
+    return Screen(kit.page(
+        kit.block(
+            say("**Which coin should Volume trade?**"),
+            say("Market · Volume · {net}", net=network_name(network)),
+        ),
+        None if markets else say("Nado lists no markets right now."),
+    ), keyboard(
+        *rows([pick(shown, f"strategy:pair:vol:{product}", chosen=product == setup.product)
+               for shown, product in markets], 3),
         [button("Back", VOLUME)],
     ))
 
 
-def volume_running(*, market: str, traded, target, result, stop_loss, held, held_value, open_orders,
+def volume_running(*, market: str, traded, target, result, stop_loss, take_profit, held, held_value, open_orders,
                    seconds, run_id: int, network: str, updated_at: float | None) -> Screen:
     if result is not None and Decimal(str(result)) < 0:
         head = say("**{traded} traded for {cost}** · {market} spot", traded=kit.usd(traded, 0),
@@ -379,14 +507,15 @@ def volume_running(*, market: str, traded, target, result, stop_loss, held, held
         _stop_status(result, stop_loss),
         kit.quote(
             say("Target  **{target}**", target=kit.dollars(target)),
+            _profit_fact(take_profit),
             _holding(held, held_value, market),
             say("Orders waiting  **{count}**", count=_count(open_orders)),
         ),
         kit.updated(updated_at),
-    ), _run_buttons("vol", run_id, network))
+    ), _run_buttons("vol", run_id, network, stop_loss, take_profit))
 
 
-def volume_waiting(*, market: str, traded, target, result, stop_loss, held, held_value,
+def volume_waiting(*, market: str, traded, target, result, stop_loss, take_profit, held, held_value,
                    seconds, run_id: int, network: str, updated_at: float | None) -> Screen:
     """No live prices on Nado for this market."""
     return Screen(kit.page(
@@ -402,6 +531,7 @@ def volume_waiting(*, market: str, traded, target, result, stop_loss, held, held
             if stop_loss is not None and not stop_loss else
             say("Result  **{result}** after fees, stop loss {limit}", result=kit.signed(result),
                 limit=_loss(stop_loss)),
+            _profit_fact(take_profit),
             _holding(held, held_value, market),
         ),
         say("Nado shows no buy and sell prices for {market} spot. Volume goes on by itself when they are back.",
@@ -411,11 +541,12 @@ def volume_waiting(*, market: str, traded, target, result, stop_loss, held, held
         say("Until then it cannot sell what it holds, not even at the stop loss.") if stop_loss is None or stop_loss else
         say("Until then it cannot sell what it holds."),
         kit.updated(updated_at),
-    ), _run_buttons("vol", run_id, network))
+    ), _run_buttons("vol", run_id, network, stop_loss, take_profit))
 
 
-def _run_buttons(area: str, run_id: int, network: str):
+def _run_buttons(area: str, run_id: int, network: str, stop_loss, take_profit):
     return keyboard(
+        [_stop_button(stop_loss, f"x:{area}:sl"), _profit_button(take_profit, f"x:{area}:tp")],
         [button("Trades", TRADES)],
         [button("Stop bot", f"x:{area}:stop:{net(network)}:{run_id}", RED)],
         [button("Refresh", OPEN_BOT), button("Home", HOME)],
@@ -446,8 +577,13 @@ def volume_stop(*, market: str, held, held_value, traded, target, result, run_id
 # ── Delta Neutral ───────────────────────────────────────────────
 
 def dn_start_action(setup: DnSetup, network: str) -> str:
-    values = (setup.market[:16], plain(setup.per_side), plain(setup.hold_seconds), plain(setup.rounds),
-              _cents(_dn_result(setup)))
+    def percent(limit) -> str:
+        """Shorter than dollars, which the size beside it gives."""
+        return plain(None if limit is None else kit.cents(
+            Decimal(str(limit)) * 100 / Decimal(str(setup.per_side)) if limit else 0))
+
+    values = (setup.market[:8], _cents(setup.per_side), plain(setup.hold_seconds), plain(setup.rounds),
+              percent(setup.stop_loss), percent(setup.take_profit), _cents(_dn_result(setup)))
     return f"x:dn:go:{net(network)}:" + ":".join(values)
 
 
@@ -482,6 +618,25 @@ def _dn_rounds(s: DnSetup) -> Optional[Html]:
                result=kit.signed(None if result is None else result * s.rounds))
 
 
+def _too_small(s: DnSetup) -> bool:
+    return _raised(s.per_side, s.minimum)
+
+
+def _dn_raised(s: DnSetup) -> Optional[Html]:
+    if _too_small(s):
+        return say("Nado takes {low} or more per side here, so {amount} cannot start. Choose a larger size.",
+                   low=kit.dollars(s.minimum), amount=kit.dollars(s.per_side))
+    if not _raised(s.per_side, s.smallest):
+        return None
+    return say("The smallest size here is {low}, so each side will be {low_again}, not {amount}.",
+               low=kit.dollars(s.smallest), low_again=kit.dollars(s.smallest), amount=kit.dollars(s.per_side))
+
+
+def _dn_size(s: DnSetup):
+    """What each side is when it runs."""
+    return s.smallest if _raised(s.per_side, s.smallest) and not _too_small(s) else s.per_side
+
+
 def dn(setup: DnSetup, *, network: str) -> Screen:
     s = setup
     time = _hours(s.hold_seconds)
@@ -493,15 +648,21 @@ def dn(setup: DnSetup, *, network: str) -> Screen:
         ),
         say("Buys {market} and shorts the same amount, so a price move mostly cancels out. "
             "What is left is funding, a payment between traders.", market=s.market),
-        kit.quote(*_dn_figures(s), _dn_rounds(s)),
+        kit.quote(*_dn_figures(s), _dn_rounds(s), None if s.stop_loss == 0 else _stop_fact(s.stop_loss),
+                  _profit_fact(s.take_profit)),
+        _dn_raised(s),
         kit.block(*_dn_warnings(s)),
         say("No stop loss. It closes both sides after {time}, or earlier if funding turns against you. "
+            "If Nadobro restarts, both sides stay open.", time=time) if s.stop_loss == 0 else
+        say("It closes both sides after {time}, or earlier if funding turns against you. "
             "If Nadobro restarts, both sides stay open.", time=time),
     ), keyboard(
         [button("Market: {value}", DN_MARKET, value=s.market),
          button("Per side: {amount}", DN_PER_SIDE, amount=kit.dollars(s.per_side))],
         [button("Time limit: {time}", "x:dn:time", time=time), _repeat_button(s.rounds)],
-        [button("Review", f"x:dn:review:{net(network)}", BLUE)],
+        [_stop_button(s.stop_loss, "x:dn:sl"), _profit_button(s.take_profit, "x:dn:tp")],
+        [button("Choose a larger size", DN_PER_SIDE, BLUE) if _too_small(s)
+         else button("Review", f"x:dn:review:{net(network)}", BLUE)],
         [button("Home", HOME)],
     ))
 
@@ -512,24 +673,30 @@ def _repeat_button(rounds: int):
     return button("Repeat: Off", DN_REPEAT)
 
 
-def dn_review(setup: DnSetup, *, free, network: str, updated_at: float | None) -> Screen:
+def dn_review(setup: DnSetup, *, free, network: str, updated_at: float | None, changed: bool = False) -> Screen:
     s = setup
-    ready = None not in (s.per_side, s.hold_seconds, s.funding, s.costs)
+    size = _dn_size(s)
+    ready = (None not in (s.per_side, s.hold_seconds, s.funding, s.costs, s.stop_loss, s.take_profit)
+             and not _too_small(s))
     return Screen(kit.page(
         kit.block(
             say("**Start Delta Neutral on {market}?** · {net}", market=s.market, net=network_name(network)),
             kit.money_kind(network),
         ),
+        _changed(changed),
         kit.quote(
-            say("Buys  **{amount}** of {market}", amount=kit.dollars(s.per_side), market=s.market),
-            say("Shorts  **{amount}** of {market}, at 1x", amount=kit.dollars(s.per_side), market=s.market),
-            say("Stop loss  **none**, this bot does not have one"),
+            say("Buys  **{amount}** of {market}", amount=kit.dollars(size), market=s.market),
+            say("Shorts  **{amount}** of {market}, at 1x", amount=kit.dollars(size), market=s.market),
+            _stop_fact(s.stop_loss),
+            _profit_fact(s.take_profit),
             *_dn_figures(s),
             say("Expected  about **{result}** after {time}", result=kit.signed(_dn_result(s)),
                 time=_hours(s.hold_seconds)),
             _dn_rounds(s),
             say("Free to use  **{amount}**", amount=kit.usd(free)),
         ),
+        _dn_raised(s),
+        _short_of(free, None if size is None else 2 * Decimal(str(size))),
         kit.block(*_dn_warnings(s)),
         say("After {time}, or earlier if funding turns against you or the two sides stop matching, "
             "it closes both sides at the market price.", time=_hours(s.hold_seconds)),
@@ -544,7 +711,8 @@ def dn_review(setup: DnSetup, *, free, network: str, updated_at: float | None) -
 
 def dn_per_side(setup: DnSetup, *, free, low, high, network: str) -> Screen:
     s = setup
-    both = None if s.per_side is None else 2 * Decimal(str(s.per_side))
+    size = _dn_size(s)
+    both = None if size is None else 2 * Decimal(str(size))
     return Screen(kit.page(
         kit.block(
             say("**How much for each side?**"),
@@ -552,10 +720,15 @@ def dn_per_side(setup: DnSetup, *, free, low, high, network: str) -> Screen:
         ),
         kit.quote(
             say("Needs  about **{both}** free: {side} to buy {market}, {side_again} behind the short",
-                both=kit.dollars(both), side=kit.dollars(s.per_side), market=s.market,
-                side_again=kit.dollars(s.per_side)),
+                both=kit.dollars(both), side=kit.dollars(size), market=s.market,
+                side_again=kit.dollars(size)),
             say("Free to use  **{amount}**", amount=kit.usd(free)),
+            None if s.stop_loss == 0 else _stop_fact(s.stop_loss),
+            _profit_fact(s.take_profit),
         ),
+        _dn_raised(s),
+        None if s.stop_loss == 0 and s.take_profit == 0 else
+        say("The stop loss and the take profit are a percent of this amount, so they change with it."),
         _type_amount(low, high),
     ), keyboard(
         *_choices(SIDE_SIZES, s.per_side, low, high, kit.dollars, "strategy:set:dn:fixed_margin_usd:"),
@@ -594,7 +767,67 @@ def dn_repeat(setup: DnSetup, *, network: str) -> Screen:
     ), keyboard(rounds[:2], rounds[2:], [button("Back", DN)]))
 
 
-def dn_running(*, market: str, result, funding, bought, bought_value, shorted, shorted_value, closes_in,
+def _dn_exits(s: DnSetup) -> tuple:
+    """2, 5, 10 and 20 percent of one side, in dollars."""
+    return () if s.per_side is None else tuple(
+        kit.cents(Decimal(str(s.per_side)) * p / 100) for p in DN_EXIT_PERCENTS)
+
+
+def dn_stop_loss(setup: DnSetup, *, low, high, network: str, live: bool = False) -> Screen:
+    s = setup
+    return Screen(kit.page(
+        kit.block(
+            say("**How much may Delta Neutral lose before it stops?**"),
+            say("Stop loss · Delta Neutral · {net}", net=network_name(network)),
+        ),
+        kit.quote(
+            say("Stop loss  **not set**") if s.stop_loss == 0 else
+            say("Stops at  **{limit}**, fees counted", limit=_loss(s.stop_loss)),
+            say("Per side  **{amount}**", amount=kit.dollars(s.per_side)),
+        ),
+        say("It closes both sides at the market price, so the loss can end a little higher."),
+        _at_once(live),
+        _type_amount(low, high),
+    ), keyboard(
+        *_choices(_dn_exits(s), s.stop_loss, low, high, kit.dollars, "x:dn:sl:", off="x:dn:sl:0"),
+        [button("Back", OPEN_BOT if live else DN)],
+    ))
+
+
+def dn_take_profit(setup: DnSetup, *, low, high, network: str, live: bool = False) -> Screen:
+    s = setup
+    return _profit_page(
+        say("**At what profit should Delta Neutral stop?**"),
+        say("Take profit · Delta Neutral · {net}", net=network_name(network)),
+        [say("Per side  **{amount}**", amount=kit.dollars(s.per_side))], OPEN_BOT if live else DN,
+        limit=s.take_profit, options=_dn_exits(s), low=low, high=high, action="x:dn:tp", live=live)
+
+
+def dn_market(setup: DnSetup, markets: Sequence[DnMarket], *, network: str) -> Screen:
+    """Only markets that can be opened now, the best funding first."""
+    def rate(m: DnMarket) -> str:
+        if m.funding is None:
+            return kit.loading()
+        value = round(Decimal(str(m.funding)), 4)
+        return f"{kit.MINUS if value < 0 else '+' if value else ''}{kit.percent(abs(value))}"
+
+    return Screen(kit.page(
+        kit.block(
+            say("**Which coin should Delta Neutral use?**"),
+            say("Market · Delta Neutral · {net}", net=network_name(network)),
+        ),
+        kit.quote(*(say("{market}  **{rate}** a day", market=m.market, rate=rate(m)) for m in markets)) if markets else
+        say("Nado lists no markets right now."),
+        say("This is the funding now, as a percent of one side. Plus is paid to you, minus is paid by you.")
+        if markets else None,
+    ), keyboard(
+        *rows([pick(m.market, f"strategy:pair:dn:{m.market}", chosen=m.market == setup.market) for m in markets], 3),
+        [button("Back", DN)],
+    ))
+
+
+def dn_running(*, market: str, result, stop_loss, take_profit, funding, bought, bought_value, shorted, shorted_value,
+               closes_in,
                seconds, run_id: int, network: str, updated_at: float | None) -> Screen:
     between = bought is not None and shorted is not None and not bought and not shorted
     sides = [_holding(0, 0, market)] if between else [
@@ -606,14 +839,18 @@ def dn_running(*, market: str, result, funding, bought, bought_value, shorted, s
             say("**{result} after fees** · Delta Neutral {market}", result=kit.signed(result), market=market),
             _running_for(kit.RUNNING, seconds, network),
         ),
+        None if stop_loss == 0 else _stop_status(result, stop_loss),
         kit.quote(
             *sides,
             say("Funding so far  **{funding}**", funding=kit.signed(funding)),
+            _profit_fact(take_profit),
             None if between else say("Closes in  **{time}**", time=kit.lasted(closes_in)),
         ),
-        say("No stop loss. It closes earlier if funding turns against you or the two sides stop matching."),
+        say("No stop loss. It closes earlier if funding turns against you or the two sides stop matching.")
+        if stop_loss == 0 else
+        say("It closes earlier if funding turns against you or the two sides stop matching."),
         kit.updated(updated_at),
-    ), _run_buttons("dn", run_id, network))
+    ), _run_buttons("dn", run_id, network, stop_loss, take_profit))
 
 
 def dn_one_side(*, market: str, side: str, size, value, network: str) -> Screen:
@@ -681,24 +918,54 @@ def dn_stop(*, market: str, bought, bought_value, shorted, shorted_value, fundin
 
 def copy_start_action(setup: CopySetup, network: str) -> str:
     who = setup.trader[2:6] + setup.trader[-4:]
-    values = (who, plain(setup.total), plain(setup.per_trade), plain(setup.leverage), _cents(setup.stop_loss))
+    values = (who, _cents(setup.total), _cents(setup.per_trade), plain(setup.leverage), _cents(setup.stop_loss),
+              _cents(setup.take_profit))
     return f"x:copy:go:{net(network)}:" + ":".join(values)
 
 
-def copy_who(*, network: str) -> Screen:
+def copy_who(*, network: str, admin: bool = False) -> Screen:
     return Screen(kit.page(
         kit.block(say("**Whose trades do you want to copy?**"), _copy_title(network)),
         say("Pick one from the list, or send a trader's Nado wallet address. It starts with 0x. "
             "You set your limits next."),
-    ), keyboard([button("Top traders", TOP_TRADERS, BLUE)], [button("Back", OTHER_BOTS)]))
+    ), keyboard([button("Top traders", TOP_TRADERS, BLUE)],
+                [button("Manage traders", "copy:admin:menu") if admin else None],
+                [button("Back", OTHER_BOTS)]))
+
+
+def copy_list(copies: Sequence[CopyLine], *, most: int, network: str) -> Screen:
+    """All copies of the user on this network. ``most``: how many can run at once."""
+    def line(c: CopyLine) -> Html:
+        values = dict(trader=kit.address(c.trader), result=kit.signed(c.result), count=_count(c.open_positions))
+        if c.state == "running":
+            return say("{dot} {trader}  **{result}**, open positions {count}", dot=kit.RUNNING, **values)
+        if c.state == "stopping":
+            return say("{dot} {trader}  **{result}**, stopping, open positions {count}", dot=kit.WAITING, **values)
+        dot = kit.STOPPED if c.open_positions == 0 else kit.NEEDS_YOU
+        return say("{dot} {trader}  **{result}**, paused, open positions {count}", dot=dot, **values)
+
+    return Screen(kit.page(
+        kit.block(
+            say("**{result} after fees**, all copies together", result=kit.signed(_sum(*(c.result for c in copies)))),
+            _copy_title(network),
+        ),
+        kit.quote(*map(line, copies)),
+        say("Tap a trader to see that copy, change its limits or stop it."),
+        say("You can copy {most} traders at once. Stop one to start another.", most=most)
+        if len(copies) >= most else None,
+    ), keyboard(
+        *rows([pick(kit.address(c.trader), f"x:copy:run:{c.copy_id}") for c in copies], 2),
+        [button("Copy another trader", "x:copy:who", BLUE)] if len(copies) < most else [],
+        [button("Refresh", COPY), button("Home", HOME)],
+    ))
 
 
 def _copy_title(network: str) -> Html:
     return say("Copy trading · {net}", net=network_name(network))
 
 
-def copy_bad_address(sent: str, *, network: str) -> Screen:
-    """What was typed is never repeated: it can be a secret."""
+def copy_bad_address(sent: str, *, network: str, own: bool = False) -> Screen:
+    """What was typed is never repeated: it can be a secret. ``own``: it is the user's wallet."""
     text = sent.strip()
     to_traders = keyboard([button("Top traders", TOP_TRADERS, BLUE)], [button("Back", COPY)])
     if kit.maybe_secret(text):
@@ -708,16 +975,19 @@ def copy_bad_address(sent: str, *, network: str) -> Screen:
             say("Delete your message from this chat now. If it was one of these, move your money to a new wallet: "
                 "whoever has it can take everything."),
         ), to_traders)
-    if not text.lower().startswith("0x"):
+    if own:
+        why = say("This is your own wallet. Pick a trader to copy.")
+    elif not text.lower().startswith("0x"):
         why = say("An address starts with 0x. What you sent does not.")
     elif len(text) != 42:
         why = say("An address has 42 characters. Yours has {count}.", count=len(text))
     else:
         why = say("After 0x an address has only digits and the letters a to f.")
     return Screen(kit.page(
-        kit.block(say("**That is not a wallet address**"), _copy_title(network)),
+        kit.block(say("**You cannot copy this wallet**") if own else say("**That is not a wallet address**"),
+                  _copy_title(network)),
         why,
-        say("Send the address again, or pick a trader from the list."),
+        None if own else say("Send the address again, or pick a trader from the list."),
     ), to_traders)
 
 
@@ -765,6 +1035,7 @@ def _copy_limits(s: CopySetup) -> list[Optional[Html]]:
         say("Per trade  up to **{amount}** margin, {leverage} at most", amount=kit.dollars(s.per_trade),
             leverage=times(s.leverage)),
         _stop_fact(s.stop_loss),
+        _profit_fact(s.take_profit),
     ]
 
 
@@ -775,15 +1046,16 @@ def _no_copy_stop(s: CopySetup) -> Optional[Html]:
                total=kit.dollars(s.total))
 
 
-def copy_setup(setup: CopySetup, *, network: str) -> Screen:
+def copy_setup(setup: CopySetup, *, network: str, changed: bool = False) -> Screen:
     """Setup and review in one."""
     s = setup
-    known = None not in (s.total, s.per_trade, s.leverage, s.stop_loss)
+    known = None not in (s.total, s.per_trade, s.leverage, s.stop_loss, s.take_profit)
     return Screen(kit.page(
         kit.block(
             say("**Copy {trader}?** · {net}", trader=kit.address(s.trader), net=network_name(network)),
             kit.money_kind(network),
         ),
+        _changed(changed),
         kit.quote(*_copy_limits(s)),
         say("It opens and closes trades without asking you."),
         _no_copy_stop(s),
@@ -794,14 +1066,22 @@ def copy_setup(setup: CopySetup, *, network: str) -> Screen:
          button("Per trade: {amount}", "x:copy:trade", amount=kit.dollars(s.per_trade))],
         [button("Leverage: {value}", "x:copy:lev", value=times(s.leverage)),
          _stop_button(s.stop_loss, "x:copy:sl")],
+        [_profit_button(s.take_profit, "x:copy:tp")],
         [_start(network, copy_start_action(s, network)) if known else button("Refresh", "x:copy:setup", BLUE)],
         [button("Back", COPY)],
     ))
 
 
-def _copy_value(head: Html, name: Html, facts: list, note: Html, choices: list) -> Screen:
+def _copy_value(head: Html, name: Html, facts: list, note: Html, choices: list, back: str = "x:copy:setup") -> Screen:
     return Screen(kit.page(kit.block(head, name), kit.quote(*facts), note),
-                  keyboard(*choices, [button("Back", "x:copy:setup")]))
+                  keyboard(*choices, [button("Back", back)]))
+
+
+def _copy_exit(kind: str, copy_id: Optional[int], network: str) -> tuple[str, str]:
+    """Where the choices and Back lead: the open setup, or the copy that runs."""
+    if copy_id is None:
+        return f"x:copy:{kind}", "x:copy:setup"
+    return f"x:copy:exit:{net(network)}:{copy_id}:{kind}", f"x:copy:set:{copy_id}"
 
 
 def copy_total(setup: CopySetup, *, free, low, high, network: str) -> Screen:
@@ -847,8 +1127,10 @@ def copy_leverage(setup: CopySetup, *, highest: int, network: str) -> Screen:
     )
 
 
-def copy_stop_loss(setup: CopySetup, *, low, high, network: str) -> Screen:
+def copy_stop_loss(setup: CopySetup, *, low, high, network: str, copy_id: int | None = None) -> Screen:
+    """``copy_id``: of a copy that runs already."""
     s = setup
+    action, back = _copy_exit("sl", copy_id, network)
     stops = (say("Stop loss  **not set**") if s.stop_loss == 0 else
              say("Closes all copies at  **{limit}**, fees counted", limit=_loss(s.stop_loss)))
     note = kit.page(_no_copy_stop(s), _type_amount(low, high))
@@ -857,11 +1139,21 @@ def copy_stop_loss(setup: CopySetup, *, low, high, network: str) -> Screen:
         say("Stop loss · Copy trading · {net}", net=network_name(network)),
         [stops, say("Total  up to **{total}**", total=kit.dollars(s.total))],
         Html(note),
-        _choices(COPY_STOPS, s.stop_loss, low, high, kit.dollars, "x:copy:sl:", off="x:copy:sl:0"),
+        _choices(COPY_STOPS, s.stop_loss, low, high, kit.dollars, f"{action}:", off=f"{action}:0"), back,
     )
 
 
-def copy_running(*, trader: str, result, stop_loss, open_positions, seconds, copy_id: int, network: str,
+def copy_take_profit(setup: CopySetup, *, low, high, network: str, copy_id: int | None = None) -> Screen:
+    s = setup
+    action, back = _copy_exit("tp", copy_id, network)
+    return _profit_page(
+        say("**At what profit should copying stop?**"),
+        say("Take profit · Copy trading · {net}", net=network_name(network)),
+        [say("Total  up to **{total}**", total=kit.dollars(s.total))], back, limit=s.take_profit,
+        options=COPY_PROFITS, low=low, high=high, action=action)
+
+
+def copy_running(*, trader: str, result, stop_loss, take_profit, open_positions, seconds, copy_id: int, network: str,
                  updated_at: float | None) -> Screen:
     """``stop_loss`` 0 = none was set."""
     return Screen(kit.page(
@@ -872,6 +1164,7 @@ def copy_running(*, trader: str, result, stop_loss, open_positions, seconds, cop
         _stop_status(result, stop_loss),
         kit.quote(
             say("Trader  {trader}", trader=kit.address(trader)),
+            _profit_fact(take_profit),
             say("Open positions  **{count}**", count=_count(open_positions)),
         ),
         kit.updated(updated_at),
@@ -882,17 +1175,23 @@ def copy_running(*, trader: str, result, stop_loss, open_positions, seconds, cop
     ))
 
 
-def copy_settings(setup: CopySetup, *, copy_id: int, network: str) -> Screen:
-    """A running copy keeps the limits it started with, so this page only reads."""
+def copy_settings(setup: CopySetup, *, copy_id: int, network: str, paused: bool = False) -> Screen:
+    """The limits of a copy that runs. Its stop loss and take profit can change now, the rest cannot."""
+    exit_of = f"x:copy:exit:{net(network)}:{copy_id}"
     return Screen(kit.page(
         kit.block(
             say("**Your limits for {trader}** · {net}", trader=kit.address(setup.trader),
                 net=network_name(network)),
         ),
         kit.quote(*_copy_limits(setup)),
-        say("They stay the same while it runs. To change them, stop copying and start again. "
-            "Stopping closes the open copies."),
-    ), keyboard([button("Back", f"x:copy:run:{copy_id}")]))
+        say("The stop loss is not checked while copying is paused.") if paused and setup.stop_loss != 0 else None,
+        say("You can change the stop loss and the take profit at any time. The rest stays the same while it runs. "
+            "To change that, stop copying and start again. Stopping closes the open copies."),
+    ), keyboard(
+        [_stop_button(setup.stop_loss, f"{exit_of}:sl"), _profit_button(setup.take_profit, f"{exit_of}:tp")],
+        [None if paused else button("Pause copying", f"x:copy:pause:{net(network)}:{copy_id}")],
+        [button("Back", f"x:copy:run:{copy_id}")],
+    ))
 
 
 def copy_paused(*, trader: str, open_positions, copy_id: int, network: str, restarted: bool = True) -> Screen:
@@ -909,7 +1208,7 @@ def copy_paused(*, trader: str, open_positions, copy_id: int, network: str, rest
         state = say("{dot} Needs you · Copy trading is paused", dot=kit.NEEDS_YOU)
         facts = [say("Trader  {trader}", trader=kit.address(trader)),
                  say("Open positions  **{count}**", count=_count(open_positions)),
-                 say("Stop loss  **off** until you resume")]
+                 say("Stop loss  **not checked** until you resume")]
     why = (say("Nadobro restarted, and a restart never resumes copying for you.") if restarted
            else say("You paused copying."))
     return Screen(kit.page(
@@ -920,7 +1219,37 @@ def copy_paused(*, trader: str, open_positions, copy_id: int, network: str, rest
     ), keyboard(
         [button("Resume copying", f"x:copy:resume:{net(network)}:{copy_id}", GREEN),
          button("Stop copying", f"x:copy:stop:{net(network)}:{copy_id}", RED)],
+        [button("Settings", f"x:copy:set:{copy_id}")],
         [button("Portfolio", PORTFOLIO), button("Home", HOME)],
+    ))
+
+
+def copy_stopping(*, trader: str, open_positions, copy_id: int, network: str) -> Screen:
+    """From the red button until every copied position is closed. Nadobro keeps trying by itself."""
+    return Screen(kit.page(
+        kit.block(
+            say("**Closing your copies of {trader}** · {net}", trader=kit.address(trader), net=network_name(network)),
+            say("{dot} Copy trading is stopping", dot=kit.WAITING),
+        ),
+        None if open_positions == 0 else
+        kit.quote(say("Open copies to close  **{count}**", count=_count(open_positions))),
+        say("New trades are no longer copied. If a close does not go through, Nadobro tries it again by itself."),
+    ), keyboard(
+        [button("Refresh", f"x:copy:run:{copy_id}"), button("Home", HOME)],
+    ))
+
+
+def copy_stopped(*, trader: str, result, network: str) -> Screen:
+    return Screen(kit.page(
+        kit.block(
+            say("**{result} after fees** · Copy trading", result=kit.signed(result)),
+            say("{dot} You stopped copying {trader} · {net}", dot=kit.STOPPED, trader=kit.address(trader),
+                net=network_name(network)),
+        ),
+        say("Its copies are closed. Your other positions stay open."),
+    ), keyboard(
+        [button("Copy trading", COPY), button("Trades", TRADES)],
+        [button("Home", HOME)],
     ))
 
 
@@ -938,6 +1267,6 @@ def copy_stop(*, trader: str, open_positions, result, copy_id: int, network: str
         say("The copies close at the market price. Your other positions stay open."),
         kit.updated(updated_at),
     ), keyboard(
-        [button("Stop copying", f"x:copy:stopok:{net(network)}:{copy_id}:{plain(open_positions)}", RED)],
+        [button("Stop copying", f"x:copy:stopok:{net(network)}:{copy_id}", RED)],
         [button("Keep copying", f"x:copy:run:{copy_id}")],
     ))
