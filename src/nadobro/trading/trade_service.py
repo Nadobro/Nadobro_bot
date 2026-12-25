@@ -4315,7 +4315,9 @@ def compute_round_trips(
             SELECT id, product_id, product_name, side, status,
                    COALESCE(fill_size, size, 0) AS sz,
                    COALESCE(NULLIF(fill_price, 0), price, 0) AS px,
-                   COALESCE(fill_fee, fees, 0) + COALESCE(builder_fee, 0) AS fee,
+                   -- fee_x18 is the whole fee: builder_fee is a part of it, not on top.
+                   COALESCE(NULLIF(fee_x18, 0) / 1e18,
+                            COALESCE(fill_fee, fees, 0) + COALESCE(builder_fee, 0)) AS fee,
                    COALESCE(realized_pnl, pnl, 0) AS realized_pnl,
                    COALESCE(funding_paid, 0) AS funding_paid,
                    COALESCE(isolated, false) AS isolated,

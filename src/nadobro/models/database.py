@@ -1064,7 +1064,10 @@ def settle_closed_manual_positions(user_id: int, network: str) -> None:
           SELECT p.id AS pos_id, p.psize, p.side, p.avg_entry_price,
                  COALESCE(t.fill_size, t.size, 0) AS fsz,
                  COALESCE(NULLIF(t.fill_price, 0), t.price, 0) AS fpx,
-                 COALESCE(t.fill_fee, t.fees, 0) + COALESCE(t.builder_fee, 0) AS ffee,
+                 -- fee_x18 is the whole fee. builder_fee still holds the 1bp the engine
+                 -- recorder split out of it, so adding that counted it twice.
+                 COALESCE(NULLIF(t.fee_x18, 0) / 1e18,
+                          COALESCE(t.fill_fee, t.fees, 0) + COALESCE(t.builder_fee, 0)) AS ffee,
                  COALESCE(t.funding_paid, 0) AS ffund,
                  SUM(COALESCE(t.fill_size, t.size, 0)) OVER (
                    PARTITION BY p.id ORDER BY COALESCE(t.filled_at, t.created_at), t.id) AS cum

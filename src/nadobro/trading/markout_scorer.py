@@ -130,7 +130,7 @@ def select_ungraded_fills(network: str, *, limit: int = DEFAULT_BATCH) -> List[D
         f"""
         SELECT t.id, t.user_id, t.product_name, t.side,
                t.fill_price, t.price, t.fill_size, t.size,
-               t.fill_fee, t.builder_fee, t.is_taker, t.strategy_session_id,
+               t.fill_fee, t.builder_fee, t.fee_x18, t.is_taker, t.strategy_session_id,
                s.strategy AS strategy,
                COALESCE(t.filled_at, t.created_at) AS ts_fill
           FROM {table} t
@@ -144,7 +144,7 @@ def select_ungraded_fills(network: str, *, limit: int = DEFAULT_BATCH) -> List[D
            AND COALESCE(t.fill_price, t.price) > 0
          GROUP BY t.id, t.user_id, t.product_name, t.side,
                   t.fill_price, t.price, t.fill_size, t.size,
-                  t.fill_fee, t.builder_fee, t.is_taker,
+                  t.fill_fee, t.builder_fee, t.fee_x18, t.is_taker,
                   t.strategy_session_id, s.strategy, t.filled_at, t.created_at
         HAVING COUNT(m.id) < %s
          ORDER BY COALESCE(t.filled_at, t.created_at) ASC
@@ -209,7 +209,9 @@ def _fee_bp(row: Dict[str, Any]) -> float:
     try:
         price = float(row.get("fill_price") or row.get("price") or 0.0)
         size = float(row.get("fill_size") or row.get("size") or 0.0)
-        fee = abs(float(row.get("fill_fee") or 0.0)) + abs(float(row.get("builder_fee") or 0.0))
+        # The venue's fee_x18 is the whole fee; until it is known, the recorder's two parts.
+        fee = abs(float(row.get("fee_x18") or 0.0)) / 1e18 or (
+            abs(float(row.get("fill_fee") or 0.0)) + abs(float(row.get("builder_fee") or 0.0)))
     except (TypeError, ValueError):
         return _DEFAULT_FEE_BP
     notional = price * size
