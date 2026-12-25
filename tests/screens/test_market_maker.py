@@ -56,7 +56,9 @@ def actions(screen) -> dict[str, str]:
 ])
 def test_the_approved_screens_come_out_word_for_word(sid, build):
     screen = build()
-    assert text_of(screen) == APPROVED[sid][0]
+    # Corrected: Reverse Grid sets its first orders at the start, it does not wait.
+    approved = APPROVED[sid][0].replace("Waits until it does", "Sets its first orders at once")
+    assert text_of(screen) == approved
     assert buttons_of(screen) == APPROVED[sid][1]
 
 
@@ -71,7 +73,7 @@ def first_line(screen) -> str:
     (REVERSE, "**$483 in orders each way, stop loss −$5.00**"),
     (replace(SETUP, stop_pct=0), "**$500 in orders, stops at about −$10.00**"),
     (replace(MID, stop_pct=0), "**$500 in orders each way, stops at about −$10.00**"),
-    (replace(SETUP, stop_pct=20), "**$500 in orders, stops at about −$10.00**"),
+    (replace(SETUP, stop_pct=20), "**$500 in orders, stop loss −$20.00**"),
     (replace(SETUP, stop_pct=20, safety_pct=0), "**$500 in orders, stop loss −$20.00**"),
     (replace(SETUP, stop_pct=0, safety_pct=0), "**$500 in orders, no stop loss**"),
     (replace(MID, stop_pct=0, safety_pct=0), "**$500 in orders each way, no stop loss**"),
@@ -95,10 +97,16 @@ def test_reverse_grid_says_that_the_stop_loss_limits_the_orders():
     assert "Your stop loss limits" not in text_of(card(replace(REVERSE, stop_limits_orders=False)))
 
 
-def test_a_stop_loss_wider_than_the_safety_limit_is_not_promised():
+def test_the_users_own_stop_loss_replaces_the_safety_limit():
     wide = replace(SETUP, stop_pct=20)
-    line = "|Stop loss  **−$20.00**, but the safety limit stops the bot first, at about −$10.00"
-    assert all(line in text_of(x) for x in (card(wide), margin(wide), review(wide), mm.stop_loss(wide)))
+    for screen in (card(wide), margin(wide), review(wide), mm.stop_loss(wide)):
+        assert "−$20.00" in text_of(screen) and "−$10.00" not in text_of(screen)
+        assert "safety limit" not in text_of(screen)
+
+
+def test_the_moved_numbers_are_announced_above_the_card():
+    notice = "All modes now use one set of numbers. We kept your last ones. Please check them."
+    assert text_of(card(moved=True)).split("\n\n")[1] == notice and notice not in text_of(card())
 
 
 def test_unknown_figures_on_the_card_are_loading_never_zero():
@@ -185,7 +193,7 @@ def test_leverage():
 def test_stop_loss():
     screen = mm.stop_loss(SETUP)
     assert "|At 5% of your $100 margin  **−$5.00** after fees" in text_of(screen)
-    assert "from 0.1% to 10%." in text_of(screen)
+    assert "from 0.1% to 100%." in text_of(screen)
     assert buttons_of(screen) == ["2%|✓ 5%|10%", "Turn stop loss off", "Back"]
 
 
@@ -193,7 +201,7 @@ def test_a_stop_loss_that_is_off_names_the_safety_limit():
     screen = mm.stop_loss(replace(SETUP, stop_pct=0))
     text = text_of(screen)
     assert "|Stop loss  **off**. The safety limit stops the bot at about −$10.00" in text
-    assert "At a loss of 10% of your margin" in text
+    assert "The safety limit applies while your stop loss is off. At a loss of 10% of your margin" in text
     assert "✓ Turn stop loss off" in buttons_of(screen)
     bare = text_of(mm.stop_loss(replace(SETUP, stop_pct=0, safety_pct=0)))
     assert "safety limit" not in bare and "you can lose more than your $100 margin" in bare and "to 100%." in bare
@@ -361,6 +369,10 @@ FULL = replace(REVERSE, network="testnet", coin="PEPE", margin=45, leverage=7, s
                profit_pct=8, minutes=300)
 EVERY = {
     "start_card": (lambda: card(FULL, price=0.0000123), ["PEPE", "$211", "−$1.80", "$132", "$87", "$1,240.50", "$0.0000123", "11:12"]),
+    "start_card moved": (lambda: card(moved=True), ["$500"]),
+    "with_note": (lambda: mm.with_note(margin(FULL), mm.outside("$7")), ["$7", "$45"]),
+    "with_note not listed": (lambda: mm.with_note(mm.markets(FULL, coins=["BTC"]), mm.not_listed(FULL)), ["PEPE", "Testnet"]),
+    "unread": (mm.unread, []),
     "start_card off": (lambda: card(replace(SETUP, stop_pct=0)), ["$500", "−$10.00"]),
     "start_card loading": (lambda: card(replace(SETUP, orders=None), needs=None), ["BTC"]),
     "start_card dynamic": (lambda: card(DYNAMIC), ["Dynamic Grid", "Reverse Grid"]),
@@ -373,7 +385,7 @@ EVERY = {
     "margin too little": (lambda: margin(free=1, largest=1), ["$1.00", "$40", "BTC"]),
     "leverage": (lambda: mm.leverage(SETUP, highest=40), ["5x", "$100", "$500", "−$5.00", "40"]),
     "leverage limited": (lambda: mm.leverage(FULL, highest=None), ["PEPE", "$211", "−$1.80"]),
-    "stop_loss": (lambda: mm.stop_loss(FULL), ["4%", "$45", "−$1.80", "0.1%", "10%"]),
+    "stop_loss": (lambda: mm.stop_loss(FULL), ["4%", "$45", "−$1.80", "0.1%", "100%"]),
     "stop_loss off": (lambda: mm.stop_loss(replace(SETUP, stop_pct=0)), ["−$10.00", "10%"]),
     "advanced": (lambda: advanced(FULL), ["0.3%", "+$3.60", "5h", "$150"]),
     "order_gap": (lambda: mm.order_gap(FULL, smallest=0.15), ["0.3%", "0.15%", "2%"]),

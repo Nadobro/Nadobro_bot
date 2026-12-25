@@ -64,7 +64,7 @@ class Setup:
     margin: Optional[float]
     leverage: Optional[float]
     stop_pct: Optional[float]  # of margin, 0 = off
-    safety_pct: Optional[float]  # the bot's own stop, of margin, 0 = it does not apply
+    safety_pct: Optional[float]  # the bot's own stop while ``stop_pct`` is off, of margin, 0 = none
     orders: Optional[float]  # the engine's plan; each way in Mid and Reverse Grid
     stop_limits_orders: bool  # the stop loss made the orders smaller than margin x leverage
     gap_pct: Optional[float]  # 0 = automatic
@@ -103,7 +103,7 @@ def _stops_by(s: Setup) -> Optional[str]:
     """What really ends a losing run: "stop", "safety", "nothing", or None while unknown."""
     if s.margin is None or s.stop_pct is None or s.safety_pct is None:
         return None
-    if s.stop_pct > 0 and (s.safety_pct <= 0 or s.stop_pct <= s.safety_pct):
+    if s.stop_pct > 0:
         return "stop"
     return "safety" if s.safety_pct > 0 else "nothing"
 
@@ -125,9 +125,6 @@ def _safety_line(s: Setup) -> Optional[Html]:
         return say("Stop loss  **off**. Nothing stops the bot at a loss")
     if by != "safety":
         return None
-    if s.stop_pct:
-        return say("Stop loss  **{loss}**, but the safety limit stops the bot first, at about {limit}",
-                   loss=_minus(_of_margin(s, s.stop_pct)), limit=_minus(_loss(s)))
     return say("Stop loss  **off**. The safety limit stops the bot at about {limit}", limit=_minus(_loss(s)))
 
 
@@ -227,12 +224,14 @@ def _price_footer(coin: str, price, updated_at) -> Optional[Html]:
     return Html(f"<i>{line}</i>")
 
 
-def start_card(s: Setup, *, needs, free, price, updated_at) -> Screen:
+def start_card(s: Setup, *, needs, free, price, updated_at, moved: bool = False) -> Screen:
+    """``moved``: the numbers were taken over from the old settings and not shown yet."""
     limited = _each_way(s) and s.stop_limits_orders
     return Screen(
         page(
             block(_headline(s),
                   say("Market Maker · {mode} · {network}", mode=MODES[s.mode], network=kit.network_name(s.network))),
+            say("All modes now use one set of numbers. We kept your last ones. Please check them.") if moved else None,
             _about(s),
             quote(_needs_line(s, needs),
                   say("Free to use  **{amount}**", amount=kit.usd(free)),
@@ -282,7 +281,7 @@ def modes(s: Setup) -> Screen:
         return pick(MODES[mode], f"x:mm:mode:{mode}", chosen=s.mode == mode)
 
     if s.trigger_orders:
-        trend = [say("**Reverse Grid**  running one way. Waits until it does"),
+        trend = [say("**Reverse Grid**  running one way. Sets its first orders at once"),
                  say("**Dynamic Grid**  not sure. Switches between the two grids")]
     else:
         trend = [say("**Reverse Grid**  cannot run on {coin}. Nado takes no trigger orders there", coin=s.coin),
@@ -366,9 +365,8 @@ def leverage(s: Setup, *, highest, choices: Sequence[int] = (1, 2, 3, 5, 10, 20,
     )
 
 
-def stop_loss(s: Setup, *, lowest=0.1, choices: Sequence[float] = (2, 5, 10)) -> Screen:
+def stop_loss(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (2, 5, 10)) -> Screen:
     by, amount = _stops_by(s), kit.dollars(s.margin)
-    highest = s.safety_pct or 100
     if by == "stop":
         facts = [say("At {percent} of your {margin} margin  **{loss}** after fees", percent=kit.percent(s.stop_pct),
                      margin=amount, loss=_minus(_loss(s)))]
@@ -378,7 +376,7 @@ def stop_loss(s: Setup, *, lowest=0.1, choices: Sequence[float] = (2, 5, 10)) ->
         facts, then = [say("Stop loss  **{loss}** now", loss=kit.loading())], None
     else:
         facts = [_safety_line(s)]
-        then = (say("You cannot turn the safety limit off. At a loss of {percent} of your margin it cancels the "
+        then = (say("The safety limit applies while your stop loss is off. At a loss of {percent} of your margin it cancels the "
                     "orders and closes the position. In a fast market you can lose more.",
                     percent=kit.percent(s.safety_pct)) if by == "safety"
                 else say("Without a stop loss you can lose more than your {margin} margin.", margin=amount))
@@ -389,11 +387,32 @@ def stop_loss(s: Setup, *, lowest=0.1, choices: Sequence[float] = (2, 5, 10)) ->
             quote(*facts), then, _percent_range(lowest, highest),
         ),
         keyboard(
-            [pick(kit.percent(c), f"{STOP}:{plain(c)}", chosen=_same(c, s.stop_pct)) for c in choices if c <= highest],
+            [pick(kit.percent(c), f"{STOP}:{plain(c)}", chosen=_same(c, s.stop_pct)) for c in choices],
             [button("Turn stop loss off", f"{STOP}:0", chosen=_same(s.stop_pct, 0))],
             [button("Back", CARD)],
         ),
     )
+
+
+def with_note(screen: Screen, note: Html) -> Screen:
+    """``screen`` with one sentence above it."""
+    return replace(screen, text=page(note, screen.text))
+
+
+def outside(value: str) -> Html:
+    """What was typed or tapped is not in the range the page names."""
+    return say("**{value}** is outside the range, so nothing was changed.", value=value)
+
+
+def not_listed(s: Setup) -> Html:
+    return say("Nado does not list {coin} on {network}. Pick another coin.", coin=s.coin,
+               network=kit.network_name(s.network))
+
+
+def unread() -> Screen:
+    """The saved setup or the network could not be read."""
+    return Screen(page(say("**Your setup could not be read**"), say("Nothing was changed or started. Try again.")),
+                  keyboard([button("Refresh", CARD)], [button("Home", HOME)]))
 
 
 # ── Advanced ────────────────────────────────────────────────────
