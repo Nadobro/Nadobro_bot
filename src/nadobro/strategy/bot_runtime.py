@@ -1667,10 +1667,10 @@ def _run_mm_start_guard(telegram_id: int, network: str, product: str, leverage: 
     market = read_market(_base_coin(product), network)
     refusal = settings_refusal(strategy, conf, market) or account_refusal(
         strategy, conf, market, read_start_facts(telegram_id, network, product))
-    return (True, "") if refusal is None else (False, _refusal_text(refusal, _base_coin(product), strategy))
+    return (True, "") if refusal is None else (False, refusal_text(refusal, _base_coin(product), strategy))
 
 
-def _refusal_text(refusal: Refusal, coin: str, strategy: str) -> str:
+def refusal_text(refusal: Refusal, coin: str, strategy: str) -> str:
     """A refused start in words, for the callers that show a plain message."""
     v, market = refusal.values, f"{coin}-PERP"
     if refusal.reason == "no_trigger_orders":
@@ -1788,6 +1788,17 @@ def _user_text(template: str, **fmt) -> str:
 
     text = localize_text(template)
     return text.format(**fmt) if fmt else text
+
+
+def run_in_the_way(telegram_id: int, network: str) -> dict | None:
+    """The run that keeps a new one from starting (strategy, product, stopping), or None.
+    Raises when it cannot be read: unknown is not "nothing running"."""
+    state = _load_state(telegram_id, network)
+    stopping = is_stop_in_progress(telegram_id, network)
+    if not state.get("running") and not stopping:
+        return None
+    return {"strategy": str(state.get("strategy") or ""), "product": _base_coin(state.get("product") or "?"),
+            "stopping": stopping}
 
 
 def _refuse_start_over_running_state(telegram_id: int, network: str) -> str | None:

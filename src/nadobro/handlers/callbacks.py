@@ -217,15 +217,21 @@ async def handle_callback(update: Update, context: CallbackContext):
 # message-edit jobs (portfolio refresh) can detect that the user has since
 # navigated elsewhere and must not clobber the current screen.
 _CB_SEQ: dict[int, int] = {}
+_CB_LAST: dict[int, tuple] = {}  # chat -> (message id, callback data) of the last tap
 
 
 def interaction_seq(chat_id: int) -> int:
     return _CB_SEQ.get(int(chat_id), 0)
 
 
+def last_tap(chat_id: int) -> tuple:
+    return _CB_LAST.get(int(chat_id), (None, None))
+
+
 async def _handle_callback_inner(update, context, query, data, telegram_id, started):
     _seq_chat = getattr(getattr(query, "message", None), "chat_id", None) or int(telegram_id)
     _CB_SEQ[int(_seq_chat)] = _CB_SEQ.get(int(_seq_chat), 0) + 1
+    _CB_LAST[int(_seq_chat)] = (getattr(getattr(query, "message", None), "message_id", None), data)
     try:
         # PERF: the callback query is already answered by ``with_callback_ack``
         # BEFORE the per-user serialization lock (main.py wires it outside
