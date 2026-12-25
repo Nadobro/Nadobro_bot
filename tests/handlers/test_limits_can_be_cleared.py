@@ -14,7 +14,7 @@ from tests.handlers.strategy_card_rig import MM, cards, plain  # noqa: F401
 def _engine_minutes(conf):
     from src.nadobro.strategy.bot_runtime import _resolve_mm_run_duration_minutes
 
-    return _resolve_mm_run_duration_minutes(dict(conf), 500.0, 1e8)
+    return _resolve_mm_run_duration_minutes(dict(conf))
 
 
 @pytest.mark.parametrize("strategy", MM)

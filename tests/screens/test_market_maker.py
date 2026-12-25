@@ -221,14 +221,9 @@ def test_advanced_with_unknown_figures():
     assert buttons_of(advanced(s)) == ["Order gap: loading", "Take profit: loading", "Time limit: loading", "Back"]
 
 
-def test_the_time_limit_says_whether_it_really_stops_the_bot():
-    from src.nadobro.strategy import bot_runtime
-
-    assert set(mm.ENDS_AT_TIME_LIMIT) == set(bot_runtime._MM_DURATION_HARD_CAP_STRATEGIES)
-    for s in (SETUP, REVERSE):
-        text = text_of(mm.time_limit(replace(s, minutes=60)))
-        assert "a reminder only" in text and "does not stop the bot" in text and "closes" not in text
-    for s in (MID, DYNAMIC):
+def test_the_time_limit_ends_the_run_in_every_mode():
+    # tests/strategy/test_rail_product_scope.py proves that the bot does what this says.
+    for s in (SETUP, REVERSE, MID, DYNAMIC):
         assert "closes its position at the market price" in text_of(mm.time_limit(replace(s, minutes=60)))
 
 
@@ -384,7 +379,6 @@ EVERY = {
     "order_gap": (lambda: mm.order_gap(FULL, smallest=0.15), ["0.3%", "0.15%", "2%"]),
     "take_profit": (lambda: mm.take_profit(FULL), ["+$3.60", "100%"]),
     "time_limit": (lambda: mm.time_limit(FULL), ["5h", "240", "Reverse Grid"]),
-    "time_limit ends": (lambda: mm.time_limit(replace(MID, minutes=300)), ["5h", "240", "Mid"]),
     "review": (lambda: review(FULL, changed=True),
                ["PEPE", "Testnet", "$45", "7x", "$211", "−$1.80", "+$3.60", "5h", "0.3%", "0.02%", "0.04%", "0.01%", "$1.80", "11:20"]),
     "review safety": (lambda: review(replace(SETUP, stop_pct=0)), ["−$10.00", "$10.00"]),

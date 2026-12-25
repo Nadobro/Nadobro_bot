@@ -1136,8 +1136,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             "dn_cycle_gap_seconds", "dn_max_drift_pct", "dn_hedge_ratio",
             # MM/grid leverage: turns margin into deployed notional (margin x lev).
             "mm_leverage_override",
-            # MM run duration in minutes (participation/TWAP). Hard cap for
-            # Mid/D-Grid; soft target for Grid/R-Grid.
+            # MM run duration in minutes: the bot stops itself after it.
             "mm_duration_minutes",
             # TWAP fast-move pause threshold (bp/cycle); 0 = off.
             "twap_pause_move_bp",
@@ -1421,7 +1420,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             "session_margin_usd": "Enter session margin in USD \\(per\\-cycle notional, example: `500`\\)",
             "target_volume_usd": "Enter target cumulative volume in USD \\(example: `25000`\\)",
             "mm_leverage_override": "Enter leverage \\(1 – pair max; position size \\= margin × leverage, example: `5`\\)",
-            "mm_duration_minutes": "Enter run duration in minutes \\(hard cap for Mid/D\\-Grid; a target for Grid/R\\-Grid, example: `60`; `0` runs until you stop it\\)",
+            "mm_duration_minutes": "Enter run duration in minutes \\(the bot stops itself after it, example: `60`; `0` runs until you stop it\\)",
             "twap_pause_move_bp": "Enter fast\\-move pause threshold in bp per cycle \\(0 \\= off; pauses re\\-quoting when price jumps more, example: `200` \\= 2%\\)",
             "fixed_margin_usd": "Enter per\\-leg size in USD \\(example: `100`\\)",
             "dn_hold_seconds": "Enter *minimum* hold in seconds \\(60 – 86400; example: `3600` for 1h\\)\\. After this, the hedge stays open while funding is favorable and closes on a funding flip\\.",
@@ -2298,10 +2297,10 @@ def _fmt_run_duration(minutes: float) -> str:
     return f"{mins}m"
 
 
-def _run_duration_line(conf: dict, strategy: str) -> str:
+def _run_duration_line(conf: dict) -> str:
     """Core-card line confirming the user's run duration and how it is enforced,
-    so the setting is VISIBLE and honest: a HARD stop for Mid / D-Grid, a soft
-    TARGET (keeps running) for Grid / R-Grid. 0/unset = runs until stopped.
+    so the setting is VISIBLE and honest: the run stops itself after it.
+    0/unset = runs until stopped.
 
     (The duration used to be silently clamped to the participation window — a
     100h request became ~30 min — so showing the real, honored value matters.)"""
@@ -2311,12 +2310,7 @@ def _run_duration_line(conf: dict, strategy: str) -> str:
         mins = 0.0
     if mins <= 0:
         return "Run: *until stopped*"
-    # Source of truth for hard-cap vs soft-target lives in bot_runtime; lazy
-    # import keeps the handler free of a load-time domain dependency.
-    from src.nadobro.strategy.bot_runtime import _mm_duration_is_hard_cap
-
-    kind = "hard stop" if _mm_duration_is_hard_cap(strategy) else "target, keeps running"
-    return f"Run: *{escape_md(_fmt_run_duration(mins))}* \\({escape_md(kind)}\\)"
+    return f"Run: *{escape_md(_fmt_run_duration(mins))}* \\(hard stop\\)"
 
 
 def _level_cap_note(fits: int, wanted: int, min_notional: float) -> str:
@@ -2602,7 +2596,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             f"POV: *{escape_md(pov_label)}* \\(per\\-cycle pacing from Nado 24h volume\\)\n"
             f"{_mm_sizing_line(conf)}\n"
             f"{_pause_line(conf)}"
-            f"{_run_duration_line(conf, 'grid')}\n\n"
+            f"{_run_duration_line(conf)}\n\n"
             f"{_mode_help}"
         )
 
@@ -2686,7 +2680,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             f"Per rung: *{escape_md(rgrid_rung_usd_text(float(_plan.rung_quote)))}* \\| "
             f"Chop guard: *{escape_md(_chop)}* \\| POV: *{escape_md(pov_label)}*\n"
             f"{_mm_sizing_line(conf)}\n"
-            f"{_run_duration_line(conf, 'rgrid')}\n\n"
+            f"{_run_duration_line(conf)}\n\n"
             "A ladder of venue *price triggers*: BUY rungs one step apart ABOVE the "
             "mid, SELL rungs BELOW it\\. Whichever side price breaks first fires and "
             "fills as a taker, the other side is cancelled, and the same\\-side rungs "
@@ -2762,7 +2756,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             f"Mode: *{escape_md(_mode)}* \\| POV: *{escape_md(pov_label)}*\n"
             f"{_mm_sizing_line(conf)}\n"
             f"{_pause_line(conf)}"
-            f"{_run_duration_line(conf, 'dgrid')}\n"
+            f"{_run_duration_line(conf)}\n"
             f"{_NO_TREND_NOTE if _no_triggers else ''}\n"
             "In ranges DGRID rests a maker ladder below the mid and sells each fill "
             "one step up; when the regime turns to a trend it flips to the Reverse "
@@ -2820,7 +2814,7 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             f"Execution: *{escape_md(execution_mode)}*\n"
             + _loc_fmt("Interval: *{interval}*", interval=_interval_text("mid", interval_seconds)) + "\n"
             f"Bias: *{escape_md(bias_str)}*\n"
-            f"{_run_duration_line(conf, 'mid')}\n\n"
+            f"{_run_duration_line(conf)}\n\n"
             "Mid Mode keeps two\\-sided post\\-only quotes around the market mid\\. "
             "Levels split the same margin into rungs stepping away from mid — more "
             "rungs scale in and out of a move without adding exposure\\. "
@@ -3287,7 +3281,7 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
                     InlineKeyboardButton("POV Off", callback_data="strategy:set_text:rgrid:participation_preset:off"),
                 ],
                 [
-                    InlineKeyboardButton("Duration 30m (target)", callback_data="strategy:set:rgrid:mm_duration_minutes:30"),
+                    InlineKeyboardButton("Duration 30m", callback_data="strategy:set:rgrid:mm_duration_minutes:30"),
                     InlineKeyboardButton("Until stopped", callback_data="strategy:set:rgrid:mm_duration_minutes:0"),
                     InlineKeyboardButton("✍️ Custom Duration", callback_data="strategy:input:rgrid:mm_duration_minutes"),
                 ],

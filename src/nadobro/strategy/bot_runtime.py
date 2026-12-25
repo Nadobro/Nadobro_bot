@@ -36,7 +36,7 @@ _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST = frozenset({
     # NOTE: twap_pause_move_bp is intentionally NOT here — it is read every cycle
     # so live UI edits to the fast-move pause threshold take effect mid-run.
     "participation_preset", "mm_duration_minutes", "mm_run_duration_minutes",
-    "mm_duration_target_notified", "mm_cycle_notional_usd",
+    "mm_cycle_notional_usd",
     # TWAP fast-move pause runtime telemetry (last mid baseline, paused flag).
     "twap_last_mid", "twap_paused",
     # Mid expected-budget consumption is controller-derived state. It is passed
@@ -2129,10 +2129,11 @@ def start_user_bot(
                     "Pick another market, or use GRID here.",
                     product=f"{product.upper()}-PERP", strategy=_strategy_display_name(strategy),
                 )
-        # Participation/Duration (TWAP): resolve the enforced run duration AND
-        # the per-cycle order chunk once at start from the participation preset
-        # (or a custom mm_duration_minutes) against the pair's 24h volume.
-        # Both are opt-in — absent a preset/duration they stay 0 (unchanged).
+        # The time limit of this run. Its own line: a failed volume read below must not
+        # turn a limited run into an unlimited one.
+        state["mm_run_duration_minutes"] = _resolve_mm_run_duration_minutes(state)
+        # Participation: the per-cycle order chunk, resolved once at start from the
+        # preset and the pair's 24h volume. Opt-in: without a preset it stays 0.
         try:
             # Match map_strategy_config's deployed basis exactly: cycle_notional
             # fallback notional, × the EFFECTIVE leverage (mm_leverage_override,
@@ -2141,10 +2142,6 @@ def start_user_bot(
             _notional = float(state.get("cycle_notional_usd") or state.get("notional_usd") or 0.0)
             _deployed = _notional * _effective_leverage(state, float(state.get("leverage") or 1.0))
             _vol = _best_effort_pair_24h_volume_usd(telegram_id, network, product.upper())
-            _dur = _resolve_mm_run_duration_minutes(state, _deployed, _vol)
-            if _dur > 0:
-                state["mm_run_duration_minutes"] = _dur
-                state["mm_duration_target_notified"] = False
             from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd
             from src.nadobro.quant.mm_quote_math import DEFAULT_MIN_ORDER_NOTIONAL_USD
             _min_notional = (
@@ -4180,16 +4177,6 @@ def _dispatch_strategy(strategy: str, telegram_id: int, network: str, state: dic
     )
 
 
-# MM run-duration (TWAP/participation): Mid + Dynamic Grid treat the duration as
-# a HARD cap (flatten at expiry); Grid + Reverse Grid treat it as a SOFT target
-# (keep running past it to let grid/profit conditions complete — per the docs).
-_MM_DURATION_HARD_CAP_STRATEGIES = ("mid", "dgrid")
-
-
-def _mm_duration_is_hard_cap(strategy: str) -> bool:
-    return str(strategy or "").lower() in _MM_DURATION_HARD_CAP_STRATEGIES
-
-
 # TWAP fast-move pause: when the reference price moves more than the configured
 # per-cycle threshold, the passive quoting modes pause re-quoting for that cycle
 # to avoid chasing a fast market (documented TWAP behavior). Opt-in — 0/unset =
@@ -4228,7 +4215,7 @@ def _twap_should_pause(state: dict, strategy: str, mid: float) -> bool:
     return paused
 
 
-def _resolve_mm_run_duration_minutes(state: dict, deployed_usd: float, vol_24h_usd: float) -> float:
+def _resolve_mm_run_duration_minutes(state: dict) -> float:
     """The run's WALL-CLOCK cap in minutes (0 = no cap → runs until stopped).
 
     ``mm_duration_minutes`` is the user's run duration and is honored VERBATIM —
@@ -4243,11 +4230,7 @@ def _resolve_mm_run_duration_minutes(state: dict, deployed_usd: float, vol_24h_u
     happened to succeed at start, so the cut was non-deterministic. A
     participation preset paces SIZING (the per-cycle chunk via
     ``_resolve_mm_cycle_notional_usd`` and the margin multiplier); it must never
-    impose a run cap. Never silently override an explicit user setting.
-
-    ``deployed_usd`` / ``vol_24h_usd`` are retained for signature stability (the
-    caller computes them for the chunk-sizing resolver) but no longer affect the
-    run duration."""
+    impose a run cap. Never silently override an explicit user setting."""
     try:
         custom = float(state.get("mm_duration_minutes") or 0.0)
     except (TypeError, ValueError):
@@ -4309,9 +4292,8 @@ def _best_effort_pair_24h_volume_usd(telegram_id: int, network: str, product: st
 async def _evaluate_mm_duration_rail(
     telegram_id: int, network: str, state: dict, strategy: str, product: str, *, client,
 ) -> tuple[bool, str | None] | None:
-    """Enforce the MM run duration. Hard-cap modes (Mid/D-Grid) finalize +
-    flatten at expiry; soft-target modes (Grid/R-Grid) notify once and keep
-    running. ``None`` when no duration is set or it hasn't elapsed yet."""
+    """End a maker run at the user's time limit: cancel its orders, close its position
+    and stop, in all four modes. ``None`` when there is no limit or it has not passed."""
     try:
         dur = float(state.get("mm_run_duration_minutes") or 0.0)
     except (TypeError, ValueError):
@@ -4328,22 +4310,6 @@ async def _evaluate_mm_duration_rail(
         return None
     if elapsed_min < dur:
         return None
-    if not _mm_duration_is_hard_cap(strategy):
-        # Grid / R-Grid: target only — keep running for profit conditions; tell
-        # the user once that the planned duration elapsed.
-        if not state.get("mm_duration_target_notified"):
-            state["mm_duration_target_notified"] = True
-            await _save_cycle_state(telegram_id, network, state)
-            await _notify(
-                telegram_id,
-                "⏱️ {strategy} on {market} ({network}): planned duration "
-                "({mins:.0f}m) reached — still running to let grid/profit conditions complete.",
-                strategy=_strategy_display_name(strategy),
-                market=_market_label_for_strategy(strategy, product, state),
-                network=network, mins=dur,
-            )
-        return None
-    # Mid / D-Grid: hard cap — finalize, then stop + flatten.
     state["last_action"] = "mm_duration_reached"
 
     async def _report(close_res: dict) -> None:
@@ -5437,8 +5403,7 @@ async def _run_cycle(
                 )
 
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
-        # MM run-duration (participation/TWAP): hard cap for Mid/D-Grid, soft
-        # target for Grid/R-Grid. Checked before the SL rail so an expired run
+        # The user's time limit. Checked before the SL rail so an expired run
         # finalizes cleanly.
         dur_rail = await _evaluate_mm_duration_rail(
             telegram_id, network, state, strategy, product, client=client,

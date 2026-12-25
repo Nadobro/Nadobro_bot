@@ -314,10 +314,6 @@ WORDS: dict[str, dict[str, str]] = {
         "zh": "时限  **{limit}**，到时平仓", "fr": "Durée max  **{limit}**, puis il ferme sa position",
         "ar": "الحد الزمني  **{limit}**، ثم يغلق مركزه", "ru": "Срок  **{limit}**, затем он закроет позицию",
         "ko": "시간 제한  **{limit}**, 이후 포지션을 닫음"},
-    "Time limit  **{limit}**, a reminder only. The bot keeps running": {
-        "zh": "时限  **{limit}**，仅提醒。机器人继续运行", "fr": "Durée max  **{limit}**, un simple rappel. Le bot continue",
-        "ar": "الحد الزمني  **{limit}**، تذكير فقط. يستمر البوت في العمل", "ru": "Срок  **{limit}**, только напоминание. Бот продолжит работать",
-        "ko": "시간 제한  **{limit}**, 알림만 보냅니다. 봇은 계속 실행됩니다"},
     "Holds at most  about **{amount}**": {
         "zh": "最多持有  约 **{amount}**", "fr": "Détient au plus  environ **{amount}**", "ar": "أقصى ما يحتفظ به  نحو **{amount}**",
         "ru": "Держит не больше  около **{amount}**", "ko": "최대 보유  약 **{amount}**"},
@@ -366,12 +362,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "عند الحد الزمني يلغي أوامره ويغلق مركزه بسعر السوق ويبقى متوقفًا.",
         "ru": "По истечении срока он отменяет ордера, закрывает позицию по рыночной цене и больше не запускается сам.",
         "ko": "시간 제한에 도달하면 주문을 취소하고 시장가로 포지션을 닫은 뒤 멈춰 있습니다."},
-    "In {mode} the time limit does not stop the bot. You get a message, and it runs until you stop it.": {
-        "zh": "在 {mode} 中，时限不会停止机器人。你会收到一条消息，它会一直运行到你停止。",
-        "fr": "Avec {mode}, la durée max n'arrête pas le bot. Vous recevez un message, et il tourne jusqu'à ce que vous l'arrêtiez.",
-        "ar": "في {mode} لا يوقف الحد الزمني البوت. تصلك رسالة، ويستمر حتى توقفه.",
-        "ru": "В режиме {mode} срок не останавливает бота. Вы получите сообщение, а он работает, пока вы его не остановите.",
-        "ko": "{mode}에서는 시간 제한이 봇을 멈추지 않습니다. 메시지를 보내고, 직접 중지할 때까지 실행됩니다."},
     "Tap one, or type the hours, up to {hours}.": {
         "zh": "点选一个，或输入小时数，最多 {hours}。", "fr": "Touchez un choix, ou tapez les heures, {hours} au plus.",
         "ar": "اختر قيمة أو اكتب عدد الساعات، حتى {hours}.", "ru": "Выберите вариант или введите часы, не больше {hours}.",

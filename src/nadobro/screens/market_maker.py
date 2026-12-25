@@ -47,9 +47,6 @@ from src.nadobro.screens.kit import (
 
 GRID, MID, REVERSE, DYNAMIC = "grid", "mid", "rgrid", "dgrid"
 MODES = {GRID: "Grid", MID: "Mid", REVERSE: "Reverse Grid", DYNAMIC: "Dynamic Grid"}
-# The engine closes the position at the time limit only in these modes. In the others the
-# limit is a message (bot_runtime._MM_DURATION_HARD_CAP_STRATEGIES; a test compares them).
-ENDS_AT_TIME_LIMIT = (MID, DYNAMIC)
 COINS_PER_PAGE = 12
 
 CARD, ADVANCED, REVIEW = kit.MARKET_MAKER, "x:mm:adv", "x:mm:review"
@@ -150,9 +147,7 @@ def _duration(minutes) -> str:
 def _time_line(s: Setup) -> Html:
     if not s.minutes:
         return say("Time limit  **{limit}**", limit=kit.loading() if s.minutes is None else word("off"))
-    if s.mode in ENDS_AT_TIME_LIMIT:
-        return say("Time limit  **{limit}**, then it closes its position", limit=_duration(s.minutes))
-    return say("Time limit  **{limit}**, a reminder only. The bot keeps running", limit=_duration(s.minutes))
+    return say("Time limit  **{limit}**, then it closes its position", limit=_duration(s.minutes))
 
 
 def _gap_line(s: Setup, smallest) -> Html:
@@ -466,16 +461,12 @@ def take_profit(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] =
 
 def time_limit(s: Setup, *, most_hours=240, choices: Sequence[int] = (60, 240, 720, 1440)) -> Screen:
     values = dict(mode=MODES[s.mode], network=kit.network_name(s.network))
-    if s.mode in ENDS_AT_TIME_LIMIT:
-        then = say("At the time limit it cancels its orders, closes its position at the market price and stays off.")
-    else:
-        then = say("In {mode} the time limit does not stop the bot. You get a message, and it runs until you stop it.",
-                   mode=MODES[s.mode])
     return Screen(
         _part_of_advanced(
             say("**How long may the bot run?**"),
             say("Time limit · Market Maker, {mode} · {network}", **values),
-            _time_line(s), then,
+            _time_line(s),
+            say("At the time limit it cancels its orders, closes its position at the market price and stays off."),
             say("Tap one, or type the hours, up to {hours}.", hours=plain(most_hours)),
         ),
         keyboard(
