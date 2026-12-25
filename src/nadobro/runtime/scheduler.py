@@ -471,11 +471,11 @@ async def tick_sltp_safety():
 
     interval = max(1, env_int("NADO_SLTP_POLL_SECONDS", 15))
     bucket = int(_time.time() // interval)
-    # Skip: DN (unless a limit is set, see below), bro (not a perp session),
-    # and vol (SPOT — no leverage, so no SL-overshoot to catch between ticks; the
-    # fast cadence only added chances to trip vol's flat-in-cycle_gap spot-sweep
-    # while giving no overshoot benefit). vol keeps its own per-cycle rail.
-    _skip = {"dn", "bro", "vol", ""}
+    # Skip: bro (not a perp session) and vol (SPOT — no leverage, so no SL-overshoot
+    # to catch between ticks; the fast cadence only added chances to trip vol's
+    # flat-in-cycle_gap spot-sweep while giving no overshoot benefit). vol keeps its
+    # own per-cycle rail.
+    _skip = {"bro", "vol", ""}
     enqueued = 0
     for row in rows:
         try:
@@ -484,10 +484,10 @@ async def tick_sltp_safety():
             if not state.get("running"):
                 continue
             strategy = str(state.get("strategy") or "").lower().strip()
-            # A hedge with a limit costs this pass two price reads; without one, nothing.
-            hedge_limit = strategy == "dn" and any(p > 0 for p in effective_sl_tp_pct(strategy, state))
-            if strategy in _skip and not hedge_limit:
+            if strategy in _skip:
                 continue
+            if strategy == "dn" and not any(p > 0 for p in effective_sl_tp_pct(strategy, state)):
+                continue        # nothing to judge: a hedge has no limit until its user sets one
             user_network = key.replace("strategy_bot:", "")
             user_id_str, network = user_network.split(":", 1)
             telegram_id = int(user_id_str)

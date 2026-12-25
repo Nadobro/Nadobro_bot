@@ -357,7 +357,8 @@ def test_sltp_fast_poll_is_wired_into_the_cycle_and_scheduler():
     Verified by reading source (no import) so it runs in the pytest-only CI job:
     the cycle honours safety_only (bypasses the interval gate, runs only the
     rails via _run_sltp_safety_rails, threads the flag to the worker), and the
-    scheduler registers the poll, gates it, and skips DN/bro."""
+    scheduler registers the poll, gates it, and skips bro and vol. A DN run with a
+    limit is polled too: tests/strategy/test_sltp_rule_dn.py."""
     from pathlib import Path
 
     repo = Path(__file__).resolve().parents[2]
@@ -368,13 +369,13 @@ def test_sltp_fast_poll_is_wired_into_the_cycle_and_scheduler():
     assert "not safety_only and last_run > 0" in br
     assert "_run_sltp_safety_rails(" in br
     assert '"safety_only": _safety' in br            # threaded to the worker path
-    # Scheduler: the poll is registered, kill-switchable, and skips DN/bro/vol.
+    # Scheduler: the poll is registered, kill-switchable, and skips bro/vol.
     assert "tick_sltp_safety" in sched
     assert "NADO_SLTP_FAST_POLL_ENABLED" in sched
     assert '"safety_only": True' in sched
     # vol is SPOT (no leverage overshoot) and its high-cadence poll amplified the
     # flat-in-cycle_gap spot-sweep risk — it must be skipped by the fast poll.
-    assert '{"dn", "bro", "vol", ""}' in sched
+    assert '{"bro", "vol", ""}' in sched
 
 
 def test_sltp_safety_poll_is_gated_behind_boot_standdown():
@@ -2873,16 +2874,18 @@ def test_a_ladder_card_names_the_spread_key_its_engine_reads():
         assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
 
 
-def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
+def test_only_mid_and_dn_turn_a_stop_off_with_a_typed_or_tapped_zero():
     """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
-    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
+    refused it. Exactly 0 on Mid and on Delta Neutral (off by default) is "off"; everything
+    else keeps its minimum."""
     _needs_the_handlers()
     from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
 
     for field in ("sl_pct", "tp_pct"):
-        assert _zero_turns_it_off("mid", field, 0.0)
-        assert not _zero_turns_it_off("mid", field, 0.01)
-        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
+        for sid in ("mid", "dn"):
+            assert _zero_turns_it_off(sid, field, 0.0)
+            assert not _zero_turns_it_off(sid, field, 0.01)
+        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "vol"))
     assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
     assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
