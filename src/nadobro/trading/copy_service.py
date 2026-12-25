@@ -67,7 +67,7 @@ from src.nadobro.venue.nado_client import NadoClient
 from src.nadobro.venue.nado_archive import query_order_by_digest, query_orders_by_digests
 from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd
 from src.nadobro.core.async_utils import run_blocking
-from src.nadobro.quant.sltp_overshoot import close_cost_pct, sl_trigger_pct
+from src.nadobro.quant.sltp_overshoot import close_cost_pct, close_fee_rate, sl_trigger_pct
 from src.nadobro.utils.env import env_bool, env_float
 
 logger = logging.getLogger(__name__)
@@ -156,8 +156,8 @@ UNREAD_PRICE_POLLS = 5
 _EXTERNAL_CLOSE_SUSPECTS: dict[tuple[int, int], float] = {}
 # mirror_id -> first ts the TP target was breached (cleared on any non-breach).
 _TP_BREACH_FIRST_SEEN: dict[int, float] = {}
-# copy_positions.id -> its last unrealized PnL that could be read (None: never) and how
-# many polls in a row it could not.
+# copy_positions.id -> the last price it was valued at (None: never) and how many polls in
+# a row it could not be.
 _OPEN_PNL: dict[int, dict] = {}
 # (mirror_id, product_id) -> maker open whose fate is unresolved. While a
 # product has an entry here the open loop must never place another order on
@@ -1783,6 +1783,10 @@ async def _sync_mirror_positions(
     cumulative_fees = float(mirror.get("cumulative_fees_usd") or 0.0) + swept_fees
     funding = await run_blocking(get_mirror_funding_paid, mirror_id, str(network))
     net_pnl = cumulative_pnl + upnl - cumulative_fees - funding
+    # The user may have moved SL or TP since this poll began: the reads above take seconds.
+    live = await run_blocking(get_copy_mirror, mirror_id) or mirror
+    cumulative_stop_loss_pct = float(live.get("cumulative_stop_loss_pct", cumulative_stop_loss_pct))
+    cumulative_take_profit_pct = float(live.get("cumulative_take_profit_pct", cumulative_take_profit_pct))
     if total_allocated > 0:
         close_cost = close_cost_pct(open_value, total_allocated)
         # SL: immediate, on the primary estimator. Firing a stop early costs
@@ -1815,12 +1819,6 @@ async def _sync_mirror_positions(
                 )
         else:
             _tp_breach_confirmed(mirror_id, False)
-        if reason is not None:
-            # The user may have moved SL or TP since this poll read the mirror: the next
-            # one judges on the new number.
-            live = await run_blocking(get_copy_mirror, mirror_id) or {}
-            if any(live.get(k) != mirror.get(k) for k in ("cumulative_stop_loss_pct", "cumulative_take_profit_pct")):
-                reason = None
         if reason is not None:
             pnl_pct = rail_net / total_allocated * 100 - close_cost
             if reason == "auto_stop_loss":
@@ -2640,10 +2638,8 @@ def _find_lost_open(client, pid: int, pending: dict) -> tuple[str, Optional[dict
         return ("unknown" if waiting else "gone"), None
     amount = abs(float(held[0].get("amount") or 0.0))
     if len(held) == 1 and str(held[0].get("side") or "").upper() == side and abs(amount - size) <= size * LOST_SIZE_TOLERANCE:
-        return "filled", {
-            "price": float(held[0].get("entry_price") or held[0].get("price") or price),
-            "fee": 0.0, "filled_size": amount,
-        }
+        price = float(held[0].get("entry_price") or held[0].get("price") or price)
+        return "filled", {"price": price, "fee": _known_fee(0.0, price, amount), "filled_size": amount}
     return "unknown", None
 
 
@@ -3084,6 +3080,7 @@ async def _sweep_external_closes(
             continue                     # booked at $0 it would hide the loss; asked again
         _EXTERNAL_CLOSE_SUSPECTS.pop(suspect_key, None)
         pnl = _close_pnl_gross(cp.get("entry_price"), close_price, closed_qty, cp.get("side", ""))
+        fee = _known_fee(fee, close_price, closed_qty)
         await run_blocking(
             update_mirror_accounting, mirror_id,
             pnl_delta=pnl, fees_delta=fee, volume_delta=close_price * closed_qty,
@@ -3146,13 +3143,13 @@ async def _compute_open_upnl(
 ) -> tuple[float, float, float, list[tuple[str, int]]]:
     """Unrealized PnL of the open copy rows, as ``(primary, conservative, value, unread)``.
 
-    ``primary`` — the venue's own uPnL scaled to the copy's share of the venue
-    position (exact when only the copy holds the product), mid-price pairing
-    fallback. This is the dashboard number and the SL rail basis. A venue position
-    on the other side, or smaller than the copy, is not the copy's (a strategy's fills
-    are netted into it), so its uPnL is not either: mid against entry then.
+    ``primary`` — the venue's own uPnL, mid-price pairing fallback. This is the
+    dashboard number and the SL rail basis. A venue position on the other side, or of
+    another size than the copy, is not the copy's alone (a strategy's fills are netted
+    into it, or the user holds more at an entry of their own), so its uPnL is not
+    either: mid against entry then.
 
-    ``conservative`` — per-position ``min(venue-scaled, mid-derived)`` when
+    ``conservative`` — per-position ``min(venue, mid-derived)`` when
     both exist (COPY-TP-CONFIRM: never take profit off a number that a plain
     mid-vs-entry pairing can't reproduce; the venue field goes through x18
     heuristics and alias probing and can misparse for a poll). Equal to
@@ -3162,7 +3159,7 @@ async def _compute_open_upnl(
     ``value`` is what the open copies are worth now, the base of the fee of closing them.
 
     ``unread`` names the rows nobody could price and for how many polls. They are not
-    flat: for the stop loss such a row counts with its last reading, and one that was never
+    flat: for the stop loss such a row counts at its last price, and one that was never
     read makes the total infinite, so no stop fires on it. Nothing else may use the totals
     while a row is unread.
     """
@@ -3182,9 +3179,8 @@ async def _compute_open_upnl(
         ):
             try:
                 venue_size = abs(float(vp.get("signed_amount") or vp.get("amount") or 0.0))
-                if venue_size > 0:
-                    share = min(1.0, copy_size / venue_size)
-                    venue_est = float(vp["unrealized_pnl"]) * share
+                if 0 < venue_size <= copy_size * 1.02:
+                    venue_est = float(vp["unrealized_pnl"])
             except (TypeError, ValueError):
                 venue_est = None
         mid_est: Optional[float] = None
@@ -3193,16 +3189,17 @@ async def _compute_open_upnl(
             mid = await _mid_price(follower_client, pid)
             if mid > 0 and entry > 0:
                 mid_est = _close_pnl_gross(entry, mid, copy_size, cp.get("side", ""))
-        seen = _OPEN_PNL.setdefault(cp.get("id"), {"mirror_id": cp.get("mirror_id"), "pnl": None, "missed": 0})
+        seen = _OPEN_PNL.setdefault(cp.get("id"), {"mirror_id": cp.get("mirror_id"), "mark": None, "missed": 0})
         p = venue_est if venue_est is not None else mid_est
         if p is None:
             seen["missed"] += 1
             unread.append((str(cp.get("product_name") or pid), seen["missed"]))
-            p = math.inf if seen["pnl"] is None else seen["pnl"]
-            open_value += entry * copy_size
+            mark = seen["mark"]
+            p = math.inf if mark is None else _close_pnl_gross(entry, mark, copy_size, cp.get("side", ""))
         else:
-            seen.update(pnl=p, missed=0)
-            open_value += abs(entry * copy_size + (p if str(cp.get("side", "")).upper() == "LONG" else -p))
+            mark = entry + (p if str(cp.get("side", "")).upper() == "LONG" else -p) / copy_size
+            seen.update(mark=mark, missed=0)
+        open_value += abs(mark or entry) * copy_size
         primary += p
         if venue_est is not None and mid_est is not None:
             conservative_total += min(venue_est, mid_est)
@@ -3252,6 +3249,12 @@ def _resolve_close_fill(result: Optional[dict], network: str) -> tuple[float, fl
     return close_price, fee
 
 
+def _known_fee(fee: float, price: float, size: float) -> float:
+    """The fee of a filled order, estimated at the taker rate while the exchange has not
+    told it: a cost that is not known yet is not zero."""
+    return fee if fee > 0 else price * size * close_fee_rate()
+
+
 def _settle_copy_close(
     mirror_id: int, cp: dict, result: Optional[dict], network: str, closed_size: float
 ) -> tuple[float, float, float]:
@@ -3259,10 +3262,13 @@ def _settle_copy_close(
 
     Returns (pnl_gross, fee, close_price). Books derived gross PnL + fee +
     close-side volume additively onto copy_mirrors. When the close price is
-    unresolvable (archive miss AND no payload price) books fee/volume=0 and
-    pnl=0 with a loud log — never a silently wrong pairing.
+    unresolvable (archive miss AND no payload price) the last price the poll valued this
+    row at stands in, so its loss still counts for the stop. Without one either it books
+    fee/volume=0 and pnl=0 with a loud log.
     """
     close_price, fee = _resolve_close_fill(result, network)
+    if close_price <= 0:
+        close_price = (_OPEN_PNL.get(cp.get("id")) or {}).get("mark") or 0.0
     if close_price <= 0:
         logger.warning(
             "copy close for position %s has no resolvable fill price — "
@@ -3271,6 +3277,7 @@ def _settle_copy_close(
         )
         return 0.0, 0.0, 0.0
     pnl = _close_pnl_gross(cp.get("entry_price"), close_price, closed_size, cp.get("side", ""))
+    fee = _known_fee(fee, close_price, closed_size)
     update_mirror_accounting(
         mirror_id,
         pnl_delta=pnl,
@@ -3485,7 +3492,9 @@ def _book_row_order(mirror_id: int, cp: dict, order: dict, result: dict, network
         entry = (float(cp.get("entry_price") or price) * before + price * done) / size
         grow_copy_position(cp["id"], size, entry, leader_size)
         cp.update(size=size, entry_price=entry, leader_size=leader_size)
-        return {"ok": True, "pnl": 0.0, "fee": 0.0, "price": price, "done": done, "rest": size}
+        fee = _known_fee(_resolve_close_fill(result, network)[1], price, done)
+        update_mirror_accounting(mirror_id, fees_delta=fee, volume_delta=price * done)
+        return {"ok": True, "pnl": 0.0, "fee": fee, "price": price, "done": done, "rest": size}
     if order["kind"] == "trim":
         done = min(before, float(result["fill_size"]))
         rest = before - done
