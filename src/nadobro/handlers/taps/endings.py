@@ -233,6 +233,14 @@ async def _result(user_id: int, network: str, end: End, held: bool, since: float
         totals = await run_blocking_db(_totals, user_id, network, end.run)
         if totals:
             break
+    yours, others, unsure = None, (), False
+    if end.strategy not in ("vol", "dn"):
+        yours, others = await _user_part(user_id, network, end.coin, since)
+        if ending and ending.left_open:      # the close itself has seen it
+            yours = ending.left_open
+        unsure = bool(yours) and not await run_blocking_db(_is_users, user_id, network, end.run)
+    if totals and not totals["fills"] and unsure:
+        totals = None      # the open position may be a fill that is not recorded
     if totals and not totals["fills"]:
         return screens.nothing_traded(
             strategy=end.strategy, coin=end.coin, network=network, ended=end.ended), None
@@ -258,10 +266,6 @@ async def _result(user_id: int, network: str, end: End, held: bool, since: float
     elif end.strategy == "dn":
         screen = screens.delta_neutral_result(funding=totals and totals["funding"], **facts)
     else:
-        yours, others = await _user_part(user_id, network, end.coin, since)
-        if ending and ending.left_open:      # the close itself has seen it
-            yours = ending.left_open
-        unsure = bool(yours) and not await run_blocking_db(_is_users, user_id, network, end.run)
         screen = screens.bot_result(
             strategy=end.strategy, held=held, yours=yours, unsure=unsure, others=others, **facts)
     return screen if wanted or not card else screens.card_on_tap(screen, run=end.run), png
