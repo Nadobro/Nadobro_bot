@@ -210,6 +210,9 @@ def test_the_moved_numbers_are_announced_once(h, monkeypatch):  # noqa: F811
     ("x:mm:stop:2", {"stop_pct": 2}, "At what loss should the bot stop?"),
     ("x:mm:stop:0", {"stop_pct": 0}, "At what loss should the bot stop?"),
     ("x:mm:adv", {}, "You can skip this page"),
+    ("x:mm:orders", {}, "How many orders should the bot place?"),
+    ("x:mm:orders:4", {"orders": 4}, "How many orders should the bot place?"),
+    ("x:mm:orders:0", {"orders": 0}, "How many orders should the bot place?"),
     ("x:mm:gap", {}, "How far apart should the orders be?"),
     ("x:mm:gap:0.5", {"gap_pct": 0.5}, "How far apart should the orders be?"),
     ("x:mm:profit", {}, "At what profit should the bot stop?"),
@@ -228,7 +231,8 @@ def test_every_button_saves_its_one_value_and_shows_its_page(app, data, saved, t
 
 @pytest.mark.parametrize("data", [
     "x:mm:coin:NOPE", "x:mm:coin", "x:mm:mode:turbo", "x:mm:margin:5", "x:mm:margin:abc", "x:mm:margin:nan",
-    "x:mm:margin:999999", "x:mm:leverage:900", "x:mm:leverage:0", "x:mm:stop:101", "x:mm:gap:0.001", "x:mm:gap:9",
+    "x:mm:margin:999999", "x:mm:leverage:900", "x:mm:leverage:0", "x:mm:stop:101", "x:mm:orders:6", "x:mm:orders:2.5",
+    "x:mm:orders:-1", "x:mm:gap:0.001", "x:mm:gap:9",
     "x:mm:profit:-5", "x:mm:time:999999", "x:mm:time:inf", "x:mm:use:margin", "x:mm:use:nothing:5", "x:mm:nothing:5",
     "x:mm:market:x", "x:mm:go", "x:mm:go:m:x:y", "x:mm:go:m:code:99999999999999999999",
 ])
@@ -244,6 +248,7 @@ def test_a_value_that_no_page_offers_changes_nothing(app, data):
     ("margin", "120,5", {"margin": 120.5}), ("margin", "200 usdt", {"margin": 200}),
     ("leverage", "10x", {"leverage": 10}), ("leverage", "3", {"leverage": 3}),
     ("stop", "50%", {"stop_pct": 50}), ("stop", "0,5", {"stop_pct": 0.5}), ("stop", "-5%", {"stop_pct": 5}),
+    ("orders", "3", {"orders": 3}), ("orders", "5 orders", {"orders": 5}),
     ("gap", "0.4%", {"gap_pct": 0.4}), ("profit", "50", {"profit_pct": 50}),
     ("time", "1.5", {"minutes": 90}), ("time", "12h", {"minutes": 720}), ("time", "45 min", {"minutes": 45}),
     ("market:0", "eth", {"coin": "ETH"}), ("market:0", "SOL-PERP", {"coin": "SOL"}),
@@ -259,7 +264,7 @@ def test_a_typed_answer_counts_as_a_tap(app, page, text, saved):
 
 @pytest.mark.parametrize("page, text", [
     ("margin", "5"), ("margin", "50000"), ("margin", "0"), ("leverage", "500x"), ("leverage", "2.5"), ("stop", "0"),
-    ("stop", "101%"), ("gap", "7%"), ("profit", "0.01"), ("time", "1000"),
+    ("stop", "101%"), ("orders", "6"), ("orders", "2.5"), ("orders", "0"), ("gap", "7%"), ("profit", "0.01"), ("time", "1000"),
 ])
 def test_a_typed_number_outside_the_range_is_named_and_not_saved(app, page, text):
     app.tap("x:mm", f"x:mm:{page}")
@@ -267,7 +272,7 @@ def test_a_typed_number_outside_the_range_is_named_and_not_saved(app, page, text
     app.say(text)
     assert f"<b>{text}</b> is outside the range, so nothing was changed." in app.text
     assert app.record == before
-    app.say({"margin": "200", "leverage": "7", "stop": "7", "gap": "1", "profit": "7", "time": "7"}[page])
+    app.say({"margin": "200", "leverage": "7", "stop": "7", "orders": "3", "gap": "1", "profit": "7", "time": "7"}[page])
     assert app.record != before, "the page stays open for the next answer"
 
 
@@ -301,6 +306,44 @@ def test_the_stop_loss_page_names_the_dollars_of_any_percent(app):
     assert "safety limit" not in app.text
     app.tap("x:mm:stop:0")
     assert "The safety limit stops the bot at about −$20.00" in app.text
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_number_of_orders_changes_only_their_size(app, mode):
+    app.nado.free = 100_000.0
+    app.save(mode=mode, margin=1000, leverage=5, stop_pct=50)
+    top = 12 if mode == "rgrid" else 20
+    before = taps._load(UID)
+    text = app.tap("x:mm:orders")
+    assert f"from 1 to {top}." in text and str(top) in app.buttons
+    app.tap(f"x:mm:orders:{top}")
+    now = taps._load(UID)
+    assert (now.plan.count, now.plan.order_size) == (top, pytest.approx(5000 / top))
+    assert f"<b>{top}</b> of {taps.kit.dollars(5000 / top)}" in app.text
+    assert (now.plan.orders, now.plan.leverage, now.plan.gap_pct, now.needs) == (
+        pytest.approx(before.plan.orders), before.plan.leverage, before.plan.gap_pct, before.needs)
+    assert replace(now.record, orders=0) == before.record
+    app.say("21")
+    assert "is outside the range" in app.text and app.record.orders == top
+
+
+def test_reverse_grid_shows_that_it_runs_twelve_of_twenty(app):
+    app.nado.free = 100_000.0
+    app.save(margin=1000, stop_pct=10, orders=20, mode="rgrid")
+    for data in ("x:mm:orders", "x:mm:adv", "x:mm:review"):
+        app.tap(data)
+        assert "each way, the most here. You set 20" in app.text, data
+
+
+@pytest.mark.parametrize("page", ["stop", "profit"])
+def test_a_running_market_maker_follows_the_change_and_the_page_says_so(app, page):
+    note = "applies to your running Market Maker at once"
+    assert note not in app.tap(f"x:mm:{page}")
+    app.run(strategy="mid", product="ETH")
+    assert note in app.tap(f"x:mm:{page}") and note in app.tap(f"x:mm:{page}:20")
+    assert note not in app.tap("x:mm:time")
+    app.run(strategy="vol", product="KBTC")
+    assert note not in app.tap(f"x:mm:{page}")
 
 
 def test_the_leverage_of_the_market_is_shown_when_the_saved_one_is_higher(app):
@@ -454,6 +497,7 @@ def _later(app):
 @pytest.mark.parametrize("change", [
     _other_network, _later, lambda a: a.save(margin=150), lambda a: a.save(stop_pct=0), lambda a: a.save(coin="ETH"),
     lambda a: a.save(mode="mid"), lambda a: a.save(leverage=6), lambda a: a.save(minutes=5),
+    lambda a: a.save(orders=4),
 ])
 def test_a_review_that_is_no_longer_true_is_drawn_again(app, change):
     go = app.review()

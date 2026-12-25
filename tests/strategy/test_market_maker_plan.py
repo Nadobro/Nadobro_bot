@@ -6,7 +6,7 @@ import pytest
 
 from src.nadobro.strategy import engine_runtime as er
 from src.nadobro.strategy.market_maker import MarketMaker, engine_settings
-from src.nadobro.strategy.market_maker_plan import Market, largest_margin, needed_balance, plan
+from src.nadobro.strategy.market_maker_plan import Market, largest_margin, most_orders, needed_balance, plan
 from src.nadobro.strategy.start_guards import StartFacts, account_refusal, settings_refusal
 
 MODES = ("grid", "mid", "rgrid", "dgrid")
@@ -151,3 +151,23 @@ def test_dynamic_grid_tells_what_its_trend_phase_runs(margin, gap, trend_gap, wa
     setup = replace(SETUP, mode="dgrid", margin=margin, gap_pct=gap)
     shown = plan("dgrid", engine_settings(setup), BTC)
     assert (shown.trend_gap_pct, shown.trend_waits) == (pytest.approx(trend_gap), waits)
+    trend = er.map_strategy_config("dgrid", engine_settings(setup), Decimal(100), product="BTC", leverage=5)["trend_rgrid"]
+    assert (shown.trend_count, shown.trend_order_size) == (trend["levels"], pytest.approx(float(trend["order_amount_quote"])))
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("margin,stop", [(20, 5), (100, 5), (100, 0), (330, 2.5), (5000, 80)])
+def test_every_number_of_orders_that_is_offered_runs_as_chosen(mode, margin, stop):
+    setup = replace(SETUP, mode=mode, margin=margin, stop_pct=stop)
+    most = most_orders(setup, BTC)
+    assert 1 <= most <= (12 if mode == "rgrid" else 20)
+    for count in range(2, most + 1):
+        shown = the_plan(replace(setup, orders=count))
+        assert shown.count == count and shown.order_size >= 100 * (1 - 1e-9)
+
+
+def test_the_money_and_not_a_fixed_number_limits_the_orders():
+    assert most_orders(SETUP, BTC) == 5         # $500 in orders of $100 or more
+    assert most_orders(replace(SETUP, margin=20), BTC) == 1
+    assert most_orders(replace(SETUP, margin=5000), BTC) == 20
+    assert most_orders(replace(SETUP, margin=5000, stop_pct=80, mode="rgrid"), BTC) == 12

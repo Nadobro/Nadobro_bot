@@ -282,6 +282,81 @@ WORDS: dict[str, dict[str, str]] = {
     "Advanced · Market Maker, {mode}": {
         "zh": "高级 · Market Maker，{mode}", "fr": "Avancé · Market Maker, {mode}", "ar": "متقدم · Market Maker، {mode}",
         "ru": "Дополнительно · Market Maker, {mode}", "ko": "고급 · Market Maker, {mode}"},
+    "Orders  **automatic**, {count} of {size}": {
+        "zh": "挂单  **自动**，{count} 个，每个 {size}", "fr": "Ordres  **automatique**, {count} de {size}",
+        "ar": "الأوامر  **تلقائية**، {count} بقيمة {size} لكل أمر", "ru": "Ордера  **автоматически**, {count} по {size}",
+        "ko": "주문  **자동**, {count}개, 개당 {size}"},
+    "Orders  **automatic**, {count} of {size} each way": {
+        "zh": "挂单  **自动**，买卖各 {count} 个，每个 {size}", "fr": "Ordres  **automatique**, {count} de {size} de chaque côté",
+        "ar": "الأوامر  **تلقائية**، {count} في كل اتجاه بقيمة {size} لكل أمر",
+        "ru": "Ордера  **автоматически**, {count} по {size} в каждую сторону", "ko": "주문  **자동**, 매수·매도 각각 {count}개, 개당 {size}"},
+    "Orders  **{count}** of {size}, set by you": {
+        "zh": "挂单  **{count}** 个，每个 {size}，由你设置", "fr": "Ordres  **{count}** de {size}, choisi par vous",
+        "ar": "الأوامر  **{count}** بقيمة {size} لكل أمر، من اختيارك", "ru": "Ордера  **{count}** по {size}, задано вами",
+        "ko": "주문  **{count}**개, 개당 {size}, 직접 설정함"},
+    "Orders  **{count}** of {size} each way, set by you": {
+        "zh": "挂单  买卖各 **{count}** 个，每个 {size}，由你设置", "fr": "Ordres  **{count}** de {size} de chaque côté, choisi par vous",
+        "ar": "الأوامر  **{count}** في كل اتجاه بقيمة {size} لكل أمر، من اختيارك",
+        "ru": "Ордера  **{count}** по {size} в каждую сторону, задано вами", "ko": "주문  매수·매도 각각 **{count}**개, 개당 {size}, 직접 설정함"},
+    "Orders  **{count}** of {size}, the most here. You set {chosen}": {
+        "zh": "挂单  **{count}** 个，每个 {size}，这里的最大值。你设置的是 {chosen}",
+        "fr": "Ordres  **{count}** de {size}, le maximum ici. Vous avez choisi {chosen}",
+        "ar": "الأوامر  **{count}** بقيمة {size} لكل أمر، وهو الأقصى هنا. اخترت {chosen}",
+        "ru": "Ордера  **{count}** по {size}, максимум здесь. Вы задали {chosen}",
+        "ko": "주문  **{count}**개, 개당 {size}, 여기서 가장 많은 수입니다. 설정값은 {chosen}"},
+    "Orders  **{count}** of {size} each way, the most here. You set {chosen}": {
+        "zh": "挂单  买卖各 **{count}** 个，每个 {size}，这里的最大值。你设置的是 {chosen}",
+        "fr": "Ordres  **{count}** de {size} de chaque côté, le maximum ici. Vous avez choisi {chosen}",
+        "ar": "الأوامر  **{count}** في كل اتجاه بقيمة {size} لكل أمر، وهو الأقصى هنا. اخترت {chosen}",
+        "ru": "Ордера  **{count}** по {size} в каждую сторону, максимум здесь. Вы задали {chosen}",
+        "ko": "주문  매수·매도 각각 **{count}**개, 개당 {size}, 여기서 가장 많은 수입니다. 설정값은 {chosen}"},
+    "While the price runs one way  **{count}** of {size} each way": {
+        "zh": "单边行情时  买卖各 **{count}** 个，每个 {size}", "fr": "Quand le prix part dans un seul sens  **{count}** de {size} de chaque côté",
+        "ar": "عندما يندفع السعر في اتجاه واحد  **{count}** في كل اتجاه بقيمة {size} لكل أمر",
+        "ru": "Пока цена идёт в одну сторону  **{count}** по {size} в каждую сторону",
+        "ko": "가격이 한 방향으로 달리는 동안  매수·매도 각각 **{count}**개, 개당 {size}"},
+    "While the price runs one way  **none**. They would be too small": {
+        "zh": "单边行情时  **没有挂单**，因为每个都会太小", "fr": "Quand le prix part dans un seul sens  **aucun**. Ils seraient trop petits",
+        "ar": "عندما يندفع السعر في اتجاه واحد  **لا أوامر**. ستكون أصغر من اللازم",
+        "ru": "Пока цена идёт в одну сторону  **нет**. Они были бы слишком малы",
+        "ko": "가격이 한 방향으로 달리는 동안  **없음**. 주문이 너무 작아집니다"},
+    "Stops adding at  about **{amount}**": {
+        "zh": "停止加仓  约 **{amount}**", "fr": "N'ajoute plus à partir d'environ  **{amount}**", "ar": "يتوقف عن الزيادة عند  نحو **{amount}**",
+        "ru": "Перестаёт добавлять  около **{amount}**", "ko": "추가 중단  약 **{amount}**"},
+    "Stops adding at  about **{amount}**, except while the price runs one way": {
+        "zh": "停止加仓  约 **{amount}**，单边行情时除外",
+        "fr": "N'ajoute plus à partir d'environ  **{amount}**, sauf quand le prix part dans un seul sens",
+        "ar": "يتوقف عن الزيادة عند  نحو **{amount}**، إلا عندما يندفع السعر في اتجاه واحد",
+        "ru": "Перестаёт добавлять  около **{amount}**, кроме движения цены в одну сторону",
+        "ko": "추가 중단  약 **{amount}**, 가격이 한 방향으로 달리는 동안은 제외"},
+    "If every order fills first  up to **{amount}**": {
+        "zh": "如果所有挂单先成交  最多 **{amount}**", "fr": "Si tous les ordres passent avant  jusqu'à **{amount}**",
+        "ar": "إذا نُفذت كل الأوامر قبل ذلك  حتى **{amount}**", "ru": "Если раньше исполнятся все ордера  до **{amount}**",
+        "ko": "그 전에 모든 주문이 체결되면  최대 **{amount}**"},
+    "Orders: {value}": {"zh": "挂单：{value}", "fr": "Ordres : {value}", "ar": "الأوامر: \u200e{value}", "ru": "Ордера: {value}", "ko": "주문: {value}"},
+    "**How many orders should the bot place?**": {
+        "zh": "**机器人挂多少个单？**", "fr": "**Combien d'ordres le bot doit-il placer ?**", "ar": "**كم أمرًا يضع البوت؟**",
+        "ru": "**Сколько ордеров ставить боту?**", "ko": "**봇이 주문을 몇 개 낼까요?**"},
+    "Orders · Market Maker, {mode} · {network}": {
+        "zh": "挂单 · Market Maker，{mode} · {network}", "fr": "Ordres · Market Maker, {mode} · {network}",
+        "ar": "الأوامر · Market Maker، {mode} · {network}", "ru": "Ордера · Market Maker, {mode} · {network}",
+        "ko": "주문 · Market Maker, {mode} · {network}"},
+    "The money is split over the orders, so more orders means smaller ones.": {
+        "zh": "资金会分到各个挂单，所以挂单越多，每个越小。", "fr": "L'argent est réparti entre les ordres : plus il y en a, plus ils sont petits.",
+        "ar": "يُقسَّم المال على الأوامر، فكلما زاد عددها صغر حجم كل أمر.", "ru": "Деньги делятся между ордерами: чем их больше, тем они меньше.",
+        "ko": "금액을 주문마다 나누므로 주문이 많을수록 하나의 크기는 작아집니다."},
+    "Tap one, or type a number.": {
+        "zh": "点选一个，或输入数字。", "fr": "Touchez un choix, ou tapez un nombre.", "ar": "اختر قيمة أو اكتب رقمًا.",
+        "ru": "Выберите вариант или введите число.", "ko": "하나를 누르거나 숫자를 입력하세요."},
+    "Your margin is enough for one order only.": {
+        "zh": "你的保证金只够一个挂单。", "fr": "Votre marge ne suffit que pour un seul ordre.", "ar": "هامشك يكفي لأمر واحد فقط.",
+        "ru": "Вашей маржи хватает только на один ордер.", "ko": "증거금이 주문 하나에만 충분합니다."},
+    "A change here also applies to your running Market Maker at once, as a percent of the margin it started with.": {
+        "zh": "这里的更改也会立即用于你正在运行的 Market Maker，按它启动时的保证金百分比计算。",
+        "fr": "Un changement ici s'applique aussi tout de suite à votre Market Maker en cours, en pourcentage de sa marge de départ.",
+        "ar": "ينطبق أي تغيير هنا فورًا على Market Maker الذي يعمل الآن أيضًا، كنسبة من الهامش الذي بدأ به.",
+        "ru": "Изменение здесь сразу действует и для работающего Market Maker, в процентах от маржи, с которой он запущен.",
+        "ko": "여기서 바꾸면 실행 중인 Market Maker에도 바로 적용되며, 시작할 때의 증거금에 대한 퍼센트로 계산됩니다."},
     "Order gap  **automatic**, {gap} or wider": {
         "zh": "订单间距  **自动**，{gap} 或更宽", "fr": "Écart des ordres  **automatique**, {gap} ou plus",
         "ar": "المسافة بين الأوامر  **تلقائية**، {gap} أو أوسع", "ru": "Шаг ордеров  **автоматический**, {gap} или шире",

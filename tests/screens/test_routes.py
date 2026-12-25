@@ -53,7 +53,8 @@ def test_every_callback_of_today_has_a_handler():
 def test_an_unknown_network_is_never_drawn_as_test_money(network):
     run = daily.Run("Market Maker", "BTC", "Grid", 1, size=1, value=1)
     setup = market_maker.Setup(network=network, coin="BTC", mode="grid", margin=100, leverage=5, stop_pct=5,
-                               safety_pct=0, orders=500, stop_limits_orders=False, gap_pct=0, profit_pct=0, minutes=0,
+                               safety_pct=0, orders=500, stop_limits_orders=False, count=2, order_size=250, count_chosen=0,
+                               gap_pct=0, profit_pct=0, minutes=0,
                                trigger_orders=True)
     for build in (
         lambda: daily.stop_review(run, network=network, end_result=1, updated_at=1, now=1),

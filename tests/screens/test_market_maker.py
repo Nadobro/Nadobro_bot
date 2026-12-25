@@ -13,10 +13,11 @@ from tests.screens.design import buttons_of, text_of
 
 LANGS = ("en", "zh", "fr", "ar", "ru", "ko")
 SETUP = mm.Setup(network="mainnet", coin="BTC", mode="grid", margin=100, leverage=5, stop_pct=5, safety_pct=10,
-                 orders=500, stop_limits_orders=False, gap_pct=0, profit_pct=0, minutes=0, trigger_orders=True)
+                 orders=500, stop_limits_orders=False, count=2, order_size=250, count_chosen=0, gap_pct=0,
+                 profit_pct=0, minutes=0, trigger_orders=True)
 MID = replace(SETUP, mode="mid")
-REVERSE = replace(SETUP, mode="rgrid", orders=483, stop_limits_orders=True)
-DYNAMIC = replace(SETUP, mode="dgrid")
+REVERSE = replace(SETUP, mode="rgrid", orders=483, stop_limits_orders=True, count=4, order_size=120.75)
+DYNAMIC = replace(SETUP, mode="dgrid", count=4, order_size=125, trend_count=4, trend_order_size=120.75)
 
 
 def at(hhmm: str) -> float:
@@ -32,7 +33,7 @@ def margin(s=SETUP, **changed):
 
 
 def advanced(s=SETUP, **changed):
-    return mm.advanced(s, **{"smallest_gap": 0.068, "holds_at_most": 150, **changed})
+    return mm.advanced(s, **{"smallest_gap": 0.068, "stops_adding_at": 150, "holds_at_most": 500, **changed})
 
 
 def review(s=SETUP, **changed):
@@ -58,8 +59,13 @@ def test_the_approved_screens_come_out_word_for_word(sid, build):
     screen = build()
     # Corrected: Reverse Grid sets its first orders at the start, it does not wait.
     approved = APPROVED[sid][0].replace("Waits until it does", "Sets its first orders at once")
+    # Corrected: at $150 it adds no more orders, but the ones already on Nado can still fill.
+    approved = approved.replace("|Holds at most  about **$150**", "|Stops adding at  about **$150**\n"
+                                "|If every order fills first  up to **$500**")
+    # The plan lists the number of orders here too; the drawing left it out.
+    approved = approved.replace("|Order gap  **automatic**", "|Orders  **automatic**, 2 of $250\n|Order gap  **automatic**")
     assert text_of(screen) == approved
-    assert buttons_of(screen) == APPROVED[sid][1]
+    assert buttons_of(screen) == [b.replace("Order gap: Auto", "Orders: Auto|Order gap: Auto") for b in APPROVED[sid][1]]
 
 
 # ── the start card ──────────────────────────────────────────────
@@ -215,18 +221,72 @@ def test_advanced_shows_what_was_changed():
     text = text_of(advanced(s))
     assert "|Order gap  **0.2%**, set by you" in text and "|Take profit  **+$5.00** after fees" in text
     assert "|Time limit  **1d**, then it closes its position" in text
-    assert buttons_of(advanced(s)) == ["Order gap: 0.2%", "Take profit: 5%|Time limit: 1d", "Back"]
+    assert buttons_of(advanced(s)) == ["Orders: Auto|Order gap: 0.2%", "Take profit: 5%|Time limit: 1d", "Back"]
 
 
 def test_a_gap_below_the_smallest_shows_the_one_that_runs():
     assert "**0.068%**, the smallest here. You set 0.05%" in text_of(advanced(replace(SETUP, gap_pct=0.05)))
 
 
+@pytest.mark.parametrize("s, adding, holds, lines", [
+    (SETUP, 150, 500, ["|Stops adding at  about **$150**", "|If every order fills first  up to **$500**"]),
+    (MID, 150, 500, ["|Stops adding at  about **$150**", "|If every order fills first  up to **$500**"]),
+    (REVERSE, 0, 483, ["|Holds at most  about **$483**"]),          # it adds as long as the move goes on
+    (DYNAMIC, 150, 500, ["|Stops adding at  about **$150**, except while the price runs one way",
+                         "|If every order fills first  up to **$500**"]),
+    (replace(DYNAMIC, trend_waits=True), 150, 500, ["|Stops adding at  about **$150**",
+                                                    "|If every order fills first  up to **$500**"]),
+    (SETUP, 150, 150, ["|Holds at most  about **$150**"]),
+    (SETUP, None, 500, ["|Holds at most  **loading**"]),
+])
+def test_what_the_bot_holds_at_most_is_never_less_than_it_can(s, adding, holds, lines):
+    text = text_of(advanced(s, stops_adding_at=adding, holds_at_most=holds))
+    assert text.split("**off**\n")[-1].split("\n") == lines
+
+
+def test_the_number_of_orders():
+    page = mm.order_count(SETUP, most=5)
+    assert text_of(page).startswith("**How many orders should the bot place?**\nOrders · Market Maker, Grid · Mainnet")
+    assert "|Orders  **automatic**, 2 of $250\n|$100 at 5x  up to **$500** in orders" in text_of(page)
+    assert text_of(page).endswith("Tap one, or type a number from 1 to 5.")
+    assert buttons_of(page) == ["✓ Auto", "2|4", "Back"]
+    assert actions(page)["4"] == "x:mm:orders:4" and actions(page)["✓ Auto"] == "x:mm:orders:0"
+    chosen = mm.order_count(replace(REVERSE, count_chosen=4), most=12)
+    assert "|Orders  **4** of $120.75 each way, set by you" in text_of(chosen)
+    assert buttons_of(chosen) == ["Auto", "2|✓ 4|6|8", "10|12", "Back"]
+    assert text_of(mm.order_count(SETUP, most=None)).endswith("Tap one, or type a number.")
+    one = mm.order_count(SETUP, most=1)
+    assert text_of(one).endswith("Your margin is enough for one order only.") and buttons_of(one) == ["✓ Auto", "Back"]
+
+
+def test_more_orders_than_the_mode_runs_are_never_shown_as_running():
+    line = "|Orders  **12** of $41.67 each way, the most here. You set 20"
+    s = replace(REVERSE, count=12, order_size=41.67, count_chosen=20)
+    for screen in (mm.order_count(s, most=12), advanced(s), review(s)):
+        assert line in text_of(screen)
+
+
+def test_dynamic_grid_says_what_it_places_in_each_phase():
+    chosen = text_of(review(replace(DYNAMIC, count=20, order_size=25, count_chosen=20, trend_count=12, trend_order_size=40)))
+    assert "|Orders  **20** of $25, set by you\n|While the price runs one way  **12** of $40 each way" in chosen
+    assert "|While the price runs one way  **4** of $120.75 each way" in text_of(mm.order_count(DYNAMIC, most=12))
+    waits = text_of(mm.order_count(replace(DYNAMIC, trend_waits=True), most=12))
+    assert "|While the price runs one way  **none**. They would be too small" in waits and "$120.75" not in waits
+    assert "one way" not in text_of(mm.order_count(replace(DYNAMIC, trend_count=0), most=12))
+
+
+@pytest.mark.parametrize("page", [mm.stop_loss, mm.take_profit])
+def test_a_change_for_the_running_bot_is_announced(page):
+    note = "A change here also applies to your running Market Maker at once, as a percent of the margin it started with."
+    assert note in text_of(page(SETUP, running=True)) and note not in text_of(page(SETUP))
+
+
 def test_advanced_with_unknown_figures():
-    s = replace(SETUP, gap_pct=None, profit_pct=None, minutes=None)
-    text = text_of(advanced(s, smallest_gap=None, holds_at_most=None))
-    assert text.count("**loading**") == 4 and "off" not in text
-    assert buttons_of(advanced(s)) == ["Order gap: loading", "Take profit: loading", "Time limit: loading", "Back"]
+    s = replace(SETUP, count=None, order_size=None, count_chosen=None, gap_pct=None, profit_pct=None, minutes=None)
+    text = text_of(advanced(s, smallest_gap=None, stops_adding_at=None, holds_at_most=None))
+    assert text.count("**loading**") == 5 and "off" not in text
+    assert buttons_of(advanced(s)) == ["Orders: loading|Order gap: loading",
+                                       "Take profit: loading", "Time limit: loading", "Back"]
 
 
 def test_the_time_limit_ends_the_run_in_every_mode():
@@ -275,8 +335,8 @@ def test_the_review_of_the_other_modes(s, title, orders):
 
 
 def test_the_review_shows_every_choice_that_is_on():
-    text = text_of(review(replace(MID, gap_pct=0.2, profit_pct=3, minutes=120)))
-    for line in ("|Order gap  **0.2%**, set by you", "|Take profit  **+$3.00** after fees",
+    text = text_of(review(replace(MID, gap_pct=0.2, profit_pct=3, minutes=120, count_chosen=2)))
+    for line in ("|Orders  **2** of $250 each way, set by you", "|Order gap  **0.2%**, set by you", "|Take profit  **+$3.00** after fees",
                  "|Time limit  **2h**, then it closes its position"):
         assert line in text
 
@@ -288,8 +348,8 @@ def test_the_review_without_a_stop_loss():
     assert "Nothing stops the bot at a loss" in bare and "more than your $100 margin" in bare
 
 
-@pytest.mark.parametrize("missing", ["margin", "leverage", "stop_pct", "safety_pct", "orders", "gap_pct",
-                                     "profit_pct", "minutes"])
+@pytest.mark.parametrize("missing", ["margin", "leverage", "stop_pct", "safety_pct", "orders", "count", "order_size",
+                                     "count_chosen", "gap_pct", "profit_pct", "minutes"])
 def test_no_green_button_while_a_choice_is_unknown(missing):
     screen = review(replace(SETUP, **{missing: None}))
     assert buttons_of(screen) == ["Refresh", "Change"] and "$0" not in text_of(screen)
@@ -311,7 +371,7 @@ def test_a_card_that_is_no_longer_true_says_so():
 
 @pytest.mark.parametrize("change", [
     {"network": "testnet"}, {"coin": "ETH"}, {"mode": "mid"}, {"margin": 101}, {"leverage": 6}, {"stop_pct": 0},
-    {"gap_pct": 0.1}, {"profit_pct": 1}, {"minutes": 60},
+    {"count_chosen": 4}, {"gap_pct": 0.1}, {"profit_pct": 1}, {"minutes": 60},
 ])
 def test_the_start_button_notices_every_changed_choice(change):
     assert mm.setup_code(replace(SETUP, **change)) != mm.setup_code(SETUP)
@@ -388,6 +448,15 @@ EVERY = {
     "stop_loss": (lambda: mm.stop_loss(FULL), ["4%", "$45", "−$1.80", "0.1%", "100%"]),
     "stop_loss off": (lambda: mm.stop_loss(replace(SETUP, stop_pct=0)), ["−$10.00", "10%"]),
     "advanced": (lambda: advanced(FULL), ["0.3%", "+$3.60", "5h", "$150"]),
+    "advanced dynamic": (lambda: advanced(DYNAMIC), ["4", "$125", "$150", "$500"]),
+    "order_count": (lambda: mm.order_count(replace(FULL, count=5, order_size=42.2, count_chosen=5), most=12),
+                    ["5", "$42.20", "$45", "7x", "$211", "12"]),
+    "order_count capped": (lambda: mm.order_count(replace(REVERSE, count=12, order_size=40.25, count_chosen=20), most=12),
+                           ["12", "$40.25", "20"]),
+    "order_count dynamic": (lambda: mm.order_count(replace(DYNAMIC, trend_waits=True), most=None), ["4", "$125"]),
+    "order_count one": (lambda: mm.order_count(SETUP, most=1), ["$250"]),
+    "stop_loss running": (lambda: mm.stop_loss(FULL, running=True), ["4%"]),
+    "take_profit running": (lambda: mm.take_profit(FULL, running=True), ["100%"]),
     "order_gap": (lambda: mm.order_gap(FULL, smallest=0.15), ["0.3%", "0.15%", "2%"]),
     "take_profit": (lambda: mm.take_profit(FULL), ["+$3.60", "100%"]),
     "time_limit": (lambda: mm.time_limit(FULL), ["5h", "240", "Reverse Grid"]),

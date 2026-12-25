@@ -14,6 +14,8 @@ x:mm:leverage:<n>         save the leverage, show Leverage again
 x:mm:stop                 show Stop loss; a typed percent counts as a tap
 x:mm:stop:<n>             save the stop loss in percent of margin, show Stop loss again
 x:mm:adv                  show Advanced
+x:mm:orders               show Orders; a typed number counts as a tap
+x:mm:orders:<n>           save the number of orders (0 = automatic), show it again
 x:mm:gap                  show Order gap; a typed percent counts as a tap
 x:mm:gap:<n>              save the order gap in percent of price (0 = automatic), show it again
 x:mm:profit               show Take profit; a typed percent counts as a tap
@@ -51,7 +53,7 @@ COINS_PER_PAGE = 12
 
 CARD, ADVANCED, REVIEW = kit.MARKET_MAKER, "x:mm:adv", "x:mm:review"
 MARKET, MODE, MARGIN, LEVERAGE, STOP = "x:mm:market:0", "x:mm:mode", "x:mm:margin", "x:mm:leverage", "x:mm:stop"
-GAP, PROFIT, TIME = "x:mm:gap", "x:mm:profit", "x:mm:time"
+COUNT, GAP, PROFIT, TIME = "x:mm:orders", "x:mm:gap", "x:mm:profit", "x:mm:time"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -67,12 +69,17 @@ class Setup:
     safety_pct: Optional[float]  # the bot's own stop while ``stop_pct`` is off, of margin, 0 = none
     orders: Optional[float]  # the engine's plan; each way in Mid and Reverse Grid
     stop_limits_orders: bool  # the stop loss made the orders smaller than margin x leverage
+    count: Optional[int]  # how many orders that is, and the size of one
+    order_size: Optional[float]
+    count_chosen: Optional[int]  # 0 = automatic
     gap_pct: Optional[float]  # 0 = automatic
     profit_pct: Optional[float]  # of margin, 0 = off
     minutes: Optional[float]  # 0 = no time limit
     trigger_orders: bool  # False: Nado takes no trigger orders on this market
     trend_gap_pct: float = 0  # Dynamic Grid while the price runs one way, 0 = the same gap
     trend_waits: bool = False  # Dynamic Grid: this margin is too small for its Reverse Grid orders
+    trend_count: int = 0  # Dynamic Grid: its orders each way then, and the size of one
+    trend_order_size: float = 0
 
 
 @dataclass(frozen=True)
@@ -147,6 +154,44 @@ def _time_line(s: Setup) -> Html:
     if not s.minutes:
         return say("Time limit  **{limit}**", limit=kit.loading() if s.minutes is None else word("off"))
     return say("Time limit  **{limit}**, then it closes its position", limit=_duration(s.minutes))
+
+
+def _count_line(s: Setup) -> Html:
+    if s.count is None or s.order_size is None or s.count_chosen is None:
+        return say("Orders  **{count}**", count=kit.loading())
+    values = dict(count=s.count, size=kit.dollars(s.order_size))
+    if not s.count_chosen:
+        return (say("Orders  **automatic**, {count} of {size} each way", **values) if _each_way(s)
+                else say("Orders  **automatic**, {count} of {size}", **values))
+    if s.count < s.count_chosen:
+        values["chosen"] = s.count_chosen
+        return (say("Orders  **{count}** of {size} each way, the most here. You set {chosen}", **values)
+                if _each_way(s) else say("Orders  **{count}** of {size}, the most here. You set {chosen}", **values))
+    return (say("Orders  **{count}** of {size} each way, set by you", **values) if _each_way(s)
+            else say("Orders  **{count}** of {size}, set by you", **values))
+
+
+def _trend_orders_line(s: Setup) -> Optional[Html]:
+    """What Dynamic Grid does with this number while it runs as Reverse Grid."""
+    if s.mode != DYNAMIC or not s.trend_count:
+        return None
+    if s.trend_waits:
+        return say("While the price runs one way  **none**. They would be too small")
+    return say("While the price runs one way  **{count}** of {size} each way", count=s.trend_count,
+               size=kit.dollars(s.trend_order_size))
+
+
+def _holds_lines(s: Setup, stops_adding_at, holds_at_most) -> list[Html]:
+    """Above ``stops_adding_at`` (0 = no such limit) no order is added, but those already on Nado can still fill."""
+    if stops_adding_at is None or holds_at_most is None:
+        return [say("Holds at most  **{amount}**", amount=kit.loading())]
+    if not stops_adding_at or holds_at_most <= stops_adding_at * 1.1:
+        return [say("Holds at most  about **{amount}**", amount=kit.dollars(holds_at_most))]
+    adding = kit.dollars(stops_adding_at)
+    return [say("Stops adding at  about **{amount}**, except while the price runs one way", amount=adding)
+            if s.mode == DYNAMIC and s.trend_count and not s.trend_waits
+            else say("Stops adding at  about **{amount}**", amount=adding),
+            say("If every order fills first  up to **{amount}**", amount=kit.dollars(holds_at_most))]
 
 
 def _gap_line(s: Setup, smallest) -> Html:
@@ -374,7 +419,14 @@ def leverage(s: Setup, *, highest, choices: Sequence[int] = (1, 2, 3, 5, 10, 20,
     )
 
 
-def stop_loss(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (2, 5, 10)) -> Screen:
+def _also_running() -> Html:
+    return say("A change here also applies to your running Market Maker at once, as a percent of the margin it "
+               "started with.")
+
+
+def stop_loss(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (2, 5, 10),
+              running: bool = False) -> Screen:
+    """``running``: a Market Maker runs now, and it follows this setting."""
     by, amount = _stops_by(s), kit.dollars(s.margin)
     if by == "stop":
         facts = [say("At {percent} of your {margin} margin  **{loss}** after fees", percent=kit.percent(s.stop_pct),
@@ -393,7 +445,7 @@ def stop_loss(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (
         page(
             block(say("**At what loss should the bot stop?**"),
                   say("Stop loss · Market Maker · {network}", network=kit.network_name(s.network))),
-            quote(*facts), then, _percent_range(lowest, highest),
+            quote(*facts), then, _also_running() if running else None, _percent_range(lowest, highest),
         ),
         keyboard(
             [pick(kit.percent(c), f"{STOP}:{plain(c)}", chosen=_same(c, s.stop_pct)) for c in choices],
@@ -426,17 +478,18 @@ def unread() -> Screen:
 
 # ── Advanced ────────────────────────────────────────────────────
 
-def advanced(s: Setup, *, smallest_gap, holds_at_most) -> Screen:
+def advanced(s: Setup, *, smallest_gap, stops_adding_at, holds_at_most) -> Screen:
     return Screen(
         page(
             block(say("**You can skip this page** · {network}", network=kit.network_name(s.network)),
                   say("Advanced · Market Maker, {mode}", mode=MODES[s.mode])),
-            quote(_gap_line(s, smallest_gap), _profit_line(s), _time_line(s),
-                  say("Holds at most  **{amount}**", amount=kit.loading()) if holds_at_most is None
-                  else say("Holds at most  about **{amount}**", amount=kit.dollars(holds_at_most))),
+            quote(_count_line(s), _gap_line(s, smallest_gap), _profit_line(s), _time_line(s),
+                  *_holds_lines(s, stops_adding_at, holds_at_most)),
         ),
         keyboard(
-            [button("Order gap: {value}", GAP, value=word("Auto") if _same(s.gap_pct, 0) else kit.percent(s.gap_pct))],
+            [button("Orders: {value}", COUNT, value=word("Auto") if _same(s.count_chosen, 0)
+                    else kit.loading() if s.count_chosen is None else s.count_chosen),
+             button("Order gap: {value}", GAP, value=word("Auto") if _same(s.gap_pct, 0) else kit.percent(s.gap_pct))],
             [button("Take profit: {value}", PROFIT, value=_percent_or_off(s.profit_pct)),
              button("Time limit: {limit}", TIME, limit=word("Off") if _same(s.minutes, 0) else _duration(s.minutes))],
             [button("Back", CARD)],
@@ -446,6 +499,32 @@ def advanced(s: Setup, *, smallest_gap, holds_at_most) -> Screen:
 
 def _part_of_advanced(question: Html, where: Html, facts: Html, *rest) -> str:
     return page(block(question, where), quote(facts), *rest)
+
+
+def order_count(s: Setup, *, most: Optional[int], choices: Sequence[int] = (2, 4, 6, 8, 10, 12, 16, 20)) -> Screen:
+    """``most``: the largest number whose orders are still large enough for Nado."""
+    values = dict(mode=MODES[s.mode], network=kit.network_name(s.network))
+    shown = [c for c in choices if most is None or c <= most]
+    if most is None:
+        ask = say("Tap one, or type a number.")
+    elif most <= 1:
+        ask = say("Your margin is enough for one order only.")
+    else:
+        ask = say("Tap one, or type a number from 1 to {high}.", high=most)
+    return Screen(
+        _part_of_advanced(
+            say("**How many orders should the bot place?**"),
+            say("Orders · Market Maker, {mode} · {network}", **values),
+            block(_count_line(s), _trend_orders_line(s), _orders_line(s)),
+            say("The money is split over the orders, so more orders means smaller ones."),
+            ask,
+        ),
+        keyboard(
+            [pick(word("Auto"), f"{COUNT}:0", chosen=_same(s.count_chosen, 0))],
+            *rows([pick(plain(c), f"{COUNT}:{c}", chosen=_same(c, s.count_chosen)) for c in shown], 4),
+            [button("Back", ADVANCED)],
+        ),
+    )
 
 
 def order_gap(s: Setup, *, smallest, largest=2, choices: Sequence[float] = (0.1, 0.2, 0.5, 1)) -> Screen:
@@ -468,7 +547,9 @@ def order_gap(s: Setup, *, smallest, largest=2, choices: Sequence[float] = (0.1,
     )
 
 
-def take_profit(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (5, 10, 20, 50)) -> Screen:
+def take_profit(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (5, 10, 20, 50),
+                running: bool = False) -> Screen:
+    """``running``: a Market Maker runs now, and it follows this setting."""
     values = dict(mode=MODES[s.mode], network=kit.network_name(s.network))
     return Screen(
         _part_of_advanced(
@@ -477,6 +558,7 @@ def take_profit(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] =
             _profit_line(s),
             say("At the take profit it cancels its orders, closes its position and stays off. "
                 "The percent is of your margin."),
+            _also_running() if running else None,
             _percent_range(lowest, highest),
         ),
         keyboard(
@@ -509,7 +591,7 @@ def time_limit(s: Setup, *, most_hours=240, choices: Sequence[int] = (60, 240, 7
 
 def setup_code(s: Setup) -> str:
     """A short code of everything the user chose, to notice a card that is no longer true."""
-    chosen = (s.margin, s.leverage, s.stop_pct, s.gap_pct, s.profit_pct, s.minutes)
+    chosen = (s.margin, s.leverage, s.stop_pct, s.count_chosen, s.gap_pct, s.profit_pct, s.minutes)
     text = "|".join([s.network.lower(), s.coin, s.mode, *("?" if v is None else plain(v) for v in chosen)])
     return hashlib.sha256(text.encode()).hexdigest()[:10]
 
@@ -551,7 +633,7 @@ def review(s: Setup, *, fee_low, fee_high, nadobro_fee, smallest_gap, updated_at
     else:
         ends = None
     # A green button only under figures that are all there.
-    known = None not in (by, s.leverage, s.orders, s.gap_pct, s.profit_pct, s.minutes,
+    known = None not in (by, s.leverage, s.orders, s.count, s.order_size, s.count_chosen, s.gap_pct, s.profit_pct, s.minutes,
                          fee_low, fee_high, nadobro_fee, updated_at,
                          smallest_gap if s.gap_pct else 0)
     if not known:
@@ -571,6 +653,7 @@ def review(s: Setup, *, fee_low, fee_high, nadobro_fee, smallest_gap, updated_at
                   _safety_line(s) or say("Stop loss  **{loss}** after fees", loss=_minus(_loss(s))),
                   _profit_line(s),
                   _time_line(s) if s.minutes else None,
+                  *((_count_line(s), _trend_orders_line(s)) if s.count_chosen else ()),
                   _gap_line(s, smallest_gap) if s.gap_pct else None,
                   _fees_line(fee_low, fee_high, nadobro_fee)),
             ends,

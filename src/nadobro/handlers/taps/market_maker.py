@@ -25,9 +25,10 @@ from src.nadobro.screens import market_maker as mm
 from src.nadobro.screens.kit import Screen
 from src.nadobro.strategy import bot_runtime
 from src.nadobro.strategy.market_maker import LIMITS, MarketMaker, engine_settings
-from src.nadobro.strategy.market_maker_plan import Market, Plan, largest_margin, needed_balance, plan, read_market
+from src.nadobro.strategy.market_maker_plan import Market, Plan, largest_margin, most_orders, needed_balance, plan, read_market
 from src.nadobro.strategy.overlay_actuator import OVERLAY_DRAWDOWN_CAP_PCT, overlay_applies
 from src.nadobro.strategy.start_guards import Refusal, StartFacts, account_refusal, settings_refusal
+from src.nadobro.strategy.strategy_registry import MARKET_MAKING_STRATEGIES
 from src.nadobro.trading.trading_readiness import check_trading_readiness
 from src.nadobro.users.settings_service import get_market_maker, update_market_maker
 from src.nadobro.users.user_service import ensure_active_wallet_ready, get_user_readonly_client
@@ -44,14 +45,15 @@ STARTED = "mm_started"      # user_data: the green button that was used last
 
 # page -> field of the record
 FIELDS = {"coin": "coin", "mode": "mode", "margin": "margin", "leverage": "leverage", "stop": "stop_pct",
-          "gap": "gap_pct", "profit": "profit_pct", "time": "minutes"}
-TYPED = {"market", "margin", "leverage", "stop", "gap", "profit", "time"}
+          "orders": "orders", "gap": "gap_pct", "profit": "profit_pct", "time": "minutes"}
+TYPED = {"market", "margin", "leverage", "stop", "orders", "gap", "profit", "time"}
 
 _N = r"(\d+(?:\.\d+)?)"
 _ANSWER = {
     "margin": re.compile(rf"\$?\s*{_N}\s*(?:\$|usd[tc]?0?|dollars?)?"),
     "leverage": re.compile(rf"x?\s*{_N}\s*x?"),
     "stop": re.compile(rf"[-−]?\s*{_N}\s*%?"),
+    "orders": re.compile(rf"{_N}\s*(?:orders?)?"),
     "gap": re.compile(rf"{_N}\s*%?"),
     "profit": re.compile(rf"\+?\s*{_N}\s*%?"),
     "time": re.compile(rf"{_N}\s*(h|hrs?|hours?|m|mins?|minutes?)?"),
@@ -80,9 +82,11 @@ class View:
             network=self.network, coin=r.coin, mode=r.mode, margin=r.margin,
             leverage=p.leverage if p else r.leverage, stop_pct=r.stop_pct, safety_pct=own_stop,
             orders=p.orders if p else None, stop_limits_orders=bool(p and p.stop_limits_orders),
+            count=p.count if p else None, order_size=p.order_size if p else None, count_chosen=r.orders,
             gap_pct=r.gap_pct, profit_pct=r.profit_pct, minutes=r.minutes,
             trigger_orders=self.market.trigger_orders if self.market else True,
             trend_gap_pct=p.trend_gap_pct if p else 0, trend_waits=bool(p and p.trend_waits),
+            trend_count=p.trend_count if p else 0, trend_order_size=p.trend_order_size if p else 0,
         )
 
     @property
@@ -115,6 +119,8 @@ class View:
             return self.plan.smallest_margin if self.plan else None, most
         if what == "leverage":
             return LIMITS["leverage"][0], self.market.max_leverage if self.market else None
+        if what == "orders":
+            return LIMITS["orders"][0], most_orders(self.record, self.market) if self.market else None
         if what == "gap":
             return self.smallest_gap, LARGEST_GAP
         return LIMITS["minutes"] if what == "time" else (SMALLEST_PERCENT, LARGEST_PERCENT)
@@ -166,7 +172,8 @@ async def _look_once(telegram_id: int, v: View) -> None:
 
 # ── pages ───────────────────────────────────────────────────────
 
-def _page(v: View, page: str, at: int = 0) -> Screen:
+def _page(v: View, page: str, at: int = 0, running: bool = False) -> Screen:
+    """``running``: a Market Maker runs now."""
     s = v.setup
     if page == "market":
         return mm.markets(s, coins=get_perp_products(v.network), page_number=at)
@@ -178,13 +185,16 @@ def _page(v: View, page: str, at: int = 0) -> Screen:
     if page == "leverage":
         return mm.leverage(s, highest=v.range("leverage")[1])
     if page == "stop":
-        return mm.stop_loss(s, lowest=SMALLEST_PERCENT, highest=LARGEST_PERCENT)
+        return mm.stop_loss(s, lowest=SMALLEST_PERCENT, highest=LARGEST_PERCENT, running=running)
     if page == "adv":
-        return mm.advanced(s, smallest_gap=v.smallest_gap, holds_at_most=v.plan.holds_at_most if v.plan else None)
+        return mm.advanced(s, smallest_gap=v.smallest_gap, stops_adding_at=v.plan.stops_adding_at if v.plan else None,
+                           holds_at_most=v.plan.holds_at_most if v.plan else None)
+    if page == "orders":
+        return mm.order_count(s, most=v.range("orders")[1])
     if page == "gap":
         return mm.order_gap(s, smallest=v.smallest_gap, largest=LARGEST_GAP)
     if page == "profit":
-        return mm.take_profit(s, lowest=SMALLEST_PERCENT, highest=LARGEST_PERCENT)
+        return mm.take_profit(s, lowest=SMALLEST_PERCENT, highest=LARGEST_PERCENT, running=running)
     if page == "time":
         return mm.time_limit(s, most_hours=LIMITS["minutes"][1] // 60)
     return mm.start_card(s, needs=v.needs, free=v.free, price=v.price, updated_at=v.read_at, moved=v.record.moved)
@@ -210,7 +220,7 @@ def _checked(v: View, what: str, value, may_be_off: bool):
     if what == "margin" and math.isfinite(number):
         number = float(kit.cents(number, ROUND_DOWN))       # what the screens show is what runs
     low, high = v.range(what)
-    if number == 0 and may_be_off and what in ("stop", "gap", "profit", "time"):
+    if number == 0 and may_be_off and what in ("stop", "orders", "gap", "profit", "time"):
         return number
     if not math.isfinite(number) or number < (low or 0) or (high is not None and number > high):
         raise ValueError("out of range")
@@ -226,12 +236,18 @@ def _save(telegram_id: int, what: str, value, may_be_off: bool = True) -> bool:
     return True
 
 
+def _runs_now(telegram_id: int, network: str) -> bool:
+    """Whether a run follows the saved stop loss and take profit."""
+    run = bot_runtime.run_in_the_way(telegram_id, network)
+    return run is not None and not run["stopping"] and run["strategy"] in MARKET_MAKING_STRATEGIES
+
+
 def _build(telegram_id: int, page: str, at: int, note, moved: bool = False) -> tuple[Optional[View], Screen]:
     try:
         v = _load(telegram_id)
         if moved:       # announced a moment ago, and already marked as seen
             v = replace(v, record=replace(v.record, moved=True))
-        screen = _page(v, page, at)
+        screen = _page(v, page, at, page in ("stop", "profit") and _runs_now(telegram_id, v.network))
     except Exception:  # noqa: BLE001 - unknown is said, never shown as the defaults
         logger.warning("market maker setup unreadable user=%s", telegram_id, exc_info=True)
         return None, mm.unread()

@@ -6,13 +6,13 @@ engine, so a screen that shows a ``Plan`` shows what runs. Pure: no database, no
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Mapping, Optional
 
 from src.nadobro.quant.mm_quote_math import DEFAULT_MIN_ORDER_NOTIONAL_USD
 from src.nadobro.strategy.engine_runtime import _cap_grid_levels, _dec, _effective_leverage, map_strategy_config
-from src.nadobro.strategy.market_maker import GAP_FIXED
+from src.nadobro.strategy.market_maker import GAP_FIXED, LIMITS, MarketMaker, engine_settings
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,8 @@ class Plan:
     stop_too_tight: bool          # Reverse Grid would hold: its fees alone reach the stop loss
     trend_gap_pct: float = 0.0    # Dynamic Grid while the price runs one way; 0 = it has no such phase
     trend_waits: bool = False     # its orders would be too small then, so it places none
+    trend_count: int = 0          # its orders each way then, and the size of one
+    trend_order_size: float = 0.0
 
 
 def read_market(coin: str, network: str) -> Market:
@@ -100,7 +102,18 @@ def plan(mode: str, conf: Mapping, market: Market) -> Plan:
         trend_gap_pct=float(_dec(trend.get("step_pct") or 0) * 100),
         trend_waits=bool(trend) and (bool(trend.get("stop_budget_unfundable"))
                                      or float(_dec(trend["order_amount_quote"])) < market.min_order),
+        trend_count=int(trend.get("levels") or 0),
+        trend_order_size=float(_dec(trend.get("order_amount_quote") or 0)),
     )
+
+
+def most_orders(record: MarketMaker, market: Market) -> int:
+    """The largest number of orders this setup really places, each large enough for Nado."""
+    for count in range(int(LIMITS["orders"][1]), 1, -1):
+        what = plan(record.mode, engine_settings(replace(record, orders=count)), market)
+        if what.count == count and what.order_size >= market.min_order * (1 - 1e-9):
+            return count
+    return 1
 
 
 def deployed_margin(conf: Mapping) -> float:
