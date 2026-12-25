@@ -1898,7 +1898,9 @@ def _store_matches(
             _srow = query_one("SELECT strategy FROM strategy_sessions WHERE id = %s", (_sid,))
             _strat = str((_srow or {}).get("strategy") or "").lower()
             from src.nadobro.strategy.engine_runtime import ENGINE_MAPPED_STRATEGIES
-            if _strat in ENGINE_MAPPED_STRATEGIES:
+            # A copy's fills carry no result of their own either: without this, the fill of
+            # its last close set the result on its PnL card to zero.
+            if _strat in (*ENGINE_MAPPED_STRATEGIES, "copy"):
                 rollup_engine_session_pnl_funding(_sid, network)
         except Exception:  # noqa: BLE001 - re-rollup is best-effort, never break sync
             logger.debug("post-sync session re-rollup failed sid=%s", _sid, exc_info=True)

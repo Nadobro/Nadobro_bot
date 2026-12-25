@@ -5665,9 +5665,9 @@ async def _run_cycle(
         if orders_placed > 0:
             await _notify(
                 telegram_id,
-                "{strategy} is live on {market} ({network}) — {n} order(s) placed.",
+                "{strategy} is running on {market} ({network}). Orders placed: {n}",
                 strategy=_strategy_display_name(strategy), market=market_label,
-                network=network, n=orders_placed,
+                network=network.capitalize(), n=orders_placed,
             )
         else:
             reason = result.get("reason") or result.get("detail") or result.get("action") or "waiting for conditions"
@@ -5686,12 +5686,14 @@ async def _run_cycle(
                 _why = localize_text(GATE_REASON_HUMAN.get(_reason_key, "unfavourable regime"), _lang)
                 reason = f"{_why}. {localize_text(gate_resume_text(_reason_key), _lang)}"
             elif reason in ("engine_ticked", "engine_completed"):
-                reason = "no quoting opportunity this cycle; the engine keeps watching"
+                reason = ""
             await _notify(
                 telegram_id,
-                "{strategy} cycle #1 on {market} ({network}): no orders placed — {reason}",
+                "{strategy} is running on {market} ({network}). It has not placed an order yet: {reason}" if reason
+                else "{strategy} is running on {market} ({network}). It has not placed an order yet and keeps watching "
+                     "the market.",
                 strategy=_strategy_display_name(strategy), market=market_label,
-                network=network, reason=str(reason)[:300],
+                network=network.capitalize(), reason=str(reason)[:300],
             )
 
     # Surface persistent order-placement failures (cycles 2-5)

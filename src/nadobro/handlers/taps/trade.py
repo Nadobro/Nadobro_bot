@@ -497,6 +497,8 @@ async def _send(t: Tap, d: Draft, order: Order, held, rules, seq: int) -> None:
 def _reason(result: dict) -> str:
     """A refusal of the service as plain text in the user's language."""
     text = str(result.get("error") or "Nado gave no reason.")
+    if soon := re.match(r"Rate limit: wait (\d+)s", text):
+        return screens.too_soon(int(soon[1]))
     return plain_text_fallback(localize_text(text, get_active_language()))
 
 

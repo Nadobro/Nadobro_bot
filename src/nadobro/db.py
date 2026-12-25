@@ -964,7 +964,7 @@ def init_db():
                     _srow = query_one(
                         "SELECT strategy FROM strategy_sessions WHERE id = %s", (_sid,)
                     )
-                    if str((_srow or {}).get("strategy") or "").lower() in ENGINE_MAPPED_STRATEGIES:
+                    if str((_srow or {}).get("strategy") or "").lower() in (*ENGINE_MAPPED_STRATEGIES, "copy"):
                         rollup_engine_session_pnl_funding(_sid, _net)
                 except Exception:  # noqa: BLE001 - repair rollup is best-effort
                     logger.warning("post-backfill session re-rollup failed sid=%s", _sid, exc_info=True)

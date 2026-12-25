@@ -76,6 +76,12 @@ async def review(t: Tap) -> None:
     if now.bot is None and unsettled:
         await daily.show_unsettled(t, now, unsettled)
         return
+    copies = [c for c in now.facts.copies if c["network"] == now.network] if now.bot is None else ()
+    if len(copies) == 1:       # /stop: it is all that runs here
+        from src.nadobro.handlers.taps import copying
+
+        await copying.stop_review(t, copies[0]["mirror_id"])
+        return
     await daily.draw(t, review_screen, now=now)
 
 
@@ -276,11 +282,28 @@ async def _stop_all(user_id: int, message, drawing: asyncio.Future) -> None:
                 await deliver(message, result, png)
             except Exception:  # noqa: BLE001 - the line above says that it has stopped
                 logger.warning("result of run %s not sent user=%s", stop.end.run, user_id, exc_info=True)
+    await _copy_results(user_id, message, copies)
+
+
+async def _copy_results(user_id: int, message, copies) -> None:
+    """The result and the PnL card of every copy that has ended and had traded."""
+    from src.nadobro.handlers.taps.copying import over
+
+    traded = [c for c in copies if c["open_positions"] or c.get("cumulative_volume_usd")]
+    if not traded:
+        return
+    try:
+        left = {c["mirror_id"] for c in await run_blocking_db(copy_service.get_user_copies, user_id) or ()}
+        for copy in traded:
+            if copy["mirror_id"] not in left:
+                await deliver(message, *await over(user_id, copy["mirror_id"], copy["network"], copy["wallet"], "user"))
+    except Exception:  # noqa: BLE001 - the message above says that they have stopped
+        logger.warning("results of the copies not sent user=%s", user_id, exc_info=True)
 
 
 async def _all_screen(user_id: int, stops, copies, since: float, *, done: bool) -> tuple[Screen, list[Stop]]:
     """One line per bot, each as far as it is confirmed."""
-    for network in {stop.network for stop in stops}:
+    for network in {stop.network for stop in stops} | {c["network"] for c in copies if c["open_positions"]}:
         await _sync(user_id, network)
     found, lines = [], []
     for stop in stops:

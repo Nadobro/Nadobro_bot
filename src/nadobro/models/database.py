@@ -1643,7 +1643,8 @@ def _session_fill_rows(table: str, where: str, params: list, session_id: int) ->
           -- tagged in from an earlier era set the entry basis and inflated
           -- realized PnL ~130x, firing the TP rail on a ~$1 run.
           AND COALESCE(filled_at, created_at) >= COALESCE(
-                (SELECT started_at FROM strategy_sessions WHERE id = %s),
+                -- Nado gives the time of a fill in whole seconds.
+                (SELECT date_trunc('second', started_at) FROM strategy_sessions WHERE id = %s),
                 '-infinity'::timestamptz)
         ORDER BY COALESCE(filled_at, created_at), id
         """,
@@ -2778,7 +2779,8 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
 
     # 2) Funding: realized funding payments on the session's product within the
     #    session window (paid-positive, matching total_funding_paid convention).
-    funding: Optional[float] = 0.0
+    #    A copy trades many products; what it paid is added up from its mirror.
+    funding: Optional[float] = None if product_id is None else 0.0
     if product_id is not None and started_at is not None:
         try:
             funding = _run_funding(

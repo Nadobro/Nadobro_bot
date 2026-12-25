@@ -281,11 +281,18 @@ def test_a_sell_whose_reply_was_lost_is_not_made_twice(fills, strategy):
     assert not fills.cleanup(strategy, vol_open_base=0.5)["success"]
 
 
-@pytest.mark.parametrize("recorded,sold", [(0.5, 0.5), (0.7, 0.5), (None, 0.5)])
+@pytest.mark.parametrize("recorded,sold", [(0.5, 0.5), (0.7, 0.7), (None, 0.5)])
 def test_a_stop_still_sells_what_the_run_holds(fills, recorded, sold):
+    """0.7: the buy filled further after the state was saved. Selling 0.5 left coins behind
+    that nobody watches, under the words "Everything it bought is sold"."""
     if recorded:
         fills.row("0xlate_buy", "long", recorded)
     assert _stop({"vol_open_base": 0.5})["success"] and fills.closed == [sold]
+
+
+def test_a_buy_that_filled_after_the_state_was_saved_is_sold(fills):
+    fills.row("0xlate_buy", "long", 0.5)
+    assert _stop({"vol_open_base": 0.0})["success"] and fills.closed == [0.5]
 
 
 def test_a_sell_that_only_left_its_tag_is_not_made_twice(fills):

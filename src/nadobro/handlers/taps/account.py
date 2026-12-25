@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from typing import Optional
 
 from src.nadobro.core.async_utils import fire_and_forget, run_blocking, run_blocking_db, run_blocking_sdk_capped
+from src.nadobro.handlers.account import run_holds
 from src.nadobro.handlers.network_guard import network_of, network_unknown_message, network_unknown_query
 from src.nadobro.handlers.state_reset import clear_state_after_network_switch
-from src.nadobro.handlers.taps import show
+from src.nadobro.handlers.taps import endings, show
 from src.nadobro.handlers.taps.router import NETWORK, Tap
 from src.nadobro.i18n import _ACTIVE_LANG, LANGUAGE_LABELS, get_active_language
 from src.nadobro.notify.alert_service import get_user_alerts
@@ -335,6 +337,7 @@ async def switch(t: Tap) -> None:
         await t.show(pf.network(network=network, **now))
         return
     t.context.user_data[PLANS_KEY] = now["plans"]
+    running = await run_blocking_db(_running, t.telegram_id, network)
     shown = await t.show(pf.network_working(network=network)) or t.message
     target = "testnet" if network == "mainnet" else "mainnet"
     try:
@@ -363,6 +366,28 @@ async def switch(t: Tap) -> None:
         await show.redraw(shown, pf.position_may_be_open(left=network, markets=[_market(i.product) for i in left_open]))
     else:
         await _home(t)
+        if running:
+            fire_and_forget(_result_of_run(t, network, *running), name=f"switch-result-{t.telegram_id}")
+
+
+def _running(telegram_id: int, network: str) -> Optional[tuple[int, bool]]:
+    """The run a switch stops, and whether it holds anything. None: no run, or not readable."""
+    try:
+        state = get_user_bot_state(telegram_id, network)
+        run = int(state.get("strategy_session_id") or 0) if state.get("running") else 0
+        return (run, bool(run_holds(run, network, telegram_id))) if run else None
+    except Exception:  # policy: degrade-ok(only the result message needs it; the switch goes on)
+        logger.warning("run before the switch unreadable user=%s", telegram_id, exc_info=True)
+        return None
+
+
+async def _result_of_run(t: Tap, network: str, run: int, held: bool) -> None:
+    """How the run that the switch has stopped ended, with its PnL card, as after every other stop."""
+    try:
+        await endings.deliver(t.query.message if t.query is not None else t.message,
+                              *await endings.conclude(t.telegram_id, network, run, done=True, held=held))
+    except Exception:  # policy: degrade-ok(the switch is done; the run is in the history)
+        logger.warning("result of run %s not sent user=%s", run, t.telegram_id, exc_info=True)
 
 
 # ── buttons of older messages ───────────────────────────────────

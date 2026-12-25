@@ -290,17 +290,17 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         callback_data = "points:view"
 
     if callback_data == "nav:main":
-        clear_pending_user_state(context, telegram_id)
+        await run_blocking_db(clear_pending_user_state, context, telegram_id)
         await daily.home(Tap(telegram_id, context, "home", message=update.message))
         return
 
     if callback_data in ("nav:trade", "portfolio:view"):
-        clear_pending_user_state(context, telegram_id)
+        await run_blocking_db(clear_pending_user_state, context, telegram_id)
         if await start.not_connected(Tap(telegram_id, context, "start", message=update.message)):
             return
 
     if callback_data in ("pos:view", "portfolio:view"):
-        clear_pending_user_state(context, telegram_id)
+        await run_blocking_db(clear_pending_user_state, context, telegram_id)
         await open_portfolio(update, context, telegram_id)
         return
 
@@ -309,7 +309,7 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         "refer:view",
         "alert:menu",
     ):
-        clear_pending_user_state(context, telegram_id)
+        await run_blocking_db(clear_pending_user_state, context, telegram_id)
         await open_home_card_view_from_message(update, context, telegram_id, callback_data)
         return
 
@@ -329,7 +329,7 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         return
 
     if callback_data == "nav:strategy_hub":
-        clear_pending_user_state(context, telegram_id)
+        await run_blocking_db(clear_pending_user_state, context, telegram_id)
         await bots.other_bots(Tap(telegram_id, context, "vol", message=update.message))
         return
 
@@ -579,7 +579,7 @@ async def _handle_pending_bro_input(update, context, telegram_id, text):
             bro = s.setdefault("strategies", {}).setdefault("bro", {})
             bro["tp_pct"] = tp
             bro["sl_pct"] = sl
-        update_user_settings(telegram_id, _mutate)
+        await run_blocking_db(update_user_settings, telegram_id, _mutate)
         continue_callback = "strategy:preview:bro"
         if section:
             continue_callback = f"bro:config_section:{section}"
@@ -599,7 +599,7 @@ async def _handle_pending_bro_input(update, context, telegram_id, text):
             return True
         def _mutate(s):
             s.setdefault("strategies", {}).setdefault("bro", {})["risk_level"] = val
-        update_user_settings(telegram_id, _mutate)
+        await run_blocking_db(update_user_settings, telegram_id, _mutate)
         continue_callback = "strategy:preview:bro"
         if section:
             continue_callback = f"bro:config_section:{section}"
@@ -632,7 +632,7 @@ async def _handle_pending_bro_input(update, context, telegram_id, text):
         def _mutate(s):
             bro = s.setdefault("strategies", {}).setdefault("bro", {})
             bro[field] = int(value) if field in int_fields else value
-        update_user_settings(telegram_id, _mutate)
+        await run_blocking_db(update_user_settings, telegram_id, _mutate)
         continue_callback = "strategy:preview:bro"
         if section:
             continue_callback = f"bro:config_section:{section}"
@@ -919,7 +919,7 @@ async def _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
         )
         return True
 
-    ok, msg = add_copy_trader(telegram_id, wallet, label=label, is_curated=True)
+    ok, msg = await run_blocking_db(add_copy_trader, telegram_id, wallet, label=label, is_curated=True)
     prefix = "✅" if ok else "⚠️"
     await _reply_loc(update.message,
         f"{prefix} {escape_md(msg)}",

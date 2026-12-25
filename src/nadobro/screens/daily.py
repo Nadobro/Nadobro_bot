@@ -65,6 +65,8 @@ class Run:
     volume: Optional[float] = None
     fees: Optional[float] = None
     seconds: Optional[float] = None     # how long it has been in this state
+    take_profit: Optional[float] = None  # dollars; None or 0: there is none, or it is not known
+    time_limit: Optional[float] = None  # seconds; the same
 
     @property
     def setup(self) -> str:
@@ -197,6 +199,14 @@ def _volume(run: Run) -> Html:
     return say("Volume  **{volume}**, fees {fees}", volume=volume, fees=kit.usd(run.fees))
 
 
+def _other_ends(run: Run) -> list[Html]:
+    """What else ends the run, as far as the user set it."""
+    return [line for line in (
+        run.take_profit and say("Take profit  **{profit}**", profit=kit.signed(run.take_profit)),
+        run.time_limit and say("Time limit  **{limit}**", limit=kit.lasted(run.time_limit)),
+    ) if line]
+
+
 def _result_line(run: Run) -> Html:
     if run.result is None:
         return say("**Result loading** · {setup}", setup=run.setup)
@@ -232,7 +242,7 @@ def running(run: Run, *, network: str, updated_at: Optional[float], now: float) 
         kit.page(
             kit.block(_result_line(run), since),
             _stop_drawing(run),
-            kit.quote(_holding(run), _open_orders(run), _volume(run)),
+            kit.quote(*_other_ends(run), _holding(run), _open_orders(run), _volume(run)),
             kit.updated(updated_at),
         ),
         _run_buttons(run, network),
@@ -248,7 +258,7 @@ def _nado_silent(run: Run, network: str, updated_at: Optional[float]) -> Screen:
                       say("🟡 Waiting for Nado · {network}", network=kit.network_name(network)),
                       from_when),
             _stop_drawing(run, old=True),
-            kit.quote(_holding(run), _open_orders(run)),
+            kit.quote(*_other_ends(run), _holding(run), _open_orders(run)),
         ),
         _run_buttons(run, network),
     )
@@ -333,7 +343,7 @@ def waiting(run: Run, reason: str, *, network: str, updated_at: Optional[float],
         kit.page(
             kit.block(head, _as_is(run.setup), status),
             _stop_drawing(run) if exposed else None,
-            kit.quote(facts, _holding(run)),
+            kit.quote(facts, *_other_ends(run), _holding(run)),
             why,
             kit.updated(updated_at),
         ),
@@ -558,7 +568,9 @@ def _home_alert(alert: Alert) -> Html:
     if alert.size is None:
         return kit.block(head, kit.quote(say("A {coin} position may still be open", coin=alert.coin)))
     size, value = kit.coins(alert.size, alert.coin), kit.worth(alert.value)
-    if alert.kind == UNWATCHED:
+    if alert.kind == UNWATCHED and alert.size > 0 and alert.value is None:
+        fact = say("Still open  **{size}** bought", size=size)      # coins: the account names no price for them
+    elif alert.kind == UNWATCHED:
         fact = (say("Still open  **{size}** long, {value}", size=size, value=value) if alert.size > 0 else
                 say("Still open  **{size}** short, {value}", size=size, value=value))
     else:

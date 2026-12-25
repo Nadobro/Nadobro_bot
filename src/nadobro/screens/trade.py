@@ -527,6 +527,12 @@ def not_checked(network: str, coin: str, *, ticket_id: str, bots: bool = False) 
         else say("Nado did not answer, so your balance and positions could not be checked.")))
 
 
+def too_soon(seconds: int) -> str:
+    """The reason when two trades follow each other too fast."""
+    return html.unescape(say("Your last trade was only a moment ago. Wait {seconds}s, then send this one again.",
+                             seconds=max(1, seconds)))
+
+
 # ── after the tap ───────────────────────────────────────────────
 
 def _on_its_way() -> Html:

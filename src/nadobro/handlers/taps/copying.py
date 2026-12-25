@@ -17,7 +17,7 @@ from telegram.error import TelegramError
 from src.nadobro.core.async_utils import fire_and_forget, run_blocking, run_blocking_db, run_blocking_sdk
 from src.nadobro.handlers.account import epoch
 from src.nadobro.handlers.taps.bots import amount, ask_nado, exit_bounds, free_usd, typed_number
-from src.nadobro.handlers.taps.endings import Chat, deliver, message_of, picture_wanted, redraw, seq_of
+from src.nadobro.handlers.taps.endings import Chat, _sync, deliver, message_of, picture_wanted, redraw, seq_of
 from src.nadobro.handlers.taps.router import NETWORK, WAIT_KEY, Tap
 from src.nadobro.i18n import get_user_language, language_context
 from src.nadobro.screens import bots as screens
@@ -453,7 +453,7 @@ async def _stop(user_id: int, copy: dict, message, seq: int) -> None:
             return
     except Exception:  # noqa: BLE001 - it has stopped, and that is what the user must hear
         logger.warning("wallet of copy %s not readable user=%s", mirror, user_id, exc_info=True)
-    screen, png = await _over(user_id, mirror, copy["network"], copy["wallet"], "user")
+    screen, png = await over(user_id, mirror, copy["network"], copy["wallet"], "user")
     await deliver(message, screen, png, seq=seq)
 
 
@@ -479,11 +479,12 @@ def _totals(user_id: int, mirror_id: int, network: str) -> tuple[float, Optional
     return result, card if card["volume"] else None
 
 
-async def _over(user_id: int, mirror_id: int, network: str, trader: str,
-                ended: str) -> tuple[screens.Screen, Optional[bytes]]:
+async def over(user_id: int, mirror_id: int, network: str, trader: str,
+               ended: str) -> tuple[screens.Screen, Optional[bytes]]:
     """The result of a copy that has ended, with its PnL card or the button for it."""
     from src.nadobro.portfolio.pnl_card_type_b import generate_type_b_card
 
+    await _sync(user_id, network)      # in the account as it was read before, the closed copies look like the user's own
     result = card = None
     try:
         result, card = await run_blocking_db(_totals, user_id, mirror_id, network)
@@ -515,8 +516,9 @@ async def report(bot, ending: copy_service.CopyEnding) -> bool:
     user_id, network, position = ending.user_id, ending.network, ending.position_id
     with language_context(await run_blocking_db(get_user_language, user_id)):
         if position is None:
-            screen, png = await _over(user_id, ending.mirror_id, network, ending.trader, ending.closed_by)
+            screen, png = await over(user_id, ending.mirror_id, network, ending.trader, ending.closed_by)
         else:
+            await _sync(user_id, network)      # as in over()
             card = await run_blocking_db(build_copy_trade_card_data, user_id, network, position)
             if card.get("unsupported"):
                 return False

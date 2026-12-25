@@ -298,15 +298,14 @@ def cleanup_after_late_cycle(telegram_id: int, network: str, state: dict[str, An
 def _volume_size_still_held(
     telegram_id: int, network: str, state: dict[str, Any], spot_pid: int,
 ) -> float | None:
-    """What a Volume stop may sell: the size in ``state``, but no more than the run's
-    recorded fills say it still holds. ``state`` was loaded before the engine stopped, so
-    a sell that filled since is missing from it, and selling that size again would take
-    the user's own coins. ``None`` = a recent order's fill could not be confirmed."""
+    """What a Volume stop sells: what the run's recorded fills say it still holds.
+    ``state`` was loaded before the engine stopped, so the last fill is missing from it:
+    after a buy the coins stayed unsold while the stop said that all was sold, and after a
+    sell the same size again would take the user's own coins. ``state`` counts only for a run
+    without any recorded fill. ``None`` = a recent order's fill could not be confirmed."""
     fills_only = bool(state.get("vol_size_from_fills"))
-    size = float("inf") if fills_only else _volume_spot_managed_size(state)
+    size = _volume_spot_managed_size(state)
     session_id = int(state.get("strategy_session_id") or 0)
-    if size <= 0:
-        return size
     if not session_id:
         return None if fills_only else size
     from src.nadobro.models.database import get_session_net_base_by_product
@@ -324,7 +323,7 @@ def _volume_size_still_held(
         return None
     if spot_pid not in held:
         return 0.0 if fills_only else size       # nothing recorded for the run at all
-    return min(size, max(0.0, float(held[spot_pid])))
+    return max(0.0, float(held[spot_pid]))
 
 
 def volume_run_so_far(
