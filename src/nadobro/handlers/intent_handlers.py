@@ -182,7 +182,14 @@ async def handle_position_management_intent(update, context: CallbackContext, te
             )
             return True
         result = await run_blocking(apply_tp_sl_to_open_position, telegram_id, product, tp, sl)
-        await _reply_md_safe(update.message, fmt_bracket_result(result))
+        saved = result.get("success") and not result.get("warnings") and not (
+            tp and not result.get("tp_set") or sl and not result.get("sl_armed"))
+        if not (saved and await trade_tap.show_position(update, context, telegram_id, str(product))):
+            await _reply_md_safe(update.message, fmt_bracket_result(result))
+        return True
+
+    if action == "close_unclear" and intent.get("half") and intent.get("product"):
+        await trade_tap.review_close(update, context, telegram_id, str(intent["product"]), half=True)
         return True
 
     if action == "close_unclear":

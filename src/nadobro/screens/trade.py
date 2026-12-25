@@ -288,7 +288,7 @@ def review(order: Order, *, ticket_id: str, isolated: bool = False, held=None, e
                                          else kit._dec(o.at) <= kit._dec(o.price))
         notes.append(say("The price is already there, so this order can fill at once." if there
                          else "This order can fill at any time, also while you are away. You get a message then."))
-        if not o.spot and not smaller:
+        if not o.spot and not smaller and not held:     # a position that is there may have one
             notes.append(say("The position has **no stop loss** until you set one."))
         if expires_in is not None:
             notes.append(say("If it does not fill, Nado cancels it after {time}.", time=kit.lasted(expires_in)))
