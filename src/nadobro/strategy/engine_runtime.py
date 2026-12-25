@@ -943,7 +943,11 @@ def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dic
     """What a live run of ``strategy`` is held to, or None when none is live."""
     from src.nadobro.strategy.bot_runtime import _load_state
 
-    state = _load_state(telegram_id, network)
+    try:
+        state = _load_state(telegram_id, network)
+    except Exception:  # noqa: BLE001 - the edit is saved: a failed read only costs the note
+        logger.warning("run state of user %s unreadable for the settings note", telegram_id, exc_info=True)
+        return None
     if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
         return None
     return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd")}

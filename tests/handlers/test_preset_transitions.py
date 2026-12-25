@@ -139,8 +139,10 @@ def test_a_failed_settings_read_leaves_the_running_size_alone(cards, monkeypatch
 def test_values_set_after_turbo_survive_leaving_it(cards, monkeypatch, strategy, leave_to):
     monkeypatch.setattr(
         "src.nadobro.venue.product_catalog.get_product_min_quote_notional_usd", lambda *a, **k: 100.0)
-    cards.tap(f"strategy:preset:{strategy}:turbo")
-    assert cards.conf(strategy)[SL_KEY[strategy]] > 5
+    before = cards.conf(strategy)[SL_KEY[strategy]]
+    note = plain(cards.tap(f"strategy:preset:{strategy}:turbo"))
+    assert cards.conf(strategy)[SL_KEY[strategy]] == before, "Turbo replaced the user's stop"
+    assert f"stop loss {before:g}%" in note
     cards.tap(f"strategy:set:{strategy}:{SL_KEY[strategy]}:2")
     if strategy == "grid":
         cards.tap("strategy:set:grid:levels:1")
@@ -176,7 +178,7 @@ def test_a_turbo_retap_does_not_mistake_turbos_own_values_for_the_users(cards):
 def test_a_turbo_saved_by_the_old_code_still_clears_and_names_the_result(cards):
     from src.nadobro.handlers.strategy_handler import _turbo_preset_settings
 
-    cards.save("grid", **_turbo_preset_settings("grid", 50.0))
+    cards.save("grid", **_turbo_preset_settings("grid", 50.0), sl_pct=20.0)    # it wrote a stop too
     card = plain(cards.tap("strategy:preset:grid:standard"))
     conf = cards.conf("grid")
     assert conf["sl_pct"] == 5.0 and conf["levels"] == 2 and "mm_leverage_override" not in conf

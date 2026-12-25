@@ -138,8 +138,10 @@ def _replace_mm_preset(
     wrote, before = undo.get("wrote") or {}, undo.get("before") or {}
     # A Tiny saved before the ``mm_preset`` marker is known by the keys only it writes.
     if current == "turbo":
-        # ``wrote``: a Turbo saved before 2026-12-24 also set the stop and take profit.
-        owned = (set(_turbo_preset_settings(strategy_id, 1.0)) | set(wrote)) - {"mm_preset"}
+        # A Turbo saved before 2026-12-24 also set the stop, and Mid's take profit.
+        exits = {"mid": {"sl_pct", "tp_pct"}, "grid": {"sl_pct"}}.get(strategy_id, {"rgrid_stop_loss_pct"})
+        owned = set(_turbo_preset_settings(strategy_id, 1.0)) | (set(wrote) if undo else exits)
+        owned.discard("mm_preset")
     elif current == "tiny" or (not current and cfg.keys() & (_TINY_PRESET_KEYS - {"mm_leverage_override"})):
         owned = set(_TINY_PRESET_KEYS)
     else:

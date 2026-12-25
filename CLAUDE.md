@@ -68,6 +68,8 @@ Layering (enforced by `tests/lint/test_architecture_layers.py` — domain packag
 - Session SL/TP fires off live PnL as % of margin including uPnL, judged NET of fees
   (`live_session.py` net snapshot → `bot_runtime._evaluate_session_pnl_rail`). Units invariant: a
   user value is either a price-move barrier OR a %-of-margin rail — never applied as both.
+  "Margin" is the margin of THAT run (`run_margin_usd`, fixed at Start); only the user moves the two
+  numbers (owner rule 2026-12-24) — no buffer, overlay or built-in stop tightens or caps them.
 - asyncio discipline: never call sync/blocking IO (Redis, token buckets, `requests`) inside
   coroutine bodies — it starves the event loop and APScheduler starts skipping jobs. Tap-driven
   paths (home card) must serve cached data and refresh in the background, never block on the venue.
