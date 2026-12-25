@@ -1006,8 +1006,10 @@ def execute_market_order(
     strategy_session_id: int = None,
     reduce_only: bool = False,
     network: str | None = None,
+    limit_price: float | None = None,
     **kwargs,
 ) -> dict:
+    """``limit_price``: the worst price the user confirmed; the order never fills beyond it."""
     selected_network = _resolve_user_network(telegram_id, network)
     builder_route = _builder_route_payload(selected_network)
     if builder_route.get("error"):
@@ -1177,6 +1179,7 @@ def execute_market_order(
     pre_order_mid = mark
 
     submit_timeout = _order_submit_timeout_seconds()
+    worst = {} if limit_price is None else {"limit_price": float(limit_price)}
     submit_ok, submit_result = _submit_with_timeout(
         client.place_market_order,
         product_id,
@@ -1188,12 +1191,14 @@ def execute_market_order(
         reduce_only=bool(reduce_only),
         never_grow=exact_size,
         timeout_s=submit_timeout,
+        **worst,
     )
     if (submit_ok and reduce_only and submit_result.get("min_notional_block")
             and _covers_position(client, product_id, size, -1 if is_long else 1)):
         submit_ok, submit_result = _submit_with_timeout(
             client.place_market_order, product_id, size, is_buy=is_long, slippage_pct=slippage_pct,
             isolated_only=isolated_only, isolated_margin=isolated_margin, reduce_only=True, timeout_s=submit_timeout,
+            **worst,
         )
     if not submit_ok:
         unknown_msg = _submit_unknown_message(submit_result)
@@ -1452,6 +1457,7 @@ def execute_spot_market_order(
     spot_product_id: int | None = None,
     spot_symbol: str | None = None,
     asset_label: str | None = None,
+    limit_price: float | None = None,
 ) -> dict:
     asset = (asset or "").upper().strip()
     user = get_user(telegram_id)
@@ -1578,6 +1584,7 @@ def execute_spot_market_order(
         slippage_pct=slippage_pct,
         never_grow=True,
         timeout_s=submit_timeout,
+        **({} if limit_price is None else {"limit_price": float(limit_price)}),
     )
     if not submit_ok:
         unknown_msg = _submit_unknown_message(submit_result)
