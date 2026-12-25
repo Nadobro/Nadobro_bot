@@ -325,7 +325,7 @@ covers a recycled position byte-identically to a normal one.
 - Bypassing the reservation inventory-skew removes a SOFT accumulation brake, so a
   recycled position can reach the (unchanged) net-exposure cap faster — higher
   effective velocity within the same margin. The %-margin rail measures this
-  correctly and the velocity-aware overshoot buffer sizes to it. Bounded by the cap
+  correctly (`SLTP-RUN-MARGIN`; there is no overshoot buffer any more). Bounded by the cap
   + SL. **Risk note for high leverage:** at 40× the SL rail is the primary backstop;
   advised to the user, leverage left to their discretion.
 - Backtest is controller-only (no session rail); the live SL rail caps trend loss
