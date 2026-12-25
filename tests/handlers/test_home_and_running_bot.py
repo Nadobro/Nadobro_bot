@@ -13,6 +13,7 @@ from _life_rig import OTHER_WALLET
 from telegram.error import TimedOut
 
 from src.nadobro.handlers import account
+from src.nadobro.screens import kit
 from src.nadobro.strategy import pending_cleanup
 
 STOP = "x:run:stopnow:m:1:0.0012"
@@ -30,12 +31,14 @@ def old_trigger(pid, amount, when):
 # ── Home ────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("button", ["nav:main", "nav:refresh", "x:home", "cancel_trade", "x:home:nonsense"])
-def test_home_shows_the_balance_and_the_bot_with_its_distance_to_the_stop_loss(daily, button):  # noqa: F811
+def test_home_shows_the_balance_and_the_bot_with_its_result(daily, button):  # noqa: F811
     daily.bot(sl_pct=5.0)
     daily.holds(0.0012)
     daily.tap(button)
     text = words(daily.log[-1])
-    assert "$1,204.12" in text and "+$1.42" in text and "−$5.00" in text and "$6.42" in text
+    # Home names the stop loss only when there is none or it is reached; the distance is on the bot card.
+    assert "$1,204.12" in text and "Market Maker, BTC Grid  +$1.42 after fees" in text
+    assert "no stop loss" not in text and "stop loss reached" not in text
     assert buttons(daily.log[-1][2])["Stop bot"] == "x:run:stop:m"
 
 
@@ -54,14 +57,14 @@ def test_start_and_the_home_key_open_home_for_a_connected_user(daily, monkeypatc
 
 def test_home_without_a_bot(daily):  # noqa: F811
     text = words(daily.tap("nav:main")[-1])
-    assert "No bot running" in text and "No positions open" in text
+    assert "$1,204.12 free" in text and "No positions. No bot running." in text
 
 
 def test_home_before_the_account_was_read_says_loading_and_no_zero(daily):  # noqa: F811
     daily.snapshot.clear()
     daily.sync_error = RuntimeError("throttled")
     text = words(daily.tap("nav:main")[-1])
-    assert "loading" in text and "$0.00" not in text and "No positions open" not in text
+    assert "loading" in text and "$0.00" not in text and "No positions" not in text
 
 
 def test_a_user_who_is_not_connected_goes_on_connecting(daily):  # noqa: F811
@@ -92,8 +95,8 @@ def test_the_position_of_a_run_that_just_ended_is_not_shown_as_the_users_own(dai
     daily.sessions[1].update(status="stopped", stop_reason="sl_hit", stopped_at=datetime.now(timezone.utc).isoformat())
     daily.venue.pos = {}
     first, second = daily.tap("nav:main")
-    assert "BTC" not in words(first) and "No positions open" not in words(first)
-    assert "No positions open" in words(second)
+    assert "BTC" not in words(first) and "No positions" not in words(first)
+    assert "No positions." in words(second)
 
 
 def test_home_lists_only_the_users_own_part(daily):  # noqa: F811
@@ -169,8 +172,9 @@ def test_every_way_to_the_running_bot_shows_the_result_the_stop_loss_judges(dail
     daily.holds(-0.0012, pnl=-2.5)
     shown = (daily.type if way[0] == "/" else daily.tap)(way)
     text = words(shown[-1])
-    assert "−$2.50 after fees" in text and "Stop loss −$5.00, about $2.50 away" in text
-    assert "0.0012 BTC short" in text and "$2,560" in text and "3h 12m" in text
+    # The drawing carries the distance: the dot is half way between the stop loss and zero.
+    assert text.startswith("−$2.50 after fees") and str(kit.stop_line(-2.5, 5.0)) in text and "−$5.00 " in text
+    assert "Holding  0.0012 BTC short" in text and "running 3h 12m" in text
     assert buttons(shown[-1][2])["Trades"] == "mm:fills"
 
 
@@ -209,17 +213,18 @@ def test_the_stop_loss_in_dollars_is_a_percentage_of_the_margin_of_this_run(dail
 @pytest.mark.parametrize("strategy, reason, says", [
     ("mid", "expansion", "swings too widely"), ("rgrid", "venue_rejected_triggers", "not accepting"),
     ("rgrid", "venue_cancel_pending", "not cancelled yet"), ("rgrid", "venue_foreign_position", "Another BTC position is open"),
-    ("grid", "stop_budget_too_tight", "stop loss is too close"), ("mid", "mystery", "No new orders right now"),
+    ("grid", "stop_budget_too_tight", "Fees alone would reach the stop loss"), ("mid", "mystery", "No new orders right now"),
 ])
 def test_a_bot_that_waits_says_why(daily, strategy, reason, says):  # noqa: F811
     daily.bot(strategy, mm_gate_verdict="PAUSE", mm_gate_reason=reason, mm_gate_since_ts=time.time() - 240)
     text = words(daily.tap("strategy:status")[-1])
-    assert says in text and "Waiting for 4m" in text
+    assert says in text and ", waiting 4m" in text and "running" not in text
 
 
 def test_a_bot_that_quotes_is_running_and_a_fresh_one_is_starting(daily):  # noqa: F811
     daily.bot("mid", mm_gate_verdict="QUOTE")
-    assert "Running for" in words(daily.tap("strategy:status")[-1])
+    text = words(daily.tap("strategy:status")[-1])
+    assert "BTC Mid, running 3h 12m" in text and "waiting" not in text
     daily.bot("mid", last_run_ts=0.0, started_at=datetime.now(timezone.utc).isoformat())
     assert "Placing the first orders" in words(daily.tap("strategy:status")[-1])
 
@@ -228,8 +233,8 @@ def test_a_bot_that_quotes_is_running_and_a_fresh_one_is_starting(daily):  # noq
 def test_a_bot_whose_cycles_do_not_come_is_not_called_running(daily, state):  # noqa: F811
     daily.bot(mm_gate_verdict="QUOTE", mm_gate_reason="venue_cancel_pending", interval_seconds=60, **state)
     text = words(daily.tap("strategy:status")[-1])
-    assert "No new orders right now" in text and "Waiting for" in text and "Running" not in text
-    assert "🟡 Market Maker waiting" in words(daily.tap("nav:main")[-1])
+    assert "No new orders right now" in text and "BTC Grid, waiting" in text and "running" not in text
+    assert "🟡 Market Maker, BTC Grid, waiting" in words(daily.tap("nav:main")[-1])
 
 
 @pytest.mark.parametrize("first_cycle_done", [True, False])
@@ -238,7 +243,7 @@ def test_volume_without_a_price_waits_since_its_last_cycle_or_its_start(daily, m
     ago = datetime.fromtimestamp(time.time() - 600, timezone.utc).isoformat()
     daily.bot("vol", "KBTC", last_error="Could not fetch market price", started_at=ago,
               last_run_ts=time.time() - 240 if first_cycle_done else 0.0)
-    assert f"Waiting for {'4m' if first_cycle_done else '10m'}" in words(daily.tap("strategy:status")[-1])
+    assert f"BTC Volume, waiting {'4m' if first_cycle_done else '10m'}" in words(daily.tap("strategy:status")[-1])
 
 
 def test_without_a_bot_its_card_is_home(daily):  # noqa: F811
@@ -283,10 +288,11 @@ def test_the_stop_loss_is_set_by_tap_and_by_text(daily, strategy):  # noqa: F811
     daily.bot(strategy, sl_pct=5.0)
     daily.holds(0.0012)
     page = daily.tap("x:run:sl:m:1")[-1]
-    assert "At what loss should the bot stop?" in words(page) and buttons(page[2])["2%"] == "x:run:sl:m:1:2"
+    assert words(page).startswith("Stop loss\n5% of your $100 margin is −$5.00") and "type 0.1 to 100" in words(page)
+    assert buttons(page[2])["2%"] == "x:run:sl:m:1:2"
     daily.type("7,5%")
     assert daily.taken and daily.sets == {"stop_pct": 7.5}
-    assert "Stop loss −$7.50" in words(daily.log[-1])
+    assert str(kit.stop_line(1.42, 7.5)) in words(daily.log[-1]) and "−$7.50 " in words(daily.log[-1])
     daily.tap("x:run:sl:m:1:2")
     assert daily.sets == {"stop_pct": 2}
 
@@ -297,7 +303,7 @@ def test_only_a_number_is_an_answer_and_only_a_possible_one_is_saved(daily):  # 
     daily.type("long btc 100")
     assert daily.taken is False
     daily.type("400")
-    assert daily.taken and not daily.sets and "At what loss" in words(daily.log[-1])
+    assert daily.taken and not daily.sets and "type 0.1 to 100" in words(daily.log[-1])
 
 
 @pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
@@ -306,7 +312,7 @@ def test_the_stop_loss_can_be_turned_off(daily, strategy):  # noqa: F811
     assert buttons(daily.tap("x:run:sl:m:1")[-1][2])["Turn stop loss off"] == "x:run:sl:m:1:0"
     daily.tap("x:run:sl:m:1:0")
     # The bot's own limit still ends it, so the card names that one.
-    assert daily.sets == {"stop_pct": 0} and "Stop loss −$10.00" in words(daily.log[-1])
+    assert daily.sets == {"stop_pct": 0} and "−$10.00 " in words(daily.log[-1]) and "No stop loss" not in words(daily.log[-1])
 
 
 @pytest.mark.parametrize("button", ["x:run:sl:t:1:2", "x:run:sl:m:9:2"])
@@ -336,7 +342,9 @@ def test_the_check_names_what_stays_open(daily):  # noqa: F811
     daily.snapshot["positions"] = [daily.position(2, 0.75), daily.position(4, 1.0)]
     daily.venue.pos = {2: 0.75, 4: 1.0}
     text = words(daily.tap("x:run:stop:m")[-1])
-    assert "yours too" in text and "your 0.25 BTC long" in text and "Your ETH position stays open" in text
+    # The review says only what the stop touches: the ETH position is not written.
+    assert "Cancels  all BTC orders, yours too" in text and "Closes  0.5 BTC" in text
+    assert "Stays open  your 0.25 BTC long" in text and "ETH" not in text
 
 
 def test_stop_says_stopping_at_once_and_then_brings_the_result_with_its_card(daily):  # noqa: F811
@@ -347,8 +355,8 @@ def test_stop_says_stopping_at_once_and_then_brings_the_result_with_its_card(dai
     assert [how for how, *_ in shown] == ["edit", "photo", "deleted"]
     assert "Closing 0.0012 BTC" in words(shown[0])
     text = words(shown[1])
-    assert "+$1.42 after $0.64 in fees" in text and "Market Maker stopped by you" in text
-    assert "position is closed" in text
+    # The caption under the card: the result after fees and what ended. The fees are printed on the card.
+    assert text == "+$1.42 after fees\nBTC Grid stopped by you"
     assert not daily.running and [(p, s) for p, s, _r in daily.venue.closes] == [(2, 0.0012)]
 
 
@@ -378,13 +386,18 @@ def test_a_bot_that_has_not_filled_yet_holds_nothing(daily):  # noqa: F811
     assert "Holding nothing" in " ".join(words(daily.tap("strategy:status")[0]).split())
 
 
-def test_the_result_says_what_the_stop_closed_and_not_what_the_check_knew(daily):  # noqa: F811
+def test_the_result_says_what_the_stop_closed_and_not_what_the_check_knew(daily, monkeypatch):  # noqa: F811
+    from src.nadobro.handlers.taps import endings
+
+    told, draw = [], endings.screens.bot_result
+    monkeypatch.setattr(endings.screens, "bot_result", lambda **facts: (told.append(facts), draw(**facts))[1])
     daily.bot()
     daily.holds(0.0012)
     daily.closes()
     daily.snap.update(net_base=0.0, position_value=0.0)      # the check is from before the fill
-    text = words(daily.tap(STOP)[-2])
-    assert "position is closed" in text and "held no position" not in text
+    shown = daily.tap(STOP)[-2]
+    # The caption no longer says it in words, so the proof is what the result screen is told.
+    assert shown[0] == "photo" and "stopped by you" in words(shown) and [facts["held"] for facts in told] == [True]
 
 
 def test_a_stop_is_not_refused_because_the_size_moved(daily):  # noqa: F811
@@ -493,7 +506,9 @@ def test_a_run_that_something_else_ended_first_is_not_called_closed(daily, monke
     monkeypatch.setattr(daily.br, "stop_user_bot", lost_the_race)
     daily.sync_error = RuntimeError("429")
     shown = daily.tap(STOP)
-    assert "Stop loss reached, close not confirmed" in words(shown[-1]) and "photo" not in [how for how, *_ in shown]
+    text = words(shown[-1])
+    assert "BTC Grid stopped at your stop loss" in text and "🔴 Your BTC position may still be open" in text
+    assert "Result  loading" in text and "closed" not in text and "photo" not in [how for how, *_ in shown]
 
 
 def test_a_stop_that_nado_did_not_confirm_is_never_called_done(daily):  # noqa: F811
@@ -502,7 +517,9 @@ def test_a_stop_that_nado_did_not_confirm_is_never_called_done(daily):  # noqa: 
     daily.venue.positions_error = daily.sync_error = RuntimeError("429")
     shown = daily.tap(STOP)
     text = words(shown[-1])
-    assert "may still be open" in text and "Needs you" in text and "photo" not in [how for how, *_ in shown]
+    assert "🔴 Your BTC position may still be open" in text and "🔴 BTC orders may still be open" in text
+    assert "closed" not in text and "cancelled" not in text and "photo" not in [how for how, *_ in shown]
+    assert buttons(shown[-1][2])["Check again"] == "x:res:check:m:1"
 
 
 def test_a_run_without_a_fill_has_no_card(daily):  # noqa: F811
@@ -542,7 +559,7 @@ def test_delta_neutral_is_stopped_from_its_own_check(daily, monkeypatch):  # noq
     assert "Stop Delta Neutral?" in words(daily.tap("x:dn:stop:m:1")[-1])
     text = words(next(s for s in daily.tap("x:dn:stopok:m:1") if s[0] == "photo"))
     # The card of this bot prints the result after fees.
-    assert "+$2.06 after $0.64 in fees" in text and "+$0.50" in text and "Both sides are closed" in text
+    assert text == "+$2.06 after fees\nBTC Delta Neutral stopped early\nFunding included  +$0.50"
 
 
 # ── a stop that is not confirmed ────────────────────────────────
@@ -580,7 +597,7 @@ def test_a_restart_that_left_orders_open_never_says_that_the_position_is_closed(
     shown = daily.type(way) if way[0] == "/" else daily.tap(way)
     for step in shown:
         text = " ".join(words(step).split())
-        assert "Position closed yes" not in text and "position closed" not in text and "it opens a position" not in text
+        assert "position closed" not in text and "No BTC position is open" not in text and "is closed" not in text
     assert "0.5 BTC" in words(shown[-1]) or "BTC still open" in words(shown[-1])
 
 
@@ -647,7 +664,8 @@ def test_a_position_that_a_restart_left_is_on_home(daily):  # noqa: F811
     daily.holds(0.5)
     assert "0.5 BTC" in words(daily.tap("nav:main")[-1])
     text = words(daily.tap("x:home:issue:m")[-1])
-    assert "No bot is watching your BTC" in text and "0.5 BTC long" in text
+    assert "BTC Grid stopped by a restart" in text and "🔴 Still open  0.5 BTC long, $50.00" in text
+    assert "🔴 Stop loss  none" in text
     daily.venue.pos = {}      # closed since, whatever the fills say
     daily.read_at(30)
     daily.tap("nav:refresh")

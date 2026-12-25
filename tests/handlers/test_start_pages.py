@@ -16,7 +16,7 @@ from src.nadobro.handlers.taps import start
 from src.nadobro.users import wallet_pending_flow
 
 OTHER = "0x" + "ab" * 20
-WELCOME = "<code>long ETH $200 5x</code>"
+WELCOME = "<b>Trade your Nado account from this chat</b>"
 
 
 @pytest.fixture
@@ -94,7 +94,7 @@ def test_connecting_from_the_first_message_to_home(w):
     w.press("I have saved it")
     assert [(a, sealed) for a, _signer, sealed in w.saved] == [(WALLET, b"sealed:" + secret.encode())]
     assert w.last.text.startswith("<b>Connected: 0x7a3f…91c2</b>")
-    assert "$1,240.50" in w.last.text and "Open positions: <b>1</b>" in w.last.text
+    assert "<b>$1,240.50</b> free" in w.last.text and "Open positions: 1." in w.last.text
     assert not w.shows(secret) and w.waiting() is None
 
 
@@ -120,12 +120,12 @@ def test_a_second_tap_on_i_have_saved_it_changes_nothing(w):
 def test_the_key_survives_leaving_start_and_a_restart(w):
     secret = _at_step_two(w)
     w.press("Finish later")
-    assert not w.shows(secret) and "One step is left" in w.last.text
+    assert not w.shows(secret) and "One step left: save the trading key on Nado for 0x7a3f…91c2" in w.last.text
     for data in ("nav:help", "nav:main", "nav:strategy_hub", "x:home:more"):
         w.tap(data)
     w.restart()
     w.command("start")
-    assert "One step is left" in w.last.text and len(w.pictures) == 1
+    assert "One step left: save the trading key on Nado for 0x7a3f…91c2" in w.last.text and len(w.pictures) == 1
     w.press("Continue connecting")
     assert secret in w.last.text
 
@@ -148,7 +148,7 @@ def test_a_key_message_too_old_to_delete_is_overwritten(w):
     w.tap("x:start:connect", w.post("one more"))
     w.can_delete = False
     w.press("I have saved it")
-    assert not w.shows(secret) and w.shows("The key is no longer in it")
+    assert not w.shows(secret) and w.shows("Your trading key was removed from this message")
 
 
 def test_the_user_is_told_when_the_key_stays_in_the_chat(w, monkeypatch):
@@ -158,7 +158,8 @@ def test_the_user_is_told_when_the_key_stays_in_the_chat(w, monkeypatch):
 
     monkeypatch.setattr(w, "edit_message_text", AsyncMock(side_effect=BadRequest("Message can't be edited")))
     w.press("I have saved it")
-    assert len(w.saved) == 1 and "still visible in an older message" in w.last.text
+    assert len(w.saved) == 1 and "Your trading key is still in an older message here" in w.last.text
+    assert "Delete that message now" in w.last.text
 
 
 def test_an_expired_key_is_replaced_and_its_messages_go(w, monkeypatch):
@@ -318,9 +319,10 @@ def test_both_sides_hear_that_the_wallet_moved(w):
     _at_step_two(w)
     w.detached = [{"telegram_id": 5, "language": "fr", "was_running": True}]
     w.press("I have saved it")
-    assert w.notices[0][0] == 5 and w.notices[0][1].startswith("La clé de trading")
+    assert w.notices[0][0] == 5 and w.notices[0][1].startswith("<b>Un autre compte Telegram a remplacé votre clé de trading</b>")
     assert w.notices[0][2] is not None
-    assert "Another Telegram account was running a bot" in w.last.text and w.button("Home")
+    assert "Another Telegram account ran a bot on this wallet" in w.last.text and w.button("Home")
+    assert "Its orders and its position were left open" in w.last.text
 
 
 def test_the_service_failing_while_saving_keeps_the_key(w, monkeypatch):
@@ -351,7 +353,7 @@ def test_with_an_account_or_a_bot_the_network_is_reviewed_first(w, why):
     else:
         w.plans = [{"plan_id": "p1"}]
     w.tap("x:start:net:t")
-    assert w.switches == [] and "Switch to test money?" in w.last.text
+    assert w.switches == [] and "Switch from Mainnet to Testnet, test money?" in w.last.text
 
 
 def test_a_refused_change_is_said(w):
@@ -376,11 +378,11 @@ def test_home_and_trade_show_how_far_connecting_has_come(w, data):
     assert w.last.text.startswith(WELCOME) and w.button("Connect my Nado account")
     _at_step_two(w)
     w.tap(data)
-    assert "One step is left" in w.last.text
+    assert "One step left: save the trading key on Nado for 0x7a3f…91c2" in w.last.text
 
 
 @pytest.mark.parametrize("data, shows, language", [
-    ("onb:accept_tos", "<b>Send the wallet address", "en"), ("onb:lang:fr", "Ici, " + WELCOME, "fr")])
+    ("onb:accept_tos", "<b>Send the wallet address", "en"), ("onb:lang:fr", "<b>Tradez votre compte Nado depuis ce chat</b>", "fr")])
 def test_the_buttons_of_the_old_first_message_still_work(w, data, shows, language):
     w.tap(data)
     assert w.last.text.startswith(shows) and w.row["language"] == language

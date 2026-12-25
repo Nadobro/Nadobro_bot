@@ -96,7 +96,7 @@ def _sent(app) -> list:
 
 @pytest.mark.parametrize("way_in", [START, "nav:trade", "say Trade", "say 🤖 Trade Console", "say trade"])
 def test_every_way_in_opens_the_ticket(app, way_in):
-    assert "ETH $2,000.00 · Testnet" in _walk(app, way_in)
+    assert "ETH $2,000.00\nTestnet" in _walk(app, way_in)
     assert "Review" in _buttons(app) and not app.venue.calls
 
 
@@ -104,7 +104,7 @@ def test_the_trade_command_opens_the_ticket(app):
     message = rig._Message(app.screen, text="/trade")
     update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=UID), effective_chat=rig._Chat(UID))
     asyncio.run(commands.cmd_trade(update, app.ctx))
-    assert "ETH $2,000.00 · Testnet" in _last(app)
+    assert "ETH $2,000.00\nTestnet" in _last(app)
 
 
 def test_the_ticket_is_filled_in_page_by_page(app):
@@ -112,7 +112,7 @@ def test_the_ticket_is_filled_in_page_by_page(app):
                  "Leverage: 3x", "5x")
     d = app.ctx.user_data[taps.DRAFT]
     assert (d.coin, d.long, d.at, d.by, d.leverage) == ("BTC", False, 60600.0, ("margin", 250.0), 5.0)
-    assert "Sells at  $60,600.00 or higher" in text
+    assert "Sells at  $60,600 or higher" in text
     assert "Price: now" in (_walk(app, "Price: $60,600", "Now") and _buttons(app))
     assert "Take profit" not in _walk(app, "Market: BTC", "Spot markets", "KBTC").replace("Take profit  off", "")
     d = app.ctx.user_data[taps.DRAFT]
@@ -148,7 +148,7 @@ def test_a_command_typed_on_a_page_is_still_a_command(app, page, text):
 def test_an_unknown_coin_and_a_leverage_out_of_range_are_asked_again(app):
     assert "no market called dogwif" in _walk(app, START, "Market: ETH", "say dogwif")
     assert app.ctx.user_data[taps.DRAFT].coin == "ETH"
-    assert "from 1 to 20" in _walk(app, START, "Leverage: 3x", "say 50x")
+    assert "type 1 to 20" in _walk(app, START, "Leverage: 3x", "say 50x")
     assert app.ctx.user_data[taps.DRAFT].leverage == 3
 
 
@@ -180,11 +180,11 @@ def test_a_broken_button_does_nothing(app, data):
 
 def test_the_order_goes_out_as_the_review_showed_it(app):
     text = _walk(app, START, "Review")
-    assert "Buy 0.15 ETH?" in text and "You pay at most  $2,020.00 per ETH" in text
+    assert "Buy 0.15 ETH?" in text and "Price  about $2,000, at most $2,020\n" in text
     text = _walk(app, "Open ETH long")
     assert _sent(app) == [("execute_market_order", (UID, "ETH", 0.15, True, 3.0), {
         "limit_price": 2020.0, "sl_price": 1866.7, "network": TESTNET, "order_nonce": app.venue.calls[0][2]["order_nonce"]})]
-    assert "🟡 ETH long opening" in app.screen.texts()[-2]
+    assert "Buying 0.15 ETH" in app.screen.texts()[-2] and "🟡 Sending your order to Nado" in app.screen.texts()[-2]
     assert "0.15 ETH" in text and "$1,866.70" in text
     assert taps.DRAFT not in app.ctx.user_data
 
@@ -195,13 +195,13 @@ def test_the_price_limit_chosen_on_more_is_the_one_of_the_next_trade(app, monkey
     rig._swap(monkeypatch, settings_service, "update_user_settings", lambda _uid, change: (change(kept), (TESTNET, kept))[1])
     for limit, most in ((0.5, 2010.0), (2, 2040.0)):
         app.venue.calls.clear()
-        assert f"You pay at most  ${most:,.2f} per ETH" in _walk(app, f"settings:slippage:{limit}", START, "Review")
+        assert f"at most ${most:,.0f}\n" in _walk(app, f"settings:slippage:{limit}", START, "Review")
         _walk(app, "Open ETH long")
         assert _sent(app)[0][2]["limit_price"] == most
 
 
 def test_a_short_never_sells_below_the_shown_price(app):
-    assert "$1,980.00" in _walk(app, START, "Short", "Review")
+    assert "at least $1,980\n" in _walk(app, START, "Short", "Review")
     _walk(app, "Open ETH short")
     (_, args, kwargs), = _sent(app)
     assert args[3] is False and kwargs["limit_price"] == 1980.0
@@ -340,7 +340,7 @@ def test_an_order_against_the_position_sends_no_exits(app):
 
 def test_a_stop_loss_that_did_not_get_set_is_said(app):
     app.answers["execute_market_order"] = {**FILLED, "sl_armed": False}
-    assert "stop loss is not confirmed" in _walk(app, START, "Review", "Open ETH long")
+    assert "stop loss not confirmed" in _walk(app, START, "Review", "Open ETH long")
 
 
 def test_a_fill_not_on_record_yet_is_read_from_the_position(app):
@@ -421,7 +421,7 @@ def test_a_check_that_reads_nothing_says_so_and_can_be_repeated(app, why):
     if why == "not readable":
         app.market.down.add("order_outcome")
     text = _walk(app, "x:tr:check:t:t9")
-    assert "could not be checked" in text and "Do not send it again" in text
+    assert "could not be checked" in text and "Check before sending it again" in text
     assert _buttons(app)["Check again"] == "x:tr:check:t:t9"
 
 
@@ -512,8 +512,8 @@ def test_a_position_opened_a_moment_ago_is_not_called_none(held, monkeypatch):
 
 def test_the_position_page_and_its_exits(held):
     text = _walk(held, "x:tr:pos:t:ETH")
-    assert "ETH long" in text and "$1,900" in text and "No take profit" in text
-    assert "At  $1,900" in _walk(held, "Stop loss")
+    assert "ETH long" in text and "Stop loss  $1,900" in text and "Take profit" not in text
+    assert "Stop loss  $1,900" in _walk(held, "Stop loss")
     _walk(held, "10%", "Save $1,960")
     _walk(held, "x:tr:exit:t:ETH:tp", "say 2100", "Save $2,100")
     assert [(c[1], c[2]) for c in held.venue.calls] == [
@@ -709,7 +709,7 @@ _REAL_DESK = desk_handler.handle_desk_text
 
 def test_a_typed_trade_gets_the_same_review(desk):
     text = _walk(desk, "say long btc 100 usdc at 5x")
-    assert "Buy 0.0017 BTC?" in text and "margin $20.40" in text and "BTC long at 5x" in text
+    assert "Buy 0.0017 BTC?" in text and "Long at 5x, $20.40 margin" in text
     assert "No stop loss." in text, "none was typed, so none is added"
     _walk(desk, "Open BTC long")
     (_, args, kwargs), = _sent(desk)
@@ -717,9 +717,9 @@ def test_a_typed_trade_gets_the_same_review(desk):
 
 
 @pytest.mark.parametrize("text, says", [
-    ("short 0.2 eth 5x", "Sell 0.2 ETH?"), ("long eth $300 limit 1900 3x", "Buys at  $1,900.00 or lower"),
+    ("short 0.2 eth 5x", "Sell 0.2 ETH?"), ("long eth $300 limit 1900 3x", "Buys at  $1,900 or lower"),
     ("long eth 1000 usdc 5x sl 1950 tp 2100", "Stop loss  $1,950"), ("long eth 1000 usdc 5x sl 10%", "Stop loss  $1,960"),
-    ("buy 200 usdc of btc spot", "KBTC spot"), ("long eth", "Position  $300")])
+    ("buy 200 usdc of btc spot", "KBTC?\nTestnet\n\nSpot, you pay about $198"), ("long eth", "Position  $300")])
 def test_what_was_typed_is_what_the_review_shows(desk, text, says):
     assert says in _walk(desk, f"say {text}")
     assert not desk.venue.calls and not desk.staged
@@ -735,7 +735,7 @@ def test_the_older_parser_ends_in_the_same_review(app):
     # Desk declined (its catalog was down): dollars stay dollars, coins stay coins.
     assert "Buy 0.15 ETH?" in _walk(app, "say long eth $300 5x")
     assert "Sell 0.2 ETH?" in _walk(app, "say short 0.2 eth 5x")
-    assert "KBTC spot" in _walk(app, "say buy 0.01 btc spot")
+    assert "Buy 0.01 KBTC?\nTestnet\n\nSpot, you pay about $600" in _walk(app, "say buy 0.01 btc spot")
     assert "more info" in _walk(app, "say long 0.2 eth tp 5%")
     assert not app.venue.calls
 
@@ -759,7 +759,7 @@ def test_a_typed_half_asks_with_the_close_screen(held):
 def test_a_typed_stop_loss_ends_on_the_position(held, monkeypatch, answer, shown):
     asked = []
     monkeypatch.setattr(intent_handlers, "apply_tp_sl_to_open_position", lambda *a: asked.append(a) or answer)
-    assert ("you bought" in _walk(held, "say set sl on eth at 1900")) is shown
+    assert ("Bought  0.5 ETH" in _walk(held, "say set sl on eth at 1900")) is shown
     assert asked == [(UID, "ETH", None, 1900.0)]
 
 

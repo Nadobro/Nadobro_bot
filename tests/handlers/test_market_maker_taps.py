@@ -161,9 +161,8 @@ def app(h, monkeypatch):  # noqa: F811
 def test_the_card_shows_the_saved_numbers_then_the_account(app):
     app.tap("x:mm")
     first, last = app.h.screen.texts()[0], app.text
-    assert "$500 in orders, stop loss −$5.00" in first and "Free to use  <b>loading</b>" in first
-    assert "Free to use  <b>$1,000.00</b>" in last and "BTC $60,000 · updated" in last
-    assert "Needs  <b>$132</b> free: $100 margin, $32 kept aside" in last
+    assert "$500 in orders, stop loss −$5.00" in first and "Needs  $132\nFree  loading" in first
+    assert "$500 in orders, stop loss −$5.00" in last and "Uses $132 of your $1,000.00" in last
     app.tap("x:mm")
     assert app.nado.reads == 1, "a second look within seconds reads nothing"
 
@@ -171,7 +170,7 @@ def test_the_card_shows_the_saved_numbers_then_the_account(app):
 def test_the_card_never_waits_for_nado_and_never_turns_a_failed_read_into_zero(app):
     app.nado.down = True
     app.tap("x:mm")
-    assert "Free to use  <b>loading</b>" in app.text and "$0" not in app.text and not app.starts
+    assert "Needs  $132\nFree  loading" in app.text and "$0" not in app.text and not app.starts
 
 
 def test_figures_that_arrive_late_do_not_cover_another_screen(app):
@@ -192,9 +191,9 @@ def test_the_moved_numbers_are_announced_once(h, monkeypatch):  # noqa: F811
     app = App(h, monkeypatch)
     app._write(f"{settings_service.SETTINGS_PREFIX}{UID}:{MAINNET}", {"strategies": {"grid": {"cycle_notional_usd": 250.0}}})
     app.tap("x:mm")
-    assert "We kept your last ones" in app.text and "Margin: $250" in app.buttons, "also after the account was read"
+    assert "Your last numbers were kept. Check them." in app.text and "Margin: $250" in app.buttons, "also after the account was read"
     app.tap("x:mm")
-    assert "We kept your last ones" not in app.text and app.record.moved is False
+    assert "numbers were kept" not in app.text and app.record.moved is False
 
 
 # ── the pages ───────────────────────────────────────────────────
@@ -208,21 +207,21 @@ def test_the_moved_numbers_are_announced_once(h, monkeypatch):  # noqa: F811
     ("x:mm:margin:250", {"margin": 250}, "may the bot use?"),
     ("x:mm:leverage", {}, "How much leverage on BTC?"),
     ("x:mm:leverage:10", {"leverage": 10}, "How much leverage on BTC?"),
-    ("x:mm:stop", {}, "At what loss should the bot stop?"),
-    ("x:mm:stop:2", {"stop_pct": 2}, "At what loss should the bot stop?"),
-    ("x:mm:stop:0", {"stop_pct": 0}, "At what loss should the bot stop?"),
-    ("x:mm:adv", {}, "You can skip this page"),
+    ("x:mm:stop", {}, "<b>Stop loss</b>"),
+    ("x:mm:stop:2", {"stop_pct": 2}, "<b>Stop loss</b>"),
+    ("x:mm:stop:0", {"stop_pct": 0}, "<b>Stop loss</b>"),
+    ("x:mm:adv", {}, "<b>Advanced</b>"),
     ("x:mm:orders", {}, "How many orders should the bot place?"),
     ("x:mm:orders:4", {"orders": 4}, "How many orders should the bot place?"),
     ("x:mm:orders:0", {"orders": 0}, "How many orders should the bot place?"),
     ("x:mm:gap", {}, "How far apart should the orders be?"),
     ("x:mm:gap:0.5", {"gap_pct": 0.5}, "How far apart should the orders be?"),
-    ("x:mm:profit", {}, "At what profit should the bot stop?"),
-    ("x:mm:profit:20", {"profit_pct": 20}, "At what profit should the bot stop?"),
+    ("x:mm:profit", {}, "<b>Take profit</b>"),
+    ("x:mm:profit:20", {"profit_pct": 20}, "<b>Take profit</b>"),
     ("x:mm:time", {}, "How long may the bot run?"),
     ("x:mm:time:240", {"minutes": 240}, "How long may the bot run?"),
-    ("x:mm:use:margin:50", {"margin": 50}, "Start a Grid on BTC?"),
-    ("x:mm:use:mode:dgrid", {"mode": "dgrid"}, "Start a Dynamic Grid on BTC?"),
+    ("x:mm:use:margin:50", {"margin": 50}, "Start Grid on BTC?"),
+    ("x:mm:use:mode:dgrid", {"mode": "dgrid"}, "Start Dynamic Grid on BTC?"),
 ])
 def test_every_button_saves_its_one_value_and_shows_its_page(app, data, saved, title):
     before = app.record.__dict__
@@ -272,7 +271,7 @@ def test_a_typed_number_outside_the_range_is_named_and_not_saved(app, page, text
     app.tap("x:mm", f"x:mm:{page}")
     before = app.record
     app.say(text)
-    assert f"<b>{text}</b> is outside the range, so nothing was changed." in app.text
+    assert f"{text} is outside the range. Nothing was changed." in app.text
     assert app.record == before
     app.say({"margin": "200", "leverage": "7", "stop": "7", "orders": "3", "gap": "1", "profit": "7", "time": "7"}[page])
     assert app.record != before, "the page stays open for the next answer"
@@ -304,7 +303,7 @@ def test_a_typed_answer_does_not_reach_the_other_network(app):
 
 def test_the_stop_loss_page_names_the_dollars_of_any_percent(app):
     app.tap("x:mm:margin:200", "x:mm:stop:50")
-    assert "At 50% of your $200 margin  <b>−$100.00</b> after fees" in app.text and "to 100%" in app.text
+    assert "50% of your $200 margin is −$100.00" in app.text and "type 0.1 to 100." in app.text
     assert "safety limit" not in app.text
     app.tap("x:mm:stop:0")
     assert "The safety limit stops the bot at about −$20.00" in app.text
@@ -317,11 +316,11 @@ def test_the_number_of_orders_changes_only_their_size(app, mode):
     top = 12 if mode == "rgrid" else 20
     before = taps._load(UID)
     text = app.tap("x:mm:orders")
-    assert f"from 1 to {top}." in text and str(top) in app.buttons
+    assert f"type 1 to {top}." in text and str(top) in app.buttons
     app.tap(f"x:mm:orders:{top}")
     now = taps._load(UID)
     assert (now.plan.count, now.plan.order_size) == (top, pytest.approx(5000 / top))
-    assert f"<b>{top}</b> of {taps.kit.dollars(5000 / top)}" in app.text
+    assert f"Orders  {top} of {taps.kit.dollars(5000 / top)}" in app.text
     assert (now.plan.orders, now.plan.leverage, now.plan.gap_pct, now.needs) == (
         pytest.approx(before.plan.orders), before.plan.leverage, before.plan.gap_pct, before.needs)
     assert replace(now.record, orders=0) == before.record
@@ -352,22 +351,20 @@ def test_a_number_of_orders_that_makes_each_too_small_is_said_and_leads_to_a_sta
 def test_a_margin_for_no_order_and_for_one(app, mode):
     app.save(mode=mode, margin=19)
     app.tap("x:mm:orders:1")
-    assert "Your margin is too small for one order." in app.text and app.record.orders == 0
+    assert "Too small for one order. Raise the margin or the leverage." in app.text and app.record.orders == 0
     app.save(margin=25)
-    assert "enough for one order only" in app.tap("x:mm:orders")
+    assert "Enough for one order only." in app.tap("x:mm:orders")
     app.tap(app.buttons["1"])
     assert app.record.orders == 1 and app.review()
 
 
 @pytest.mark.parametrize("page", ["stop", "profit"])
-def test_a_running_market_maker_follows_the_change_and_the_page_says_so(app, page):
-    note = "applies to your running Market Maker at once"
-    assert note not in app.tap(f"x:mm:{page}")
-    app.run(strategy="mid", product="ETH")
-    assert note in app.tap(f"x:mm:{page}") and note in app.tap(f"x:mm:{page}:20")
-    assert note not in app.tap("x:mm:time")
-    app.run(strategy="vol", product="KBTC")
-    assert note not in app.tap(f"x:mm:{page}")
+def test_a_running_market_maker_follows_the_change_and_the_page_shows_its_dollars(app, page):
+    assert "20% of your $100 margin is" in app.tap(f"x:mm:{page}:20")
+    app.run(strategy="mid", product="ETH", **{bot_runtime.RUN_MARGIN_KEY: 400.0})
+    assert "20% of your $400 margin is" in app.tap(f"x:mm:{page}"), "the run follows 20% of the margin it started with"
+    app.run(strategy="vol", product="KBTC", **{bot_runtime.RUN_MARGIN_KEY: 400.0})
+    assert "20% of your $100 margin is" in app.tap(f"x:mm:{page}"), "Volume does not follow this setting"
 
 
 def test_the_leverage_of_the_market_is_shown_when_the_saved_one_is_higher(app):
@@ -383,14 +380,14 @@ def test_the_review_reads_the_account_and_has_a_green_button_only_after_that(app
     assert app.review()
     first, last = app.h.screen.events[-2], app.h.screen.events[-1]
     assert "Refresh" in str([b.text for row in first[1].inline_keyboard for b in row])
-    assert "Start a Grid on BTC?" in last[0] and "Start with real money" in app.buttons
-    assert "<b>0.02% to 0.04%</b> of each trade, Nadobro's 0.01% included" in last[0] and "loading" not in last[0]
+    assert "Start Grid on BTC?" in last[0] and "Start with real money" in app.buttons
+    assert "Fees  0.02% to 0.04% per trade" in last[0] and "loading" not in last[0]
 
 
 @pytest.mark.parametrize("name", ["get_product_maker_fee_rate", "get_product_taker_fee_rate"])
 def test_unknown_fees_are_loading_and_nothing_can_be_started(app, name):
     app.mp.setattr(taps, name, lambda *_a, **_k: None)
-    assert app.review() is None and "Fees  <b>loading</b>" in app.text and "Refresh" in app.buttons
+    assert app.review() is None and "Fees  loading" in app.text and "Refresh" in app.buttons
 
 
 @pytest.mark.parametrize("make, says, button", [
@@ -425,12 +422,12 @@ def test_reverse_grid_is_refused_where_nado_takes_no_trigger_orders(app):
     app.save(mode="rgrid")
     assert app.review() is None and "Reverse Grid cannot run on BTC" in app.text
     app.tap(app.buttons["Use Grid"])
-    assert "Start a Grid on BTC?" in app.text and app.record.mode == "grid"
+    assert "Start Grid on BTC?" in app.text and app.record.mode == "grid"
 
 
 def test_a_coin_that_nado_does_not_list_leads_to_the_list(app):
     app.save(coin="GONE")
-    assert app.review() is None and "Nado does not list GONE on Mainnet" in app.text
+    assert app.review() is None and "Nado does not list GONE." in app.text
     app.say("eth")
     assert app.record.coin == "ETH"
 
@@ -439,7 +436,7 @@ def test_the_offered_margin_really_fits(app):
     app.nado.free = 60.0
     app.review()
     app.tap(app.buttons["Use $45 margin"])
-    assert "Start a Grid on BTC?" in app.text and app.record.margin == 45
+    assert "Start Grid on BTC?" in app.text and app.record.margin == 45
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -454,9 +451,9 @@ def test_dynamic_grid_says_what_its_trend_phase_really_runs(app):
     app.save(mode="dgrid", gap_pct=0.1)
     for data in ("x:mm:gap", "x:mm:adv", "x:mm:review"):
         app.tap(data)
-        assert "<b>0.1%</b>, set by you. 0.15% while the price runs one way" in app.text
+        assert "Order gap  0.1%, 0.15% while the price runs one way" in app.text, data
     app.tap("x:mm:gap:0.2")
-    assert "<b>0.2%</b>, set by you" in app.text and "one way" not in app.text
+    assert "Order gap  0.2%\n" in app.text and "one way" not in app.text
 
 
 def test_dynamic_grid_says_when_the_margin_is_too_small_for_its_trend_phase(app):
@@ -487,7 +484,7 @@ def test_the_green_button_starts_what_the_review_showed(app, network, label):
     [(mode, coin, kwargs)] = app.starts
     assert (mode, coin, kwargs["network"], kwargs["leverage"]) == ("mid", "BTC", network, 4)
     assert kwargs["settings"] == engine_settings(app.record)
-    assert any("Starting a Mid on BTC" in t for t in app.h.screen.texts()) and app.text == "THE BOT CARD"
+    assert any("Starting Mid on BTC" in t for t in app.h.screen.texts()) and app.text == "THE BOT CARD"
 
 
 def test_a_double_tap_starts_once_and_keeps_the_result(app):
@@ -527,13 +524,13 @@ def test_a_review_that_is_no_longer_true_is_drawn_again(app, change):
     go = app.review()
     change(app)
     app.tap(go)
-    assert not app.starts and any("The numbers changed, so nothing was started" in t for t in app.h.screen.texts())
+    assert not app.starts and any("The numbers changed. Nothing was started." in t for t in app.h.screen.texts())
 
 
 def test_a_setting_that_changes_during_the_start_draws_the_review_again(app):
     app.answer = (False, bot_runtime.SETUP_CHANGED)
     app.tap(app.review())
-    assert "The numbers changed, so nothing was started" in app.text
+    assert "The numbers changed. Nothing was started." in app.text
 
 
 def test_a_refused_start_says_the_reason_from_what_the_start_read(app):
@@ -599,7 +596,7 @@ def test_every_old_button_leads_to_the_card_with_its_mode_and_saves_nothing_else
                                   "strategy:start:{m}:ETH", "strategy:startok:{m}:ETH:mainnet"])
 def test_an_old_start_button_draws_the_new_review_and_starts_nothing(app, mode, data):
     app.tap(data.format(m=mode))
-    assert f"Start a {mm.MODES[mode]} on ETH?" in app.text and not app.starts
+    assert f"Start {mm.MODES[mode]} on ETH?" in app.text and not app.starts
 
 
 def test_an_old_coin_button_chooses_the_coin_and_an_unknown_one_nothing(app):
@@ -617,7 +614,7 @@ def test_a_number_typed_for_an_old_setting_opens_the_new_card_and_is_not_saved(a
     app.h.ctx.user_data["pending_strategy_input"] = {"strategy": mode, "field": "sl_pct", "section": "risk"}
     app.say("7")
     assert app.record == before and "pending_strategy_input" not in app.h.ctx.user_data
-    assert f"Market Maker · {mm.MODES[mode]}" in app.text
+    assert f"<b>BTC {mm.MODES[mode]}</b>" in app.text and "in orders" in app.text
 
 
 def test_a_sentence_typed_for_an_old_setting_is_read_as_a_sentence(app):
@@ -625,7 +622,7 @@ def test_a_sentence_typed_for_an_old_setting_is_read_as_a_sentence(app):
     before = dict(app.kv)
     app.say("how is btc today")
     assert app.kv == before and "pending_strategy_input" not in app.h.ctx.user_data
-    assert "Market Maker" not in app.text
+    assert "<b>BTC Grid</b>" not in app.text and "in orders" not in app.text
 
 
 async def _dgrid_on_eth(**_k):
@@ -639,7 +636,7 @@ def test_the_card_offered_in_the_chat_opens_with_its_mode_and_coin(app):
     app.mp.setattr(messages, "handle_managed_agent_turn", _dgrid_on_eth)
     app.say("run dgrid ETH")
     app.tap(app.buttons["▶ Open start card"])
-    assert (app.record.mode, app.record.coin) == ("dgrid", "ETH") and "Market Maker" in app.text
+    assert (app.record.mode, app.record.coin) == ("dgrid", "ETH") and "<b>ETH Dynamic Grid</b>" in app.text
     assert app.starts == []
 
 

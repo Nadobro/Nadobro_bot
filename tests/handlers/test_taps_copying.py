@@ -79,7 +79,7 @@ def _names(copies):
 # ── whom to copy ────────────────────────────────────────────────
 
 def test_somebody_who_copies_nobody_is_asked_whom_to_copy(copies):
-    assert "0x" in copies.tap("copy:hub")
+    assert "send a Nado wallet address" in copies.tap("copy:hub")
     copies.say(WHO)
     assert copies.ctx.user_data["copy_setup"] == CopySetup(WHO, 500, 100, 10, 100, 0)
     assert "Per trade: $100" in copies.buttons and "Stop loss: $100" in copies.buttons
@@ -238,11 +238,13 @@ def test_a_paused_copy_says_what_still_closes_it(copies):
     copies.add()
     copies.tap("x:copy:set:9")
     copies.tap(copies.button("x:copy:pause:"))
-    assert "Stop loss  −$100.00" in copies.text and "still closes your copies" in copies.text
+    assert "Stop loss  −$100.00" in copies.text and "The trader's closes are not followed" in copies.text
+    assert "only after you resume" not in copies.text
+    working = copies.text
     copies.copies[0]["exits_work_paused"] = False
     copies.tap("x:copy:run:9")
-    assert "Nothing closes these copies" in copies.text and "have no stop loss now" in copies.text
-    assert "only after you resume" in copies.text and "still closes your copies" not in copies.text
+    assert "Your stop loss and take profit work again only after you resume." in copies.text
+    assert copies.text != working, "limits that wait are never shown like limits that work"
     copies.tap("x:copy:set:9")
     assert "only after you resume" in copies.text
     copies.tap(copies.button("x:copy:resume:"))
@@ -336,12 +338,13 @@ def _callbacks(markup):
 
 
 @pytest.mark.parametrize("closed_by, says", [
-    ("trader", "closed SOL, so yours closed too. Still copying."), ("trader_mostly", "closed almost all of their SOL"),
-    ("trade_stop_loss", "The stop loss of this position was reached."), ("nado", "This position was closed on Nado."),
+    ("trader", "closed SOL, so yours closed too."), ("trader_mostly", "closed almost all of their SOL"),
+    ("trade_stop_loss", "SOL copy closed at its stop loss"), ("nado", "SOL copy closed on Nado"),
 ])
 def test_a_copied_position_that_closes_comes_as_its_card(copies, monkeypatch, closed_by, says):
     png, words, markup = _reported(copies, monkeypatch, closed_by=closed_by, position_id=5)
-    assert png == b"trade" and says in words and "+$6.39" in words and "0xc1c1…c1c1" in words
+    assert png == b"trade" and says in words and "+$6.39" in words
+    assert ("0xc1c1…c1c1" in words) is closed_by.startswith("trader"), "the trader is named when the trader closed it"
     assert "before fees" in words, "the fees are only known for the whole copy"
     assert not any(c.startswith("portfolio:share_pnl") for c in _callbacks(markup))
 
@@ -364,7 +367,7 @@ def test_a_copy_that_its_own_limit_ends(copies, monkeypatch, closed_by, lang):
     png, words, _markup = _reported(copies, monkeypatch, closed_by=closed_by, copying=False)
     assert png == b"run" and "13.00" in words
     if lang == "en":
-        assert {"stop_loss": "Your stop loss for copying", "take_profit": "Your take profit for copying",
+        assert {"stop_loss": "stopped at your stop loss", "take_profit": "stopped at your take profit",
                 "user": "You stopped copying"}[closed_by] in words
     else:
         assert "Copying has stopped" not in words and "You stopped" not in words
@@ -385,7 +388,7 @@ def test_a_stop_that_is_not_done_never_says_stopped(copies, answer, kept, monkey
     monkeypatch.setattr(copy_service, "stop_copy", stop)
     copies.tap("x:copy:stopok:m:9")
     assert copies.photos == 0
-    assert ("is stopping" in copies.text) is kept
+    assert ("Closing your copies of" in copies.text) is kept
     assert ("x:copy:stopok:m:9" in copies.buttons.values()) is not kept, "nothing tries again: the user can"
 
 

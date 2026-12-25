@@ -59,11 +59,13 @@ def read(text: str) -> str:
 
 
 def facts(page: str) -> list[str]:
-    """The lines of the indented block. A figure elsewhere on the page must be one of theirs."""
-    block = re.search(r"<blockquote>(.*?)</blockquote>", page, re.S)
-    figures = re.findall(r"\$[\d,.]*\d|[\d.]+%|\d+[hm]\b", read(page[:block.start()] + page[block.end():]))
-    assert not [f for f in figures if f not in read(block.group(1))], figures
-    return read(block.group(1)).split("\n")
+    """The lines of the one block of "Label  value" lines. A figure elsewhere on the page must be one of theirs."""
+    parts = page.split("\n\n")
+    [block] = [part for part in parts if "  " in part]
+    rest = "\n".join(part for part in parts if part is not block)
+    figures = re.findall(r"\$[\d,.]*\d|[\d.]+%|\d+[hm]\b", read(rest))
+    assert not [f for f in figures if f not in read(block)], figures
+    return read(block).split("\n")
 
 
 def minus(amount) -> str:
@@ -107,25 +109,24 @@ def test_market_maker(app, monkeypatch, mode, setup):  # noqa: F811
     orders, count, size, gap = orders_of(mode, e.cfg)
     each = " each way" if mode in ("mid", "rgrid") else ""
     if mode == "rgrid" and orders < e.margin * e.leverage * (1 - 1e-9):
-        line = f"up to {kit.dollars(orders)} each way, limited by your stop loss"
-    else:
-        line = f"up to {kit.dollars(orders)} in orders{each}"
+        each += ", limited by your stop loss"
     minutes = e.state["mm_run_duration_minutes"]
     trend = e.cfg.get("trend_rgrid")        # Dynamic Grid while the price runs one way
     assert (trend is not None) == (mode == "dgrid")
     if trend and setup["gap_pct"]:
         assert float(trend["step_pct"]) * 100 == gap
     assert shown == [f for f in (
-        f"Margin {kit.dollars(e.margin)} at {kit.times(e.leverage)}, {line}",
-        f"Stop loss {minus(e.stop)} after fees" if e.stop else
-        f"Stop loss off. The safety limit stops the bot at about {minus(e.margin * OVERLAY_DRAWDOWN_CAP_PCT / 100)}",
-        f"Take profit {kit.signed(e.profit)} after fees" if e.profit else "Take profit off",
-        f"Time limit {kit.lasted(minutes * 60)}, then it closes its position" if minutes else "",
-        f"Orders {count} of {kit.dollars(size)}{each}, set by you" if setup["orders"] else "",
+        f"Margin {kit.dollars(e.margin)} at {kit.times(e.leverage)}",
+        # A chosen number of orders is the same money, said as the orders the engine places.
+        f"Orders {count} of {kit.dollars(size)}{each}" if setup["orders"] else f"Orders up to {kit.dollars(orders)}{each}",
         f"While the price runs one way {trend['levels']} of {kit.dollars(trend['order_amount_quote'])} each way"
         if trend and setup["orders"] else "",
-        f"Order gap {kit.percent(gap)}, set by you" if setup["gap_pct"] else "",
-        "Fees 0.02% to 0.04% of each trade, Nadobro's 0.01% included",      # Nado's rates, not a setting
+        f"Stop loss {minus(e.stop)} after fees" if e.stop else
+        f"Stop loss off, safety limit about {minus(e.margin * OVERLAY_DRAWDOWN_CAP_PCT / 100)}",
+        f"Take profit {kit.signed(e.profit)} after fees" if e.profit else "",
+        f"Time limit {kit.lasted(minutes * 60)}" if minutes else "",
+        f"Order gap {kit.percent(gap)}" if setup["gap_pct"] else "",
+        "Fees 0.02% to 0.04% per trade",      # Nado's rates with Nadobro's 0.01% in them, not a setting
     ) if f]
     assert (setup["minutes"] or 0) == (minutes or 0)
     assert not setup["orders"] or count == setup["orders"]
@@ -136,10 +137,13 @@ def test_market_maker(app, monkeypatch, mode, setup):  # noqa: F811
 def start_other(rig, monkeypatch, bot, **setup):  # noqa: F811
     rig.save(bot, **setup)
     rig.tap(f"strategy:start:{bot}")
-    shown = facts(rig.pages[-1][0])
+    page = rig.pages[-1][0]
+    shown = facts(page)
     rig.tap(rig.button(f"x:{bot}:go:"))
     [(_uid, kwargs)] = rig.started
-    return shown, run(monkeypatch, saved=rig.conf(bot), **kwargs)
+    e = run(monkeypatch, saved=rig.conf(bot), **kwargs)
+    e.page = page
+    return shown, e
 
 
 @pytest.mark.parametrize("bot, size", [("vol", "session_margin_usd"), ("dn", "fixed_margin_usd")])
@@ -168,7 +172,7 @@ def test_volume(rig, monkeypatch, margin, target, stop, profit):  # noqa: F811
         f"Volume {kit.dollars(volume)} on BTC spot",
         f"If orders wait to fill about {kit.usd(volume * (cfg['spot_maker_fee_rate'] + part))}",
         f"If they trade at once about {kit.usd(volume * (cfg['spot_taker_fee_rate'] + part + half_gap))}",
-        f"Nadobro's part {kit.usd(volume * part)}, already included",
+        f"Nadobro's part {kit.usd(volume * part)}, included",
         f"Stop loss {minus(e.stop)}",
         f"Take profit {kit.signed(e.profit)}" if e.profit else "",
     ) if f]
@@ -185,15 +189,16 @@ def test_delta_neutral(rig, monkeypatch, side, hold, rounds, stop, profit):  # n
     # Four trades of one side: 0.045% fees (0.01% is Nadobro's) and half of a price gap of 0.02%.
     costs = kit.cents(4 * leg * (0.00045 + 0.0001))
     assert shown == [f for f in (
-        f"Buys {kit.dollars(leg)} of BTC", f"Shorts {kit.dollars(leg)} of BTC, at 1x",
-        f"Stop loss {minus(e.stop)}" if e.stop else "Stop loss not set",
+        f"Buys {kit.dollars(leg)} of BTC", f"Shorts {kit.dollars(leg)} of BTC at 1x",
+        f"Stop loss {minus(e.stop)}" if e.stop else "",
         f"Take profit {kit.signed(e.profit)}" if e.profit else "",
-        f"Funding in {hours} about {kit.signed(funding)} at today's rate",
-        f"Fees and price gap about {minus(costs)}",
+        f"Funding {kit.signed(funding)}, costs {minus(costs)}",
         f"Expected about {kit.signed(funding - costs)} after {hours}",
         f"Rounds {e.cfg['cycles']}, about {kit.signed((funding - costs) * rounds)} in all" if rounds > 1 else "",
-        "Free to use $1,000.00",
     ) if f]
+    # A run without a stop loss is said once, under the figures.
+    assert ("No stop loss is set." in e.page) == (not e.stop)
+    assert ("A fast market can pass the stop loss." in e.page) == bool(e.stop)
 
 
 # ── copy trading ────────────────────────────────────────────────

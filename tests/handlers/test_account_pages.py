@@ -34,7 +34,7 @@ def test_more_shows_what_is_set(w):
     w.alerts = [1, 2]
     w.kv[f"user_settings:{UID}:mainnet"] = json.dumps({"slippage": 2.0})
     w.tap("x:home:more")
-    assert "0x7a3f…91c2 is connected" in w.last.text and "more than 2%" in w.last.text
+    assert "0x7a3f…91c2 is connected" in w.last.text
     for label in ("Alerts: 2", "Price limit: 2%", "Result cards: All", "Network: Mainnet", "Language: English"):
         assert w.button(label)
 
@@ -56,12 +56,12 @@ def test_old_settings_buttons_open_more_and_save_nothing(w, data):
 
 
 @pytest.mark.parametrize("word, shows", [
-    ("👛 Wallet", "Trading key"), ("⚙️ Settings", "Price limit"), ("🌐 Mode", "Switch to test money?")])
+    ("👛 Wallet", "the trading key"), ("⚙️ Settings", "is connected"), ("🌐 Mode", "to Testnet, test money?")])
 def test_the_words_of_the_old_keyboard_open_the_new_pages(w, word, shows):
     from src.nadobro.handlers.keyboards import REPLY_BUTTON_MAP
 
     if word not in REPLY_BUTTON_MAP:
-        view = {"Trading key": "wallet:view", "Price limit": "settings:view", "Switch to test money?": "nav:mode"}[shows]
+        view = {"the trading key": "wallet:view", "is connected": "settings:view", "to Testnet, test money?": "nav:mode"}[shows]
         word = next(k for k, v in REPLY_BUTTON_MAP.items() if v == view)
     w.say(word)
     assert shows in w.last.text
@@ -87,15 +87,15 @@ def test_language_before_connecting_goes_back_to_the_first_message(monkeypatch):
 
 def test_the_price_limit_is_saved(w):
     w.tap("settings:slippage_menu")
-    assert "up to 1%" in w.last.text
+    assert "moved more than 1%" in w.last.text
     w.press("0.5%")
-    assert _settings(w)["slippage"] == 0.5 and "up to 0.5%" in w.last.text
+    assert _settings(w)["slippage"] == 0.5 and "moved more than 0.5%" in w.last.text
 
 
 @pytest.mark.parametrize("value", ["50", "abc", "-1", ""])
 def test_a_price_limit_that_was_never_offered_is_not_saved(w, value):
     w.tap(f"settings:slippage:{value}")
-    assert f"user_settings:{UID}:mainnet" not in w.kv and "up to 1%" in w.last.text
+    assert f"user_settings:{UID}:mainnet" not in w.kv and "moved more than 1%" in w.last.text
 
 
 def test_result_cards_come_for_every_result_until_the_user_says_otherwise(w):
@@ -112,24 +112,25 @@ def test_result_cards_come_for_every_result_until_the_user_says_otherwise(w):
 # ── wallet ──────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("key, shows", [
-    (True, "accepted by Nado"), (False, "Nado does not accept this trading key"), (None, "loading")])
+    (True, "Nado accepts the trading key"), (False, "Nado does not accept this trading key"),
+    (None, "Trading key: loading")])
 def test_the_wallet_page(w, key, shows):
     w.on_nado = key
     w.synced(free=812.5)
     w.tap("wallet:view")
-    assert shows in w.last.text and "$812.50" in w.last.text
+    assert shows in w.last.text and "$812.50 free" in w.last.text
 
 
 def test_unknown_free_money_is_not_zero(w):
     w.tap("wallet:view")
-    assert "Free to use  <b>loading</b>" in w.last.text
+    assert "Free  loading" in w.last.text
 
 
 @pytest.mark.parametrize("old", [{"stale": True}, {"monotonic_ts": 1.0}])
 def test_old_free_money_is_not_shown_as_a_fact(w, old):
     w.synced(free=812.5, **old)
     w.tap("wallet:view")
-    assert "Free to use  <b>loading</b>" in w.last.text
+    assert "Free  loading" in w.last.text
 
 
 def test_a_key_nado_did_not_answer_about_can_be_checked_again(w):
@@ -137,7 +138,7 @@ def test_a_key_nado_did_not_answer_about_can_be_checked_again(w):
     w.tap("wallet:view")
     w.on_nado = True
     w.press("Check again")
-    assert "accepted by Nado" in w.last.text
+    assert "Nado accepts the trading key" in w.last.text
 
 
 def test_a_slow_nado_does_not_hold_the_tap(w, monkeypatch):
@@ -166,10 +167,10 @@ def test_a_slow_nado_does_not_hold_the_tap(w, monkeypatch):
         query = SimpleNamespace(data="wallet:view", message=message, from_user=SimpleNamespace(id=UID),
                                 edit_message_text=message.edit_text)
         await callbacks.handle_callback(SimpleNamespace(callback_query=query), w.ctx)
-        assert "Trading key  <b>loading</b>" in message.text and not drawn
+        assert "Trading key: loading" in message.text and not drawn
         release.set()
         await asyncio.sleep(0.05)
-        assert "accepted by Nado" in message.text and len(drawn) == 1
+        assert "Nado accepts the trading key" in message.text and len(drawn) == 1
 
     asyncio.run(run())
 
@@ -245,7 +246,8 @@ def test_the_same_wallet_can_be_disconnected_again_later(w):
 def test_a_running_bot_keeps_the_key(w, network):
     w.runs[network] = GRID
     w.tap("wallet:revoke_steps")
-    assert "Market Maker is still running" in w.last.text and network.capitalize() in w.last.text
+    assert "Market Maker is still running" in w.last.text and "Mainnet" not in w.last.text
+    assert ("Testnet" in w.last.text) == (network == "testnet"), "test money is said, real money is not named"
     assert "Disconnect now" not in str(w.last.keyboard.inline_keyboard)
 
 
@@ -272,7 +274,7 @@ def test_stop_losses_that_cannot_be_read_are_not_none(w):
 @pytest.mark.parametrize("old", ["home:mode", "nav:mode", "mode:testnet", "wallet:network:testnet"])
 def test_every_way_to_change_the_network_asks_first(w, old):
     w.tap(old)
-    assert w.switches == [] and "Switch to test money?" in w.last.text
+    assert w.switches == [] and "Switch from Mainnet to Testnet, test money?" in w.last.text
 
 
 @pytest.mark.parametrize("old", ["mode:mainnet", "wallet:network:mainnet"])
@@ -287,7 +289,7 @@ def test_the_review_names_everything_that_stops_and_stays(w):
     w.plans, w.stops, w.copies = [{}], ["ETH"], [{"stop_requested": False}]
     w.synced("BTC", "ETH")
     w.tap("home:mode")
-    for words in ("Stops  <b>Market Maker</b>", "Closes  <b>0.0012 BTC</b>, about $120.00", "Cancels plans  <b>1</b>",
+    for words in ("Stops  Market Maker", "Closes  0.0012 BTC, about $120.00", "Cancels plans  1",
                   "Your ETH position stays open on Mainnet", "Your ETH stop loss keeps working",
                   "Copy trading keeps running on Mainnet"):
         assert words in w.last.text, words
@@ -301,10 +303,10 @@ def test_a_position_that_is_not_known_is_never_nothing(w, strategy, live):
     w.live.update(live)
     w.synced("BTC")
     w.tap("home:mode")
-    assert "size <b>loading</b>" in w.last.text and "Your own positions" in w.last.text
+    assert "its position, size loading" in w.last.text and "Your own positions" in w.last.text
 
 
-@pytest.mark.parametrize("markets, says", [((), "it holds no position"), (None, "size <b>loading</b>")])
+@pytest.mark.parametrize("markets, says", [((), "it holds no position"), (None, "its position, size loading")])
 def test_a_bot_holds_nothing_only_when_a_fresh_sync_says_so(w, markets, says):
     w.runs["mainnet"] = GRID
     if markets is not None:
@@ -357,7 +359,7 @@ def test_what_started_after_the_review_is_reviewed_first(w):
     w.tap("home:mode")
     w.runs["mainnet"] = GRID
     w.press("Switch to Testnet")
-    assert w.switches == [] and "Stops  <b>Market Maker</b>" in w.last.text
+    assert w.switches == [] and "Stops  Market Maker" in w.last.text
 
 
 def test_another_run_of_the_same_kind_is_reviewed_first(w):
@@ -404,7 +406,7 @@ def test_trying_again_never_stops_a_bot_started_since(w):
     w.press("Switch to Testnet")
     w.runs["mainnet"] = GRID
     w.press("Try again")
-    assert w.switches == ["testnet"] and "Stops  <b>Market Maker</b>" in w.last.text
+    assert w.switches == ["testnet"] and "Stops  Market Maker" in w.last.text
 
 
 @pytest.mark.parametrize("plans, tries", [(1, 2), (2, 1)])

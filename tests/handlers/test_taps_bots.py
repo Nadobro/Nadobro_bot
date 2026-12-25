@@ -27,8 +27,8 @@ def _start_button(rig, bot):  # noqa: F811
 # ── the pages ───────────────────────────────────────────────────
 
 def test_the_list_of_other_bots_from_a_button_and_from_the_old_reply_keyboard(rig):  # noqa: F811
-    assert "What do you want it to do?" in rig.tap("nav:strategy_hub")
-    assert "What do you want it to do?" in rig.say("🧠 Strategy Lab")
+    assert "Which bot?" in rig.tap("nav:strategy_hub")
+    assert "Which bot?" in rig.say("🧠 Strategy Lab")
     assert {"strategy:preview:vol", "strategy:preview:dn", "copy:hub"} <= set(rig.buttons.values())
 
 
@@ -37,7 +37,7 @@ OLD = {
     "strategy:config_section:{s}:setup": "", "strategy:preset:{s}:tiny": "", "strategy:activate:{s}": "",
     "strategy:custom:{s}:0": "?", "strategy:pair:{s}:NOPE": "?", "strategy:pair:{s}": "",
     "strategy:input:{s}:sl_pct": "stop", "strategy:input:{s}:tp_pct": "take profit",
-    "strategy:input:{s}:notional_usd": "?", "strategy:input:{s}:levels": "", "strategy:set:{s}:levels:4": "",
+    "strategy:input:{s}:notional_usd": "tap one, or type", "strategy:input:{s}:levels": "", "strategy:set:{s}:levels:4": "",
     "strategy:set:{s}:sl_pct:nan": "stop", "strategy:set:{s}:sl_pct": "", "strategy:set_text:{s}:vol_direction:short": "",
     "strategy:start:{s}": "", "strategy:startok:{s}": "",
 }
@@ -69,7 +69,7 @@ def test_other_old_buttons_of_the_two_bots(ready):
     ready.tap("strategy:pair:dn:ETH")
     assert "ETH" in ready.text and ready.ctx.user_data["strategy_pair:dn"] == "ETH"
     ready.tap("strategy:volmarket:vol:perp")
-    assert "BTC spot" in ready.text
+    assert "BTC Volume" in ready.text
     ready.tap("strategy:set:vol:session_margin_usd:250")
     ready.tap("strategy:set:dn:sl_pct:5")
     ready.tap("strategy:set_text:vol:vol_execution_algo:taker")
@@ -303,7 +303,7 @@ def test_a_failed_start_is_said_and_can_be_tried_again(ready, answer):
     go = _start_button(ready, "vol")
     ready.start_answer = answer
     ready.tap(go)
-    assert "Volume" in ready.text and not any("stop" in b.lower() for b in ready.buttons)
+    assert "Nothing was started" in ready.text and not any("stop" in b.lower() for b in ready.buttons)
     if isinstance(answer, tuple):
         assert "Not enough USDT0." in ready.text
     ready.start_answer = (True, "")

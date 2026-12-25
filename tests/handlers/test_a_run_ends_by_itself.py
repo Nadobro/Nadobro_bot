@@ -66,8 +66,7 @@ def test_a_stop_loss_arrives_as_the_card_with_the_approved_text(daily, bot):  # 
     bot.at_send = everything_is_done
     asyncio.run(_cycle(daily))
     ((how, text, keys),) = bot.sent
-    assert how == "photo" and "Market Maker stopped, stop loss reached" in text
-    assert "Your stop loss was −$5.00." in text and "Its orders are cancelled." in text
+    assert how == "photo" and text == "+$1.42 after fees\nBTC Grid stopped at your stop loss of −$5.00"
     assert keys["Set up again"] == "strategy:preview:grid" and not daily.notes
 
 
@@ -82,8 +81,13 @@ def test_the_words_agree_to_the_cent_with_what_the_card_prints(daily, bot, monke
     daily.kv[f"strategy_bot:{UID}:{NET}"] = json.dumps({**state, "running": False})
     daily.sessions[1].update(status="stopped", stop_reason="time_limit")
     screen, _png = asyncio.run(endings.conclude(UID, NET, 1))
-    head = screen.text.replace("<b>", "").split("</b>")[0].replace("\u2212", "-").replace("$", "")
-    after, _word, paid, *_rest = head.replace("+", "").split()
+    def figures(line):
+        return line.replace("<b>", "").replace("</b>", "").replace("\u2212", "-").replace("$", "").replace("+", "").split()
+
+    # Under the card the fees are not repeated; the same line without the card names them.
+    after, *said = figures(screen.text.split("\n")[0])
+    bare, _word, paid, *_rest = figures(screen.bare)
+    assert said == ["after", "fees"] and bare == after
     shown, printed_fees = (float(f(v).replace("$", "")) for f, v in ((card._fmt_pnl, pnl), (card._fmt_fees, fees)))
     assert float(paid) == printed_fees
     assert float(after) == pytest.approx(shown if strategy == "dn" else shown - printed_fees)
@@ -127,7 +131,9 @@ def test_a_close_that_nado_did_not_confirm_is_said_with_the_estimate(daily, bot)
     daily.venue.positions_error = daily.sync_error = RuntimeError("429")
     asyncio.run(_cycle(daily))
     ((how, text, keys),) = bot.sent
-    assert how == "text" and "Stop loss reached, close not confirmed" in text and "about −$6.00" in text
+    assert how == "text" and text.startswith("BTC Grid stopped at your stop loss\n")
+    assert "🔴 Your BTC position may still be open" in text and "Result  about −$6.00 after fees" in text
+    assert "closed" not in text
     assert keys["Check again"] == "x:res:check:m:1"
 
 
@@ -135,7 +141,7 @@ def test_a_safety_close_shows_its_card_only_on_tap(daily, bot):  # noqa: F811
     _loses(daily, -11.0, sl_pct=0.0)
     asyncio.run(_cycle(daily))
     ((how, text, keys),) = bot.sent
-    assert how == "text" and "Market Maker stopped, safety limit reached" in text
+    assert how == "text" and text == "+$1.42 after $0.64 in fees\nBTC Grid stopped at its safety limit"
     assert keys["See the card"] == "portfolio:share_pnl:1"
 
 
@@ -144,7 +150,8 @@ def test_a_user_who_wants_cards_on_request_gets_the_words(daily, bot, monkeypatc
     _loses(daily, -6.0)
     asyncio.run(_cycle(daily))
     ((how, text, keys),) = bot.sent
-    assert how == "text" and "stop loss reached" in text and "See the card" in keys
+    assert how == "text" and "See the card" in keys
+    assert text == "+$1.42 after $0.64 in fees\nBTC Grid stopped at your stop loss of −$5.00"
 
 
 def test_the_choice_that_cannot_be_read_does_not_hide_the_card(daily, bot, monkeypatch):  # noqa: F811
@@ -168,7 +175,7 @@ def test_the_result_is_in_the_language_of_the_user(daily, bot):  # noqa: F811
     daily.user.language = "fr"
     _loses(daily, -6.0)
     asyncio.run(_cycle(daily))
-    assert "Votre stop loss était à" in bot.sent[0][1]
+    assert bot.sent[0][1] == "+$1.42 après frais\nBTC Grid arrêté à votre stop loss de −$5.00"
 
 
 def test_a_run_of_another_wallet_says_that_nothing_was_closed(daily, bot):  # noqa: F811
@@ -193,7 +200,8 @@ def test_a_restart_says_what_is_open_and_whether_a_stop_is_left(daily, bot, stop
     daily.kv[f"strategy_bot:{UID}:{NET}"] = json.dumps({**state, "running": False})
     assert asyncio.run(endings.report(bot, ending)) is True
     ((_how, text, _keys),) = bot.sent
-    assert "No bot is watching your BTC" in text and line in text
+    assert text.startswith("BTC Grid stopped by a restart\n🔴 Still open  0.5 BTC long, $50.00\n") and line in text
+    assert ("🔴 Stop loss  none" in text) is not stop_left
 
 
 def test_a_liquidation_or_safety_close_never_brings_the_picture_by_itself(monkeypatch):

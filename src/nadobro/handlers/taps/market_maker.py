@@ -176,9 +176,12 @@ async def _look_once(telegram_id: int, v: View) -> None:
 
 # ── pages ───────────────────────────────────────────────────────
 
-def _page(v: View, page: str, at: int = 0, running: bool = False) -> Screen:
-    """``running``: a Market Maker runs now."""
+def _page(v: View, page: str, at: int = 0, run_margin: Optional[float] = None) -> Screen:
+    """``run_margin``: the margin of the Market Maker that runs now, when one does."""
     s = v.setup
+    running = bool(run_margin)
+    if run_margin:
+        s = replace(s, margin=run_margin)
     if page == "market":
         return mm.markets(s, coins=get_perp_products(v.network), page_number=at)
     if page == "mode":
@@ -209,6 +212,8 @@ def _shown(what: str, value: float) -> str:
         return kit.dollars(value)
     if what == "leverage":
         return kit.times(value)
+    if what == "orders":
+        return kit.plain(value)
     return kit.lasted(value * 60) if what == "time" else kit.percent(value)
 
 
@@ -240,10 +245,13 @@ def _save(telegram_id: int, what: str, value, may_be_off: bool = True) -> bool:
     return True
 
 
-def _runs_now(telegram_id: int, network: str) -> bool:
-    """Whether a run follows the saved stop loss and take profit."""
+def _run_margin(telegram_id: int, network: str) -> Optional[float]:
+    """The margin of the run that follows the saved stop loss and take profit, or None without one.
+    Their percent is of that margin, not of the margin saved for the next start."""
     run = bot_runtime.run_in_the_way(telegram_id, network)
-    return run is not None and not run["stopping"] and run["strategy"] in MARKET_MAKING_STRATEGIES
+    if run is None or run["stopping"] or run["strategy"] not in MARKET_MAKING_STRATEGIES:
+        return None
+    return run.get("margin")
 
 
 def _build(telegram_id: int, page: str, at: int, note, moved: bool = False) -> tuple[Optional[View], Screen]:
@@ -251,7 +259,7 @@ def _build(telegram_id: int, page: str, at: int, note, moved: bool = False) -> t
         v = _load(telegram_id)
         if moved:       # announced a moment ago, and already marked as seen
             v = replace(v, record=replace(v.record, moved=True))
-        screen = _page(v, page, at, page in ("stop", "profit") and _runs_now(telegram_id, v.network))
+        screen = _page(v, page, at, _run_margin(telegram_id, v.network) if page in ("stop", "profit") else None)
     except Exception:  # noqa: BLE001 - unknown is said, never shown as the defaults
         logger.warning("market maker setup unreadable user=%s", telegram_id, exc_info=True)
         return None, mm.unread()

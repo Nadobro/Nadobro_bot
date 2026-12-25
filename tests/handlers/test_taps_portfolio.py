@@ -271,7 +271,7 @@ def test_the_card_of_a_trade_says_the_figures_that_are_printed_on_it(cards):
     (data, caption, buttons), = cards.cards
     assert data == CARD, "the picture is drawn from the same facts as before"
     before = f"{CARD['pnl']:.2f}"  # as the renderer prints it
-    assert f"+${Decimal(before) - Decimal('0.30')}" in caption and "$0.30" in caption
+    assert f"<b>+${Decimal(before) - Decimal('0.30')}</b> after fees" in caption, "the fee is on the card, taken off here"
     assert "portfolio:share_pnl:vp:8" in buttons and "x:res:hide" in buttons
 
 
@@ -288,14 +288,14 @@ def test_a_card_without_known_fees_says_before_fees(cards, monkeypatch, kind):
 def test_the_card_of_a_run_says_how_it_ended(cards, data):
     asyncio.run(_steps(cards.tap(data)))
     (_data, caption, _buttons), = cards.cards
-    assert "−$5.08" in caption and "$1.20" in caption and "stop loss reached" in caption
+    assert "<b>−$5.08</b> after fees" in caption and "BTC Grid stopped at your stop loss" in caption
 
 
 def test_the_result_of_delta_neutral_is_the_one_on_its_card(cards, monkeypatch):
     monkeypatch.setattr(ledger, "incomplete_runs", lambda *_a: [])
     monkeypatch.setattr(pnl_card_builder, "build_type_b_card_data", lambda *_a: {**RUN, "strategy": "dn", "pnl": 7.5})
     asyncio.run(_steps(cards.tap("portfolio:share_pnl:61")))
-    assert "+$7.50 after $1.20" in cards.cards[0][1]
+    assert "<b>+$7.50</b> after fees" in cards.cards[0][1]
 
 
 @pytest.mark.parametrize("data, answer", [
@@ -345,11 +345,11 @@ def test_cancel_all_leaves_the_orders_of_the_bot(app, monkeypatch):
     _running(app)
     _tag_orders(monkeypatch, d1a="manual", d4d="manual", d5e="strategy")
     asyncio.run(_steps(app.tap("portfolio:orders")))
-    assert "Market Maker has its own orders: 1." in _last(app).replace("<b>", "").replace("</b>", "")
+    assert "Market Maker orders  1, cancelled when it stops" in _last(app)
     asyncio.run(_steps(lambda: app.tap(app.button("portfolio:cancel_all_confirm")), lambda: app.tap(app.button(CANCEL))))
     sent, = app.venue.calls
     assert sorted(d[2:4] for d in sent[2]["digests"]) == ["1a", "4d"]
-    assert "You have no open orders" in _last(app)
+    assert "<b>No open orders</b>" in _last(app) and "Market Maker orders  1" in _last(app)
     app.venue.calls.clear()
     asyncio.run(_steps(app.tap("portfolio:cancel_order:d:" + "5e" * 8 + ":testnet")))
     assert not app.venue.calls, "an order of the bot is not the user's to cancel here"
@@ -608,7 +608,7 @@ def test_a_refresh_of_the_other_network_does_not_answer_for_this_one(app, monkey
         await _finish(gate)
 
     asyncio.run(scenario())
-    assert "Mainnet" in _last(app) and "Testnet" not in _last(app) and "$500" in _last(app)
+    assert "ETH short" in _last(app) and "Testnet" not in _last(app) and "$500" in _last(app)
 
 
 def test_the_message_that_was_tapped_last_gets_the_fresh_figures(app, monkeypatch):

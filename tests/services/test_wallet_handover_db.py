@@ -130,7 +130,7 @@ def test_the_old_account_is_unlinked_and_no_longer_synced(handover):
     assert (old["main_address"], old["linked_signer_address"], old["encrypted_linked_signer_pk"]) == (None,) * 3
     assert _polled() == {NEW, BYSTANDER}, "only the account whose signer is registered reads the wallet"
     assert handover.row(BYSTANDER)["linked_signer_address"] == OTHER_SIGNER
-    assert any("was replaced from another" in text for text in handover.said[OLD])
+    assert any("Another Telegram account replaced your trading key" in text for text in handover.said[OLD])
     assert not any("Another Telegram account" in text for text in handover.said[NEW])
 
 
@@ -147,7 +147,7 @@ def test_the_old_accounts_strategy_is_stopped_first(handover, monkeypatch):
     handover.link()
     assert handover.old_state()["running"] is False
     assert handover.row(OLD)["main_address"] is None
-    assert any("Check your orders and positions on Nado now" in text for text in handover.said[NEW])
+    assert any("position were left open. Check them on Nado now" in text for text in handover.said[NEW])
 
 
 @pytest.mark.parametrize("on_testnet", [OLD_SIGNER, None], ids=["still_registered", "unreadable"])
@@ -223,7 +223,7 @@ def test_copies_and_desk_plans_do_not_keep_the_old_account_linked(handover, auto
     old = handover.row(OLD)
     assert (old["main_address"], old["linked_signer_address"], old["encrypted_linked_signer_pk"]) == (None,) * 3
     assert _polled() == {NEW, BYSTANDER}
-    assert any("Check your orders and positions on Nado now" in text for text in handover.said[NEW])
+    assert any("position were left open. Check them on Nado now" in text for text in handover.said[NEW])
 
 
 def test_only_the_network_of_the_dead_key_is_stood_down(handover, automation):

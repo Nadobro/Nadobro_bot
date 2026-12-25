@@ -1809,7 +1809,7 @@ def run_in_the_way(telegram_id: int, network: str) -> dict | None:
     if not state.get("running") and not stopping:
         return None
     return {"strategy": str(state.get("strategy") or ""), "product": _base_coin(state.get("product") or "?"),
-            "stopping": stopping}
+            "stopping": stopping, "margin": run_margin(state)}
 
 
 def _refuse_start_over_running_state(telegram_id: int, network: str) -> str | None:
