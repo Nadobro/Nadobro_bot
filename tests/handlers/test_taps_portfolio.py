@@ -84,7 +84,7 @@ def _running(app, *, stops=True, copies=(), plans=()):
     swap(copy_service, "get_user_copies", lambda *_a, **_k: list(live))
     swap(copy_service, "stop_copy", stop_copy)
     swap(desk_store, "list_active_plans", lambda *_a, **_k: list(plan_rows))
-    swap(network_switch, "_cancel_desk_plans", cancel_plans)
+    swap(network_switch, "cancel_desk_plans", cancel_plans)
     app.monkeypatch.setattr(open_now, "_run_result", lambda *_a: Decimal("-1.5"))
     app.monkeypatch.setattr("src.nadobro.trading.live_session.others_base", lambda *_a, **_k: 0.0)
     app.monkeypatch.setattr(open_now, "_run_marks", lambda *_a: ({"9"}, set(), {4}))

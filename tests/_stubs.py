@@ -28,6 +28,7 @@ def install_test_stubs() -> None:
         class _ParseMode:
             MARKDOWN_V2 = "MARKDOWN_V2"
             MARKDOWN = "MARKDOWN"
+            HTML = "HTML"
 
         class _ChatAction:
             TYPING = "typing"

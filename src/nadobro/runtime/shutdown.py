@@ -18,6 +18,7 @@ async def finish_open_work(budget: float = SHUTDOWN_BUDGET_SECONDS) -> None:
     """Take no new work, cancel the workers, and wait for started stops, for a stop-loss
     rule that is closing a position, and for orders in flight."""
     from src.nadobro.engine.adapter.nado import drain_placements
+    from src.nadobro.strategy import run_endings
     from src.nadobro.strategy.bot_runtime import drain_session_stops
     from src.nadobro.runtime.scheduler import drain_stop_loss_scan
     from src.nadobro.trading.execution_queue import close_queues, stop_workers
@@ -34,3 +35,5 @@ async def finish_open_work(budget: float = SHUTDOWN_BUDGET_SECONDS) -> None:
     # A worker that was ending can have started a stop, and a stop places its close.
     await drain_session_stops(left())
     await drain_placements(left())
+    # Whoever still waits for the result of a finished run gets the short notice.
+    await run_endings.finish(min(8.0, max(2.0, left())))

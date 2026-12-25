@@ -139,7 +139,8 @@ class Daily(Rig):
     @staticmethod
     def position(pid, size, pnl=1.0):
         name = {2: "BTC", 4: "ETH"}[pid]
-        return {"product_id": pid, "symbol": f"{name}-PERP", "amount": size, "notional_value": abs(size) * 100, "est_pnl": pnl}
+        return {"product_id": pid, "symbol": f"{name}-PERP", "amount": size, "is_long": size > 0,
+                "notional_value": abs(size) * 100, "est_pnl": pnl}
 
     def read_at(self, seconds_ago):
         self.snapshot["last_sync"] = datetime.fromtimestamp(time.time() - seconds_ago, timezone.utc)

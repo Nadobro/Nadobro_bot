@@ -89,7 +89,7 @@ def test_a_bot_that_runs_on_another_network_is_not_stopped(monkeypatch):
     from src.nadobro.strategy import bot_runtime
 
     monkeypatch.setattr(clearing, "_still_on", lambda *_a: False)
-    monkeypatch.setattr(bot_runtime, "stop_user_bot", lambda *_a: pytest.fail("the wrong bot"))
+    monkeypatch.setattr(bot_runtime, "stop_user_bot", lambda *_a, **_k: pytest.fail("the wrong bot"))
     assert clearing._stop_bot(7, "testnet") is False
 
 

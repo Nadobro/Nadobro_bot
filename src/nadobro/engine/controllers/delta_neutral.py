@@ -113,6 +113,7 @@ class DeltaNeutralController(Controller):
         self.opened_at: Optional[float] = None      # hold-clock start (both legs open)
         self.wait_until: Optional[float] = None      # WAITING → OPENING gate
         self._abort_cycles = False                   # set on a drift break
+        self._funding_flipped = False                # ... because funding turned unfavorable
         self.entry_funding_rate: Optional[Decimal] = None
         self.last_close_type: Optional[CloseType] = None
         # Funding accounting over the whole run (received-positive quote). The
@@ -624,6 +625,8 @@ class DeltaNeutralController(Controller):
         """Why the run ended, for the completion notification."""
         if self.hedge_broken:
             return "hedge_broken"
+        if self._funding_flipped:
+            return "funding_flip"
         if self._abort_cycles:
             return "stopped_early"
         return "cycles_complete"
@@ -903,7 +906,7 @@ class DeltaNeutralController(Controller):
                 "funding_flip",
                 f"funding flipped unfavorable ({self.last_funding_rate}/day) — closing the hedge",
             )
-            self._abort_cycles = True
+            self._abort_cycles = self._funding_flipped = True
             await self._close_both_now(CloseType.TIME_LIMIT)
             return
 

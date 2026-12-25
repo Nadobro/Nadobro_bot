@@ -311,7 +311,7 @@ def test_funding_flip_closes_early_and_aborts_cycles():
         assert c.cycles_completed == 1
         assert c.phase is DNPhase.DONE
         assert c.completed is True
-        assert c.stop_reason == "stopped_early"
+        assert c.stop_reason == "funding_flip"
 
     asyncio.run(body())
 

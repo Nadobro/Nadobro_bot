@@ -173,7 +173,7 @@ def _stop_rules(user_id: int, network: str) -> list[dict]:
     return list_active_stop_loss_rules(user_id, network)
 
 
-def _with_stops_on_nado(positions: list[Holding], orders: Optional[list[OpenOrder]], read: bool) -> list[Holding]:
+def _withstops_on_nado(positions: list[Holding], orders: Optional[list[OpenOrder]], read: bool) -> list[Holding]:
     """A stop loss can also wait at Nado itself. ``read`` False: those orders are not known, so
     "no stop loss" cannot be said. Neither can it when one is not the user's, or too small."""
     def with_stop(h: Holding) -> Holding:
@@ -312,7 +312,7 @@ def read(user_id: int, network: str, snapshot: Optional[dict]) -> OpenNow:
             and runners is not None and plans is not None):
         orders = _try("orders", user_id, _orders, user_id, network, snapshot, state, copies, plans)
     if positions:
-        positions = _with_stops_on_nado(positions, orders, orders is not None and not (
+        positions = _withstops_on_nado(positions, orders, orders is not None and not (
             snapshot.get("trigger_orders_unknown") or snapshot.get("stale")))
     return OpenNow(network, positions, runners, [int(c["mirror_id"]) for c in copies or ()], plans, orders,
                    orders_complete=orders is not None and not unread and not snapshot.get("stale"))

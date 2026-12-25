@@ -21,6 +21,7 @@ from src.nadobro.core.async_utils import (
 from src.nadobro.handlers import network_guard
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.taps import show as _show
+from src.nadobro.handlers.taps.endings import picture_wanted
 from src.nadobro.handlers.taps.router import NETWORK, WAIT_KEY, Tap
 from src.nadobro.i18n import get_active_language, localize_text
 from src.nadobro.screens import kit, results, trade as screens
@@ -873,6 +874,9 @@ async def _result_card(t: Tap, p: Held, network: str, since: datetime) -> bool:
     except Exception:  # noqa: BLE001 - the close itself is done and said
         logger.warning("trade: result of user %s on %s not read", uid, p.rules.coin, exc_info=True)
         return False
+    if not await picture_wanted(uid):
+        await _show.send(t.message, results.card_on_tap(words, trade=int(row["id"])))
+        return True
     try:
         data = await run_blocking(build_venue_position_card_data, uid, network, int(row["id"]))
         if data.get("unsupported"):

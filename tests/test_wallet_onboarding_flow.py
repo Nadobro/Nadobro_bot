@@ -34,7 +34,9 @@ class WalletOnboardingFlowTests(unittest.TestCase):
 
         query.edit_message_text.assert_awaited()
         text = (query.edit_message_text.call_args[0][0] if query.edit_message_text.call_args else "") or ""
-        self.assertIn("Wallet", text)
+        self.assertIn("Nadobro can trade it, not withdraw it", text)
+        markup = query.edit_message_text.call_args[1]["reply_markup"]
+        self.assertIn("x:start:connect", [b.callback_data for row in markup.inline_keyboard for b in row])
 
     def test_nav_main_clears_pending_multi_step_state(self):
         query = SimpleNamespace(edit_message_text=AsyncMock())

@@ -246,12 +246,11 @@ def stop_percent(facts: Facts) -> float:
     """The loss, in percent of the run's margin, that ends the run. 0: nothing does."""
     if facts.strategy == "dn":
         return 0.0
-    sl, tp = effective_sl_tp_pct(facts.strategy, facts.state)
+    sl, _tp = effective_sl_tp_pct(facts.strategy, facts.state)
     if sl > 0:
         return sl
-    # The runtime judges its own stop only while the run has a take profit
-    # (bot_runtime._evaluate_session_pnl_rail returns first when both are off).
-    return OVERLAY_DRAWDOWN_CAP_PCT if tp > 0 and overlay_applies(facts.strategy) else 0.0
+    # Without the user's own stop loss the runtime uses the one that is built in.
+    return OVERLAY_DRAWDOWN_CAP_PCT if overlay_applies(facts.strategy) else 0.0
 
 
 # ── the figures of the run ──────────────────────────────────────
@@ -377,7 +376,7 @@ def order_product(row: dict) -> Optional[int]:
         return None
 
 
-def _stops_on_nado(snapshot: dict, product_id: int, long: bool) -> Optional[bool]:
+def stops_on_nado(snapshot: dict, product_id: int, long: bool) -> Optional[bool]:
     """Whether a stop order on Nado closes this position. None: that cannot be told."""
     if snapshot.get("trigger_orders_unknown", True):
         return None
@@ -434,7 +433,7 @@ def _own_positions(facts: Facts, figures: Optional[Figures], snapshot: dict) -> 
         sizes[market["coin"]] = own
         positions.append(Position(
             market["coin"], own > 0, pnl,
-            True if market["coin"] in facts.watched else _stops_on_nado(snapshot, pid, own > 0)))
+            True if market["coin"] in facts.watched else stops_on_nado(snapshot, pid, own > 0)))
     return positions, sizes
 
 

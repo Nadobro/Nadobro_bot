@@ -33,8 +33,7 @@ scoped end to end, so they keep working correctly after the switch):
 * the managed agent (a per-network chat mode; nothing runs in the background).
 
 A switch never resumes or re-arms anything: switching back does not restart
-what the switch stopped. User-facing text is rendered by
-``handlers/formatters.fmt_network_switch_result``.
+what the switch stopped. The screens of ``handlers/taps/account.py`` tell the user.
 """
 from __future__ import annotations
 
@@ -150,7 +149,7 @@ def switch_network(telegram_id: int, network: str) -> NetworkSwitchResult:
         items.extend(_desk_items(plans, SKIPPED))
         return _refused(items)
     # 4) Desk plans, last: a cancel cannot be undone.
-    items.extend(_cancel_desk_plans(telegram_id, source, plans))
+    items.extend(cancel_desk_plans(telegram_id, source, plans))
     if any(i.outcome == FAILED for i in items):
         return _refused(items)
     items.extend(_kept_automation(telegram_id, source))
@@ -229,7 +228,7 @@ def _begin_desk_cleanup(telegram_id: int, network: str, plan_id: str, product: s
     return pending, pids
 
 
-def _cancel_desk_plans(telegram_id: int, network: str, plans: list[dict]) -> list[SwitchItem]:
+def cancel_desk_plans(telegram_id: int, network: str, plans: list[dict]) -> list[SwitchItem]:
     items: list[SwitchItem] = []
     for rec in plans:
         plan_id, product, market, status = _plan_bits(rec)

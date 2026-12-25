@@ -9,9 +9,11 @@ import pytest
 
 from src.nadobro.i18n import language_context
 from src.nadobro.screens import kit, results as r
+from src.nadobro.strategy.run_endings import ENDINGS as REASONS
 from tests.screens.approved import APPROVED
 from tests.screens.design import buttons_of, text_of
 
+ENDINGS = sorted({*REASONS.values(), "liquidated"})
 LANGS = ("en", "zh", "fr", "ar", "ru", "ko")
 TRADER = "0x4b1d2c3e4f5a6b7c8d9e0f1a2b3c4d5e6f7077e0"
 WALLET = "0x7a3f00000000000000000000000000000000" + "91c2"
@@ -74,6 +76,13 @@ STATES = {
     "unlinked": (lambda: r.wallet_unlinked(strategy="mid", network="mainnet", wallet=WALLET, coin_names=("BTC",)),
                  ["0x7a3f…91c2", "BTC", "Mainnet"]),
     "unlinked_copy": (lambda: r.wallet_unlinked(strategy="copy", network="mainnet", wallet=WALLET), ["0x7a3f…91c2"]),
+    **{f"ended_{e}": (lambda e=e: r.bot_result(**{**BOT, "ended": e}), ["Market Maker", "BTC Grid"]) for e in ENDINGS},
+    "vol_own_orders": (lambda: r.volume_result(**VOL, own_orders=True), ["BTC"]),
+    "dn_stop_loss": (lambda: r.delta_neutral_result(**DN, ended="stop_loss", stop_loss=5), ["−$5.00"]),
+    "close_both": (lambda: r.close_both(coin="SOL", network="mainnet", run=9, bought=2.5, bought_value=500, short=2.4,
+                                        short_value=480), ["2.5 SOL", "2.4 SOL", "$500.00", "$480.00", "Mainnet"]),
+    "closing_both": (lambda: r.closing_both(coin="SOL", network="testnet"), ["SOL", "Testnet"]),
+    "on_tap": (lambda: r.card_on_tap(r.bot_result(**BOT), run=7), ["BTC Grid"]),
     "trade_both": (lambda: r.trade_result(**TRADE, take_profit_cancelled=True), ["+$9.14", "ETH"]),
     "trade_tp_off": (lambda: r.trade_result(**{**TRADE, "stop_loss_cancelled": False}, take_profit_cancelled=True), ["ETH"]),
     **{f"trade_{e}": (lambda e=e: r.trade_result(**{**TRADE, "side": "short", "before_fees": -20}, closed_by=e),
@@ -98,6 +107,7 @@ STATES = {
     "restart_orders": (lambda: r.restart_notice(**{**RESTART, "cancelled": False}), ["0.0012 BTC"]),
     "restart_kept": (lambda: r.restart_notice(**RESTART, stop_kept=True), ["0.0012 BTC"]),
     "restart_kept_price": (lambda: r.restart_notice(**RESTART, stop_kept=True, stop_price=95833), ["$95,833.00"]),
+    "restart_stop_unread": (lambda: r.restart_notice(**RESTART, stop_kept=None), ["0.0012 BTC"]),
     "restart_unknown": (lambda: r.restart_notice(**{**RESTART, "position": "unknown"}, stop_kept=True), ["BTC"]),
     "restart_flat": (lambda: r.restart_notice(**{**RESTART, "position": "flat"}), ["BTC", "Market Maker"]),
     "restart_flat_orders": (lambda: r.restart_notice(**{**RESTART, "position": "flat", "cancelled": False}), ["BTC"]),

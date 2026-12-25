@@ -18,18 +18,10 @@ from src.nadobro.handlers.taps import show
 from src.nadobro.screens import portfolio as screens
 from src.nadobro.screens import results
 from src.nadobro.screens.kit import Screen
+from src.nadobro.strategy.run_endings import ending_of
 from src.nadobro.strategy.strategy_registry import normalize_strategy_id
 
 logger = logging.getLogger(__name__)
-
-# stop_reason of a run -> the ending screens.results has words for.
-ENDED = {
-    "user_stop": "user", "user_stop_all": "user", "sl_hit": "stop_loss", "session_loss_limit": "stop_loss",
-    "tp_hit": "take_profit", "duration_reached": "time_limit", "cycles_complete": "time_limit",
-    "liq_guard": "near_liquidation", "overlay_drawdown": "safety_limit", "target_volume_hit": "target",
-    "buy_spawn_failed": "order_failed", "sell_spawn_failed": "order_failed", "hedge_broken": "uneven",
-    "stopped_early": "early", "network_switch": "network", "redeploy_stand_down": "restart",
-}
 
 
 def run_title(strategy, product_name) -> str:
@@ -59,7 +51,7 @@ def _run_text(data: dict, network: str) -> Screen:
     before = Decimal(_printed(data["pnl"]))
     if strategy == "dn":  # its card prints the result after fees
         before += Decimal(_printed(data["net_fees"]))
-    ended = ENDED.get(str(data["stop_reason"] or "")) if data["closed_at"] is not None else None
+    ended = ending_of(data["stop_reason"]) if data["closed_at"] is not None else None
     return results.run_card(
         strategy=strategy, coin=data["base_symbol"] or "MULTI", network=network, run=data["run"],
         before_fees=before, fees=None if fees is None else _printed(fees), started_at=_epoch(data["opened_at"]),

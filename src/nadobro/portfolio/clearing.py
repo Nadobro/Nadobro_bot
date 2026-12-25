@@ -73,9 +73,9 @@ def _still_on(user_id: int, network: str) -> bool:
 def _stop_bot(user_id: int, network: str) -> bool:
     from src.nadobro.strategy import bot_runtime
 
-    if not _still_on(user_id, network):  # stop_user_bot works on the active network
+    if not _still_on(user_id, network):
         return False
-    if bot_runtime.stop_user_bot(user_id, True)[0]:
+    if bot_runtime.stop_user_bot(user_id, True, network=network)[0]:
         return True
     if bot_runtime.get_user_bot_state(user_id, network).get("running"):
         return False
@@ -99,7 +99,7 @@ def _stop_plans(user_id: int, network: str) -> bool:
     from src.nadobro.strategy import network_switch
     from src.nadobro.trading.desk_store import list_active_plans
 
-    done = network_switch._cancel_desk_plans(user_id, network, list(list_active_plans(user_id, network)))
+    done = network_switch.cancel_desk_plans(user_id, network, list(list_active_plans(user_id, network)))
     return all(item.outcome == network_switch.STOPPED for item in done)
 
 

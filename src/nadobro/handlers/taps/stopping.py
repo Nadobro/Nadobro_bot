@@ -113,7 +113,10 @@ async def _stop(t: Tap, before: Account, mark: tuple, drawing: asyncio.Future) -
     assert bot is not None
     message = t.query.message
     try:
-        ok, said = await run_blocking_sdk(bot_runtime.stop_user_bot, user_id, True)
+        # This run and no other: the user can have started a new one since the check.
+        answer = await run_blocking_sdk(
+            bot_runtime.stop_user_bot, user_id, True, network=network, run=bot.run_id or None)
+        ok, said = answer
         logger.info("stop of run %s user=%s ok=%s: %s", bot.run_id, user_id, ok, said)
     except Exception:  # noqa: BLE001 - its record in pending_cleanup says what is not confirmed
         logger.exception("stop of run %s failed user=%s", bot.run_id, user_id)
@@ -261,7 +264,7 @@ async def _stop_all(user_id: int, message, drawing: asyncio.Future) -> None:
         # Every finished run comes with its PnL card.
         if stop.end.confirmed and stop.end.run:
             try:
-                result, png = await conclude(user_id, stop.network, stop.end.run, done=True)
+                result, png = await conclude(user_id, stop.network, stop.end.run, done=True, held=stop.held)
                 await deliver(message, result, png)
             except Exception:  # noqa: BLE001 - the line above says that it has stopped
                 logger.warning("result of run %s not sent user=%s", stop.end.run, user_id, exc_info=True)

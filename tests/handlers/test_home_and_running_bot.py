@@ -201,10 +201,9 @@ def test_the_stop_loss_in_dollars_is_a_percentage_of_the_margin_of_this_run(dail
     daily.bot(run_margin_usd=200.0)
     daily.settings = {"sl_pct": 7.0, "notional_usd": 900.0}      # edited for the next run
     assert asyncio.run(account.load(UID)).bot.stop_loss == pytest.approx(14)
-    daily.settings = {"sl_pct": 0.0, "tp_pct": 0.0}
-    assert asyncio.run(account.load(UID)).bot.stop_loss == 0
-    daily.settings = {"sl_pct": 0.0, "tp_pct": 5.0}              # then the bot's own limit ends it
-    assert asyncio.run(account.load(UID)).bot.stop_loss == pytest.approx(20)
+    for profit in (0.0, 5.0):      # without one the bot's own limit ends it
+        daily.settings = {"sl_pct": 0.0, "tp_pct": profit}
+        assert asyncio.run(account.load(UID)).bot.stop_loss == pytest.approx(20)
 
 
 @pytest.mark.parametrize("strategy, reason, says", [
@@ -304,7 +303,8 @@ def test_mid_can_turn_its_stop_loss_off(daily):  # noqa: F811
     daily.bot("mid")
     assert buttons(daily.tap("x:run:sl:m:1")[-1][2])["Turn stop loss off"] == "x:run:sl:m:1:0"
     daily.tap("x:run:sl:m:1:0")
-    assert daily.sets["sl_pct"] == 0 and "No stop loss" in words(daily.log[-1])
+    # The bot's own limit still ends it, so the card names that one.
+    assert daily.sets["sl_pct"] == 0 and "Stop loss −$10.00" in words(daily.log[-1])
 
 
 @pytest.mark.parametrize("button", ["x:run:sl:t:1:2", "x:run:sl:m:9:2"])
@@ -396,7 +396,7 @@ def test_the_result_does_not_wipe_the_screen_the_user_went_on_to(daily, monkeypa
 def test_a_stop_that_did_not_go_through_says_that_the_bot_still_runs(daily, monkeypatch):  # noqa: F811
     daily.bot()
     daily.holds(0.0012)
-    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *_a: 1 / 0)
+    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *_a, **_k: 1 / 0)
     shown = daily.tap(STOP)[-1]
     assert daily.running and "Market Maker is still running" in words(shown) and "has stopped" not in words(shown)
     assert buttons(shown[2])["Stop bot"] == "x:run:stop:m"
@@ -408,7 +408,7 @@ def test_a_stop_needs_only_the_records_of_the_bot(daily, monkeypatch, strategy):
     daily.bot(strategy)
     monkeypatch.setattr("src.nadobro.trading.copy_service.get_user_copies", lambda *_a, **_k: 1 / 0)
     asked = []
-    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *a: (asked.append(a), (False, "?"))[1])
+    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *a, **_k: (asked.append(a), (False, "?"))[1])
     review = daily.tap("strategy:stop")[-1]
     red = next(b for row in review[2].inline_keyboard for b in row if b.callback_data.startswith("x:"))
     assert not asked
@@ -447,7 +447,7 @@ def test_a_run_that_something_else_ended_first_is_not_called_closed(daily, monke
     daily.bot()
     daily.holds(0.0012)
 
-    def lost_the_race(*_a):
+    def lost_the_race(*_a, **_k):
         state = daily.state()
         daily.kv[f"strategy_bot:{UID}:{NET}"] = json.dumps({**state, "running": False})
         daily.sessions[1].update(status="stopped", stop_reason="sl_hit")
@@ -456,7 +456,7 @@ def test_a_run_that_something_else_ended_first_is_not_called_closed(daily, monke
     monkeypatch.setattr(daily.br, "stop_user_bot", lost_the_race)
     daily.sync_error = RuntimeError("429")
     shown = daily.tap(STOP)
-    assert "may still be open" in words(shown[-1]) and "photo" not in [how for how, *_ in shown]
+    assert "Stop loss reached, close not confirmed" in words(shown[-1]) and "photo" not in [how for how, *_ in shown]
 
 
 def test_a_stop_that_nado_did_not_confirm_is_never_called_done(daily):  # noqa: F811
@@ -487,7 +487,7 @@ def test_volume_is_stopped_from_its_own_check(daily, monkeypatch):  # noqa: F811
     daily.bot("vol", "KBTC", target_volume_usd=5000.0, volume_done_usd=2000.0, vol_open_base=0.0,
               session_realized_pnl_usd=-3.0)
     asked = []
-    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *a: (asked.append(a), (True, "ok"))[1])
+    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *a, **_k: (asked.append(a), (True, "ok"))[1])
     for way in ("x:run:stop:m", "strategy:stop", "x:vol:stop:m:1"):
         shown = daily.tap(way)[-1]
         assert "Stop Volume?" in words(shown) and not asked
@@ -501,7 +501,7 @@ def test_volume_is_stopped_from_its_own_check(daily, monkeypatch):  # noqa: F811
 def test_delta_neutral_is_stopped_from_its_own_check(daily, monkeypatch):  # noqa: F811
     daily.bot("dn", "BTC")
     monkeypatch.setattr("src.nadobro.trading.engine_persistence.get_controller_progress", lambda *_a: {})
-    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *_a: (True, "ok"))
+    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *_a, **_k: (True, "ok"))
     assert "Stop Delta Neutral?" in words(daily.tap("x:dn:stop:m:1")[-1])
     text = words(next(s for s in daily.tap("x:dn:stopok:m:1") if s[0] == "photo"))
     # The card of this bot prints the result after fees.

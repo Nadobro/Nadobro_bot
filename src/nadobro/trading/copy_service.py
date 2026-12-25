@@ -405,7 +405,10 @@ async def _post_copy_close_card(
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         from src.nadobro.portfolio.pnl_card_builder import build_copy_trade_card_data
         from src.nadobro.portfolio.pnl_card_type_a import generate_type_a_card
+        from src.nadobro.users.settings_service import every_result_card
 
+        if not await run_blocking_db(every_result_card, telegram_id):
+            return False
         data = await run_blocking(
             build_copy_trade_card_data, telegram_id, str(network), int(position_id)
         )

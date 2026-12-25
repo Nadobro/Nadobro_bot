@@ -1,3 +1,4 @@
+import functools
 import os
 import sys
 import logging
@@ -382,6 +383,11 @@ async def run_bot():
     from src.nadobro.vault.vault_deposit_watch_service import set_vault_watch_bot_app
     set_bot_app(bot_app)
     set_runtime_app(bot_app)
+    # The runtime tells how a run ended with the approved result screens and the PnL card.
+    from src.nadobro.handlers.taps.endings import report as report_ending
+    from src.nadobro.strategy.run_endings import set_sender
+
+    set_sender(functools.partial(report_ending, bot_app.bot))
     set_copy_bot_app(bot_app)
     set_vault_watch_bot_app(bot_app)
     # P2 fill-nudge: venue WS fill events wake the strategy runtime so MM

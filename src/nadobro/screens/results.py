@@ -6,6 +6,7 @@ in a new message.
 
 New callbacks. {n} is the network, "m" or "t": refuse when it is not the user's network now.
   x:res:both:{n}:{run}     open the close review for what is open of that Delta Neutral run.
+  x:res:bothok:{n}:{run}:{bought}:{short}   close both sides, once, when these are still their sizes.
   x:res:check:{n}:{run}    read Nado again and redraw this message from what it says. Only reads.
   x:res:checkall           the same for every bot in the /stop_all result, both networks.
   x:res:cancel:{n}:{run}   cancel what that finished run left resting. Never closes, never sells.
@@ -22,14 +23,14 @@ the plain Market Maker button elsewhere is x:mm and leaves the mode alone.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional, Sequence
 
 from src.nadobro.screens.kit import (
     BLUE, HISTORY, HOME, NEEDS_YOU, PORTFOLIO, RED, STOPPED, WAITING, Html, Screen, address, block, button, cents,
-    clock, close_action, coins, exit_action, is_real, keyboard, net, network_name, open_nado, page, position_action,
+    clock, close_action, coins, exit_action, is_real, keyboard, net, network_name, open_nado, page, plain, position_action,
     price, quote, say, sentences, signed, usd, word, worth,
 )
 
@@ -126,6 +127,15 @@ def _ended(ended: str, strategy: str) -> Html:
         "early": say("{bot} stopped early", bot=bot),
         "network": say("{bot} stopped for the network switch", bot=bot),
         "restart": say("{bot} stopped by a restart", bot=bot),
+        "rounds": say("{bot} finished, all its rounds are done", bot=bot),
+        "no_fill": say("{bot} stopped, its order did not fill", bot=bot),
+        "nothing_to_sell": say("{bot} stopped, it held nothing to sell", bot=bot),
+        "no_price": say("{bot} stopped, there was no usable price", bot=bot),
+        "paused": say("{bot} stopped, trading on Nadobro is paused", bot=bot),
+        "record_closed": say("{bot} stopped, its run had already ended", bot=bot),
+        "wallet": say("{bot} stopped, its wallet is no longer linked", bot=bot),
+        "replaced": say("{bot} stopped, a new bot took its place", bot=bot),
+        "not_started": say("{bot} could not start", bot=bot),
     }[ended])
 
 
@@ -171,6 +181,13 @@ def _run_buttons(strategy: str, run: int, lost: bool):
     return keyboard([button("Trades", _trades(run)), again], [button("Home", HOME)])
 
 
+def card_on_tap(screen: Screen, *, run: Optional[int] = None, trade: Optional[int] = None) -> Screen:
+    """A result without its picture, and the button that sends the PnL card of the run or the trade."""
+    rows = list(screen.keyboard.inline_keyboard) if screen.keyboard else []
+    card = _card(trade) if trade is not None else f"portfolio:share_pnl:{int(run or 0)}"
+    return replace(screen, keyboard=keyboard([button("See the card", card)], *rows))
+
+
 # ── finished bots ───────────────────────────────────────────────
 
 def bot_result(*, strategy: str, coin: str, network: str, run: int, before_fees, fees, ended: str,
@@ -199,8 +216,9 @@ def bot_result(*, strategy: str, coin: str, network: str, run: int, before_fees,
 
 
 def volume_result(*, coin: str, network: str, run: int, traded, before_fees, fees, ended: str = "target",
-                  stop_loss=None, take_profit=None) -> Screen:
-    """A Volume run that has sold everything it bought. The headline is what the volume cost."""
+                  stop_loss=None, take_profit=None, own_orders: bool = False) -> Screen:
+    """A Volume run that has sold everything it bought. The headline is what the volume cost.
+    ``own_orders``: the user has orders of their own on this market, which were left alone."""
     result = _after_fees(before_fees, fees)
     what = _run("vol", coin)
     volume = usd(traded, 0)
@@ -214,20 +232,21 @@ def volume_result(*, coin: str, network: str, run: int, traded, before_fees, fee
         head = say("**{volume} traded for {cost}** · {what}", volume=volume, cost=usd(-result), what=what)
     return Screen(
         page(block(head, _ended(ended, "vol"), _testnet(network)),
-             _why(ended, result, stop_loss, take_profit), say("Everything it bought is sold.")),
+             _why(ended, result, stop_loss, take_profit), say("Everything it bought is sold."),
+             say("Your own {coin} orders stay on Nado.", coin=coin) if own_orders else None),
         _run_buttons("vol", run, ended == "stop_loss"),
     )
 
 
 def delta_neutral_result(*, coin: str, network: str, run: int, before_fees, fees, funding,
-                         ended: str = "time_limit") -> Screen:
+                         ended: str = "time_limit", stop_loss=None, take_profit=None) -> Screen:
     """Both sides are closed. ``before_fees`` is price PnL plus ``funding``; the card of this bot
     prints the result after fees."""
     result = _after_fees(before_fees, fees)
     return Screen(
         page(block(_headline(before_fees, fees, _run("dn", coin)), _ended(ended, "dn"), _testnet(network)),
              quote(say("Funding included  **{amount}**", amount=signed(funding))),
-             _why(ended), say("Both sides are closed.")),
+             _why(ended, result, stop_loss, take_profit, held=False), say("Both sides are closed.")),
         _run_buttons("dn", run, result is not None and result < 0),
     )
 
@@ -369,6 +388,28 @@ def _close(strategy: str, coin: str, network: str, run: int):
     return button("Close position", close_action(network, coin, "all"), RED)
 
 
+def close_both(*, coin: str, network: str, run: int, bought, bought_value, short, short_value) -> Screen:
+    """The review for the two open sides of a finished Delta Neutral run. Closes nothing by itself."""
+    amounts = f"{plain(bought)}:{plain(short)}"
+    return Screen(
+        page(say("**Close both sides of your {coin} Delta Neutral?** · {network}", coin=coin, network=network_name(network)),
+             quote(say("Sells  **{size}**, about {value}", size=coins(bought, coin), value=worth(bought_value)),
+                   say("Closes the short of  **{size}**, about {value}", size=coins(short, coin), value=worth(short_value))),
+             say("Both close at the market price. The result comes to this chat.")),
+        keyboard([button("Close both now", f"x:res:bothok:{net(network)}:{int(run)}:{amounts}", RED)],
+                 [_check(network, run, None)], [button("Home", HOME)]),
+    )
+
+
+def closing_both(*, coin: str, network: str) -> Screen:
+    return Screen(
+        page(block(say("**Closing both sides of your {coin} Delta Neutral** · {network}", coin=coin,
+                       network=network_name(network)), _dot(WAITING, say("In progress"))),
+             say("Both close at the market price. The result comes to this chat.")),
+        keyboard([button("Home", HOME)]),
+    )
+
+
 def _check(network: str, run: int, color: str | None = BLUE):
     return button("Check again", f"x:res:check:{net(network)}:{int(run)}", color)
 
@@ -426,11 +467,11 @@ def stop_unconfirmed(*, strategy: str, coin: str, network: str, run: int, size=N
 
 
 def restart_notice(*, strategy: str, coin: str, network: str, run: int, position: str, cancelled: bool,
-                   side: Optional[str] = None, size=None, value=None, stop_kept: bool = False, stop_price=None,
+                   side: Optional[str] = None, size=None, value=None, stop_kept: Optional[bool] = False, stop_price=None,
                    sides: str = "both") -> Screen:
     """A bot that a restart stopped. ``position``: open, flat or unknown (Nado did not answer).
     ``cancelled``: its orders are confirmed cancelled. ``side`` is needed when the position is open.
-    ``stop_kept``: its stop order is still on Nado.
+    ``stop_kept``: its stop order is still on Nado. None: that could not be read.
     ``sides`` (Delta Neutral only): both, bought or short, the ones still open. ``value`` is per side."""
     name = network_name(network)
     orders = say("Bot orders  cancelled") if cancelled else say("Bot orders  **not confirmed**")
@@ -487,7 +528,9 @@ def restart_notice(*, strategy: str, coin: str, network: str, run: int, position
     held_now = {"size": coins(size, coin), "worth": worth(value)}
     held = (say("Still open  **{size}** long, {worth}", **held_now) if _is_long(side)
             else say("Still open  **{size}** short, {worth}", **held_now))
-    if not stop_kept:
+    if stop_kept is None:
+        stop = say("Stop loss  **not confirmed**")
+    elif not stop_kept:
         stop = say("Stop loss  **none**")
     elif stop_price is None:
         stop = say("Stop loss  **still on Nado**")
