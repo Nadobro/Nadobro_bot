@@ -184,11 +184,12 @@ def test_attribute_venue_positions_runs_digest_window_default_and_session_rollup
     calls = []
     with mock.patch.object(db, "execute", side_effect=lambda sql, params: calls.append(sql)):
         db.attribute_venue_positions(7, "mainnet")
-    assert len(calls) == 5
+    assert len(calls) == 6
     assert "attributed_by = 'open_digest'" in calls[0] and "trades_mainnet" in calls[0]
     assert "attributed_by = 'session_window'" in calls[2] and "m.n = 1" in calls[2]
     assert "source = 'manual'" in calls[3] and "interval '10 minutes'" in calls[3]
     assert "SET venue_realized_pnl = CASE" in calls[4] and "ELSE agg.pnl" in calls[4]
+    assert "SET total_fees_paid = w.fees" in calls[5] and "s.status <> 'running'" in calls[5]
 
 
 def test_stamp_fill_venue_fields_only_fills_missing_values():

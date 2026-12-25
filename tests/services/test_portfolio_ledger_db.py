@@ -159,6 +159,23 @@ def test_a_run_whose_position_the_user_closed_himself_is_complete():
     assert ledger.finished_runs(UID, NET)["rows"][0]["net"] == D("-5.50")
 
 
+def test_the_fee_of_a_close_by_hand_is_part_of_the_result_of_the_run():
+    """The window of the run has the PnL of that close. Its fee was in no figure at all."""
+    from src.nadobro.models.database import attribute_venue_positions
+    from src.nadobro.portfolio import ledger
+
+    left = _run(None, hours=0.5, total_fees_paid=0.1)             # a restart left its position open
+    _fill(left, "long")
+    price = {"avg_entry_price": "100000", "source": "strategy"}
+    _trade("-4", 0.1, strategy_session_id=left, **price)      # 0.1 to open and 0.2 to close
+    flat = _run(None, hours=0.5, total_fees_paid=0.1, product_id=4)      # its own fills are the whole position
+    _fill(flat, "long"), _fill(flat, "short", at=0.52)
+    _trade("1", 0.1, strategy_session_id=flat, product_id=4, **price)
+    attribute_venue_positions(UID, NET)
+    rows = {r["id"]: (r["net"], r["fees"]) for r in ledger.finished_runs(UID, NET)["rows"]}
+    assert rows == {left: (D("-4.30"), D("0.30")), flat: (D("0.90"), D("0.10"))}
+
+
 def test_nothing_closed_is_zero():
     from src.nadobro.portfolio import ledger
 

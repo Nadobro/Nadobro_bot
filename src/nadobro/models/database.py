@@ -2334,6 +2334,33 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
         """,
         (int(user_id), network, int(user_id)),
     )
+    # What a stopped run left open (a restart, a close that failed) is closed by an order that is
+    # not the run's. The window has the PnL of that close, so its fee belongs to the result too.
+    execute(
+        f"""
+        UPDATE strategy_sessions s
+           SET total_fees_paid = w.fees
+          FROM (
+            SELECT strategy_session_id AS sid, SUM(open_fee + close_fee) AS fees, MAX(update_ts) AS closed_at,
+                   MAX(avg_entry_price) AS price
+              FROM venue_positions
+             WHERE user_id = %s AND network = %s AND strategy_session_id IS NOT NULL
+             GROUP BY strategy_session_id
+            HAVING bool_and(NOT is_open)
+          ) w
+         WHERE s.id = w.sid AND s.user_id = %s AND s.status <> 'running'
+           AND s.strategy IN ('grid', 'rgrid', 'dgrid', 'mid')
+           AND w.closed_at > s.stopped_at AND w.fees > s.total_fees_paid
+           AND abs(COALESCE((
+                 SELECT SUM(CASE WHEN lower(t.side) IN ('long', 'buy') THEN 1 ELSE -1 END
+                            * abs(COALESCE(NULLIF(t.base_filled_x18, 0) / 1e18, NULLIF(t.fill_size, 0), t.size, 0)))
+                   FROM {table} t
+                  WHERE t.strategy_session_id = s.id AND t.user_id = s.user_id
+                    AND t.status IN ('filled', 'closed', 'partially_filled')
+                    AND COALESCE(t.filled_at, t.created_at) >= s.started_at), 0)) * w.price >= 1
+        """,
+        (int(user_id), network, int(user_id)),
+    )
 
 
 def get_venue_positions(
