@@ -25,7 +25,7 @@ from src.nadobro.screens.kit import Screen
 from src.nadobro.strategy import bot_runtime, pending_cleanup
 from src.nadobro.strategy.run_endings import QUIET, RunEnding, ending_of
 from src.nadobro.strategy.strategy_registry import normalize_strategy_id
-from src.nadobro.trading import copy_service
+from src.nadobro.trading import copy_service, live_session
 from src.nadobro.users.settings_service import every_result_card
 from src.nadobro.venue import nado_sync
 
@@ -195,6 +195,21 @@ async def _user_part(user_id: int, network: str, coin: str, since: float) -> tup
     return now.sizes.get(coin), tuple(c for c in now.sizes if c != coin)
 
 
+def _is_users(user_id: int, network: str, run: int) -> bool:
+    """Whether what is open on the market of a finished run is known to be the user's own. The
+    stop leaves a position that no recorded fill explains, and that is not said to be theirs."""
+    from src.nadobro.models.database import get_strategy_session_by_id
+
+    try:
+        session = get_strategy_session_by_id(run, user_id=user_id, network=network) or {}
+        rows = (nado_sync.get_cached_snapshot(user_id, network) or {})["positions"]
+        net = sum(float(r.get("amount") or 0) for r in rows if r["product_id"] == session.get("product_id"))
+        return not live_session.holds_unexplained(user_id, network, session, net)
+    except Exception:  # noqa: BLE001 - not known
+        logger.warning("whose position is left by run %s is not readable", run, exc_info=True)
+        return False
+
+
 async def picture_wanted(user_id: int, ended: str = "") -> bool:
     """Whether a result comes with its PnL card, or with a button for it."""
     if ended in QUIET:
@@ -246,7 +261,9 @@ async def _result(user_id: int, network: str, end: End, held: bool, since: float
         yours, others = await _user_part(user_id, network, end.coin, since)
         if ending and ending.left_open:      # the close itself has seen it
             yours = ending.left_open
-        screen = screens.bot_result(strategy=end.strategy, held=held, yours=yours, others=others, **facts)
+        unsure = bool(yours) and not await run_blocking_db(_is_users, user_id, network, end.run)
+        screen = screens.bot_result(
+            strategy=end.strategy, held=held, yours=yours, unsure=unsure, others=others, **facts)
     return screen if wanted or not card else screens.card_on_tap(screen, run=end.run), png
 
 

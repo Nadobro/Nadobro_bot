@@ -192,10 +192,11 @@ def card_on_tap(screen: Screen, *, run: Optional[int] = None, trade: Optional[in
 
 def bot_result(*, strategy: str, coin: str, network: str, run: int, before_fees, fees, ended: str,
                stop_loss=None, take_profit=None, held: bool = True, others: Sequence[str] = (),
-               yours=None) -> Screen:
+               yours=None, unsure: bool = False) -> Screen:
     """A Market Maker run whose orders are cancelled and whose position is closed, both confirmed.
     ``before_fees`` is the PnL printed on the card. ``held``: it had a position when it stopped.
-    ``others``: coins of the user's other open positions. ``yours``: the user's own part in this coin."""
+    ``others``: coins of the user's other open positions. ``yours``: the user's own part in this coin.
+    ``unsure``: that part was left open because nobody could tell whether the bot opened it."""
     result = _after_fees(before_fees, fees)
     why = _why(ended, result, stop_loss, take_profit, held)
     if why and held:
@@ -204,14 +205,21 @@ def bot_result(*, strategy: str, coin: str, network: str, run: int, before_fees,
     elif held:
         done = say("Its orders are cancelled and its position is closed.")
     else:
-        done = sentences(say("Its orders are cancelled. It held no position when it stopped."),
+        done = sentences(say("Its orders are cancelled.") if unsure else
+                         say("Its orders are cancelled. It held no position when it stopped."),
                          say("It stays off until you start it.") if why and ended != "restart" else None)
     own = say("Your own {size} position is still open. All {coin} orders were cancelled, yours too.",
               size=coins(yours, coin), coin=coin) if yours else None
+    buttons = _run_buttons(strategy, run, ended == "stop_loss" or (result is not None and result < 0))
+    if yours and unsure:
+        own = say("**{size} is still open.** Nadobro could not confirm that the bot opened it, so it was not closed. "
+                  "Check it in Portfolio and close it there if you do not want it. All {coin} orders were cancelled, "
+                  "yours too.", size=coins(yours, coin), coin=coin)
+        buttons = keyboard([button("Portfolio", PORTFOLIO)], *buttons.inline_keyboard)
     return Screen(
         page(block(_headline(before_fees, fees, _run(strategy, coin)), _ended(ended, strategy), _testnet(network)),
              why, sentences(done, _still_open(others)), own),
-        _run_buttons(strategy, run, ended == "stop_loss" or (result is not None and result < 0)),
+        buttons,
     )
 
 
