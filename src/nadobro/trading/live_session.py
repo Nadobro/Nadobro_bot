@@ -622,6 +622,11 @@ def get_live_session_snapshot(
     )
 
     session = session or {}
+    spot_run = _session_strategy(session, state) == "vol"
+    if spot_run:
+        # Coins pay no funding and are measured on the run's own fills alone. A perp on
+        # the row is the user's: neither what was held there before nor its funding counts.
+        session = {**session, "product_id": None, "config_snapshot": None, "total_funding_paid": 0.0}
     product_id = session.get("product_id")
     session_id = int(session.get("id") or 0)
 
@@ -635,7 +640,7 @@ def get_live_session_snapshot(
     funding_paid = _f(session.get("total_funding_paid"))
 
     # Live venue position (authoritative uPnL) + the run's starting baseline.
-    if _session_strategy(session, state) == "vol":
+    if spot_run:
         pos = _spot_run_position(session, state, network, metrics, client)
         mark = pos["mark"]
     else:
@@ -648,9 +653,7 @@ def get_live_session_snapshot(
     position_estimated = bool(pos.get("estimated"))
     # An unreadable position is not a flat one: subtracting the baseline from it
     # invented a -baseline position and its phantom PnL.
-    # A Volume run is measured on its own fills alone, so it has none.
-    baseline_size, baseline_entry = (
-        _session_baseline(session) if position_known and _session_strategy(session, state) != "vol" else (0.0, 0.0))
+    baseline_size, baseline_entry = _session_baseline(session) if position_known else (0.0, 0.0)
 
     # Live mark for valuing the position / deriving entry.
     mark_f = _f(mark, 0.0)

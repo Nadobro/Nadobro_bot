@@ -130,6 +130,20 @@ def test_the_users_own_position_is_no_part_of_the_run(run):
     assert run.look(_bid(-10.001)) == "sl_hit"
 
 
+def test_funding_of_the_users_perp_is_no_part_of_the_run(run):
+    """Coins pay no funding. What the row then holds is that of the user's own perp."""
+    run.row.update(product_id=2, total_funding_paid=6.0)
+    run.fill("long", 2.0, 100.0)
+    assert run.look(_bid(-9.99)) is None
+    run.row.update(total_funding_paid=-95.0)
+    assert run.look(_bid(6)) is None
+
+
+def test_the_session_of_a_volume_run_names_no_perp(rig):  # noqa: F811
+    sid = rig.br._create_session(UID, "vol", "BTC", NET, {"strategy": "vol"})
+    assert rig.sessions[sid]["product_id"] is None
+
+
 def test_the_rail_leaves_a_running_exit_to_the_controller_for_a_minute(run):
     run.fill("long", 2.0, 100.0)
     run.result["vol_exit_since"] = time.time() - 5
@@ -155,12 +169,15 @@ def rebuilt(engine, fills):  # noqa: F811
     venue = SpreadAdapter(mid=D(96), auto_fill_market=False)
     engine.patch(engine.er, "build_adapter", lambda *_a, **_k: venue)
 
-    def cycle(**over):
-        state = {"strategy": "vol", "runs": 3, "leverage": 1, "session_margin_usd": 200.0, "sl_pct": 5.0,
-                 "tp_pct": 50.0, "target_volume_usd": 10_000.0, "strategy_session_id": fills.session, **over}
+    def new_state(**over):
+        return {"strategy": "vol", "runs": 3, "leverage": 1, "session_margin_usd": 200.0, "sl_pct": 5.0,
+                "tp_pct": 50.0, "target_volume_usd": 10_000.0, "strategy_session_id": fills.session, **over}
+
+    def cycle(state=None, **over):
+        state = new_state(**over) if state is None else state
         return asyncio.run(engine.er._run_engine_cycle_locked(990188, NET, state, None, 96.0, "KBTC", SPOT))
 
-    fills.cycle, fills.venue = cycle, venue
+    fills.cycle, fills.new_state, fills.venue = cycle, new_state, venue
     fills.controller = lambda: engine.er.RUNTIME._controllers[(990188, NET, "vol")]
     return fills
 
@@ -207,3 +224,45 @@ def test_a_flat_rebuild_goes_on_with_its_result(rebuilt):
     c = rebuilt.controller()
     assert [o.side for o in rebuilt.venue.placed] == [TradeType.BUY]
     assert c._held_base() == 0 and c.session_volume_usd == 400
+
+
+def test_a_rebuild_in_the_middle_of_an_exit_finishes_it(rebuilt):
+    """The run reached its stop. That it was rebuilt before the coins were sold, and that
+    the price came back meanwhile, does not start it again."""
+    rebuilt.row("0xlate_buy", "long", 2.0)
+    state = rebuilt.new_state()
+    rebuilt.venue.set_mid(94)
+    rebuilt.cycle(state)
+    reached = rebuilt.controller()._exit_since
+    assert reached and rebuilt.venue.placed[-1].price < 94
+    rebuilt.controller()._set_failed()
+    rebuilt.venue.set_mid(99)
+    rebuilt.cycle(state)
+    c, sell = rebuilt.controller(), rebuilt.venue.placed[-1]
+    assert c._emergency_exit_reason == "session_loss_limit" and c._exit_since == reached
+    assert sell.side is TradeType.SELL and sell.price < 99 and sell.amount_base == 2
+    rebuilt.venue.fill_order(sell.id, price=99)
+    res = rebuilt.cycle(state)
+    assert res["done"] and res["stop_reason"] == "session_loss_limit"
+    assert not [o for o in rebuilt.venue.placed if o.side is TradeType.BUY]
+
+
+@pytest.mark.parametrize("held", [0.0, 2.0])
+def test_a_rebuild_past_the_stop_buys_nothing(rebuilt, held):
+    """The last sell filled while the controller was gone: the run is at -$12 or worse."""
+    rebuilt.row("0xlate_buy", "long", 2.0)
+    if not held:
+        from src.nadobro.db import execute
+
+        rebuilt.row("0xlate_sell", "short", 2.0)
+        execute("UPDATE trades_mainnet SET price = 94 WHERE order_digest = '0xlate_sell'", ())
+    rebuilt.venue.set_mid(94)
+    rebuilt.cycle()
+    assert not [o for o in rebuilt.venue.placed if o.side is TradeType.BUY]
+    if held:
+        assert rebuilt.venue.placed[-1].price < 94         # crosses at once
+        rebuilt.venue.fill_order(rebuilt.venue.placed[-1].id, price=94)
+    res = rebuilt.cycle()
+    assert res["done"] and res["stop_reason"] == "session_loss_limit"
+    assert res["vol_result_usd"] == pytest.approx(-12.0, abs=0.01)
+    assert not [o for o in rebuilt.venue.placed if o.side is TradeType.BUY]

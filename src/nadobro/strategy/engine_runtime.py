@@ -3753,6 +3753,10 @@ async def _run_engine_cycle_locked(
                                  "placed. The bot tries again in a few seconds.",
                     }
                 configs.update(so_far)
+                # A stop loss or take profit that was reached stays reached.
+                configs["restore_exit_reason"] = state.get("vol_exit_reason")
+                configs["restore_exit_since"] = state.get("vol_exit_since")
+                configs["restore_exit_result"] = state.get("vol_result_usd")
             elif int(_f(state, "runs", 0)) > 0:
                 configs["restore_session_realized_pnl_usd"] = _f(state, "session_realized_pnl_usd", 0.0)
                 configs["restore_session_volume_usd"] = _f(state, "volume_done_usd", 0.0)

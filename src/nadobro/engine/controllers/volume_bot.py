@@ -211,10 +211,10 @@ class VolumeBotController(Controller):
         # Set when the stop loss or take profit is reached: the controller
         # flattens FIRST and only then completes, so a stop can never leave the
         # user holding base the bot opened. With it the time and the result it was
-        # reached at.
-        self._emergency_exit_reason = ""
-        self._exit_since = 0.0
-        self._exit_result = Decimal(0)
+        # reached at. A rebuild in the middle of it goes on with it.
+        self._emergency_exit_reason = str(self.cfg("restore_exit_reason") or "")
+        self._exit_since = float(self.cfg("restore_exit_since") or 0.0)
+        self._exit_result = _dec(self.cfg("restore_exit_result") or 0)
         # VOL-STUCK-BAG: the open-inventory stop check reads the book, so it is
         # throttled; and a floor-blocked cross must not latch the leg (see
         # _cross_leg) nor log every tick.
@@ -751,6 +751,8 @@ class VolumeBotController(Controller):
             self._take_in_leftover()
             self.phase = "filled_wait_close"
             return await self._start_sell_cycle()
+        if self._emergency_exit_reason:
+            return False                     # nothing is left to sell: on_tick ends the run
         if self.phase == "pending_fill":
             self.phase = "cycle_gap"         # the last buy found no taker: a new leg
         return await self._place_buy()
@@ -1132,6 +1134,7 @@ class VolumeBotController(Controller):
 
     async def on_start(self) -> None:
         self.phase = "cycle_gap"             # what a start that is refused goes on from
+        await self._check_limits()           # a rebuilt run may be past one already
         await self._start_buy_cycle()
 
     async def on_tick(self) -> None:
@@ -1225,6 +1228,8 @@ class VolumeBotController(Controller):
 
         if self.phase == "cycle_gap":
             await self._start_buy_cycle()
+            if self._emergency_exit_reason and self.phase == "cycle_gap":
+                self._complete(self._emergency_exit_reason)
             return
 
         if self.phase == "pending_close_fill" and self.sell_id is not None:
@@ -1310,6 +1315,7 @@ class VolumeBotController(Controller):
             "vol_open_base": float(self._held_base()),
             # Set while the controller closes on the user's stop loss or take profit,
             # and what the run is worth: its realized result once it is flat.
+            "vol_exit_reason": self._emergency_exit_reason,
             "vol_exit_since": self._exit_since,
             "vol_result_usd": float(
                 self._exit_result if self._emergency_exit_reason and self._held_base() > 0

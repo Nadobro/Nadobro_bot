@@ -1173,7 +1173,8 @@ def _capture_position_baseline(telegram_id: int, network: str, product_id) -> di
 def _create_session(telegram_id: int, strategy: str, product: str, network: str, state: dict) -> int | None:
     """Create a strategy_sessions row and return the session_id."""
     try:
-        product_id = get_product_id(product, network=network) if product != "MULTI" else None
+        # A Volume run trades coins: a perp of the same name is the user's, not the run's.
+        product_id = get_product_id(product, network=network) if product != "MULTI" and strategy != "vol" else None
         # The maker strategies start only when the start guard has just read the
         # VENUE flat, so they have no baseline. The synced positions table can
         # still show the position the user closed a moment ago; frozen in as a
