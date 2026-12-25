@@ -560,7 +560,7 @@ def test_a_running_bot_and_one_that_is_still_stopping():
 def test_the_other_refusals_offer_a_fix():
     assert buttons_of(mm.refuse_small_margin(SETUP, smallest=120))[0] == "Use $120 margin {blue}"
     assert buttons_of(mm.refuse_small_margin(SETUP, smallest=None))[0] == "Margin: $100 {blue}"
-    assert buttons_of(mm.refuse_tight_stop(SETUP, first_fees=0.3, works_from_pct=0.5))[0] == "Use a 0.5% stop loss {blue}"
+    assert buttons_of(mm.refuse_tight_stop(SETUP, first_fees=0.3, works_from_pct=0.5))[0] == "Set stop loss to 0.5% {blue}"
     assert first_line(mm.refuse_leverage(replace(SETUP, stop_pct=0), safe_leverage=20)) == "**5x needs a stop loss**"
     assert "too much for this stop loss" in first_line(mm.refuse_leverage(SETUP, safe_leverage=20))
     assert "Orders on Nado" not in text_of(mm.refuse_orders(SETUP, count=None))

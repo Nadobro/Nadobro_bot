@@ -733,7 +733,7 @@ WORDS: dict[str, dict[str, str]] = {
         "ar": "استخدم {leverage}",
         "ru": "Взять {leverage}",
         "ko": "{leverage} 사용"},
-    "Use a {percent} stop loss": {
+    "Set stop loss to {percent}": {
         "zh": "使用 {percent} 止损",
         "fr": "Mettre un stop loss de {percent}",
         "ar": "استخدم وقف خسارة {percent}",

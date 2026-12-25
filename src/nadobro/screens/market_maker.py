@@ -742,7 +742,7 @@ def refuse_tight_stop(s: Setup, *, first_fees, works_from_pct) -> Screen:
                   say("Fees of the first order, in and out  about {cost}", cost=kit.usd(first_fees))),
         ),
         keyboard(
-            [button("Use a {percent} stop loss", f"x:mm:use:stop:{plain(works_from_pct)}", BLUE,
+            [button("Set stop loss to {percent}", f"x:mm:use:stop:{plain(works_from_pct)}", BLUE,
                     percent=kit.percent(works_from_pct))
              if works_from_pct is not None
              else button("Stop loss: {value}", STOP, BLUE, value=_percent_or_off(s.stop_pct))],
