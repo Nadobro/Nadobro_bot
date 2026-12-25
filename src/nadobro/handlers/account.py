@@ -534,7 +534,7 @@ def _alerts(facts: Facts, snapshot: dict) -> tuple[Alert, ...]:
         working = entry.get("status") == pending_cleanup.IN_PROGRESS and facts.stopping
         if working or strategy not in (*MODES, "vol", "dn"):
             continue
-        closed = entry.get("status") == pending_cleanup.FAILED and not entry.get("flatten_unconfirmed")
+        closed = pending_cleanup.position_seen_closed(entry)
         out.append(Alert(STOP_OPEN, bot_name(strategy), coin_of(entry.get("product"), strategy), 0 if closed else None))
     restart = _left_by_restart(facts, snapshot)
     if restart:

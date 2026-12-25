@@ -218,6 +218,13 @@ def list_entries(telegram_id: int, network: str) -> list[tuple[str, dict]]:
     return out
 
 
+def position_seen_closed(entry: dict) -> bool:
+    """Whether an open record is only about orders. A restart closes nothing: its record is about
+    the orders too, and says nothing about the position."""
+    return (entry.get("status") == FAILED and not entry.get("flatten_unconfirmed")
+            and entry.get("reason") != "redeploy_stand_down")
+
+
 def list_interrupted() -> list[tuple[int, str, str, dict]]:
     """``(telegram_id, network, key, entry)`` of every stop, of any user, that an
     earlier process began and never finished. RAISES when unreadable."""

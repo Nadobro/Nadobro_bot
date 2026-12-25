@@ -564,6 +564,24 @@ def test_home_leads_to_a_stop_that_is_not_confirmed(daily):  # noqa: F811
     assert "BTC" in buttons(last[2])["Close position"]
 
 
+@pytest.mark.parametrize("way", ["x:home:issue:m", "x:res:check:m:1", "/stop_all"])
+def test_a_restart_that_left_orders_open_never_says_that_the_position_is_closed(daily, way):  # noqa: F811
+    """A restart only cancels orders. Its record said nothing of the position, and that was read as closed."""
+    _unconfirmed(daily)
+    for row, _entry in pending_cleanup.list_entries(UID, NET):
+        pending_cleanup.delete(row)
+    pending_cleanup.end(pending_cleanup.begin(
+        UID, NET, {"strategy": "grid", "product": "BTC", "strategy_session_id": 1}, "redeploy_stand_down"),
+        ok=False, error="resting orders not confirmed cancelled")
+    daily.sessions[1].update(stop_reason="redeploy_stand_down")
+    daily.holds(0.5)
+    shown = daily.type(way) if way[0] == "/" else daily.tap(way)
+    for step in shown:
+        text = " ".join(words(step).split())
+        assert "Position closed yes" not in text and "position closed" not in text and "it opens a position" not in text
+    assert "0.5 BTC" in words(shown[-1]) or "BTC still open" in words(shown[-1])
+
+
 def test_stop_without_a_bot_opens_the_stop_that_is_not_confirmed(daily):  # noqa: F811
     _unconfirmed(daily)
     daily.sync_error = RuntimeError("429")

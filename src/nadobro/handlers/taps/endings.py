@@ -128,7 +128,7 @@ def read_end(user_id: int, network: str, run: int, *, since: float, done: bool =
     if entry and not failed and bot_runtime.is_stop_in_progress(user_id, network):
         return end
     # A failed stop can have seen the position closed; then only its orders are open.
-    closed: Optional[bool] = (failed and not entry.get("flatten_unconfirmed")) or (
+    closed: Optional[bool] = pending_cleanup.position_seen_closed(entry) or (
         done and not entry and (bool(reason) or end.ended == "user")) or None
     cancelled: Optional[bool] = None if entry else True
 
