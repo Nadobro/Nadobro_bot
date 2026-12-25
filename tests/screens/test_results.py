@@ -412,8 +412,8 @@ def test_a_trade_says_what_closed_it_and_never_claims_a_cancel(closed_by, line):
 @pytest.mark.parametrize("closed_by, line", [
     ("trader", "0x4b1d…77e0 closed SOL, so yours closed too."),
     ("trader_mostly", "0x4b1d…77e0 closed almost all of their SOL, so yours closed too."),
-    ("trade_stop_loss", "SOL copy closed at its stop loss"), ("trade_take_profit", "SOL copy closed at its take profit"),
-    ("nado", "SOL copy closed on Nado")])
+    ("trade_stop_loss", "SOL copy of 0x4b1d…77e0 closed at its stop loss"), ("trade_take_profit", "SOL copy of 0x4b1d…77e0 closed at its take profit"),
+    ("nado", "SOL copy of 0x4b1d…77e0 closed on Nado")])
 def test_a_copy_says_what_closed_it_and_nothing_about_what_comes_next(closed_by, line):
     for copying in (True, False):
         assert text_of(r.copy_result(**COPIED, closed_by=closed_by, copying=copying)) == f"**+$6.10** after fees\n{line}"

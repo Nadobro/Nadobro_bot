@@ -305,9 +305,9 @@ def copy_result(*, coin: str, trader: str, network: str, before_fees, fees, clos
     who = address(trader)
     why = {"trader": say("{trader} closed {coin}, so yours closed too.", trader=who, coin=coin),
            "trader_mostly": say("{trader} closed almost all of their {coin}, so yours closed too.", trader=who, coin=coin),
-           "trade_stop_loss": say("{coin} copy closed at its stop loss", coin=coin),
-           "trade_take_profit": say("{coin} copy closed at its take profit", coin=coin),
-           "nado": say("{coin} copy closed on Nado", coin=coin)}[closed_by]
+           "trade_stop_loss": say("{coin} copy of {trader} closed at its stop loss", coin=coin, trader=who),
+           "trade_take_profit": say("{coin} copy of {trader} closed at its take profit", coin=coin, trader=who),
+           "nado": say("{coin} copy of {trader} closed on Nado", coin=coin, trader=who)}[closed_by]
     head, bare = _headline(before_fees, fees)
     return _Caption(
         block(head, test_note(network), why),

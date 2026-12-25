@@ -339,12 +339,12 @@ def _callbacks(markup):
 
 @pytest.mark.parametrize("closed_by, says", [
     ("trader", "closed SOL, so yours closed too."), ("trader_mostly", "closed almost all of their SOL"),
-    ("trade_stop_loss", "SOL copy closed at its stop loss"), ("nado", "SOL copy closed on Nado"),
+    ("trade_stop_loss", "SOL copy of 0xc1c1…c1c1 closed at its stop loss"), ("nado", "SOL copy of 0xc1c1…c1c1 closed on Nado"),
 ])
 def test_a_copied_position_that_closes_comes_as_its_card(copies, monkeypatch, closed_by, says):
     png, words, markup = _reported(copies, monkeypatch, closed_by=closed_by, position_id=5)
     assert png == b"trade" and says in words and "+$6.39" in words
-    assert ("0xc1c1…c1c1" in words) is closed_by.startswith("trader"), "the trader is named when the trader closed it"
+    assert "0xc1c1…c1c1" in words, "the trader is always named: several can be copied at once"
     assert "before fees" in words, "the fees are only known for the whole copy"
     assert not any(c.startswith("portfolio:share_pnl") for c in _callbacks(markup))
 
