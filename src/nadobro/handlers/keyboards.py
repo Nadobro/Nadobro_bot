@@ -240,16 +240,6 @@ def bro_answer_kb(mode: str | None = None):
     return InlineKeyboardMarkup(rows)
 
 
-def compose_status_overview_kb(
-    *,
-    is_running: bool,
-    strategy_label: str | None,
-) -> InlineKeyboardMarkup:
-    """Return the primary /status controls (Refresh/Stop/Home)."""
-    base_rows = list(status_kb(is_running=is_running, strategy_label=strategy_label).inline_keyboard)
-    return InlineKeyboardMarkup(base_rows)
-
-
 def status_kb(is_running: bool = False, strategy_label: str | None = None):
     """Inline actions for /status with strategy-aware stop control."""
     rows = [[InlineKeyboardButton("📊 Refresh status", callback_data="status:refresh")]]

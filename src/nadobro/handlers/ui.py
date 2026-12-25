@@ -276,8 +276,6 @@ def toast_for(data: str) -> str | None:
         return "Closing everything…"
     if pre("strategy:startok:", "strategy:start:"):
         return "Starting strategy…"
-    if data == "strategy:stop":
-        return "Stopping strategy…"
     if pre("mode:"):
         return "Switching mode…"
     if data in ("refer:claim", "refer:autogen"):
@@ -286,7 +284,7 @@ def toast_for(data: str) -> str | None:
         return "Deleting alert…"
 
     # --- refreshes ---
-    if data in ("nav:refresh", "status:refresh", "strategy:status"):
+    if data in ("nav:refresh", "status:refresh", "mm:status:refresh", "strategy:status") or pre("x:res:check"):
         return "Refreshing…"
     if data == "pos:view":
         return "Loading positions…"

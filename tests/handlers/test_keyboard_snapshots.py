@@ -60,8 +60,6 @@ PARAMETERISED: list[tuple[str, str, tuple, dict]] = [
     ("trade_card_confirm_kb", "trade_card_confirm_kb", ("sess-1",), {}),
     ("trade_card_tpsl_kb", "trade_card_tpsl_kb", ("sess-1",), {}),
     ("trade_card_size_kb__btc", "trade_card_size_kb", ("sess-1", "BTC"), {}),
-    ("status_overview_kb__running", "compose_status_overview_kb", (), {"is_running": True, "strategy_label": "grid"}),
-    ("status_overview_kb__stopped", "compose_status_overview_kb", (), {"is_running": False, "strategy_label": None}),
 ]
 
 

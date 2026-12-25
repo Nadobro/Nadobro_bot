@@ -9,20 +9,6 @@ from src.nadobro.handlers import keyboards
 
 
 class TelegramUiFormatterTests(unittest.TestCase):
-    def test_home_command_center_card_uses_sectioned_layout(self):
-        text = formatters.fmt_home_command_center_card("mainnet", "$119.39")
-        self.assertIn("🎯 *Nadobro Command Center*", text)
-        self.assertIn("*Quick snapshot*", text)
-        self.assertIn("*Your toolkit*", text)
-        self.assertIn("└ 🌐 *Execution Mode*", text)
-        self.assertIn("place trades in plain English", text)
-
-    def test_dashboard_home_returns_non_empty_message(self):
-        text = formatters.fmt_dashboard_home()
-        self.assertIsInstance(text, str)
-        self.assertGreater(len(text.strip()), 0)
-        self.assertIn("*Status*", text)
-
     def test_strategy_hub_intro_uses_tree_sections(self):
         text = formatters.fmt_strategy_hub_intro()
         self.assertIn("🧠 *Nadobro Strategy Lab*", text)

@@ -66,26 +66,6 @@ def test_the_chat_cards_show_the_real_prices():
         assert part in plain
 
 
-@pytest.mark.parametrize("strategy", ["GRID", "RGRID", "DGRID"])
-@pytest.mark.parametrize("anchor,buy,sell,stop", [
-    ("0.003712", "0.003705", "0.00372", "0.0036"), ("95,000.50", "94,990.00", "95,010.00", "93,000.00"),
-])
-def test_the_status_card_shows_the_real_levels(strategy, anchor, buy, sell, stop):
-    number = lambda text: float(text.replace(",", ""))  # noqa: E731
-    status = dict(
-        running=True, strategy=strategy, product="KPEPE", network="mainnet", rgrid_rungs_per_side=4,
-        rgrid_anchor_price=number(anchor), rgrid_buy_exposure_price=number(buy),
-        rgrid_sell_exposure_price=number(sell), rgrid_stop_level=number(stop),
-    )
-    text = formatters.fmt_status_overview(
-        status, {"onboarding_complete": True, "has_key": True, "funded": True, "network": "mainnet"})
-    assert not find_problems(text)
-    plain = text.replace("\\", "").replace("*", "")
-    for part in (f"Anchor: {anchor} |", f"Buy VWAP: {buy} |", f"Sell VWAP: {sell}\n"):
-        assert part in plain
-    assert strategy == "GRID" or f"Stop: {stop} |" in plain
-
-
 ALERTS = [
     ("above", 0.0145, "$0.0145"), ("below", 1.2345, "$1.2345"), ("above", 95000, "$95,000.00"),
     ("funding_above", 0.01, "0.0100%"), ("pnl_below", -50, "$-50.00"),

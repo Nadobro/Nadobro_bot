@@ -695,7 +695,7 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         self.assertIn("No running strategy", msg)
         self.assertIn("copy mirror", msg)
 
-    def test_stop_all_pending_copy_failure_reaches_result_formatter(self):
+    def test_stop_all_reports_a_pending_copy_failure(self):
         pending = (
             "Stopped 1 copy mirror(s). "
             "1 mirror(s) remain monitored while failed closes retry."
@@ -710,12 +710,9 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ):
             ok, msg = bot_runtime.stop_all_automation_for_user(42)
 
-        rendered = formatters.fmt_stop_all_result(ok, msg, "Check Positions if exposure remains.")
         self.assertFalse(ok)
         self.assertIn("strategy loop", msg)
         self.assertIn("failed closes retry", msg)
-        self.assertIn("⚠️", rendered)
-        self.assertIn("failed closes retry", rendered)
 
     def test_stop_all_ignores_ordinary_no_active_copy_message(self):
         with patch.object(
@@ -1221,36 +1218,6 @@ class RuntimeAndLeverageTests(unittest.TestCase):
             execution_queue._stats = old_stats
             execution_queue._workers = old_workers
             execution_queue._dedupe_seen = old_seen
-
-    def test_fmt_status_overview_surfaces_cycle_and_order_reason(self):
-        status = {
-            "running": True,
-            "strategy": "vol",
-            "product": "WGOOGLX",
-            "vol_market": "spot",
-            "notional_usd": 100,
-            "runs": 3,
-            "interval_seconds": 10,
-            "started_at": "2026-01-01T00:00:00",
-            "next_cycle_in": 0,
-            "last_cycle_result": "error",
-            "last_error": "VOL[opened_market_wait_close/execution]: order rejected",
-            "last_error_category": "execution",
-            "error_streak": 4,
-            "runtime_diagnostics": {"queue": {"strategy_qsize": 0, "strategy_qmax": 500}, "pending_coalesced_ticks": 0},
-            "order_observability": {"orders_placed": 0, "orders_filled": 0, "orders_cancelled": 0, "cycles": 3, "zero_order_cycles": 3, "last_reason": "order rejected"},
-            "vol_order_attempts": 2,
-            "vol_order_failures": 2,
-            "last_order_error": "builder unavailable",
-        }
-        onboarding = {"onboarding_complete": True, "network": "mainnet", "has_key": True, "funded": True}
-        text = formatters.fmt_status_overview(status, onboarding)
-        self.assertIn("WGOOGLX SPOT", text)
-        self.assertNotIn("WGOOGLX\\-PERP", text)
-        self.assertIn("Last cycle", text)
-        self.assertIn("Error class", text)
-        self.assertIn("Last order error", text)
-
 
 class MMDurationTests(unittest.TestCase):
     def test_hard_cap_modes(self):

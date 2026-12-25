@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from tests.handlers import formatter_fixtures as fx
 from tests.handlers.md2 import find_problems
-from tests.handlers.strategy_card_rig import UID, NET, cards, plain  # noqa: F401
+from tests.handlers.strategy_card_rig import NET, cards, plain  # noqa: F401
 from src.nadobro.strategy import bot_runtime as br, engine_runtime as er
 
 WAITS = "next start"
@@ -75,14 +74,3 @@ def test_mids_card_shows_the_spread_its_mode_runs(cards, mode):  # noqa: F811
     text = plain(cards.tap("strategy:preview:mid"))
     runs = 10.0 * resolve_mid_execution_profile(mode).spread_multiplier
     assert (f"runs at {runs:+.1f} bp" in text) is (runs != 10.0), text
-
-
-@pytest.mark.parametrize("reason", ["venue_foreign_position", "venue_rejected_triggers", "stop_budget_too_tight"])
-def test_status_names_what_ends_a_hold(reason):
-    from src.nadobro.handlers import formatters
-
-    resume = er.gate_resume_text(reason)
-    text = plain(formatters.fmt_status_overview(
-        dict(fx.STATUS_RUNNING, strategy="rgrid", mm_gate_verdict="PAUSE", mm_gate_reason=reason, mm_gate_since_ts=0),
-        fx.ONBOARDING_DONE))
-    assert resume and resume in text

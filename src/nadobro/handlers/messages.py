@@ -56,7 +56,8 @@ from src.nadobro.handlers.state_reset import (
     pause_trade_card_input,
 )
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
-from src.nadobro.handlers.taps.router import typed
+from src.nadobro.handlers.taps import daily
+from src.nadobro.handlers.taps.router import Tap, typed
 from src.nadobro.handlers.wallet_view import (
     build_wallet_view_payload,
     hydrate_wallet_flow_context,
@@ -663,14 +664,7 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
 
     if callback_data == "nav:main":
         clear_pending_user_state(context, telegram_id)
-        if is_trade_card_mode_enabled():
-            await open_home_card_view_from_message(update, context, telegram_id, "nav:main")
-            return
-        await _reply_loc(update.message, 
-            localize_text("Use /start to open the dashboard\\.", lang),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(persistent_menu_kb(), lang),
-        )
+        await daily.home(Tap(telegram_id, context, "home", message=update.message))
         return
 
     if is_trade_card_mode_enabled() and callback_data in (

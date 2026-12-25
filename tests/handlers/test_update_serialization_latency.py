@@ -108,7 +108,8 @@ def test_action_taps_get_a_present_tense_toast():
     assert _ack_and_capture("exec_trade:abc") == "Placing your order…"
     assert _ack_and_capture("pos:close:BTC") == "Closing position…"
     assert _ack_and_capture("pos:close:BTC:mainnet") == "Closing position…"  # network-tagged
-    assert _ack_and_capture("strategy:stop") == "Stopping strategy…"
+    assert _ack_and_capture("x:res:check:m:1") == "Refreshing…"
+    assert _ack_and_capture("strategy:stop") is None  # it opens the check and stops nothing
     assert _ack_and_capture("portfolio:view") == "Loading portfolio…"
 
 

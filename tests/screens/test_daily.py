@@ -363,6 +363,7 @@ def test_the_longest_stop_fits():
 
 COPY = CopyRun("0x4b1d0000000000000000000000000000000077e0", -12.8, 100)
 ALL = {
+    "not read": (daily.not_read, ()),
     "running": (running, ("+$1.42", "BTC Grid", "3h 12m", "Mainnet", "−$5.00", "$6.42", "0.0012 BTC", "$120.00", "4", "$2,560", "$0.64", "14:32")),
     "short": (lambda: running(SHORT, **T), ("−$2.50", "Testnet", "0.0012 BTC")),
     "slow": (lambda: running(updated_at=AT - 240, now=AT), ("+$1.42", "Market Maker", "14:28", "−$5.00", "0.0012 BTC")),

@@ -1616,6 +1616,30 @@ def _session_realized_pnl(
     return float(metrics.get("realized_pnl") or 0.0)
 
 
+def get_session_open_legs(session_id: int, network: str, user_id: int) -> dict[int, tuple[Decimal, Decimal]]:
+    """``{product_id: (signed base, average entry)}`` of what a run holds now, replayed from
+    its own fills. The entry is the match price, without fees. A leg that is closed is not
+    listed. RAISES when the fills cannot be read."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
+    where, params = _session_match_where(session_id, user_id)
+    legs: dict[int, tuple[Decimal, Decimal]] = {}
+    for row in _session_fill_rows(table, where, params, int(session_id)):
+        fill = _fill_signed_base_price_ts(row, gross_of_fees=True)
+        if fill is None:
+            continue
+        pid, base, price, _at = fill
+        held, entry = legs.get(pid, (Decimal(0), Decimal(0)))
+        now = held + base
+        if held * base >= 0:
+            entry = (entry * abs(held) + price * abs(base)) / abs(now)
+        elif held * now < 0:      # turned around: the rest was opened at this price
+            entry = price
+        legs[pid] = (now, entry)
+    return {pid: leg for pid, leg in legs.items() if abs(leg[0]) > Decimal("1e-9")}
+
+
 def _derive_session_realized_pnl(
     table: str,
     where: str,

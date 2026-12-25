@@ -932,4 +932,18 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Настроить Market Maker",
         "ko": "Market Maker 설정",
     },
+    "**Your account could not be read**": {
+        "zh": "**无法读取你的账户**",
+        "fr": "**Votre compte n'a pas pu être lu**",
+        "ar": "**تعذّرت قراءة حسابك**",
+        "ru": "**Не удалось прочитать ваш счёт**",
+        "ko": "**계정을 읽지 못했습니다**",
+    },
+    "It is not known now whether a bot is running. Nothing was changed.": {
+        "zh": "目前不知道是否有机器人在运行。没有做任何更改。",
+        "fr": "On ne sait pas pour l'instant si un bot est actif. Rien n'a été modifié.",
+        "ar": "لا يُعرف الآن إن كان هناك بوت يعمل. لم يتغيّر شيء.",
+        "ru": "Сейчас неизвестно, работает ли бот. Ничего не изменилось.",
+        "ko": "지금은 봇이 실행 중인지 알 수 없습니다. 변경된 것은 없습니다.",
+    },
 }

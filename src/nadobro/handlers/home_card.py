@@ -9,7 +9,6 @@ from src.nadobro.i18n import localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.formatters import (
     fmt_alert_menu_intro,
-    fmt_home_command_center_card,
     fmt_mode_view,
     fmt_strategy_hub_intro,
     fmt_positions,
@@ -36,7 +35,6 @@ from src.nadobro.users.user_service import get_user, get_user_readonly_client, g
 from src.nadobro.users.points_service import get_points_dashboard
 from src.nadobro.users.referral_service import get_referral_dashboard
 from src.nadobro.core.async_utils import run_blocking, run_blocking_sdk_capped
-from src.nadobro.core.perf import timed_metric
 
 # Wall-clock ceiling for the data views (positions/wallet) that still issue a
 # live SDK call on the click path. Generous enough for a warm gateway, short
@@ -60,36 +58,6 @@ import time as _time
 _warm_lock = _threading.Lock()
 _warm_inflight: dict[str, float] = {}
 _WARM_DEDUPE_SECONDS = 10.0
-
-
-def build_home_card_text(telegram_id: int) -> str:
-    user = get_user(telegram_id)
-    if not user:
-        return "⚠️ User not found\\. Use /start first\\."
-
-    network = user.network_mode.value
-    balance_str = "N/A"
-    try:
-        client = get_user_readonly_client(telegram_id)
-        if client:
-            # PERF: render from the in-process balance cache only — a tap must
-            # never block on the gateway (a throttled host can hang the call to
-            # the full ~30s SDK timeout, which is the root cause of the slow
-            # button). On a cache miss we show "updating…" and warm the cache
-            # off-thread so the next render is instant + fresh.
-            balance = client.get_balance(cache_only=True)
-            if balance and balance.get("pending"):
-                balance_str = "updating…"
-                _warm_balance_async(client)
-            elif balance and balance.get("exists"):
-                raw = (balance.get("balances", {}) or {}).get(0, 0)
-                if not raw:
-                    raw = (balance.get("balances", {}) or {}).get("0", 0)
-                balance_str = f"${float(raw or 0):,.2f}"
-    except Exception:
-        pass
-
-    return fmt_home_command_center_card(network, balance_str)
 
 
 def _warm_balance_async(client) -> None:
@@ -122,11 +90,6 @@ def _safe_warm_balance(client, key: str) -> None:
     finally:
         with _warm_lock:
             _warm_inflight.pop(key, None)
-
-
-async def build_home_card_text_async(telegram_id: int) -> str:
-    with timed_metric("card.home.build"):
-        return await run_blocking(build_home_card_text, telegram_id)
 
 
 def build_positions_view(telegram_id: int):
@@ -400,7 +363,7 @@ async def resolve_home_view(callback_data: str, telegram_id: int):
         return _view_alerts_text()
     if callback_data == "settings:view":
         return await run_blocking(_view_settings_text, telegram_id)
-    return await build_home_card_text_async(telegram_id), home_card_kb()
+    raise ValueError(f"not a view of this card: {callback_data}")      # Home is taps/daily.py
 
 
 async def open_home_card_view_from_message(update, context: CallbackContext, telegram_id: int, callback_data: str):
@@ -421,9 +384,3 @@ async def open_home_card_view_from_message(update, context: CallbackContext, tel
         prefer_reply_to_message=True,
         parse_mode=parse_mode,
     )
-
-
-async def open_home_card_from_command(update, context: CallbackContext, telegram_id: int):
-    text = await build_home_card_text_async(telegram_id)
-    await _edit_or_send_card(update, context, text, home_card_kb())
-

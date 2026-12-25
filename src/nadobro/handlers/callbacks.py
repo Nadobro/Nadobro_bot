@@ -8,7 +8,7 @@ from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, _ACTIVE_LANG
 from src.nadobro.handlers.formatters import (
     escape_md, fmt_alert_menu_intro, fmt_alert_product_prompt, fmt_alert_target_prompt,
-    fmt_close_all_confirm, fmt_dashboard_home, fmt_mode_view, fmt_positions,
+    fmt_close_all_confirm, fmt_mode_view, fmt_positions,
     fmt_trade_preview, fmt_trade_result,
     fmt_wallet_balance_card, fmt_wallet_balance_error, fmt_wallet_connect_card,
     fmt_wallet_info, fmt_alerts, fmt_portfolio, fmt_wallet_revoke_steps_card, fmt_network_switch_result,
@@ -24,21 +24,20 @@ from src.nadobro.handlers.keyboards import (
     risk_profile_kb, strategy_hub_kb, strategy_action_kb, strategy_product_picker_kb,
     onboarding_language_kb,
     referral_kb,
-    mode_kb,     home_card_kb, status_kb, portfolio_analytics_kb,
+    mode_kb, portfolio_analytics_kb,
     onboarding_accept_tos_kb, getting_started_kb,
     copy_hub_kb, copy_trader_preview_kb, copy_budget_kb, copy_risk_kb,
     copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_admin_menu_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
-from src.nadobro.handlers.taps.router import route
+from src.nadobro.handlers.taps import daily, stopping
+from src.nadobro.handlers.taps.router import Tap, route
 from src.nadobro.handlers.trade_card import handle_trade_card_callback, open_trade_card_from_callback
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.wallet_view import build_wallet_view_payload
 from src.nadobro.handlers.home_card import (
-    build_home_card_text_async,
     build_positions_view,
 )
-from src.nadobro.handlers.commands import build_status_dashboard_parts
 from src.nadobro.handlers.state_reset import (
     clear_pending_user_state, clear_state_after_network_switch, leave_strategy_prompt,
     leave_typed_confirms, leave_typed_prompts,
@@ -55,7 +54,6 @@ from src.nadobro.trading.trade_service import (
 )
 from src.nadobro.notify.alert_service import create_alert, get_user_alerts, delete_alert
 from src.nadobro.users.admin_service import is_trading_paused, is_admin
-from src.nadobro.strategy.bot_runtime import stop_user_bot, get_user_bot_status
 from src.nadobro.users.settings_service import get_user_settings, update_user_settings
 from src.nadobro.users.points_service import (
     get_points_dashboard,
@@ -94,7 +92,6 @@ from src.nadobro.config import (
 from src.nadobro.core.async_utils import (
     fire_and_forget,
     run_blocking,
-    run_blocking_sdk,
     run_blocking_sdk_capped,
 )
 from src.nadobro.core.perf import timed_metric, log_slow
@@ -389,10 +386,7 @@ async def _handle_onb_new(query, data, telegram_id, context):
 
 
 async def _show_dashboard(query, telegram_id):
-    await _edit_loc(query, await build_home_card_text_async(telegram_id),
-        parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=home_card_kb(),
-    )
+    await daily.home(Tap(telegram_id, None, "home", query=query, message=query.message))
 
 
 async def _handle_mode(query, data, telegram_id, context=None):
@@ -974,48 +968,9 @@ async def _handle_portfolio(query, data, telegram_id):
 
 
 async def _handle_status_callback(query, data: str, telegram_id: int):
-    parts = data.split(":")
-    action = parts[1] if len(parts) > 1 else "refresh"
-    if action == "stop":
-        # Instant ack so the card doesn't sit frozen while cleanup runs — the
-        # stop path cancels resting orders + flattens on the venue, which can
-        # take seconds even after scoping (and minutes under venue throttling).
-        # Run it on the SDK pool (not the small misc pool the click path uses to
-        # render cards) so other taps stay responsive while this works.
-        try:
-            with language_context(get_user_language(telegram_id)):
-                await _edit_loc(
-                    query,
-                    "🛑 Stopping the strategy and closing open positions…",
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                )
-        except BadRequest as e:
-            if "Message is not modified" not in str(e):
-                raise
-        ok, msg = await run_blocking_sdk(stop_user_bot, telegram_id, True)
-        body, merged_kb = await build_status_dashboard_parts(telegram_id)
-        prefix = "🛑" if ok else "⚠️"
-        with language_context(get_user_language(telegram_id)):
-            await _edit_loc(
-                query,
-                "{body}\n\n{prefix} {msg}",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=merged_kb,
-                body=body,
-                prefix=prefix,
-                msg=escape_md(msg),
-            )
-        return
-    if action != "refresh":
-        return
-    body, merged_kb = await build_status_dashboard_parts(telegram_id)
-    with language_context(get_user_language(telegram_id)):
-        await _edit_loc(
-            query,
-            body,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=merged_kb,
-        )
+    """Old cards: Refresh and Stop. A stop asks first (``taps/stopping.py``)."""
+    page = stopping.review if data == "status:stop" else daily.bot
+    await page(Tap(telegram_id, None, "run", query=query, message=query.message))
 
 
 async def _handle_wallet(query, data, telegram_id, context):
@@ -1189,60 +1144,11 @@ def _get_user_settings(telegram_id: int, context: CallbackContext) -> dict:
 
 
 async def _handle_mm_dashboard(query, data: str, telegram_id: int):
-    """Phase 3 callback dispatcher for the live MM dashboard.
-
-    ``mm:status:refresh`` re-renders the /mm_status snapshot in place.
-    ``mm:fills`` shows the most recent fills.
-    """
-    from src.nadobro.handlers.commands import build_mm_status_text, build_mm_fills_text
+    """``mm:fills``: the trades of the running bot. ``mm:status:refresh`` (old cards): the bot."""
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
-    if action == "status":
-        text, is_active = await run_blocking(build_mm_status_text, telegram_id)
-        body = escape_md(text)
-        markup = None
-        if is_active:
-            from src.nadobro.handlers.commands import _mm_dashboard_keyboard
-            markup = _mm_dashboard_keyboard()
-        await _edit_loc(
-            query,
-            f"📊 *MM Status*\n\n{body}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=markup,
-        )
-        return
-    if action == "fills":
-        text = await run_blocking(build_mm_fills_text, telegram_id, 10)
-        _, is_mm_active = await run_blocking(build_mm_status_text, telegram_id)
-        from src.nadobro.handlers.commands import _mm_dashboard_keyboard
-
-        markup = (
-            _mm_dashboard_keyboard()
-            if is_mm_active
-            else InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "📊 Refresh MM board",
-                            callback_data="mm:status:refresh",
-                        ),
-                    ],
-                    [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
-                ]
-            )
-        )
-        # Use a fenced block so the columnar fills render evenly.
-        await _edit_loc(
-            query,
-            f"```\n{text}\n```",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=markup,
-        )
-        return
-
-
-
-
+    page = daily.trades if action == "fills" else daily.bot
+    await page(Tap(telegram_id, None, "run", query=query, message=query.message))
 
 
 async def _handle_onboarding(query, data, telegram_id, context):

@@ -396,6 +396,17 @@ def start_refused(run: Run, reason: str, *, network: str, setup: str, detail: st
     )
 
 
+def not_read() -> Screen:
+    """Nadobro could not read its own records, so nothing may be said about a bot."""
+    return Screen(
+        kit.page(
+            say("**Your account could not be read**"),
+            say("It is not known now whether a bot is running. Nothing was changed."),
+        ),
+        kit.keyboard([button("Refresh", REFRESH_HOME)]),
+    )
+
+
 # ── stopping ────────────────────────────────────────────────────
 
 def _others_stay(coins: tuple[str, ...]) -> Optional[Html]:

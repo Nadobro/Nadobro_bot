@@ -32,7 +32,6 @@ from src.nadobro.handlers.keyboards import (
     trade_card_text_input_kb,
     trade_card_confirm_kb,
 )
-from src.nadobro.handlers.home_card import build_home_card_text_async
 from src.nadobro.handlers.network_guard import (
     active_network,
     network_unknown_message,
@@ -441,8 +440,10 @@ async def open_trade_card_from_callback(query, context: CallbackContext, telegra
 
 
 async def _render_home_on_card(query, telegram_id: int):
-    text = await build_home_card_text_async(telegram_id)
-    await _edit_message_safely(query, text, home_card_kb())
+    from src.nadobro.handlers.taps import daily
+    from src.nadobro.handlers.taps.router import Tap
+
+    await daily.home(Tap(telegram_id, None, "home", query=query, message=query.message))
 
 
 def _session_matches_query(session: dict, query, session_id: str) -> bool:
