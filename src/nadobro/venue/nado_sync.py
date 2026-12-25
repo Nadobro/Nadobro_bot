@@ -1529,8 +1529,9 @@ def _write_matches(
             session_id = _resolve_session_by_window(
                 user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
-            if session_id is not None and not _routed_by_the_bot(match, network) and _closes_what_others_hold(
+            if session_id is not None and not _routed_by_the_bot(match, network) and _is_the_users_own(
                 session_id, user_id, network, product_id, base_amount, _timestamp_or_now(match.get("timestamp")),
+                placed_elsewhere=_placed_elsewhere(match, network),
             ):
                 session_id = None
             if session_id is not None:
@@ -1883,20 +1884,40 @@ def _routed_by_the_bot(match: dict[str, Any], network: str) -> bool:
     return ours is not None and _builder_id_of(match) == ours
 
 
-def _closes_what_others_hold(
+def _placed_elsewhere(match: dict[str, Any], network: str) -> bool:
+    """Whether an order provably does not come from the bot: its mainnet orders carry our
+    builder id, except the price triggers of Reverse Grid, which look like the user's own.
+    False when it cannot be told."""
+    from src.nadobro.quant.user_analytics import our_builder_id
+
+    ours, theirs = our_builder_id(network), _builder_id_of(match)
+    if ours is None or theirs is None or theirs == ours:
+        return False
+    try:
+        appendix = int(str((match.get("order") or {}).get("appendix") or 0))
+    except ValueError:
+        return False
+    return not (appendix >> 12) & 3         # bits 12-13: the trigger type
+
+
+def _is_the_users_own(
     session_id: int, user_id: int, network: str, product_id: int, base: Decimal, ts: Any,
+    *, placed_elsewhere: bool,
 ) -> bool:
-    """Whether a fill of an order the bot knows nothing about takes down the position the
-    account holds beside a run: the user closing their own one on the Nado site. Booked to
-    the run it was a profit or an opposite position the run never had, and its SL was blind."""
+    """Whether a fill of an order the bot knows nothing about is a trade of the user's own
+    beside a run. Either it takes down the position the account holds there, or it was
+    ``placed_elsewhere`` and does anything but close what the run holds. Booked to the run
+    it was a profit, a loss or a position the run never had, and its SL and TP fired on it."""
     from src.nadobro.models.database import get_run_and_other_base_at
 
     try:
-        other = get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=ts)[1]
+        run, other = get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=ts)
     except Exception:  # policy: degrade-ok(unknown holding: attributed by its time, as before)
         logger.warning("holdings beside session %s unreadable", session_id, exc_info=True)
         return False
-    return other * base < 0 and abs(base) <= abs(other) * Decimal("1.01")
+    if other * base < 0 and abs(base) <= abs(other) * Decimal("1.01"):
+        return True
+    return placed_elsewhere and not (run * base < 0 and abs(base) <= abs(run) * Decimal("1.01"))
 
 
 def _is_first_fill_of_reduce_only(table: str, user_id: int, digest: str) -> bool:

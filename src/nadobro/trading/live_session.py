@@ -319,16 +319,21 @@ _OWN_CLOCK_SLACK_SECONDS = 5.0
 
 
 def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product_id: int, started_at) -> list:
-    """Fills on the run's product since it started whose ORDER is tagged as somebody
-    else's: opened by hand, by a copy mirror or by the Desk. The row's own ``source``
-    is no proof ('manual' is its default); an untagged fill, or one linked to this
-    run, is never returned. RAISES when unreadable."""
+    """Fills on the run's product since it started whose ORDER is somebody else's: tagged
+    as opened by hand, by a copy mirror or by the Desk, or untagged and without our builder
+    id, so placed on the Nado site. The row's own ``source`` is no proof ('manual' is its
+    default); an untagged fill of unknown origin, or one linked to this run, is never
+    returned. RAISES when unreadable."""
     from src.nadobro.db import query_all
+    from src.nadobro.quant.user_analytics import our_builder_id
+
+    ours = our_builder_id(network)
 
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     return query_all(
         f"""
-        SELECT t.order_digest, i.source, i.reduce_only, COALESCE(t.filled_at, t.created_at) AS at,
+        SELECT t.order_digest, COALESCE(i.source, 'manual') AS source, i.reduce_only,
+               COALESCE(t.filled_at, t.created_at) AS at,
                -- A hand limit close stores BUY/SELL.
                CASE WHEN LOWER(t.side) IN ('long', 'buy') THEN 'long' ELSE 'short' END AS side,
                COALESCE(t.order_type, '') ILIKE '%%close%%' AS close_row,
@@ -336,7 +341,7 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
                ABS(COALESCE(NULLIF(t.base_filled_x18, 0) / 1e18, NULLIF(t.fill_size, 0), t.size, 0)) AS base,
                COALESCE(NULLIF(t.fill_price, 0), t.price, 0) AS price
           FROM {table} t
-          JOIN LATERAL (
+          LEFT JOIN LATERAL (
                 SELECT oi.value->>'source' AS source,
                        oi.value->>'strategy_session_id' AS session_id,
                        oi.value->>'product_id' AS product_id,
@@ -352,19 +357,22 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
            AND COALESCE(t.filled_at, t.created_at) >= %s
            AND COALESCE(t.strategy_session_id, 0) <> %s
            AND (t.product_id = %s OR (COALESCE(t.product_id, 0) = 0 AND i.product_id = %s))
-           AND i.source = ANY(%s) AND i.session_id IS DISTINCT FROM %s
+           AND ((i.source = ANY(%s) AND i.session_id IS DISTINCT FROM %s)
+                OR (i IS NULL AND t.builder_id <> %s))
          ORDER BY COALESCE(t.filled_at, t.created_at), t.id
         """,
         (str(session_id), int(telegram_id), started_at, int(session_id), int(product_id), str(product_id),
-         list(_FOREIGN_SOURCES), str(session_id)),
+         list(_FOREIGN_SOURCES), str(session_id), ours),
     ) or []
 
 
 def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: int) -> float:
-    """Signed base of the fills whose ORDER is tagged with this run. The row's own
-    session is no proof: the sync also gives a run the untagged fills that merely fell
-    into its time window, such as a close made on the Nado site. RAISES when unreadable."""
+    """Signed base of the fills whose ORDER is tagged with this run, and of what the user
+    closed of it on the Nado site. The row's own session is no proof: the sync also gives a
+    run the untagged fills of unknown origin that merely fell into its time window. RAISES
+    when unreadable."""
     from src.nadobro.db import query_one
+    from src.nadobro.quant.user_analytics import our_builder_id
 
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     row = query_one(
@@ -387,15 +395,16 @@ def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: 
                            AND (t.status IN ('filled', 'closed', 'partially_filled')
                                 OR t.submission_idx IS NOT NULL)
                            AND COALESCE(t.product_id, 0) IN (0, %s)
-                           AND EXISTS (
+                           AND (EXISTS (
                                 SELECT 1 FROM order_intents oi
                                  WHERE oi.order_digest = t.order_digest
                                    AND oi.value->>'strategy_session_id' = %s)
+                                OR (t.strategy_session_id = %s AND t.builder_id <> %s))
                        ) f
                  GROUP BY f.order_digest
                ) o
         """,
-        (int(telegram_id), int(product_id), str(session_id)),
+        (int(telegram_id), int(product_id), str(session_id), int(session_id), our_builder_id(network)),
     )
     return _f((row or {}).get("base"))
 

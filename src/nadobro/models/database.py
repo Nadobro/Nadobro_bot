@@ -1169,14 +1169,20 @@ def get_mirror_funding_paid(mirror_id: int, network: str) -> float:
     negative). RAISES when it cannot be read: unknown is not zero.
 
     The venue charges the account's whole position, so a copy bears its share of it, which
-    leaves out what the user holds of the same coin. The share is taken on everything the
-    copy opened: a later partial close does not change what was already paid. A payment
-    without a position size counts in full, because dropping it would hide a cost."""
+    leaves out what the user holds of the same coin. When that holding is the bigger one on
+    the other side, the copy paid what the account received, and the other way round: the
+    account's side follows from the payment and its rate (above zero, a long pays). The
+    share is taken on everything the copy opened: a later partial close does not change what
+    was already paid. A payment without a position size counts in full, because dropping it
+    would hide a cost."""
     table = "funding_payments_testnet" if str(network).lower() == "testnet" else "funding_payments_mainnet"
     row = query_one(
-        f"""SELECT COALESCE(SUM(f.amount_x18 / 1e18 * COALESCE(LEAST(1, c.held * 1e18
-                       / NULLIF(ABS(f.balance_amount_x18), 0)), 1)), 0) AS paid
+        f"""SELECT COALESCE(SUM(f.amount_x18 / 1e18 * COALESCE(
+                       CASE WHEN c.dir * SIGN(f.amount_x18) * SIGN(COALESCE(f.rate_x18, 0)) < 0
+                            THEN -c.held * 1e18 / NULLIF(ABS(f.balance_amount_x18), 0)
+                            ELSE LEAST(1, c.held * 1e18 / NULLIF(ABS(f.balance_amount_x18), 0)) END, 1)), 0) AS paid
             FROM (SELECT p.user_id, p.product_id, p.opened_at, p.closed_at,
+                         CASE WHEN LOWER(p.side) IN ('long', 'buy') THEN 1 ELSE -1 END AS dir,
                          (CASE WHEN p.status = 'open' THEN COALESCE(p.size, 0) ELSE 0 END
                           + COALESCE(p.closed_size, 0))::numeric AS held
                   FROM copy_positions p JOIN copy_mirrors m ON m.id = p.mirror_id
@@ -1542,7 +1548,10 @@ def rollup_session_from_trades(session_id: int, network: str) -> dict:
     # every session read 0 cancels (audit 2026-09-27, A5). Merge instead: the row
     # count may RAISE the counter (non-engine paths record cancel rows), never
     # lower it. GREATEST in SQL so a concurrent increment is never lost.
-    stored = {k: v for k, v in totals.items() if k != "total_orders_cancelled"}
+    # The fills carry no funding: a run's comes from the venue's payments, which other
+    # code adds up. Their zero erased it, until that was read again or for good.
+    stored = {k: v for k, v in totals.items() if k != "total_orders_cancelled"
+              and (k != "total_funding_paid" or v)}
     try:
         update_strategy_session(int(session_id), stored)
     except Exception:
