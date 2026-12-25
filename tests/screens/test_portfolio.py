@@ -527,6 +527,14 @@ EVERY = {
     "network_refused": (lambda: pf.network_refused(network="mainnet", bot="Market Maker"), ["Market Maker", "Mainnet"]),
     "network_refused_orders": (lambda: pf.network_refused(network="mainnet"), ["Mainnet"]),
     "network_refused_flip": (lambda: pf.network_refused(network="mainnet", stopped=True), ["Mainnet"]),
+    "position_may_be_open": (lambda: pf.position_may_be_open(left="mainnet", markets=["BTC", "", "BTC", "ETH"]),
+                             ["Mainnet", "Testnet", "BTC", "ETH"]),
+    "position_may_be_open_where": (lambda: pf.position_may_be_open(left="testnet", markets=[""]), ["Mainnet", "Testnet"]),
+    "wallet_in_use": (lambda: pf.wallet_in_use(network="mainnet", reason="GRID <BTC>", again="wallet:revoke_steps"),
+                      ["Mainnet", "GRID"]),
+    "disconnecting": (lambda: pf.disconnecting(network="mainnet", address=WALLET), ["Mainnet", "0x7a3f…91c2"]),
+    "disconnected": (lambda: pf.disconnected(network="testnet", address=WALLET, still_live="ETH <open>"),
+                     ["Testnet", "0x7a3f…91c2", "ETH"]),
 }
 
 
@@ -549,7 +557,7 @@ def test_every_screen_in_every_language(lang, name):
 def test_every_function_is_in_the_language_test():
     screens = {"portfolio", "orders", "cancel_all", "history", "close_all", "close_all_working", "close_all_result", "more",
                "wallet", "disconnect", "language", "price_limit", "result_cards", "network", "network_working",
-               "network_refused"}
+               "network_refused", "position_may_be_open", "disconnecting", "disconnected", "wallet_in_use"}
     public = {n for n, f in vars(pf).items() if callable(f) and getattr(f, "__module__", "") == pf.__name__
               and str(getattr(f, "__annotations__", {}).get("return")) == "Screen"}
     assert public == screens

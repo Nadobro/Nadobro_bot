@@ -134,7 +134,7 @@ def test_a_failed_clear_is_tried_again_at_the_next_tap(monkeypatch):
 
     async def go():
         for _ in range(3):
-            await sr.leave_typed_confirms(ctx, 1, "nav:main")
+            await sr.leave_typed_confirms(ctx, 1)
 
     asyncio.run(go())
     assert len(calls) == 2 and not any(calls)

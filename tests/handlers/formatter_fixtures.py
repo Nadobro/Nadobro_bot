@@ -117,24 +117,6 @@ ALERTS = [
     {"id": 12, "product": "ETH", "kind": "price", "condition": "below", "target": 2900.0, "network": "mainnet"},
 ]
 
-WALLET_LINKED = {
-    "is_linked": True,
-    "network": "mainnet",
-    "active_address": "0x1111111111111111111111111111111111111111",
-    "linked_signer_address": "0x2222222222222222222222222222222222222222",
-    "current_signer": "0x2222222222222222222222222222222222222222",
-    "expected_signer": "0x2222222222222222222222222222222222222222",
-    "signer_verification": {"verified": True},
-    "verified": True,
-}
-
-WALLET_UNLINKED = {
-    "is_linked": False,
-    "network": "testnet",
-    "active_address": None,
-    "linked_signer_address": None,
-}
-
 STATUS_RUNNING = {
     "running": True,
     "strategy": "grid",
@@ -235,8 +217,6 @@ REFERRAL_EMPTY = {
     "referred_users": [],
 }
 
-SETTINGS = {"default_leverage": 5, "risk_profile": "balanced", "slippage": 0.5}
-
 TRADE_OK = {
     "success": True,
     "status": "filled",
@@ -321,37 +301,6 @@ BALANCE_MISSING = {"exists": False, "balances": {}}
 STRATEGY_CONF = {"notional_usd": 100.0, "spread_bp": 8, "interval_seconds": 60, "tp_pct": 1.5, "sl_pct": 0.75}
 
 
-def _network_switch_results():
-    from src.nadobro.strategy.network_switch import NetworkSwitchResult, SwitchItem
-
-    ok = NetworkSwitchResult(
-        True, "testnet", "mainnet",
-        items=(
-            SwitchItem("strategy", "stopped", label="grid", product="BTC"),
-            SwitchItem("desk_plan", "stopped", label="p1", product="ETH", warning="position_may_be_open"),
-            SwitchItem("copy_mirror", "kept", label="whale"),
-            SwitchItem("stop_loss_rule", "kept", product="SOL"),
-            SwitchItem("managed_agent", "kept"),
-        ),
-        wallet_address="0x1111111111111111111111111111111111111111",
-    )
-    refused = NetworkSwitchResult(
-        False, "testnet", "mainnet",
-        items=(
-            SwitchItem("strategy", "stopped", label="grid", product="BTC"),
-            SwitchItem("leftover_orders", "failed", label="rgrid", product="ETH",
-                       error="Could not confirm the order book is clear: rate limited"),
-            SwitchItem("desk_plan", "skipped", label="p3", product="SOL"),
-        ),
-        error="not_confirmed",
-    )
-    unlinked = NetworkSwitchResult(True, "mainnet", "testnet")
-    return ok, refused, unlinked
-
-
-NETWORK_SWITCH_OK, NETWORK_SWITCH_REFUSED, NETWORK_SWITCH_UNLINKED = _network_switch_results()
-
-
 # --------------------------------------------------------------------------
 # case registry — (case_id, formatter_name, args, kwargs)
 #
@@ -365,24 +314,17 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("alert_product_prompt", "fmt_alert_product_prompt", (), {}),
     ("close_all_confirm", "fmt_close_all_confirm", (), {}),
     ("dashboard_home", "fmt_dashboard_home", (), {}),
-    ("getting_started", "fmt_getting_started", (), {}),
-    ("help", "fmt_help", (), {}),
     ("home_header", "fmt_home_header", (), {}),
     ("managed_agent_disabled", "fmt_managed_agent_disabled", (), {}),
     ("managed_agent_enabled", "fmt_managed_agent_enabled", (), {}),
     ("managed_agent_globally_disabled", "fmt_managed_agent_globally_disabled", (), {}),
-    ("revoke_card", "fmt_revoke_card", (), {}),
     ("strategy_hub_intro", "fmt_strategy_hub_intro", (), {}),
-    ("wallet_balance_error", "fmt_wallet_balance_error", (), {}),
-    ("wallet_revoke_steps_card", "fmt_wallet_revoke_steps_card", (), {}),
 
-    # --- home / mode ---
+    # --- home ---
     ("home_command_center__mainnet", "fmt_home_command_center_card", ("mainnet", "$2,481.09"), {}),
     ("home_command_center__testnet", "fmt_home_command_center_card", ("testnet", "$0.00"), {}),
     ("home_command_center__updating", "fmt_home_command_center_card", ("mainnet", "updating…"), {}),
     ("home_command_center__na", "fmt_home_command_center_card", ("mainnet", "N/A"), {}),
-    ("mode_view__mainnet", "fmt_mode_view", ("mainnet",), {}),
-    ("mode_view__testnet", "fmt_mode_view", ("testnet",), {}),
 
     # --- positions / portfolio ---
     ("positions__empty", "fmt_positions", ([],), {}),
@@ -404,16 +346,9 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("alert_condition_prompt", "fmt_alert_condition_prompt", ("BTC",), {}),
     ("alert_target_prompt", "fmt_alert_target_prompt", ("BTC", "above", "95000"), {}),
 
-    # --- wallet ---
-    ("wallet_info__linked", "fmt_wallet_info", (WALLET_LINKED,), {}),
-    ("wallet_info__unlinked", "fmt_wallet_info", (WALLET_UNLINKED,), {}),
-    ("network_switch__switched", "fmt_network_switch_result", (NETWORK_SWITCH_OK,), {}),
-    ("network_switch__refused", "fmt_network_switch_result", (NETWORK_SWITCH_REFUSED,), {}),
-    ("network_switch__unlinked", "fmt_network_switch_result", (NETWORK_SWITCH_UNLINKED,), {}),
+    # --- balance ---
     ("balance__present", "fmt_balance", (BALANCE,), {"wallet_addr": "0x1111111111111111111111111111111111111111"}),
     ("balance__missing", "fmt_balance", (BALANCE_MISSING,), {}),
-    ("wallet_balance_card", "fmt_wallet_balance_card", (2481.09,), {}),
-    ("wallet_connect_card", "fmt_wallet_connect_card", ("0x" + "ab" * 32,), {}),
     ("ink_airdrop_card", "fmt_ink_airdrop_card", ("0x1111111111111111111111111111111111111111", Decimal("1234.5678")), {}),
 
     # --- trading results ---
@@ -441,7 +376,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("referral__empty", "fmt_referral_dashboard", (REFERRAL_EMPTY,), {}),
 
     # --- settings / misc ---
-    ("settings", "fmt_settings", (SETTINGS,), {}),
     ("managed_agent_status", "fmt_managed_agent_status", (True, True, "2026-08-31T18:00:00+00:00"), {}),
     ("bro_answer_card", "fmt_bro_answer_card", ("BTC funding is mildly positive on Nado right now.",), {"mode": "fast", "sources": ["nado-indexer"]}),
 

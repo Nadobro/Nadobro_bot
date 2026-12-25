@@ -27,6 +27,7 @@ settings:language_menu, home:mode (the switch review), wallet:view, wallet:revok
 from __future__ import annotations
 
 import hashlib
+import html
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional, Sequence, Union
@@ -604,14 +605,47 @@ def disconnect(*, network: str, address: str, stop_markets: Optional[Sequence[st
     )
 
 
-def language(*, current: str) -> Screen:
+def wallet_in_use(*, network: str, reason: str, again: str) -> Screen:
+    """The wallet cannot be connected or disconnected now. ``reason`` comes from the service that
+    refused, already in the user's language. ``again``: the button that tries once more."""
+    return Screen(
+        text_page(block(say("**Your wallet was not changed** · {network}", network=kit.network_name(network)),
+                        say("🔴 Needs you")), Html(html.escape(reason, quote=False))),
+        keyboard([button("Try again", again, BLUE)], [button("Home", HOME)]),
+    )
+
+
+def disconnecting(*, network: str, address: str) -> Screen:
+    return Screen(
+        block(say("**Disconnecting {wallet}** · {network}", wallet=kit.address(address),
+                  network=kit.network_name(network)), say("🟡 In progress")),
+        keyboard([button("Home", HOME)]),
+    )
+
+
+def disconnected(*, network: str, address: str, still_live: str = "") -> Screen:
+    """``still_live``: what the service says may still be open on that wallet, already in the
+    user's language."""
+    return Screen(
+        text_page(
+            say("**{wallet} is disconnected** · {network}", wallet=kit.address(address),
+                network=kit.network_name(network)),
+            Html(html.escape(still_live, quote=False)),
+            say("Nadobro has deleted its trading key. To switch it off on Nado too, open Settings, "
+                "1-Click Trading."),
+        ),
+        keyboard([button("Connect my Nado account", WALLET, BLUE)], [open_nado(network), button("Home", HOME)]),
+    )
+
+
+def language(*, current: str, back: str = MORE) -> Screen:
     picks = [pick(label, f"settings:language:{code}", chosen=code == current)
              for code, label in i18n.LANGUAGE_LABELS.items()]
     return Screen(
         text_page(say("**Nadobro writes to you in {language}**",
                       language=i18n.LANGUAGE_LABELS.get(current, current)),
                   say("Names like Market Maker and the words in result cards stay in English.")),
-        keyboard(*rows(picks, 2), [button("Back", MORE)]),
+        keyboard(*rows(picks, 2), [button("Back", back)]),
     )
 
 
@@ -746,4 +780,19 @@ def network_refused(*, network: str, bot: str = "", stopped: bool = False) -> Sc
         keyboard([button("Try again", f"x:pf:switchretry:{net(network)}", BLUE)],
                  [button("Open bot", OPEN_BOT) if bot and not stopped else button("Orders", ORDERS),
                   button("Home", HOME)]),
+    )
+
+
+def position_may_be_open(*, left: str, markets: Sequence[str]) -> Screen:
+    """The network has changed, and a position on ``left`` was not closed with its bot or plan."""
+    name, now = kit.network_name(left), kit.network_name(_other(left))
+    names = list(dict.fromkeys(m for m in markets if m))
+    return Screen(
+        text_page(
+            block(say("**You are on {network} now**", network=now), say("🔴 Needs you")),
+            say("A position in {markets} may still be open on {network}. Switch back to close it.",
+                markets=_and(names), network=name) if names else
+            say("A position may still be open on {network}. Switch back to close it.", network=name),
+        ),
+        keyboard([button("Home", HOME, BLUE)], [button("Network: {network}", "home:mode", network=now)]),
     )

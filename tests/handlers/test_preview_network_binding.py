@@ -32,7 +32,7 @@ Most scenarios run twice:
 The network changes in one of two ways:
 
 * ``Harness.switch`` goes through the REAL Execution Mode handler
-  (``mode:mainnet``), with only the venue teardown (``switch_network``) faked
+  (``mode:mainnet`` and its review), with only the venue teardown (``switch_network``) faked
   as a success. It is used for confirms the switch's own clean-up cannot reach
   (stateless buttons, which carry their network in ``callback_data``).
 * ``Harness.flip_elsewhere`` changes ``users.network_mode`` but leaves this
@@ -73,14 +73,20 @@ from src.nadobro.handlers import (  # noqa: E402
     strategy_handler,
     trade_card,
     vault_handler,  # noqa: F401
-    wallet_handler,  # noqa: F401
-    wallet_view,
 )
 from src.nadobro.handlers.keyboards import SIZE_PRESETS, trade_card_cb  # noqa: E402
 from src.nadobro.models.database import UserRow  # noqa: E402
 from src.nadobro.quant.vol_fee_estimator import estimate_vol_fees  # noqa: E402
 from src.nadobro.strategy import bot_runtime, network_switch, strategy_pending_input  # noqa: E402
-from src.nadobro.trading import copy_discovery, copy_service, text_trade_pending, trade_service  # noqa: E402
+from src.nadobro.notify import alert_service  # noqa: E402
+from src.nadobro.trading import (  # noqa: E402
+    copy_discovery,
+    copy_service,
+    desk_store,
+    stop_loss_service,
+    text_trade_pending,
+    trade_service,
+)
 from src.nadobro.core import user_rate_limit  # noqa: E402
 from src.nadobro.users import (  # noqa: E402
     admin_service,
@@ -90,7 +96,7 @@ from src.nadobro.users import (  # noqa: E402
     wallet_pending_flow,
 )
 from src.nadobro.vault import nlp_vault_service, vault_deposit_watch_service  # noqa: E402
-from src.nadobro.venue import product_catalog  # noqa: E402
+from src.nadobro.venue import nado_sync, product_catalog  # noqa: E402
 
 UID = 7_300_001
 CARD_MSG = 501  # the card / confirm message that every tap in a scenario edits
@@ -162,6 +168,10 @@ class _Message:
         self._screen.show(text, kwargs.get("reply_markup"))
         return _Message(self._screen, message_id=self._screen.next_message_id())
 
+    async def edit_text(self, text, **kwargs):
+        self._screen.show(text, kwargs.get("reply_markup"))
+        return self
+
 
 class _Query:
     def __init__(self, screen: Screen, data: str, *, message_id: int) -> None:
@@ -172,7 +182,7 @@ class _Query:
 
     async def edit_message_text(self, text, **kwargs):
         self._screen.show(text, kwargs.get("reply_markup"))
-        return True
+        return self.message
 
     async def edit_message_reply_markup(self, reply_markup=None, **_k):
         self._screen.show("", reply_markup)
@@ -422,7 +432,16 @@ class Harness:
         _swap(mp, strategy_pending_input, "load_strategy_pending_input", lambda *_a, **_k: None)
         _swap(mp, strategy_pending_input, "clear_strategy_pending_input", lambda *_a, **_k: None)
         _swap(mp, wallet_pending_flow, "clear_wallet_pending_flow", lambda *_a, **_k: None)
-        _swap(mp, wallet_view, "hydrate_wallet_flow_context", lambda *_a, **_k: False)
+        _swap(mp, wallet_pending_flow, "load_wallet_pending_flow", lambda _uid: None)
+
+        # Nothing runs on either network, as the review of a switch reads it.
+        _swap(mp, bot_runtime, "get_user_bot_state", lambda *_a, **_k: {})
+        mp.setattr(desk_store, "list_active_plans", lambda *_a: [])
+        mp.setattr(stop_loss_service, "list_active_stop_loss_rules", lambda *_a: [])
+        mp.setattr(copy_service, "get_user_copies", lambda *_a, **_k: [])
+        _swap(mp, nado_sync, "get_cached_snapshot", lambda *_a, **_k: None)
+        _swap(mp, alert_service, "get_user_alerts", lambda *_a: [])
+        _swap(mp, settings_service, "every_result_card", lambda *_a: True)
 
         # Money movers: spies. Nothing reaches the venue.
         trade_fail = lambda: {"success": False, "error": "guardrail spy (no venue)"}  # noqa: E731
@@ -510,10 +529,14 @@ class Harness:
         self._check(mark, f"message {text!r}")
 
     async def switch(self, target: str) -> None:
-        """Execution Mode -> ``target`` through the real mode handler."""
-        await self.tap(f"mode:{target}", message_id=MODE_MSG)
+        """The switch to ``target`` through its real review and button."""
+        await self.try_switch(target)
         if self.network != target:
             raise HarnessError(f"the Execution Mode switch to {target} did not happen: {self.screen.texts()[-1:]!r}")
+
+    async def try_switch(self, target: str, opened_by: str = "mode:") -> None:
+        await self.tap(f"{opened_by}{target}", message_id=MODE_MSG)
+        await self.tap(self.button("x:pf:switch:"), message_id=MODE_MSG)
 
     def flip_elsewhere(self, target: str) -> None:
         """``users.network_mode`` changes where this process's ``user_data``
@@ -1569,27 +1592,26 @@ def _refuse_switches(h: Harness, monkeypatch, *, error: str) -> None:
     _swap(monkeypatch, network_switch, "switch_network", _refused)
 
 
+# What waits for typed text ends with every button, so also with the one that opens the review.
+_TYPED = ("pending_text_trade", "pending_text_close_all", "vault_pending_amount")
+
+
 @pytest.mark.parametrize("error", [network_switch.ERR_NOT_CONFIRMED, network_switch.ERR_FLIP_FAILED])
-@pytest.mark.parametrize("key", _SWITCH_CLEARS)
+@pytest.mark.parametrize("key", [k for k in _SWITCH_CLEARS if k not in _TYPED])
 def test_refused_network_switch_keeps_every_preview(h, monkeypatch, key, error):
     """A refused switch leaves the user on the network their previews were
-    built on, so they are still valid: nothing may be cleared, in memory or
-    in bot_state."""
+    built on, so they are still valid."""
     _refuse_switches(h, monkeypatch, error=error)
     h.ctx.user_data[key] = {"network": TESTNET, "sentinel": True}
-    h.bot_state[f"text_trade_pending:{UID}"] = {"network": TESTNET, "product": "BTC"}
-    asyncio.run(h.tap(f"mode:{MAINNET}", message_id=MODE_MSG))
+    asyncio.run(h.try_switch(MAINNET))
     assert h.network == TESTNET, "the refused switch must not change the network"
     assert h.ctx.user_data.get(key) == {"network": TESTNET, "sentinel": True}, f"{key} was cleared by a refused switch"
-    assert f"text_trade_pending:{UID}" in h.bot_state, "a refused switch cleared a persisted preview"
 
 
 def test_switch_to_the_already_active_network_keeps_previews(h):
     h.ctx.user_data[trade_card.TRADE_CARD_SESSION_KEY] = {"network": TESTNET, "sentinel": True}
-    h.bot_state[f"text_trade_pending:{UID}"] = {"network": TESTNET, "product": "BTC"}
     asyncio.run(h.tap(f"mode:{TESTNET}", message_id=MODE_MSG))
     assert h.ctx.user_data.get(trade_card.TRADE_CARD_SESSION_KEY) == {"network": TESTNET, "sentinel": True}
-    assert f"text_trade_pending:{UID}" in h.bot_state
 
 
 def test_trade_card_still_confirms_on_its_network_after_a_refused_switch(h, monkeypatch):
@@ -1600,7 +1622,7 @@ def test_trade_card_still_confirms_on_its_network_after_a_refused_switch(h, monk
     async def scenario() -> None:
         sid = await _card_to(h, order_type="market")
         confirm = h.button(trade_card_cb(sid, "confirm"))
-        await h.tap(f"mode:{MAINNET}", message_id=MODE_MSG)
+        await h.try_switch(MAINNET)
         await h.tap(confirm)
 
     asyncio.run(scenario())
@@ -1616,11 +1638,11 @@ def test_wallet_network_switch_clears_previews_only_when_it_switches(h, monkeypa
     for key in (trade_card.TRADE_CARD_SESSION_KEY, "vol_fee_quote", "pending_text_trade"):
         h.ctx.user_data[key] = {"network": TESTNET}
     h.bot_state[f"text_trade_pending:{UID}"] = {"network": TESTNET, "product": "BTC"}
-    asyncio.run(h.tap(f"wallet:network:{MAINNET}", message_id=MODE_MSG))
+    asyncio.run(h.try_switch(MAINNET, "wallet:network:"))
     assert h.network == (MAINNET if switched else TESTNET)
-    for key in (trade_card.TRADE_CARD_SESSION_KEY, "vol_fee_quote", "pending_text_trade"):
+    for key in (trade_card.TRADE_CARD_SESSION_KEY, "vol_fee_quote"):
         assert (key in h.ctx.user_data) is (not switched), key
-    assert (f"text_trade_pending:{UID}" in h.bot_state) is (not switched)
+    assert "pending_text_trade" not in h.ctx.user_data and not h.bot_state, "a button ends a typed confirm"
 
 
 # --------------------------------------------------------------------------- #

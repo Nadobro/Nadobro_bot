@@ -245,6 +245,12 @@ EVERY = [
     (lambda: start.help_screen(support_url="https://example.com"),
      ["long ETH $1000 10x sl 3920", "$1000", "$100", "sl", "tp", "/stop", "/stop_all"]),
     (lambda: start.help_screen(connected=False), ["/stop_all"]),
+    (lambda: start.checking(network="mainnet", address=WALLET), ["Mainnet", "0x7a3f…91c2"]),
+    (lambda: start.key_expired(network="testnet"), ["Testnet"]),
+    (start.key_removed, []),
+    (start.key_left_in_chat, []),
+    (start.other_account_stopped, []),
+    (lambda: start.replaced_by_another_account(network="mainnet"), ["Mainnet"]),
 ]
 
 
@@ -258,7 +264,7 @@ def test_every_language_shows_every_value(lang, make, values):
     assert not [v for v in values if v not in screen.plain]
     text_of(screen)  # only tags the design knows
     assert not re.search(r"\*\*|`|\{", html.unescape(screen.text))
-    for row in screen.keyboard.inline_keyboard:
+    for row in (screen.keyboard.inline_keyboard if screen.keyboard else []):
         for b in row:
             assert len((b.callback_data or "").encode()) <= 64
 

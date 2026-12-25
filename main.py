@@ -214,7 +214,7 @@ def setup_bot():
     from src.nadobro.config import BOT_USERNAME
     from src.nadobro.handlers.commands import (
         cmd_start, cmd_help, cmd_status, cmd_ops, cmd_stop_all, cmd_revoke,
-        cmd_mm_status, cmd_mm_fills, cmd_airdrop,
+        cmd_mm_status, cmd_mm_fills, cmd_airdrop, cmd_portfolio, cmd_trade,
     )
     from src.nadobro.handlers.managed_agent import cmd_agent_on, cmd_agent_off, cmd_agent_status
     from src.nadobro.handlers.brief_commands import cmd_market_news, cmd_morning_brief
@@ -319,6 +319,8 @@ def setup_bot():
     app.add_handler(CommandHandler("start", with_user_serialized(cmd_start)))
     app.add_handler(CommandHandler("help", with_user_serialized(cmd_help)))
     app.add_handler(CommandHandler("status", with_user_serialized(cmd_status)))
+    app.add_handler(CommandHandler("portfolio", with_user_serialized(cmd_portfolio)))
+    app.add_handler(CommandHandler("trade", with_user_serialized(cmd_trade)))
     app.add_handler(CommandHandler("ops", with_user_serialized(cmd_ops)))
     app.add_handler(CommandHandler("stop_all", with_user_serialized(cmd_stop_all)))
     app.add_handler(CommandHandler("revoke", with_user_serialized(cmd_revoke)))
@@ -576,24 +578,9 @@ async def run_bot():
     except Exception:
         logger.warning("Could not signal boot stand-down complete to the SLTP safety poll", exc_info=True)
 
-    from telegram import BotCommand
-    await bot_app.bot.set_my_commands([
-        BotCommand("start", "Open your home dashboard"),
-        BotCommand("help", "Guide and examples"),
-        BotCommand("desk", "Talk out a trade, then confirm"),
-        BotCommand("status", "Bot and strategy status"),
-        BotCommand("ops", "Order flow and diagnostics"),
-        BotCommand("brief", "Your morning market brief"),
-        BotCommand("news", "Latest market news"),
-        BotCommand("airdrop", "Check your Ink airdrop allocation"),
-        BotCommand("mm_status", "Live market-making dashboard"),
-        BotCommand("mm_fills", "Recent MM fills"),
-        BotCommand("stop_all", "Stop strategies and flatten bot exposure"),
-        BotCommand("revoke", "Revoke your 1CT signer"),
-        BotCommand("agent_on", "Turn on managed AI"),
-        BotCommand("agent_off", "Turn off managed AI"),
-        BotCommand("agent_status", "Check managed AI"),
-    ])
+    from src.nadobro.handlers.commands import set_command_menu
+
+    await set_command_menu(bot_app.bot)
     logger.info("Bot commands registered in Menu")
 
     try:

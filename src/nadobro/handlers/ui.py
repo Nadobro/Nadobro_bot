@@ -278,8 +278,8 @@ def toast_for(data: str) -> str | None:
         return "Starting strategy…"
     if data == "strategy:stop":
         return "Stopping strategy…"
-    if pre("mode:"):
-        return "Switching mode…"
+    if pre("x:pf:switch"):
+        return "Switching network…"
     if data in ("refer:claim", "refer:autogen"):
         return "Claiming your code…"
     if pre("alert:del:"):

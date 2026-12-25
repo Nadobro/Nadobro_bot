@@ -5,50 +5,46 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode, ChatAction
-from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, _ACTIVE_LANG
+from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.formatters import (
     escape_md, fmt_alert_menu_intro, fmt_alert_product_prompt, fmt_alert_target_prompt,
-    fmt_close_all_confirm, fmt_dashboard_home, fmt_mode_view, fmt_positions,
+    fmt_close_all_confirm, fmt_positions,
     fmt_trade_preview, fmt_trade_result,
-    fmt_wallet_balance_card, fmt_wallet_balance_error, fmt_wallet_connect_card,
-    fmt_wallet_info, fmt_alerts, fmt_portfolio, fmt_wallet_revoke_steps_card, fmt_network_switch_result,
-    fmt_settings, fmt_help, fmt_price, fmt_points_dashboard,
+    fmt_alerts, fmt_portfolio,
+    fmt_price, fmt_points_dashboard,
     fmt_trade_history, fmt_analytics, fmt_strategy_hub_intro,
-    fmt_referral_dashboard, fmt_getting_started,
+    fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
     persistent_menu_kb, trade_product_kb, trade_size_kb, trade_leverage_kb,
-    trade_confirm_kb, positions_kb, wallet_kb, wallet_kb_not_linked, wallet_revoke_confirm_kb, alerts_kb,
-    alert_product_kb, alert_condition_kb, alert_delete_kb, settings_kb, settings_leverage_kb,
-    settings_slippage_kb, settings_language_kb, close_product_kb, confirm_close_all_kb, back_kb,
-    risk_profile_kb, strategy_hub_kb, strategy_action_kb, strategy_product_picker_kb,
-    onboarding_language_kb,
+    trade_confirm_kb, positions_kb, alerts_kb,
+    alert_product_kb, alert_condition_kb, alert_delete_kb,
+    close_product_kb, confirm_close_all_kb, back_kb,
+    strategy_hub_kb, strategy_action_kb, strategy_product_picker_kb,
     referral_kb,
-    mode_kb,     home_card_kb, status_kb, portfolio_analytics_kb,
-    onboarding_accept_tos_kb, getting_started_kb,
+    home_card_kb, status_kb, portfolio_analytics_kb,
     copy_hub_kb, copy_trader_preview_kb, copy_budget_kb, copy_risk_kb,
     copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_admin_menu_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
-from src.nadobro.handlers.taps.router import route
+from src.nadobro.handlers.taps import account, start
+from src.nadobro.handlers.taps.router import Tap, route
 from src.nadobro.handlers.trade_card import handle_trade_card_callback, open_trade_card_from_callback
 from src.nadobro.handlers.render_utils import plain_text_fallback
-from src.nadobro.handlers.wallet_view import build_wallet_view_payload
 from src.nadobro.handlers.home_card import (
     build_home_card_text_async,
     build_positions_view,
 )
 from src.nadobro.handlers.commands import build_status_dashboard_parts
 from src.nadobro.handlers.state_reset import (
-    clear_pending_user_state, clear_state_after_network_switch, leave_strategy_prompt,
+    clear_pending_user_state, leave_strategy_prompt,
     leave_typed_confirms, leave_typed_prompts,
 )
 from src.nadobro.handlers.network_guard import active_network, network_of, refuse_query, same_network, unbind_cb
 from src.nadobro.users.user_service import (
-    get_or_create_user, get_user_nado_client, get_user_readonly_client, get_user_wallet_info,
-    get_user, remove_user_private_key, ensure_active_wallet_ready, update_user_language,
+    get_or_create_user, get_user_nado_client, get_user_readonly_client,
+    get_user, ensure_active_wallet_ready,
 )
-from src.nadobro.strategy.network_switch import switch_network
 from src.nadobro.trading.trade_service import (
     execute_market_order, execute_limit_order, close_position,
     close_all_positions, get_trade_history, get_trade_analytics,
@@ -56,7 +52,7 @@ from src.nadobro.trading.trade_service import (
 from src.nadobro.notify.alert_service import create_alert, get_user_alerts, delete_alert
 from src.nadobro.users.admin_service import is_trading_paused, is_admin
 from src.nadobro.strategy.bot_runtime import stop_user_bot, get_user_bot_status
-from src.nadobro.users.settings_service import get_user_settings, update_user_settings
+from src.nadobro.users.settings_service import get_user_settings
 from src.nadobro.users.points_service import (
     get_points_dashboard,
     relay_option_reply_to_lowiqpts,
@@ -71,14 +67,6 @@ from src.nadobro.users.referral_service import (
     MIN_CODE_LEN,
 )
 from src.nadobro.strategy.strategy_pending_input import persist_strategy_pending_input
-from src.nadobro.users.onboarding_service import (
-    get_resume_step,
-    evaluate_readiness,
-    set_new_onboarding_language,
-    set_new_onboarding_tos_accepted,
-    is_new_onboarding_complete,
-    get_new_onboarding_state,
-)
 from src.nadobro.config import (
     PRODUCTS,
     get_dn_pair,
@@ -238,12 +226,12 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
         fire_and_forget(_send_typing(query))
         leave_typed_prompts(context, data)
         await leave_strategy_prompt(context, telegram_id)
-        await leave_typed_confirms(context, telegram_id, data)
+        await leave_typed_confirms(context, telegram_id)
 
         if data.startswith("x:") and await route(update, context, query, data, telegram_id):
             pass
-        elif data.startswith("onb:"):
-            await _handle_onb_new(query, data, telegram_id, context)
+        elif await account.opens(Tap(telegram_id, context, "account", (), query, query.message), data):
+            pass
         elif data.startswith("vault:"):
             from src.nadobro.handlers.vault_handler import handle_vault_callback
 
@@ -256,8 +244,6 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
             await _handle_nav(query, data, telegram_id, context)
         elif data.startswith("card:trade:"):
             await handle_trade_card_callback(update, context, telegram_id, data)
-        elif data.startswith("onboarding:"):
-            await _handle_onboarding(query, data, telegram_id, context)
         elif data.startswith("trade:"):
             await _handle_trade(query, data, telegram_id, context)
         elif data.startswith("product:"):
@@ -277,16 +263,12 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
             await _handle_portfolio(query, data, telegram_id)
         elif data.startswith("status:"):
             await _handle_status_callback(query, data, telegram_id)
-        elif data.startswith("wallet:"):
-            await _handle_wallet(query, data, telegram_id, context)
         elif data.startswith("points:"):
             await _handle_points(query, data, telegram_id, context)
         elif data.startswith("refer:"):
             await _handle_referrals(query, data, telegram_id, context)
         elif data.startswith("alert:"):
             await _handle_alert(query, data, telegram_id, context)
-        elif data.startswith("settings:"):
-            await _handle_settings(query, data, telegram_id, context)
         elif data.startswith("strategy:"):
             await _handle_strategy(query, data, context, telegram_id)
         elif data.startswith("copy:"):
@@ -297,18 +279,6 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
             from src.nadobro.handlers.desk_handler import handle_desk_callback
 
             await handle_desk_callback(query, data, telegram_id, context)
-        elif data == "home:mode":
-            user = get_user(telegram_id)
-            current_network = user.network_mode.value if user else "testnet"
-            network_label = "🧪 TESTNET" if current_network == "testnet" else "🌐 MAINNET"
-            await _edit_loc(query,
-                "🌐 *Execution Mode Control*\n\nCurrent Mode: *{label}*\n\nSwitch mode below:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=mode_kb(current_network),
-                label=escape_md(network_label),
-            )
-        elif data.startswith("mode:"):
-            await _handle_mode(query, data, telegram_id, context)
         elif data.startswith("mm:"):
             await _handle_mm_dashboard(query, data, telegram_id)
         else:
@@ -344,104 +314,13 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
         log_slow("callback.total", threshold_ms=800.0, started_at=started)
 
 
-# New onboarding (language → ToS) message text
-_ONB_WELCOME_LANG_MSG = """Step 1 of 2 · Language
-
-Welcome to Nadobro 👋
-
-Trade perps on Nado straight from Telegram. Type the trade, tap to confirm, done. Automation, portfolio, and AI are all here too.
-
-Pick your language:"""
-
-_ONB_WELCOME_CARD = """Step 2 of 2 · Accept terms
-
-🔥 You're in.
-
-Tapping *"Let's Get It"* means you're good with the Terms of Use & Privacy Policy.
-
-🔐 How it works:
-We spin up a secure 1CT signing key for your account. Your main wallet keys are never touched. Revoke whenever you want.
-
-Ready?"""
-
-async def _handle_onb_new(query, data, telegram_id, context):
-    if data == "onb:accept_tos":
-        set_new_onboarding_tos_accepted(telegram_id)
-        await _edit_loc(
-            query,
-            fmt_getting_started(),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=getting_started_kb(),
-        )
-        return
-    if data.startswith("onb:lang:"):
-        parts = data.split(":")
-        if len(parts) < 3:
-            return
-        lang = parts[2]
-        set_new_onboarding_language(telegram_id, lang)
-        update_user_language(telegram_id, lang, source="onboarding")
-        _ACTIVE_LANG.set(lang)
-        await _edit_loc(query, _ONB_WELCOME_CARD,
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=onboarding_accept_tos_kb(),
-        )
-
-
 async def _show_dashboard(query, telegram_id):
+    if await start.not_connected(Tap(telegram_id, None, "start", query=query, message=query.message)):
+        return
     await _edit_loc(query, await build_home_card_text_async(telegram_id),
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=home_card_kb(),
     )
-
-
-async def _handle_mode(query, data, telegram_id, context=None):
-    parts = data.split(":")
-    target_network = parts[1] if len(parts) > 1 else ""
-    if target_network not in ("testnet", "mainnet"):
-        return
-
-    user = await run_blocking(get_user, telegram_id)
-    current_network = user.network_mode.value if user else "testnet"
-
-    if target_network == current_network:
-        network_label = "🧪 TESTNET" if current_network == "testnet" else "🌐 MAINNET"
-        try:
-            await _edit_loc(query,
-                "🌐 *Execution Mode Control*\n\nAlready on *{label}*\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=mode_kb(current_network),
-                label=escape_md(network_label),
-            )
-        except BadRequest as e:
-            if "Message is not modified" not in str(e):
-                raise
-        return
-
-    # Fail-closed: stops what is live on the network being left and flips only
-    # once all of it is confirmed stopped (strategy/network_switch.py).
-    result = await run_blocking(switch_network, telegram_id, target_network)
-    result_msg = fmt_network_switch_result(result)
-    if result.switched:
-        # A mode switch invalidates every in-flight preview (trade card, text
-        # trade / close-all, fee consent, ...). Hygiene only: each confirm is
-        # also bound to its network at confirm time (network_guard.py).
-        await clear_state_after_network_switch(context, telegram_id)
-        network_label = "🧪 TESTNET" if target_network == "testnet" else "🌐 MAINNET"
-        await _edit_loc(query,
-            "✅ *Switched to {label}*\n\n{msg}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=mode_kb(target_network),
-            label=escape_md(network_label),
-            msg=result_msg,
-        )
-    else:
-        await _edit_loc(query,
-            "❌ {msg}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=mode_kb(current_network),
-            msg=result_msg,
-        )
 
 
 async def _handle_nav(query, data, telegram_id, context=None):
@@ -464,38 +343,8 @@ async def _handle_nav(query, data, telegram_id, context=None):
 
     if target in ("main", "refresh"):
         await _show_dashboard(query, telegram_id)
-    elif target == "help":
-        try:
-            await _edit_loc(query, fmt_help(),
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=back_kb(),
-            )
-        except BadRequest as e:
-            if "Message is not modified" in str(e):
-                return
-            raise
-    elif target == "quick_start":
-        await _handle_onboarding(query, "onboarding:resume", telegram_id, context)
-    elif target == "mode":
-        user = await run_blocking(get_user, telegram_id)
-        current_network = user.network_mode.value if user else "testnet"
-        network_label = "🧪 TESTNET" if current_network == "testnet" else "🌐 MAINNET"
-        await _edit_loc(query,
-            "🌐 *Execution Mode Control*\n\nCurrent Mode: *{label}*\n\nSwitch mode below:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=mode_kb(current_network),
-            label=escape_md(network_label),
-        )
     elif target == "trade" and context is not None:
-        if not is_new_onboarding_complete(telegram_id):
-            await _edit_loc(query,
-                "⚠️ Complete setup first \\(language \\+ accept terms\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("▶ Complete setup", callback_data="onboarding:resume")],
-                    [InlineKeyboardButton("Exit", callback_data="nav:main")],
-                ]),
-            )
+        if await start.not_connected(Tap(telegram_id, context, "start", query=query, message=query.message)):
             return
         if await open_trade_card_from_callback(query, context, telegram_id):
             return
@@ -523,12 +372,8 @@ async def _handle_nav(query, data, telegram_id, context=None):
         await _handle_copy(query, target, context, telegram_id)
     elif target.startswith("bro:"):
         await _handle_bro(query, target, telegram_id, context)
-    elif target.startswith("settings:"):
-        await _handle_settings(query, target, telegram_id, context)
     elif target.startswith("alert:"):
         await _handle_alert(query, target, telegram_id, context)
-    elif target.startswith("wallet:"):
-        await _handle_wallet(query, target, telegram_id, context)
     elif target.startswith("portfolio:"):
         await _handle_portfolio(query, target, telegram_id)
     elif target.startswith("refer:"):
@@ -1018,15 +863,6 @@ async def _handle_status_callback(query, data: str, telegram_id: int):
         )
 
 
-async def _handle_wallet(query, data, telegram_id, context):
-    """Shim: the wallet domain lives in wallet_handler.py (lazy import avoids a cycle)."""
-    from src.nadobro.handlers.wallet_handler import _handle_wallet as _impl
-
-    return await _impl(query, data, telegram_id, context)
-
-
-
-
 async def _handle_points(query, data, telegram_id, context):
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else "view"
@@ -1124,15 +960,6 @@ async def _handle_points(query, data, telegram_id, context):
 async def _handle_alert(query, data, telegram_id, context):
     """Shim: the alerts domain lives in alerts_handler.py (lazy import avoids a cycle)."""
     from src.nadobro.handlers.alerts_handler import _handle_alert as _impl
-
-    return await _impl(query, data, telegram_id, context)
-
-
-
-
-async def _handle_settings(query, data, telegram_id, context):
-    """Shim: the settings domain lives in settings_handler.py (lazy import avoids a cycle)."""
-    from src.nadobro.handlers.settings_handler import _handle_settings as _impl
 
     return await _impl(query, data, telegram_id, context)
 
@@ -1243,30 +1070,6 @@ async def _handle_mm_dashboard(query, data: str, telegram_id: int):
 
 
 
-
-
-async def _handle_onboarding(query, data, telegram_id, context):
-    """Resume new onboarding (language → ToS). Only handles onboarding:resume."""
-    parts = data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
-    if action != "resume":
-        return
-    if is_new_onboarding_complete(telegram_id):
-        await _show_dashboard(query, telegram_id)
-        return
-    state = get_new_onboarding_state(telegram_id)
-    if not state.get("language"):
-        await _edit_loc(query, 
-            _ONB_WELCOME_LANG_MSG,
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=onboarding_language_kb(),
-        )
-    else:
-        await _edit_loc(query, 
-            _ONB_WELCOME_CARD,
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=onboarding_accept_tos_kb(),
-        )
 
 
 async def _delete_message_later(query, chat_id: int, message_id: int, delay_seconds: int = 30):
