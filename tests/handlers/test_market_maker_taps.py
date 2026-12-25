@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from src.nadobro.strategy.market_maker import engine_settings
 from src.nadobro.users import settings_service, user_service
 
 MODES = ("grid", "mid", "rgrid", "dgrid")
+CHAT = messages._handle_managed_agent_message       # the harness puts a stand-in there
 
 
 class Nado:
@@ -506,10 +508,32 @@ def test_an_old_coin_button_chooses_the_coin_and_an_unknown_one_nothing(app):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_a_number_typed_for_an_old_setting_is_not_saved(app, mode):
+def test_a_number_typed_for_an_old_setting_opens_the_new_card_and_is_not_saved(app, mode):
     """The harness keeps settings of its own, so a save would go there too."""
     app.mp.setattr(messages, "update_user_settings", lambda *_a: pytest.fail("saved"))
-    before = dict(app.kv)
+    before = replace(app.record, mode=mode)
     app.h.ctx.user_data["pending_strategy_input"] = {"strategy": mode, "field": "sl_pct", "section": "risk"}
-    asyncio.run(app.h.say("7"))
+    app.say("7")
+    assert app.record == before and "pending_strategy_input" not in app.h.ctx.user_data
+    assert f"Market Maker · {mm.MODES[mode]}" in app.text
+
+
+def test_a_sentence_typed_for_an_old_setting_is_read_as_a_sentence(app):
+    app.h.ctx.user_data["pending_strategy_input"] = {"strategy": "grid", "field": "sl_pct", "section": "risk"}
+    before = dict(app.kv)
+    app.say("how is btc today")
     assert app.kv == before and "pending_strategy_input" not in app.h.ctx.user_data
+    assert "Market Maker" not in app.text
+
+
+def test_the_card_offered_in_the_chat_opens_with_its_mode_and_coin(app):
+    async def turn(**_k):
+        return {"handled": True, "response": "Here is the start card.", "route": "strategy_start_card",
+                "strategy": "dgrid", "product": "ETH"}
+    app.mp.setattr(messages, "_handle_managed_agent_message", CHAT)
+    app.mp.setattr(messages, "is_managed_agent_enabled", lambda *_a: True)
+    app.mp.setattr(messages, "handle_managed_agent_turn", turn)
+    app.say("run dgrid ETH")
+    app.tap(app.buttons["▶ Open start card"])
+    assert (app.record.mode, app.record.coin) == ("dgrid", "ETH") and "Market Maker" in app.text
+    assert app.starts == []

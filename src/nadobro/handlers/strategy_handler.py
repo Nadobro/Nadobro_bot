@@ -25,6 +25,8 @@ from src.nadobro.handlers.network_guard import (
     same_network,
     unbind_cb,
 )
+from src.nadobro.handlers.taps import market_maker
+from src.nadobro.handlers.taps.router import Tap
 from src.nadobro.strategy.bot_runtime import stop_user_bot, get_user_bot_status
 from src.nadobro.users.onboarding_service import is_new_onboarding_complete
 from src.nadobro.core.perf import timed_metric
@@ -35,7 +37,7 @@ from src.nadobro.users.settings_service import (
 )
 from src.nadobro.strategy.market_maker_plan import needed_balance
 from src.nadobro.strategy.strategy_pending_input import persist_strategy_pending_input
-from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS, sl_tp_field
+from src.nadobro.strategy.strategy_registry import MARKET_MAKING_STRATEGIES, SL_LIMITS, TP_LIMITS, sl_tp_field
 from src.nadobro.users.user_service import get_user_readonly_client, get_user_wallet_info, get_user, ensure_active_wallet_ready
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
@@ -666,6 +668,13 @@ async def _handle_strategy(query, data, context, telegram_id):
     action = parts[1] if len(parts) > 1 else ""
     strategy_id = parts[2] if len(parts) > 2 else ""
 
+    if strategy_id in MARKET_MAKING_STRATEGIES:
+        # The four former start cards are one now. Their buttons still arrive from old messages.
+        named = unbind_cb(data)[0].split(":")
+        coin = named[3] if action in ("pair", "start", "startok") and len(named) > 3 else ""
+        await market_maker.old_button(
+            Tap(telegram_id, context, "mm", query=query, message=query.message), action, strategy_id, coin)
+        return
     if action == "volmarket" and len(parts) >= 4:
         # Volume is now spot-only — coerce any legacy ``perp`` selection to spot
         # and refresh the preview so cached menus reconverge.

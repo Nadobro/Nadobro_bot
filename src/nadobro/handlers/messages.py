@@ -56,7 +56,8 @@ from src.nadobro.handlers.state_reset import (
     pause_trade_card_input,
 )
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
-from src.nadobro.handlers.taps.router import typed
+from src.nadobro.handlers.taps import market_maker
+from src.nadobro.handlers.taps.router import Tap, typed
 from src.nadobro.handlers.wallet_view import (
     build_wallet_view_payload,
     hydrate_wallet_flow_context,
@@ -74,7 +75,7 @@ from src.nadobro.strategy.strategy_pending_input import (
     clear_strategy_pending_input,
     load_strategy_pending_input,
 )
-from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS, sl_tp_field
+from src.nadobro.strategy.strategy_registry import MARKET_MAKING_STRATEGIES, SL_LIMITS, TP_LIMITS
 from src.nadobro.users.wallet_handover import detach_previous_accounts, read_signer_registration
 from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 from src.nadobro.users.referral_service import (
@@ -1841,53 +1842,20 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         return False
 
     strategy = pending.get("strategy")
-    field = sl_tp_field(strategy, pending.get("field"))
+    field = pending.get("field")
     section = pending.get("section")
-    supported = ("grid", "rgrid", "dgrid", "mid", "dn", "vol")
-    supported_fields = (
-        "notional_usd", "spread_bp", "interval_seconds", "tp_pct", "sl_pct",
-        "levels",
-        "cycle_notional_usd", "session_notional_cap_usd", "inventory_soft_limit_usd",
-        # Mid Risk custom inputs. Without the hard limit and budget here, the
-        # "Custom Hard" / "Custom Budget" buttons opened a pending input whose
-        # typed reply was rejected, the pending state cleared, and the number
-        # fell through to the LOWIQPTS points relay (same class of bug as DN).
-        "inventory_hard_limit_usd", "expected_budget_usd",
-        "min_spread_bp", "max_spread_bp",
-        "dgrid_trend_on_variance_ratio", "dgrid_range_on_variance_ratio",
-        "dgrid_spread_bp", "dgrid_min_spread_bp",
-        "dgrid_short_window_points", "dgrid_long_window_points",
-        "grid_reset_threshold_pct",
-        "rgrid_spread_bp", "rgrid_stop_loss_pct", "rgrid_take_profit_pct",
-        "rgrid_reset_threshold_pct", "rgrid_discretion",
-        # Trigger Reverse Grid exits (percent of price; 0 = auto = 2 x step) and the
-        # D-Grid regime knobs the engine reads live (drift %, flip confirm ticks).
-        "rgrid_stop_pct", "rgrid_trail_pct",
-        "dgrid_trend_drift_pct", "dgrid_flip_confirm_ticks",
-        # Mid Mode accepts directional_bias as a continuous float in [-1, +1].
-        "directional_bias",
-        # MM/grid leverage (position size = margin × leverage).
-        "mm_leverage_override",
-        # MM run duration in minutes (participation/TWAP).
-        "mm_duration_minutes",
-        # TWAP fast-move pause threshold (bp/cycle; 0 = off).
-        "twap_pause_move_bp",
-        # Volume Bot (spot) custom inputs.
-        "session_margin_usd", "target_volume_usd",
-        # Delta Neutral (engine v2) custom inputs. Without these here, the DN
-        # custom-size/hold/cycles reply was rejected, the pending state cleared,
-        # and the typed number fell through to the LOWIQPTS points relay.
-        "fixed_margin_usd", "dn_hold_seconds", "dn_cycles",
-    )
-    if strategy not in supported or field not in supported_fields:
+    supported_fields = {
+        "vol": ("session_margin_usd", "target_volume_usd", "tp_pct", "sl_pct"),
+        "dn": ("fixed_margin_usd", "dn_hold_seconds", "dn_cycles", "tp_pct", "sl_pct"),
+    }
+    if field not in supported_fields.get(strategy, ()):
         context.user_data.pop("pending_strategy_input", None)
         await run_blocking(clear_strategy_pending_input, int(telegram_id))
-        return False
-    # directional_bias is only a numeric field for Mid Mode; other strategies
-    # use the discrete neutral/long/short string set via set_text.
-    if field == "directional_bias" and strategy != "mid":
-        await leave_strategy_prompt(context, telegram_id)
-        return False
+        if strategy not in MARKET_MAKING_STRATEGIES or not re.fullmatch(r"\$?\d[\d.,]*\s*%?", text.strip()):
+            return False
+        # The question came from a screen that is gone. The new one shows what is saved.
+        await market_maker.old_button(Tap(telegram_id, context, "mm", message=update.message), "input", strategy)
+        return True
 
     try:
         value = float(text.strip().removesuffix("%" if field.endswith("_pct") else ""))   # "5%" is 5
@@ -1905,120 +1873,26 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         )
         return True
 
-    # Mid Mode spread is capped at 0 (a post-only LIMIT_MAKER can't cross the
-    # book, so a negative spread can't be honored). 0 = tightest fee-floored quote.
-    if field == "spread_bp" and strategy == "mid":
-        spread_lo, spread_hi = 0.0, 100.0
-    else:
-        spread_lo, spread_hi = 0.1, 200.0
+    # The same bounds as the buttons in strategy_handler.
     limits = {
-        "notional_usd": (1, 1000000),
-        "spread_bp": (spread_lo, spread_hi),
-        "directional_bias": (-1.0, 1.0),
-        # Floor 5, matching the button path. It was 10 here, which silently
-        # rejected a typed "5" while the 5s PRESET tapped fine — and the button
-        # path's own comment says floor 5 exists so Turbo's 5s cadence can be
-        # re-entered MANUALLY, which this dict was preventing. The engine
-        # hard-floors everything at 3s (core/cadence.effective_interval_seconds).
-        "interval_seconds": (5, 3600),
         "tp_pct": TP_LIMITS,
         "sl_pct": SL_LIMITS,
-        "levels": (1, 20),
-        "cycle_notional_usd": (1, 1000000),
-        "session_notional_cap_usd": (0, 10000000),
-        "inventory_soft_limit_usd": (0, 1000000),
-        # Mirror the set-path bounds in strategy_handler (hard limit is a real
-        # USD ceiling; expected budget allows 0 = disabled) so the typed and
-        # tapped paths agree.
-        "inventory_hard_limit_usd": (0, 1000000),
-        "expected_budget_usd": (0, 1000000),
-        "min_spread_bp": (0.1, 200),
-        "max_spread_bp": (0.1, 500),
-        # Soft-reset drift band: grid re-anchors on small drifts (1% ceiling);
-        # rgrid follows trends and needs a far wider band. Must match the
-        # button path in strategy_handler.py or the two disagree.
-        "grid_reset_threshold_pct": (0.05, 1.0),
-        "rgrid_spread_bp": (0.1, 200),
-        "rgrid_stop_loss_pct": SL_LIMITS,
-        "rgrid_take_profit_pct": TP_LIMITS,
-        "rgrid_reset_threshold_pct": (0.1, 10.0),
-        "rgrid_discretion": (0.01, 0.5),
-        "dgrid_trend_on_variance_ratio": (1.0, 5.0),
-        "dgrid_range_on_variance_ratio": (0.1, 2.0),
-        "dgrid_spread_bp": (0.1, 200.0),
-        "dgrid_min_spread_bp": (0.0, 50.0),
-        "dgrid_short_window_points": (2, 50),
-        "dgrid_long_window_points": (4, 200),
-        # Trigger Reverse Grid exits: 0 = auto (2 x step); else % of price.
-        "rgrid_stop_pct": (0, 10.0),
-        "rgrid_trail_pct": (0, 10.0),
-        # D-Grid regime: drift % over the long window (0 = off), flip debounce ticks.
-        "dgrid_trend_drift_pct": (0, 5.0),
-        "dgrid_flip_confirm_ticks": (1, 20),
-        # Volume Bot (spot) custom inputs — mirror strategy_handler set limits.
-        # Band $100-$500 per docs/volume_bot_taker_v4.md (was 10..1_000_000,
-        # which disagreed with the handler's own floor of 100).
-        "session_margin_usd": (100, 500),
+        "session_margin_usd": (100, 500),       # docs/volume_bot_taker_v4.md
         "target_volume_usd": (100, 100000000),
-        # Delta Neutral (engine v2) custom inputs.
         "fixed_margin_usd": (1, 1000000),
         "dn_hold_seconds": (60, 86400),
         "dn_cycles": (1, 100),
-        "mm_leverage_override": (1, 50),
-        "mm_duration_minutes": (0, 14400),   # 0 = until stopped
-        "twap_pause_move_bp": (0, 5000),
     }
-    # The trigger Reverse Grid arms ``levels`` rungs on EACH side and Nado holds at
-    # most 25 pending triggers per product, so R-Grid levels stop at 12 (the
-    # button path enforces the same bound; the engine caps regardless).
-    if field == "levels" and strategy == "rgrid":
-        limits["levels"] = (1, 12)
-    if field not in limits:
-        logger.error("Missing strategy limit for field=%s (strategy=%s)", field, strategy)
-        await _reply_loc(
-            update.message,
-            "⚠️ This setting is not wired for chat input yet\\. Use the buttons or report to support\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-        )
-        return True
-
     lo, hi = limits[field]
-    _lev_product = None
-    if field == "mm_leverage_override":
-        # Per-asset ceiling (was a static 1..50 that accepted e.g. 45x on a 40x
-        # SOL, then the start guard rejected it). Mirror strategy_handler's
-        # _leverage_bound so the typed and tapped paths agree.
-        _lev_product = str(
-            context.user_data.get(f"strategy_pair:{strategy}", "BTC") or "BTC"
-        ).upper()
-        _lev_user = get_user(telegram_id)
-        _lev_net = _lev_user.network_mode.value if _lev_user else "mainnet"
-        try:
-            hi = int(get_product_max_leverage(_lev_product, network=_lev_net))
-        except Exception:  # noqa: BLE001 - degrade to the global cap
-            hi = 50
-        lo = 1
     from src.nadobro.strategy.engine_runtime import running_terms
     from src.nadobro.handlers.strategy_handler import (
-        _align_session_size, _conf_for_card, _next_start_note, _vol_exits_usd, _vol_live_exits_note,
+        _conf_for_card, _next_start_note, _vol_exits_usd, _vol_live_exits_note,
         _vol_run_margin_usd, _zero_turns_it_off,
     )
 
-    # A typed 0.5 is neither "until stopped" (0) nor a whole minute: it used to be
-    # possible to store a 30-second cap.
-    _part_minute = field == "mm_duration_minutes" and 0 < value < 1
-    if (value < lo or value > hi or _part_minute) and not _zero_turns_it_off(strategy, field, value):
-        if field == "mm_leverage_override" and _lev_product:
-            msg = (
-                f"⚠️ Max leverage for {escape_md(_lev_product)} is {hi}x\\. "
-                f"Enter 1–{hi}\\."
-            )
-        elif _part_minute:
-            msg = "⚠️ Enter 1 minute or more, or `0` to run until you stop it\\."
-        else:
-            msg = f"⚠️ Value out of range\\. Allowed: {escape_md(str(lo))} to {escape_md(str(hi))}"
+    if (value < lo or value > hi) and not _zero_turns_it_off(strategy, field, value):
         await _reply_loc(update.message,
-            msg,
+            f"⚠️ Value out of range\\. Allowed: {escape_md(str(lo))} to {escape_md(str(hi))}",
             parse_mode=ParseMode.MARKDOWN_V2,
         )
         return True
@@ -2026,16 +1900,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
     def _mutate(s):
         strategies = s.setdefault("strategies", {})
         cfg = strategies.setdefault(strategy, {})
-        int_fields = {
-            "interval_seconds", "levels",
-            "dgrid_short_window_points", "dgrid_long_window_points",
-            "dn_hold_seconds", "dn_cycles", "mm_leverage_override", "dgrid_flip_confirm_ticks",
-        }
-        if field in int_fields:
-            cfg[field] = int(value)
-        else:
-            cfg[field] = value
-        _align_session_size(strategies, strategy, field)
+        cfg[field] = int(value) if field in ("dn_hold_seconds", "dn_cycles") else value
 
     network, settings = update_user_settings(telegram_id, _mutate)
     conf = _conf_for_card(settings, strategy, context, network)
@@ -2347,9 +2212,12 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
     increment_counter(f"managed_agent.route.{route}")
     reply_markup = persistent_menu_kb() if result.get("show_menu") else None
     if route == "strategy_start_card":
-        context.user_data[f"strategy_pair:{result['strategy']}"] = result["product"]
+        strategy, product = result["strategy"], result["product"]
+        context.user_data[f"strategy_pair:{strategy}"] = product
+        # Market Maker keeps its coin in the setup, so the button itself names it.
+        card = f"pair:{strategy}:{product}" if strategy in MARKET_MAKING_STRATEGIES else f"preview:{strategy}"
         reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton(
-            "▶ Open start card", callback_data=f"strategy:preview:{result['strategy']}")]])
+            "▶ Open start card", callback_data=f"strategy:{card}")]])
     raw = (result.get("response") or "").strip() or "Done."
     if route == "analysis":
         answer_mode = str(result.get("mode") or answer_mode_for_text(text))
