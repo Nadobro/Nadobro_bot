@@ -66,7 +66,7 @@ from src.nadobro.trading.trade_service import _SUBMIT_UNKNOWN_PREFIX, execute_li
 from src.nadobro.venue.nado_client import NadoClient
 from src.nadobro.venue.nado_archive import query_order_by_digest, query_orders_by_digests
 from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd
-from src.nadobro.core.async_utils import run_blocking
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db
 from src.nadobro.quant.sltp_overshoot import close_cost_pct, close_fee_rate, sl_trigger_pct
 from src.nadobro.utils.env import env_bool, env_float
 

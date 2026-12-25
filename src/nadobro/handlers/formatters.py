@@ -605,20 +605,6 @@ def fmt_referral_dashboard(payload: dict) -> str:
         "_Anyone can claim a code; each code is unique and tied to one Nadobro account\\._",
     ])
     return "\n".join(lines)
-    return "\n\n".join(
-        [
-            fmt_home_header(),
-            md2_rule(),
-            status,
-            "",
-            nxt,
-            md2_rule(),
-            f"*{_loc('Your toolkit')}*",
-            _fmt_home_toolkit_tree(),
-            md2_rule(),
-            "_Tap a button, or just type\\. I'll answer questions and place trades in plain English\\._",
-        ]
-    )
 
 
 def fmt_strategy_hub_intro() -> str:
