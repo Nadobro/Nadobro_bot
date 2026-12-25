@@ -578,10 +578,13 @@ async def run_bot():
     except Exception:
         logger.warning("Could not signal boot stand-down complete to the SLTP safety poll", exc_info=True)
 
-    from src.nadobro.handlers.commands import set_command_menu
+    try:
+        from src.nadobro.handlers.commands import set_command_menu
 
-    await set_command_menu(bot_app.bot)
-    logger.info("Bot commands registered in Menu")
+        await set_command_menu(bot_app.bot)
+        logger.info("Bot commands registered in Menu")
+    except Exception:  # policy: degrade-ok(the commands work without the menu)
+        logger.warning("Could not register the command menu", exc_info=True)
 
     try:
         from telegram import MenuButtonCommands
