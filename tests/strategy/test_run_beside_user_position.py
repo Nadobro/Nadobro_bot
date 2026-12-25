@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from tests.strategy._shared_market_rig import SharedMarket
+from tests.strategy._shared_market_rig import NET, UID, SharedMarket
 
 
 def _db_reachable() -> bool:
@@ -32,12 +32,14 @@ def _db_reachable() -> bool:
 pytestmark = pytest.mark.skipif(not _db_reachable(), reason="no reachable Postgres (DATABASE_URL)")
 
 
-@pytest.fixture
-def market(monkeypatch):
+@pytest.fixture(params=["in the bot", "on the site"])
+def market(monkeypatch, request):
+    """The user's own orders are placed in the bot, or on the Nado site."""
     made = []
 
     def make(strategy, **settings):
         made.append(SharedMarket(monkeypatch, strategy, **settings))
+        made[-1].on_the_site = request.param == "on the site"
         return made[-1]
 
     yield make
@@ -188,4 +190,41 @@ def test_reverse_grid_does_not_adopt_a_position_opened_as_its_stop_fires(market,
         m.v.move(m.v.mid * 0.99)
         await m.cycle(2)
         assert m.pos == pytest.approx(user), m.v.log
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("ratio", [2, -2])
+@pytest.mark.parametrize("strategy", ["grid", "dgrid", "mid", "rgrid"])
+def test_a_rebuilt_run_still_knows_whose_the_position_is(market, strategy, ratio):
+    async def body():
+        m = market(strategy)
+        run = await m.go_long()
+        user = round(run * ratio, 3)
+        m.user_order(user)
+        await m.cycle()
+        m.er.RUNTIME = m.er._default_runtime()              # the controller is built anew
+        for mid in (1.002, 0.998, 1.002):
+            m.v.move(m.v.mid * mid)
+            await m.cycle()
+        others = m.ls.foreign_ledger(UID, NET, m._session())[0]
+        assert others == pytest.approx(user)
+        assert m.pos == pytest.approx(user + m.run_own, abs=1e-6)
+        ok, msg = await m.stop()
+        assert ok, msg
+        assert m.pos == pytest.approx(user) if user > 0 else user - 1e-6 <= m.pos <= 0, m.v.log
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("strategy", ["grid", "dgrid", "mid", "rgrid"])
+def test_a_position_opened_the_moment_before_stop_is_left(market, strategy):
+    """The sync has not stored it: Stop reads the newest fills itself."""
+    async def body():
+        m = market(strategy)
+        run = await m.go_long()
+        m.sync, sync = lambda: None, m.sync
+        m.user_order(3 * run)
+        m.sync = sync
+        ok, msg = await m.stop()
+        assert ok and "was not opened by" in msg, msg
+        assert m.pos == pytest.approx(3 * run), m.v.log
     asyncio.run(body())

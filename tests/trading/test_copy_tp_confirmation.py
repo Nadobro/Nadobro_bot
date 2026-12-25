@@ -55,6 +55,7 @@ def _run_sync(mirror, leader_map=None, client=None):
              patch.object(copy_service, "get_open_copy_positions",
                           return_value=mirror.pop("_open_rows", [])), \
              get_client, \
+             patch.object(copy_service, "get_copy_mirror", return_value=dict(mirror)), \
              patch.object(copy_service, "set_mirror_unrealized") as set_upnl, \
              patch.object(copy_service, "_flatten_mirror_positions",
                           return_value=(1, 0.0, 0.0, [])) as flatten, \
@@ -154,7 +155,7 @@ def test_swept_close_fee_lands_in_the_same_poll_rail_basis():
         mirror = _mirror(cumulative_pnl=0.0, cumulative_take_profit_pct=0.0)
         judged = {}
 
-        def _spy_rail(net, alloc, sl, tp):
+        def _spy_rail(net, *_limits):
             judged.setdefault("net", net)
             return None
 
@@ -168,6 +169,7 @@ def test_swept_close_fee_lands_in_the_same_poll_rail_basis():
              patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "get_user_nado_client", return_value=client), \
              patch.object(copy_service, "_sweep_external_closes", side_effect=_sweep), \
+             patch.object(copy_service, "get_copy_mirror", return_value=mirror), \
              patch.object(copy_service, "set_mirror_unrealized"), \
              patch.object(copy_service, "_rail_decision", side_effect=_spy_rail), \
              patch.object(copy_service, "_notify_user", new_callable=AsyncMock):
@@ -178,9 +180,9 @@ def test_swept_close_fee_lands_in_the_same_poll_rail_basis():
     asyncio.run(_case())
 
 
-def test_pause_reply_discloses_unmonitored_open_positions():
-    """AUDIT F1 disclosure: pausing with open copied positions must say the
-    rail and leader-close mirroring are off while paused."""
+def test_pause_reply_says_what_still_closes_the_open_positions():
+    """Pausing with open copied positions must say that the leader's closes are not
+    followed, and that nothing closes them when no SL or TP is set."""
     mirror = {"id": 5, "user_id": 4242, "active": True, "paused": False,
               "stop_requested": False}
     with patch.object(copy_service, "get_copy_mirror", return_value=mirror), \
@@ -190,5 +192,5 @@ def test_pause_reply_discloses_unmonitored_open_positions():
         ok, message = copy_service.pause_copy(4242, 5)
 
     assert ok
-    assert "2 open copied position(s)" in message
-    assert "NOT" in message and "stop-loss" in message
+    assert "2 open position(s) without a stop loss" in message
+    assert "Nothing closes them" in message and "not followed" in message

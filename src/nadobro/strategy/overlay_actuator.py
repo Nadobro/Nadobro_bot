@@ -5,18 +5,16 @@ Runs in the background for the four MM strategies (grid / rgrid / dgrid / mid);
 the normal user configures nothing. It only ever turns knobs the controllers
 already consume (directional_bias, per-side spread, order size, an explicit
 reduce-only flag), so no controller code changes and every adjustment is inside
-the same rails the user's config already lives behind. The session SL/TP rail and
-a separate overlay-drawdown kill-switch are the backstops.
+the same rails the user's config already lives behind. It never moves the user's stop
+loss or take profit (owner rule 2026-12-24).
 
 Two hard rules, both learned from bugs:
 
 * **Never encode "stop" as a zeroed limit.** ``max_net_exposure_pct = 0`` reads as
   "cap INACTIVE" in both exposure checks, so it REMOVED the ceiling it was meant
   to tighten. Suppression is its own flag.
-* **Never write a %-of-margin number into a price-move field.** ``Signal.sl_pct``
-  / ``tp_pct`` are % of margin; ``TripleBarrierConfig`` holds a price return from
-  avg entry. They reach the %-of-margin session rail (``rail_barriers``) and
-  nothing else.
+* **Never move an exit.** ``Signal.sl_pct`` / ``tp_pct`` are a record of what the
+  signal would suggest. No rail and no price barrier reads them.
 
 Everything here is pure and deterministic; the runtime does the I/O (candle
 fetch, persistence) and the flatten.
@@ -44,15 +42,12 @@ OVERLAY_STRATEGIES = ("grid", "rgrid", "dgrid", "mid")
 #            trend is backwards, and pausing it mid-position leaves the book
 #            exposed with no one managing the exit. Its risk reduction is what
 #            still applies while suppressing: no size ADD (size_factor is clamped
-#            to <= 1.0) and the regime-tightened %-of-margin session rail. It is
-#            NOT "a tightened trailing soft reset" — nothing reads such a signal;
-#            saying so once made a dead config key look like a safety mechanism.
+#            to <= 1.0).
 # Mid additionally arms the regime gate, which pauses trends/breakouts and not
 # chop. Both keep their configured net-exposure cap and their session SL/TP rails.
 NEVER_SUPPRESSED = ("mid", "rgrid")
 
-# Overlay-specific max drawdown (% of session margin). Independent of, and
-# additional to, the user's session SL — EITHER trips flatten + stand-down.
+# The built-in stop (% of the run's margin) for a run whose user set no stop loss.
 OVERLAY_DRAWDOWN_CAP_PCT = 10.0
 
 # Bounds — the overlay can shade size and spread, never blow past the user's
@@ -103,7 +98,7 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
-def compute_overrides(strategy: str, signal: Signal) -> Dict[str, object]:
+def compute_overrides(strategy: str, signal: Signal, *, gap_fixed: bool = False) -> Dict[str, object]:
     """Bounded, controller-agnostic overrides derived from the signal.
 
     ``size_factor``  0.5..1.25 multiplier on per-order / ladder notional.
@@ -111,13 +106,15 @@ def compute_overrides(strategy: str, signal: Signal) -> Dict[str, object]:
     ``directional_bias``  only for Mid (it consumes a continuous bias).
     ``suppress_new_entries``  True -> choke NEW exposure (reduce-only posture).
         Mid instead arms the regime gate; R-Grid is exempt (see NEVER_SUPPRESSED).
+
+    ``gap_fixed``: the user chose the order gap, so neither the spread nor its lean moves.
     """
     strat = str(strategy or "").lower()
     # Size: add on the favoured side only on a confident trend; trim otherwise.
     # scale in [-1,1]; positive -> larger, negative -> smaller.
     size_factor = _clamp(1.0 + 0.25 * float(signal.scale) * float(signal.confidence),
                          _SIZE_LO, _SIZE_HI)
-    spread_factor = _clamp(float(signal.spread_mult), _SPREAD_LO, _SPREAD_HI)
+    spread_factor = 1.0 if gap_fixed else _clamp(float(signal.spread_mult), _SPREAD_LO, _SPREAD_HI)
     suppress = (not signal.entry_ok) or signal.regime == "chop"
     # When suppressing, do not also add size.
     if suppress:
@@ -130,48 +127,15 @@ def compute_overrides(strategy: str, signal: Signal) -> Dict[str, object]:
         "bias": float(signal.bias),
         "confidence": float(signal.confidence),
     }
-    # Regime-adjusted barriers, derived from the user's base SL/TP (trend widens,
-    # chop tightens). These are % of MARGIN and go ONLY to the %-of-margin session
-    # rail via rail_barriers() — never to a price-move barrier. The 10% overlay
-    # drawdown cap is the hard backstop over both.
-    if signal.sl_pct is not None:
-        overrides["sl_pct"] = float(signal.sl_pct)
-    if signal.tp_pct is not None:
-        overrides["tp_pct"] = float(signal.tp_pct)
     # Continuous directional bias. Grid joined Mid here once the ladder landed:
     # fill-anchored Grid inherits Mid's quoting machinery and now applies the
     # same bias skew to its per-side spreads, so withholding the signal made
     # Grid a second-class citizen of the overlay for no reason. rgrid/dgrid are
     # excluded on purpose — rgrid is taker-momentum (it acts on breaks, not on
     # a resting spread) and dgrid drives its own regime phase.
-    if strat in ("mid", "grid"):
+    if strat in ("mid", "grid") and not gap_fixed:
         overrides["directional_bias"] = _clamp(float(signal.bias), -1.0, 1.0)
     return overrides
-
-
-def rail_barriers(
-    base_sl_pct: float, base_tp_pct: float, signal: Signal
-) -> Tuple[Optional[float], Optional[float]]:
-    """Session-rail barriers derived from the signal, bounded by the user's own
-    config. Both barriers respect the user's setting as the binding contract:
-
-    * SL is TIGHTEN-ONLY (chop ×0.8): the overlay may pull the stop closer but
-      never widen it past the configured stop.
-    * TP is WIDEN-ONLY: the overlay may let a winner run PAST the user's target
-      in a trend (×1.6), but must never take profit BEFORE it — the chop-regime
-      ×0.8 tightening used to lower the user's TP silently and fire the session
-      rail early (OVERLAY-TP-NO-FLOOR). The user's TP is the floor.
-
-    A barrier the user disarmed (``<= 0``) stays disarmed — the 10% overlay
-    drawdown cap is the backstop either way."""
-    sl: Optional[float] = None
-    tp: Optional[float] = None
-    if base_sl_pct > 0 and signal.sl_pct is not None:
-        sl = min(float(signal.sl_pct), float(base_sl_pct))
-    if base_tp_pct > 0 and signal.tp_pct is not None:
-        # Floor at the user's configured TP: the overlay only widens it.
-        tp = max(float(signal.tp_pct), float(base_tp_pct))
-    return sl, tp
 
 
 def stabilize_overrides(
@@ -197,8 +161,6 @@ def stabilize_overrides(
     material = (
         str(prev.get("regime")) != str(overrides.get("regime"))
         or bool(prev.get("suppress_new_entries")) != bool(overrides.get("suppress_new_entries"))
-        or prev.get("sl_pct") != overrides.get("sl_pct")
-        or prev.get("tp_pct") != overrides.get("tp_pct")
         or has_bias_prev != has_bias_new
         or abs(_n(prev.get("spread_factor"), 1.0) - _n(overrides.get("spread_factor"), 1.0)) >= 0.10
         or (has_bias_new
@@ -218,7 +180,7 @@ def stabilize_overrides(
 # ``stabilize_overrides``).
 APPLIED_OVERRIDE_KEYS = (
     "size_factor", "spread_factor", "directional_bias",
-    "suppress_new_entries", "regime", "sl_pct", "tp_pct",
+    "suppress_new_entries", "regime",
 )
 
 
@@ -276,7 +238,7 @@ def apply_overrides_to_configs(
     # total_amount_quote, so the size on the venue was not the size the user set
     # (and up to 25% larger on a "strong trend"). The user's margin x leverage is
     # the size that runs; the overlay's risk levers are the spread, the
-    # reduce-only / regime-gate posture below and the tightened session rail.
+    # reduce-only / regime-gate posture below.
     size_factor = float(overrides.get("size_factor", 1.0) or 1.0)
     if abs(size_factor - 1.0) > 1e-9:
         changed["size_factor_not_applied"] = size_factor
@@ -350,10 +312,8 @@ def apply_overrides_to_configs(
     # times too far away (0.8% of margin at 49x became a 0.8% PRICE stop = ~39% of
     # margin), and it OVERWROTE the user's own configured barrier to do it.
     #
-    # The overlay's regime-adjusted SL/TP are %-of-margin by construction, so they
-    # go to the %-of-margin SESSION rail and nowhere else — ``rail_barriers()`` ->
-    # ``state["overlay_sl_pct"]`` / ``state["overlay_tp_pct"]``, which the runtime
-    # already applies. One number, one unit, one enforcement point.
+    # They do not reach the session rail either: the user's own numbers end a run
+    # (owner rule 2026-12-24).
 
     if overrides.get("suppress_new_entries"):
         strat = str(strategy or "").lower()
@@ -374,8 +334,7 @@ def apply_overrides_to_configs(
             # trends, so arming a trend gate would pause it exactly where it is
             # supposed to work (a product ruling). Its risk reduction comes from
             # the overlay's other levers, which still apply: no size ADD while
-            # suppressing (size_factor is clamped to <= 1.0 above) and the
-            # regime-tightened %-of-margin session rail via rail_barriers().
+            # suppressing (size_factor is clamped to <= 1.0 above).
             pass
         else:
             # Reduce-only posture as an EXPLICIT flag honoured by

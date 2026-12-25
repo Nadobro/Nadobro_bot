@@ -9,8 +9,12 @@ import threading
 import time
 from datetime import datetime, timezone
 
+# The margin a run was started with. Its SL and TP are a percentage of this amount.
+RUN_MARGIN_KEY = "run_margin_usd"
+
 # Keys that must never be overwritten from persisted strategy *settings* into live runtime state.
 _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST = frozenset({
+    RUN_MARGIN_KEY,
     "running", "boot_id", "wallet_address", "strategy", "strategy_id_v2", "product", "last_run_ts", "runs", "started_at",
     "reference_price", "last_error", "error_streak", "last_action", "last_action_detail",
     "strategy_session_id", "bro_state", "mm_paused", "mm_pause_reason", "mm_last_metrics",
@@ -32,7 +36,7 @@ _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST = frozenset({
     # NOTE: twap_pause_move_bp is intentionally NOT here — it is read every cycle
     # so live UI edits to the fast-move pause threshold take effect mid-run.
     "participation_preset", "mm_duration_minutes", "mm_run_duration_minutes",
-    "mm_duration_target_notified", "mm_cycle_notional_usd",
+    "mm_cycle_notional_usd",
     # TWAP fast-move pause runtime telemetry (last mid baseline, paused flag).
     "twap_last_mid", "twap_paused",
     # Mid expected-budget consumption is controller-derived state. It is passed
@@ -97,7 +101,10 @@ from src.nadobro.strategy.strategy_lifecycle import (
     close_own_part_only,
     unresolved_close_product,
 )
-from src.nadobro.strategy import pending_cleanup
+from src.nadobro.strategy import pending_cleanup, run_endings
+from src.nadobro.strategy.market_maker import FROM_RECORD, MarketMaker, engine_settings, running_settings
+from src.nadobro.strategy.market_maker_plan import read_market
+from src.nadobro.strategy.start_guards import Refusal, StartFacts, account_refusal, hedge_stop_refusal, settings_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -325,6 +332,7 @@ def _merge_vol_order_counters(state: dict, result: dict) -> None:
         # cycle_gap fell through to the legacy sizer and could market-sell the
         # user's OWN pre-existing spot. Merge it so the guard actually engages.
         "vol_open_base",
+        "vol_exit_since",
         "vol_last_order_digest",
         "vol_last_order_kind",
     ):
@@ -1168,7 +1176,8 @@ def _capture_position_baseline(telegram_id: int, network: str, product_id) -> di
 def _create_session(telegram_id: int, strategy: str, product: str, network: str, state: dict) -> int | None:
     """Create a strategy_sessions row and return the session_id."""
     try:
-        product_id = get_product_id(product, network=network) if product != "MULTI" else None
+        # A Volume run trades coins: a perp of the same name is the user's, not the run's.
+        product_id = get_product_id(product, network=network) if product != "MULTI" and strategy != "vol" else None
         # The maker strategies start only when the start guard has just read the
         # VENUE flat, so they have no baseline. The synced positions table can
         # still show the position the user closed a moment ago; frozen in as a
@@ -1181,7 +1190,7 @@ def _create_session(telegram_id: int, strategy: str, product: str, network: str,
         snapshot = {
             k: v for k, v in state.items()
             if k in (
-                    "notional_usd", "cycle_notional_usd", "spread_bp", "leverage",
+                    RUN_MARGIN_KEY, "notional_usd", "cycle_notional_usd", "spread_bp", "leverage",
                     "slippage_pct", "interval_seconds", "tp_pct", "sl_pct", "levels",
                     "budget_usd", "risk_level", "max_positions", "products",
                     # Grid / MM EXECUTION MODE + live knobs, so each session
@@ -1195,7 +1204,7 @@ def _create_session(telegram_id: int, strategy: str, product: str, network: str,
                     "rgrid_spread_bp", "rgrid_stop_loss_pct", "rgrid_take_profit_pct",
                     "rgrid_discretion", "rgrid_reset_threshold_pct",
                     "dgrid_trend_on_variance_ratio", "dgrid_range_on_variance_ratio",
-                    "dgrid_spread_bp", "dgrid_min_spread_bp", "dgrid_max_spread_bp",
+                    "dgrid_spread_bp", "dgrid_min_spread_bp",
                     "dgrid_short_window_points", "dgrid_long_window_points",
                     "target_volume_usd", "funding_entry_mode", "fixed_margin_usd", "vol_direction",
                     # Delta Neutral (engine v2) settings.
@@ -1206,6 +1215,9 @@ def _create_session(telegram_id: int, strategy: str, product: str, network: str,
         # Baseline-adjust the run's PnL: record any pre-existing position so the
         # session SL/PnL counts only what THIS run does (see live_session).
         snapshot.update(baseline)
+        # This version signs its price triggers with the builder id, so one without it that
+        # fills beside this run is not its rung (nado_sync._no_trigger_of_the_runs).
+        snapshot["triggers_carry_builder"] = True
         session_id = insert_strategy_session({
             "user_id": telegram_id,
             "strategy": strategy,
@@ -1389,16 +1401,20 @@ async def _report_interrupted_stops() -> bool:
     complete = True
     for telegram_id, network, key, entry in interrupted:
         try:
-            await _notify(
-                telegram_id,
-                "⚠️ A restart interrupted the stop of {strategy} on {product} ({network}). "
-                "Its position may still be open — please check Nado and close it if needed. "
-                "Nothing is closed or restarted automatically.",
-                strategy=_strategy_display_name(str(entry.get("strategy") or "")),
-                product=str(entry.get("product") or "your market"), network=network,
-            )
             # Told once: from here on it is an ordinary unconfirmed stop.
             await _boot_db(pending_cleanup.mark_interrupted, key, entry)
+            run = str(entry.get("run_id") or "")
+            await run_endings.tell(
+                run_endings.RunEnding(telegram_id, network, int(run) if run.isdigit() else 0,
+                                      run_endings.RESTARTED, closed=False),
+                functools.partial(
+                    _notify, telegram_id,
+                    "⚠️ A restart interrupted the stop of {strategy} on {product} ({network}). "
+                    "Its position may still be open — please check Nado and close it if needed. "
+                    "Nothing is closed or restarted automatically.",
+                    strategy=_strategy_display_name(str(entry.get("strategy") or "")),
+                    product=str(entry.get("product") or "your market"), network=network,
+                ))
             await run_blocking(retry_pending_cleanups, telegram_id, network, key)
         except Exception:  # noqa: BLE001 - one user's failure must not block the rest
             complete = False
@@ -1517,21 +1533,25 @@ async def _boot_stand_down_steps(telegram_id: int, network: str, state: dict, st
     await run_blocking_db(_finalize_session, state, "redeploy_stand_down")
     # 4) Notify the owner. Resuming is strictly user-initiated.
     product = str(state.get("product") or "").upper()
+    label = _strategy_display_name(strategy)
     if order_ok:
-        await _notify(
-            telegram_id,
+        notice = functools.partial(
+            _notify, telegram_id,
             "🔄 {strategy} on {product} ({network}) was stopped by a restart — resting orders "
             "cancelled; any open position is untouched{stop_note}. Tap Start to resume.",
-            strategy=_strategy_display_name(strategy), product=product or "your market", network=network,
+            strategy=label, product=product or "your market", network=network,
             stop_note=(" (its protective venue stop is left in place)" if kept_stop else ""),
         )
     else:
-        await _notify(
-            telegram_id,
+        notice = functools.partial(
+            _notify, telegram_id,
             "⚠️ {strategy} on {product} ({network}) was stopped by a restart, but resting orders "
             "could not be confirmed cancelled — please check Nado. Tap Start to resume.",
-            strategy=_strategy_display_name(strategy), product=product or "your market", network=network,
+            strategy=label, product=product or "your market", network=network,
         )
+    await run_endings.tell(run_endings.RunEnding(
+        telegram_id, network, int(state.get("strategy_session_id") or 0), run_endings.RESTARTED, closed=False,
+        stop_kept=kept_stop or None), notice)
     logger.info(
         "boot stand-down: %s user=%s network=%s (orders_cancelled=%s)",
         strategy, telegram_id, network, order_ok,
@@ -1558,20 +1578,16 @@ def _available_quote_balance_for_network(client) -> float | None:
         return None
 
 
-def _active_position_size_for_product(client, product_id: int) -> float | None:
-    """Return the position size for ``product_id`` or ``None`` on read
-    failure (BUG-CC-3 fix). Returning 0.0 on exception lets a stale API
-    error silently say "no position" and pass start-guards that should fail
-    closed.
-    """
+def _open_position(client, product_id: int) -> float | None:
+    """The account's position on ``product_id`` in coins, below zero for a short, or
+    ``None`` when it could not be read: a failed read must never pass a start guard as
+    "no position" (BUG-CC-3)."""
     try:
         for pos in client.get_all_positions() or []:
             if int(pos.get("product_id", -1)) != int(product_id):
                 continue
-            signed_amount = float(pos.get("signed_amount", 0) or 0.0)
-            amount = abs(float(pos.get("amount", 0) or 0.0))
-            size = abs(signed_amount) if abs(signed_amount) > 0 else amount
-            if size > 1e-9:
+            size = float(pos.get("signed_amount", 0) or 0.0) or abs(float(pos.get("amount", 0) or 0.0))
+            if abs(size) > 1e-9:
                 return size
         return 0.0
     except Exception:  # noqa: BLE001 - surface read failures
@@ -1580,6 +1596,11 @@ def _active_position_size_for_product(client, product_id: int) -> float | None:
             product_id, exc_info=True,
         )
         return None
+
+
+def _active_position_size_for_product(client, product_id: int) -> float | None:
+    size = _open_position(client, product_id)
+    return None if size is None else abs(size)
 
 
 def _open_orders_before_start(client, network: str, product_id: int) -> list:
@@ -1610,175 +1631,127 @@ def _active_desk_plans_on(telegram_id: int, network: str, product: str) -> list:
     ]
 
 
-def _run_mm_start_guard(telegram_id: int, network: str, product: str, leverage: float, state: dict, strategy: str = "") -> tuple[bool, str]:
+# The last account read before a start, per user and network, for the screens.
+_last_start_facts: dict[tuple[int, str], tuple[str, StartFacts]] = {}
+
+
+def read_start_facts(telegram_id: int, network: str, product: str) -> StartFacts:
+    """Read what a start on ``product`` has to know about the account. Blocks on the
+    venue: the start calls it itself, a screen calls it in the background and shows
+    ``last_start_facts`` until it is done."""
     client = get_user_readonly_client(telegram_id, network=network) or get_user_nado_client(telegram_id, network=network)
-    if not client:
-        return False, "Could not initialize market-maker account checks. Please retry."
-
-    product_id = get_product_id(product, network=network, client=client)
+    product_id = get_product_id(product, network=network, client=client) if client else None
     if product_id is None:
-        return False, f"Unknown product '{product}'."
-
-    existing_position = _active_position_size_for_product(client, product_id)
-    if existing_position is None:
-        # BUG-CC-3 fix: fail closed when the position read failed. Previously
-        # the helper returned 0.0 on exception, which silently passed this
-        # guard and let MM start on top of a possibly-open position.
-        return (
-            False,
-            "Could not read existing positions from the venue (network/API error). "
-            "Please retry in a moment.",
-        )
-    if existing_position > 0:
-        return (
-            False,
-            f"Close your existing {product.upper()}-PERP position before starting the MM bot. "
-            f"Detected open size {existing_position:.6f}."
-        )
-
+        return _remember_start_facts(telegram_id, network, product, StartFacts(read_at=time.time()))
+    orders = plans = None
     try:
-        open_orders = _open_orders_before_start(client, network, product_id)
-        desk_plans = _active_desk_plans_on(telegram_id, network, product)
+        orders = len(_open_orders_before_start(client, network, product_id))
+        plans = len(_active_desk_plans_on(telegram_id, network, product))
     except Exception:  # noqa: BLE001 - "could not read" is never "nothing there"
         logger.warning("start guard: orders on product %s unreadable", product_id, exc_info=True)
-        return False, _user_text(
-            "Could not read your open orders on {product}. Nothing was started - please retry in a moment.",
-            product=f"{product.upper()}-PERP",
+    return _remember_start_facts(telegram_id, network, product, StartFacts(
+        read_at=time.time(), position=_open_position(client, product_id), orders=orders, desk_plans=plans,
+        free=_available_quote_balance_for_network(client),
+    ))
+
+
+def _remember_start_facts(telegram_id: int, network: str, product: str, facts: StartFacts) -> StartFacts:
+    _last_start_facts[(telegram_id, network)] = (_base_coin(product), facts)
+    return facts
+
+
+def last_start_facts(telegram_id: int, network: str, product: str) -> StartFacts | None:
+    """The newest facts read for this market, or None. Never waits; the caller judges ``read_at``."""
+    coin, facts = _last_start_facts.get((telegram_id, network), ("", None))
+    return facts if coin == _base_coin(product) else None
+
+
+def _base_coin(product: str) -> str:
+    return str(product or "").upper().removesuffix("-PERP")
+
+
+def _run_mm_start_guard(telegram_id: int, network: str, product: str, leverage: float, state: dict, strategy: str = "") -> tuple[bool, str]:
+    strategy = strategy or str(state.get("strategy") or "")
+    if get_product_id(product, network=network) is None:
+        return False, f"Unknown product '{product}'."
+    conf = {**state, "leverage": state.get("leverage") or leverage}
+    market = read_market(_base_coin(product), network)
+    refusal = settings_refusal(strategy, conf, market) or account_refusal(
+        strategy, conf, market, read_start_facts(telegram_id, network, product))
+    return (True, "") if refusal is None else (False, refusal_text(refusal, _base_coin(product), strategy))
+
+
+def refusal_text(refusal: Refusal, coin: str, strategy: str) -> str:
+    """A refused start in words, for the callers that show a plain message."""
+    v, market = refusal.values, f"{coin}-PERP"
+    if refusal.reason == "no_trigger_orders":
+        return _user_text(
+            "{product} trades on isolated margin only, and trigger orders are not available there. "
+            "{strategy} is built from trigger orders, so it cannot run on this market. "
+            "Pick another market, or use GRID here.",
+            product=market, strategy=_strategy_display_name(strategy),
         )
-    if desk_plans:
-        return False, _user_text(
+    if refusal.reason == "small_margin":
+        return _user_text(
+            "${margin} margin is too little for {product} at {leverage}x. The smallest margin here is "
+            "${smallest}: every order must be at least ${order} on Nado.",
+            product=market, margin=f"{v['margin']:,.2f}", leverage=f"{v['leverage']:g}",
+            smallest=f"{v['smallest']:,.2f}", order=f"{v['smallest_order']:,.0f}",
+        )
+    if refusal.reason == "leverage":
+        lev, move, safe_sl, safe_lev = v["leverage"], v["move_pct"], v["safe_stop_pct"], v["safe_leverage"]
+        if v["why"] == "disarmed_sl_high_lev":
+            return (
+                f"At {lev:.0f}x on {coin}, venue liquidation is only a ~{move:.1f}% adverse price move away, so "
+                f"running with no session stop-loss is unsafe. Set a session stop-loss (≤ {safe_sl:.1f}% of "
+                f"margin) or lower leverage to ≤ {safe_lev:.0f}x."
+            )
+        if v["why"] == "sl_too_loose":
+            return (
+                f"At {lev:.0f}x on {coin}, venue liquidation hits near a {v['loss_pct']:.0f}% loss of margin "
+                f"(~{move:.1f}% adverse move). Your session stop-loss of {v['stop_pct']:.1f}% of margin is too "
+                f"loose to trip first. Set it ≤ {safe_sl:.1f}% of margin, or lower leverage to ≤ {safe_lev:.0f}x."
+            )
+        return (
+            f"{lev:.0f}x on {coin} leaves no safe buffer before venue liquidation (~{move:.1f}% adverse move). "
+            f"Lower leverage to ≤ {safe_lev:.0f}x."
+        )
+    if refusal.reason == "tight_stop":
+        return (
+            f"Your stop-loss of {v['stop_pct']:g}% of margin is ${v['margin'] * v['stop_pct'] / 100:,.2f}, but the "
+            f"fees on the first ${v['order']:,.0f} order alone (in and out) are about ${v['first_fees']:,.2f}. The "
+            f"bot would stop itself on fees before price moved. Set the stop-loss to {v['works_from_pct']:.1f}% or "
+            f"more, or lower leverage or margin per order."
+        )
+    if refusal.reason == "unread":
+        if v["what"] == "orders":
+            return _user_text(
+                "Could not read your open orders on {product}. Nothing was started - please retry in a moment.",
+                product=market,
+            )
+        what = "existing positions" if v["what"] == "positions" else "your USDC balance"
+        return f"Could not read {what} from the venue (network/API error). Please retry in a moment."
+    if refusal.reason == "position":
+        return (
+            f"Close your existing {market} position before starting the MM bot. "
+            f"Detected open size {abs(v['size']):.6f}."
+        )
+    if refusal.reason == "desk_plan":
+        return _user_text(
             "A desk plan is active on {product}. Cancel it in /desk first, or start the bot on another market: "
             "both would trade the same position.",
-            product=f"{product.upper()}-PERP",
+            product=market,
         )
-    if open_orders:
+    if refusal.reason == "orders":
         return (
-            False,
-            f"Cancel existing {product.upper()}-PERP open orders before starting the MM bot. "
-            f"Detected {len(open_orders)} open order(s)."
+            f"Cancel existing {market} open orders before starting the MM bot. "
+            f"Detected {v['count']} open order(s)."
         )
-
-    margin_usd = float(state.get("notional_usd") or 0.0)
-    cycle_notional_cfg = float(state.get("cycle_notional_usd") or margin_usd or 0.0)
-    cycle_notional = max(cycle_notional_cfg, margin_usd)
-    inventory_soft_limit = float(
-        state.get("inventory_soft_limit_usd")
-        or (margin_usd * 0.60)
+    return (
+        f"Insufficient margin buffer for MM on {market}. Available ${v['free']:,.2f}, recommended about "
+        f"${v['needs']:,.2f} (trade margin ${v['margin']:,.2f} + buffer ${v['needs'] - v['margin']:,.2f}). "
+        f"Reduce margin or deposit more funds."
     )
-    lev = max(1.0, float(leverage or 1.0))
-    required_margin = margin_usd if margin_usd > 0 else (cycle_notional / lev if cycle_notional > 0 else 0.0)
-    rebalance_buffer = inventory_soft_limit / lev if inventory_soft_limit > 0 else 0.0
-    safety_buffer = max(5.0, required_margin * 0.20)
-    recommended_available = required_margin + rebalance_buffer + safety_buffer
-    available_quote = _available_quote_balance_for_network(client)
-    if available_quote is None:
-        # BUG-CC-3 fix: fail closed if we couldn't read the wallet balance.
-        return (
-            False,
-            "Could not read your USDC balance from the venue (network/API error). "
-            "Please retry in a moment.",
-        )
-    if available_quote + 1e-9 < recommended_available:
-        return (
-            False,
-            f"Insufficient margin buffer for MM on {product.upper()}-PERP. "
-            f"Available ${available_quote:,.2f}, recommended about ${recommended_available:,.2f} "
-            f"(trade margin ${required_margin:,.2f} + rebalance buffer ${rebalance_buffer:,.2f} + safety ${safety_buffer:,.2f}). "
-            f"Reduce margin or deposit more funds."
-        )
-
-    # --- Liquidation-safety guard (leverage vs maintenance margin) ----------
-    # Higher leverage deploys more notional against the same collateral, shrinking
-    # the adverse move to venue liquidation. Block a (leverage, session-SL) combo
-    # that would risk liquidation before the stop trips, and forbid a disarmed
-    # stop at a leverage where liquidation is only a small move away. The live
-    # proximity rail (_evaluate_session_pnl_rail) is the runtime backstop; this is
-    # the pre-start gate. Skipped at 1x. Best-effort: a resolver hiccup never
-    # blocks start (the live rail still protects a started session).
-    _lev_strategy = strategy or str(state.get("strategy") or "")
-    try:
-        from src.nadobro.strategy.engine_runtime import _effective_leverage
-        eff_lev = float(_effective_leverage(state, float(leverage or 1.0)))
-    except Exception:  # noqa: BLE001
-        eff_lev = float(leverage or 1.0)
-    if eff_lev > 1.0:
-        try:
-            from src.nadobro.config import get_product_maintenance_margin_fraction
-            from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
-            from src.nadobro.quant.liquidation import liquidation_safety
-
-            mmf = float(get_product_maintenance_margin_fraction(product, network=network))
-            sl_pct, _tp_pct = effective_sl_tp_pct(_lev_strategy, state)
-            sl_pct = float(sl_pct or 0.0)
-            verdict = liquidation_safety(
-                leverage=eff_lev, mmf=mmf, sl_pct=sl_pct, sl_armed=sl_pct > 0.0,
-            )
-            if not verdict.ok:
-                P = product.upper()
-                safe_sl = max(0.0, verdict.safe_max_sl_pct)
-                safe_lev = max(1.0, verdict.max_safe_leverage)
-                move_pct = verdict.liq_move_frac * 100.0
-                if verdict.reason == "disarmed_sl_high_lev":
-                    return False, (
-                        f"At {eff_lev:.0f}x on {P}, venue liquidation is only a "
-                        f"~{move_pct:.1f}% adverse price move away, so running with no "
-                        f"session stop-loss is unsafe. Set a session stop-loss "
-                        f"(≤ {safe_sl:.1f}% of margin) or lower leverage to ≤ {safe_lev:.0f}x."
-                    )
-                if verdict.reason == "sl_too_loose":
-                    return False, (
-                        f"At {eff_lev:.0f}x on {P}, venue liquidation hits near a "
-                        f"{verdict.liq_loss_pct:.0f}% loss of margin (~{move_pct:.1f}% adverse "
-                        f"move). Your session stop-loss of {sl_pct:.1f}% of margin is too loose "
-                        f"to trip first. Set it ≤ {safe_sl:.1f}% of margin, or lower leverage "
-                        f"to ≤ {safe_lev:.0f}x."
-                    )
-                return False, (
-                    f"{eff_lev:.0f}x on {P} leaves no safe buffer before venue liquidation "
-                    f"(~{move_pct:.1f}% adverse move). Lower leverage to ≤ {safe_lev:.0f}x."
-                )
-
-            # Cross-margin contagion (advisory, log-only): a high-leverage grid
-            # shares the account's collateral, so its drawdown can liquidate OTHER
-            # positions. Isolated-only markets post to a dedicated child subaccount
-            # and are exempt. Best-effort — never blocks start.
-            if eff_lev > verdict.l_arm:
-                try:
-                    from src.nadobro.venue.product_catalog import is_product_isolated_only
-                    if not is_product_isolated_only(product, network=network):
-                        others = [
-                            p for p in (client.get_all_positions() or [])
-                            if abs(float(p.get("size") or p.get("amount") or 0.0)) > 1e-9
-                            and int(p.get("product_id") or -1) != int(product_id)
-                        ]
-                        if others:
-                            logger.warning(
-                                "liq-contagion: user=%s starting %s %s at %.0fx shares account "
-                                "collateral with %d other open position(s); adverse move here can "
-                                "affect their liquidation.",
-                                telegram_id, _lev_strategy, product.upper(), eff_lev, len(others),
-                            )
-                except Exception:  # noqa: BLE001 - advisory only
-                    logger.debug("liq-contagion check skipped", exc_info=True)
-        except Exception:  # noqa: BLE001 - never block start on a resolver hiccup
-            logger.debug("liquidation-safety start guard skipped", exc_info=True)
-
-    # --- Fee-floor guard (SL-BELOW-FIRST-FILL-FEES) -------------------------
-    # Refuse a stop-loss that ONE order's own fees would trip. Best-effort on the
-    # price read only: no mid -> no verdict, the live rail still applies.
-    try:
-        mid_px = float((client.get_market_price(product_id) or {}).get("mid") or 0.0)
-    except Exception:  # noqa: BLE001  # policy: degrade-ok(no price -> skip this advisory gate)
-        mid_px = 0.0
-    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
-
-    fee_ok, fee_msg = sl_fee_floor_verdict(
-        _lev_strategy, state, mid=mid_px, product=product, leverage=eff_lev, network=network,
-    )
-    if not fee_ok:
-        return False, fee_msg
-
-    return True, ""
 
 
 # AUDIT-DENY-2026-09-02-F3: the venue's per-wallet execute budget (600 weight/min,
@@ -1826,6 +1799,17 @@ def _user_text(template: str, **fmt) -> str:
 
     text = localize_text(template)
     return text.format(**fmt) if fmt else text
+
+
+def run_in_the_way(telegram_id: int, network: str) -> dict | None:
+    """The run that keeps a new one from starting (strategy, product, stopping), or None.
+    Raises when it cannot be read: unknown is not "nothing running"."""
+    state = _load_state(telegram_id, network)
+    stopping = is_stop_in_progress(telegram_id, network)
+    if not state.get("running") and not stopping:
+        return None
+    return {"strategy": str(state.get("strategy") or ""), "product": _base_coin(state.get("product") or "?"),
+            "stopping": stopping, "margin": run_margin(state)}
 
 
 def _refuse_start_over_running_state(telegram_id: int, network: str) -> str | None:
@@ -1895,6 +1879,20 @@ async def _kickoff_cycle(telegram_id: int, network: str, state: dict, cycle):
             ))
 
 
+# What a start answers when the review it came from is no longer true.
+SETUP_CHANGED = "Your settings or the network changed since this review. Nothing was started."
+
+
+def start_market_maker(telegram_id: int, network: str, record: MarketMaker) -> tuple[bool, str]:
+    """Start exactly what the review showed, or nothing: ``record`` on ``network``. The start
+    compares both with what is active and saved, and reads the account again."""
+    return start_user_bot(
+        telegram_id, record.mode, record.coin,
+        leverage=min(record.leverage, read_market(record.coin, network).max_leverage),
+        network=network, settings=engine_settings(record),
+    )
+
+
 @_one_start_per_user
 def start_user_bot(
     telegram_id: int,
@@ -1915,6 +1913,9 @@ def start_user_bot(
     except Exception:
         user = None
         network = "mainnet"
+    if kwargs.get("network") not in (None, network):
+        # Checked again here: the network can change after the button was checked.
+        return False, SETUP_CHANGED
 
     if strategy == "bro":
         return False, "Legacy Alpha Agent has been retired. Pick a strategy from the Strategy hub."
@@ -2074,6 +2075,8 @@ def start_user_bot(
         # Preserve the original lazy settings lookup for non-Mid strategies:
         # leverage validation above must be able to return without a database.
         _, strat_cfg = get_strategy_settings(telegram_id, strategy)
+    if kwargs.get("settings") not in (None, strat_cfg):
+        return False, SETUP_CHANGED
     refusal = _refuse_start_over_running_state(telegram_id, network)
     if refusal is not None:
         return False, refusal
@@ -2112,6 +2115,18 @@ def start_user_bot(
         # capped value into this session state so an old cross-asset setting
         # cannot bypass the safety ceiling after start.
         state["mm_leverage_override"] = float(leverage)
+    if strategy != "vol":       # Volume settles its size below
+        _fix_run_margin(strategy, state)
+    if strategy == "dn":
+        # As for the grids and Mid: a stop its own fees would trip ends the run at once.
+        tight = hedge_stop_refusal(state, product.upper(), network)
+        if tight is not None:
+            return False, _user_text(
+                "Your stop loss of {stop} does not cover the fees for opening and closing both sides, about "
+                "{fees}. The bot would stop at once. Set the stop loss to {least} or more.",
+                stop=f"${tight.values['stop']:,.2f}", fees=f"${tight.values['first_fees']:,.2f}",
+                least=f"${tight.values['works_from']:,.2f}",
+            )
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
         mm_ok, mm_msg = _run_mm_start_guard(telegram_id, network, product.upper(), float(state.get("leverage") or leverage or 1.0), state, strategy)
         if not mm_ok:
@@ -2120,17 +2135,11 @@ def start_user_bot(
             from src.nadobro.strategy.venue_triggers import triggers_refused_on
 
             state["triggers_refused"] = triggers_refused_on(product.upper(), network)
-            if strategy == "rgrid" and state["triggers_refused"]:
-                return False, _user_text(
-                    "{product} trades on isolated margin only, and trigger orders are not available there. "
-                    "{strategy} is built from trigger orders, so it cannot run on this market. "
-                    "Pick another market, or use GRID here.",
-                    product=f"{product.upper()}-PERP", strategy=_strategy_display_name(strategy),
-                )
-        # Participation/Duration (TWAP): resolve the enforced run duration AND
-        # the per-cycle order chunk once at start from the participation preset
-        # (or a custom mm_duration_minutes) against the pair's 24h volume.
-        # Both are opt-in — absent a preset/duration they stay 0 (unchanged).
+        # The time limit of this run. Its own line: a failed volume read below must not
+        # turn a limited run into an unlimited one.
+        state["mm_run_duration_minutes"] = _resolve_mm_run_duration_minutes(state)
+        # Participation: the per-cycle order chunk, resolved once at start from the
+        # preset and the pair's 24h volume. Opt-in: without a preset it stays 0.
         try:
             # Match map_strategy_config's deployed basis exactly: cycle_notional
             # fallback notional, × the EFFECTIVE leverage (mm_leverage_override,
@@ -2139,10 +2148,6 @@ def start_user_bot(
             _notional = float(state.get("cycle_notional_usd") or state.get("notional_usd") or 0.0)
             _deployed = _notional * _effective_leverage(state, float(state.get("leverage") or 1.0))
             _vol = _best_effort_pair_24h_volume_usd(telegram_id, network, product.upper())
-            _dur = _resolve_mm_run_duration_minutes(state, _deployed, _vol)
-            if _dur > 0:
-                state["mm_run_duration_minutes"] = _dur
-                state["mm_duration_target_notified"] = False
             from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd
             from src.nadobro.quant.mm_quote_math import DEFAULT_MIN_ORDER_NOTIONAL_USD
             _min_notional = (
@@ -2182,8 +2187,7 @@ def start_user_bot(
         from src.nadobro.quant.vol_fee_estimator import clamp_margin_usd as _clamp_vol
         _vol_margin = float(_clamp_vol(_vol_margin))
         state["session_margin_usd"] = _vol_margin
-        state["fixed_margin_usd"] = _vol_margin
-        state["notional_usd"] = _vol_margin
+        _fix_run_margin(strategy, state)
         state["vol_phase"] = "idle"
         state["session_realized_pnl_usd"] = 0.0
         state["volume_done_usd"] = 0.0
@@ -2695,8 +2699,20 @@ _LEFT_OPEN_TEXT = (
 )
 
 
+_LEFT_UNSURE_TEXT = (
+    "⚠️ A {side} {size} {product} position on {network} is still open. It could not be confirmed that "
+    "{strategy} opened it, so it was not closed. All resting orders on this market were cancelled. "
+    "Check it in Portfolio and close it there if you do not want it."
+)
+
+
+def _left_open_text(close_res: dict) -> str:
+    return _LEFT_UNSURE_TEXT if close_res.get("left_unsure") else _LEFT_OPEN_TEXT
+
+
 def _left_open_fmt(close_res: dict, network: str, state: dict) -> dict | None:
-    """Fields of ``_LEFT_OPEN_TEXT`` when a stop left another owner's position open."""
+    """Fields of ``_left_open_text`` when a stop left a position open that is not proven
+    to be the run's."""
     left = float(close_res.get("left_open") or 0.0) if isinstance(close_res, dict) else 0.0
     if not left:
         return None
@@ -2793,25 +2809,27 @@ async def _clear_stopped_run_triggers(client, network: str, state: dict, *, flat
 
 async def _stop_session(
     telegram_id: int, network: str, state: dict, strategy: str, *, reason: str, close, report,
-    client=None, finalize: bool = True, finalize_after_close: bool = False,
+    client=None, finalize: bool = True, finalize_after_close: bool = False, facts: dict | None = None,
 ) -> None:
     """Stop ONE run from inside its own cycle: claim it, stop the engine, close,
     tell the user. ``close`` is a no-arg callable returning an awaitable close
-    result (None: nothing to close) and ``report(close_res)`` sends the message.
+    result (None: nothing to close). The user gets the result screen (``run_endings``);
+    ``facts`` are fields of its ``RunEnding``, and ``report(close_res)`` sends the short
+    notice instead when that screen cannot be sent.
 
     Runs as a protected task: the calling cycle may time out or be cancelled by a
     shutdown while it works. Each step is bounded, a step that fails or hangs never
     skips the next one, and the user is always told."""
     task = _spawn_stop_task(telegram_id, network, _stop_session_steps(
         telegram_id, network, state, strategy, reason=reason, close=close, report=report,
-        client=client, finalize=finalize, finalize_after_close=finalize_after_close,
+        client=client, finalize=finalize, finalize_after_close=finalize_after_close, facts=facts or {},
     ))
     await asyncio.shield(task)
 
 
 async def _stop_session_steps(
     telegram_id: int, network: str, state: dict, strategy: str, *, reason: str, close, report,
-    client, finalize: bool, finalize_after_close: bool,
+    client, finalize: bool, finalize_after_close: bool, facts: dict,
 ) -> None:
     if not await _claim_run_stop(telegram_id, network, state):
         await _settle_stopped_cycle(telegram_id, network, state, strategy, client)
@@ -2848,18 +2866,57 @@ async def _stop_session_steps(
         )
     if finalize and finalize_after_close:
         await run_blocking_db(_finalize_session, state, stop_reason=reason)
+    # The message says that the orders are cancelled, so it waits for the trigger sweep.
     try:
+        triggers_ok = await _stop_step(
+            telegram_id, network, _clear_stopped_run_triggers(client, network, state, flat=closed),
+            _SESSION_ENGINE_STOP_SECONDS)
+    except Exception:  # noqa: BLE001 - not confirmed; the record below keeps it retriable
+        logger.warning("session %s trigger sweep failed user=%s", reason, telegram_id, exc_info=True)
+        triggers_ok = False
+    try:
+        await _end_session_stop(pending, close_res, triggers_ok, state)
+    except Exception:  # noqa: BLE001 - the user is told all the same
+        logger.warning("session %s stop not recorded user=%s", reason, telegram_id, exc_info=True)
+
+    async def _notice() -> None:
         await report(close_res)
         left_open = _left_open_fmt(close_res, network, state)
         if left_open:
-            await _notify(telegram_id, _LEFT_OPEN_TEXT, **left_open)
+            await _notify(telegram_id, _left_open_text(close_res), **left_open)
         left_orders = _left_orders_fmt(close_res, network, state)
         if left_orders:
             await _notify(telegram_id, _LEFT_ORDERS_TEXT, **left_orders)
-    except Exception:  # noqa: BLE001 - the record below must still be written
+
+    try:
+        await run_endings.tell(run_endings.RunEnding(**{
+            **_ending_facts(telegram_id, network, state, reason, close_res), "closed": closed and triggers_ok,
+            **facts}), _notice)
+    except Exception:  # noqa: BLE001 - the stop itself is done and recorded
         logger.warning("session %s report failed user=%s", reason, telegram_id, exc_info=True)
-    triggers_ok = await _clear_stopped_run_triggers(client, network, state, flat=closed)
-    await _end_session_stop(pending, close_res, triggers_ok, state)
+
+
+def _ending_facts(telegram_id: int, network: str, state: dict, reason: str, close_res: dict) -> dict:
+    """What the state and the close say about a run that has just ended (``RunEnding``)."""
+    closed_size = close_res.get("cancelled", close_res.get("closed_base"))
+    return {
+        "user_id": telegram_id, "network": network, "run": int(state.get("strategy_session_id") or 0),
+        "reason": reason, "held": None if closed_size is None else float(closed_size or 0.0) > 0,
+        **_left_to_user(close_res),
+    }
+
+
+def _left_to_user(close_res: dict) -> dict:
+    """The position and orders that are not the run's, which a confirmed close left as they were."""
+    if not close_res.get("success"):
+        return {"left_open": 0.0, "orders_left": 0}
+    return {"left_open": float(close_res.get("left_open") or 0.0), "orders_left": int(close_res.get("orders_left") or 0)}
+
+
+def _limit_facts(sl_pct: float, tp_pct: float, margin: float, pnl: float, **more) -> dict:
+    """The user's two limits in dollars and the result they were judged on (``RunEnding``)."""
+    return {"result": pnl, "stop_loss": margin * sl_pct / 100.0 if sl_pct > 0 else None,
+            "take_profit": margin * tp_pct / 100.0 if tp_pct > 0 else None, **more}
 
 
 async def _settle_stopped_cycle(
@@ -3026,7 +3083,8 @@ def _stop_running_strategy_steps(
     only once all of it is confirmed. A crash or an unconfirmed venue half leaves
     it pending for Stop / /stop_all / the network switch to retry.
     Returns ``{"engine_ok", "engine_error", "cleanup_ok", "cleanup_error",
-    "triggers_ok", "left_open_note", "left_orders_note"}``."""
+    "triggers_ok", "left_open_note", "left_orders_note", "left_open", "orders_left"}``, the
+    last two being the user's own position and orders on that market."""
     pending = pending_cleanup.begin(telegram_id, network, state, stop_reason) if cancel_orders else None
     state["running"] = False
     _save_state(telegram_id, network, state)
@@ -3052,6 +3110,7 @@ def _stop_running_strategy_steps(
 
     cleanup_ok, cleanup_error = True, None
     triggers_ok, left_open_note, left_orders_note = True, "", ""
+    close_res: dict = {}
     if cancel_orders and _is_other_wallet(telegram_id, state.get("wallet_address")):
         cleanup_ok, cleanup_error = False, _other_wallet_error(state)
     elif cancel_orders:
@@ -3089,7 +3148,7 @@ def _stop_running_strategy_steps(
         cleanup_ok = bool(close_res.get("success"))
         cleanup_error = None if cleanup_ok else str(close_res.get("error") or "unknown")
         left_open = _left_open_fmt(close_res, network, state)
-        left_open_note = _user_text(_LEFT_OPEN_TEXT, **left_open) if left_open else ""
+        left_open_note = _user_text(_left_open_text(close_res), **left_open) if left_open else ""
         left_orders = _left_orders_fmt(close_res, network, state)
         left_orders_note = _user_text(_LEFT_ORDERS_TEXT, **left_orders) if left_orders else ""
 
@@ -3108,13 +3167,24 @@ def _stop_running_strategy_steps(
         "triggers_ok": triggers_ok,
         "left_open_note": left_open_note,
         "left_orders_note": left_orders_note,
+        **_left_to_user(close_res),
     }
 
 
-def stop_user_bot(telegram_id: int, cancel_orders: bool = True) -> tuple[bool, str]:
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
+def stop_user_bot(
+    telegram_id: int, cancel_orders: bool = True, *, network: str | None = None, run: int | None = None,
+) -> run_endings.StopAnswer:
+    """Stop the user's bot: ``(ok, text)`` with the facts beside it (``StopAnswer``).
+    ``network``: the one the user is on when it is left out. ``run``: stop only this
+    ``strategy_sessions`` id; while another run is on, nothing at all is done."""
+    answer = run_endings.StopAnswer
+    if network is None:
+        user = get_user(telegram_id)
+        network = user.network_mode.value if user else "mainnet"
     state = _load_state(telegram_id, network)
+    session = int(state.get("strategy_session_id") or 0)
+    if run is not None and state.get("running") and session != int(run):
+        return answer(False, "Another strategy is running now. Nothing was stopped.", other_run=True)
     if not state.get("running"):
         # STOP-NOT-RETRIABLE (prod 2026-09-04): a prior stop may have cleared
         # ``running`` while its venue cancel failed (rate-limited), leaving orders
@@ -3127,36 +3197,41 @@ def stop_user_bot(telegram_id: int, cancel_orders: bool = True) -> tuple[bool, s
             try:
                 res = _retry_stop_leftovers(telegram_id, network, state, strategy)
             except Exception as exc:  # policy: degrade-ok(surfaced to the user as a stop-retry-failed message)
-                return False, f"Stop retry failed: {exc}"
+                return answer(False, f"Stop retry failed: {exc}")
             if res is not None:
                 note = _position_unconfirmed_note(res.get("positions_unconfirmed") or [])
                 if not res.get("success"):
-                    return False, (
+                    return answer(False, (
                         "Nothing was actively running, but leftover resting orders could not be "
                         "confirmed cancelled — the venue may be rate-limited. Try again in a moment, "
                         f"or check Orders/Positions. ({res.get('error', 'unknown')})"
                         + (f"\n{note}" if note else "")
-                    )
+                    ))
                 n = int(res.get("cancelled_orders") or 0)
                 if n > 0:
-                    return True, (
+                    return answer(True, (
                         f"No active loop was running — cancelled {n} leftover resting order(s) from a "
                         "previous stop. " + (note or "Any open position is untouched; use Close-All to flatten it.")
-                    )
+                    ))
                 if note:
-                    return False, note
-        return False, "No running strategy bot found."
+                    return answer(False, note)
+        return answer(False, "No running strategy bot found.")
 
     res = _stop_running_strategy(telegram_id, network, state, stop_reason="user_stop", cancel_orders=cancel_orders)
+    facts = {"run": session, "left_open": res["left_open"], "orders_left": res["orders_left"]}
+    if cancel_orders:      # without it nothing was closed or cancelled
+        facts |= {"closed": True if res["cleanup_ok"] else None, "size_left": 0.0 if res["cleanup_ok"] else None,
+                  "cancelled": True if res["cleanup_ok"] and res["engine_ok"] and res["triggers_ok"] else None}
     if not res["cleanup_ok"]:
-        return False, f"Strategy loop stopped, but cleanup failed: {res['cleanup_error']}"
+        return answer(False, f"Strategy loop stopped, but cleanup failed: {res['cleanup_error']}", **facts)
     if not res["engine_ok"]:
-        return False, f"Strategy loop stopped, but engine cleanup failed: {res['engine_error'] or 'unknown'}"
+        return answer(
+            False, f"Strategy loop stopped, but engine cleanup failed: {res['engine_error'] or 'unknown'}", **facts)
     if not res["triggers_ok"]:
-        return False, (
+        return answer(False, (
             "Strategy loop stopped, but its venue trigger orders could not be confirmed "
             "cancelled — tap Stop again to retry."
-        )
+        ), **facts)
 
     parts = [
         "Strategy bot stopped. Open orders cancellation requested.",
@@ -3164,7 +3239,30 @@ def stop_user_bot(telegram_id: int, cancel_orders: bool = True) -> tuple[bool, s
         str(res.get("left_orders_note") or ""),
         _session_fee_truth_summary(state),
     ]
-    return True, "\n".join(p for p in parts if p)
+    return answer(True, "\n".join(p for p in parts if p), **facts)
+
+
+def close_ended_dn_run(telegram_id: int, network: str, run: int) -> dict:
+    """Close what a finished Delta Neutral run still holds, on both sides and no more than its
+    own fills say: the close of its stop, once more. Refused while any bot runs on ``network``,
+    and unless the run is known to be of the wallet that is linked now. Blocking."""
+    with _stop_in_progress(telegram_id, network):
+        state = _load_state(telegram_id, network)
+        wallets = [state.get("wallet_address")] if int(state.get("strategy_session_id") or 0) == int(run) else []
+        wallets += [entry.get("wallet_address") for _key, entry in pending_cleanup.list_entries(telegram_id, network)
+                    if str(entry.get("run_id") or "") == str(int(run))]
+        wallet = next((w for w in wallets if w), None)
+        from src.nadobro.models.database import get_strategy_session_by_id
+
+        session = get_strategy_session_by_id(int(run), user_id=telegram_id, network=network) or {}
+        if state.get("running") or session.get("status") == "running":
+            return {"success": False, "error": "a bot is running"}
+        if normalize_strategy_id(str(session.get("strategy") or "")) != "dn":
+            return {"success": False, "error": "not a Delta Neutral run"}
+        if not wallet or _is_other_wallet(telegram_id, wallet):
+            return {"success": False, "error": "the wallet of this run is not the linked one"}
+        return cleanup_strategy_positions(telegram_id, network, {
+            "strategy": "dn", "product": session.get("product_name"), "strategy_session_id": int(run)})
 
 
 def _session_fee_truth_summary(state: dict) -> str:
@@ -3501,6 +3599,7 @@ def get_user_bot_status(telegram_id: int) -> dict:
         "dn_cycles": state.get("dn_cycles"),
         "dn_cycles_completed": dn_progress.get("cycles_completed"),
         "dn_funding_earned_usd": dn_progress.get("funding_earned_usd"),
+        "dn_result": state.get("dn_result"),
         # Reverse GRID telemetry surface for runtime status.
         "rgrid_anchor_price": state.get("grid_anchor_price"),
         "rgrid_buy_exposure_price": state.get("grid_buy_exposure_price"),
@@ -3518,7 +3617,6 @@ def get_user_bot_status(telegram_id: int) -> dict:
         "rgrid_stop_loss_pct": state.get("rgrid_stop_loss_pct") or state.get("grid_stop_loss_pct") or state.get("sl_pct"),
         "rgrid_take_profit_pct": state.get("rgrid_take_profit_pct") or state.get("grid_take_profit_pct") or state.get("tp_pct"),
         "rgrid_reset_threshold_pct": state.get("rgrid_reset_threshold_pct") or state.get("grid_reset_threshold_pct"),
-        "rgrid_reset_timeout_seconds": state.get("rgrid_reset_timeout_seconds") or state.get("grid_reset_timeout_seconds"),
         "rgrid_discretion": state.get("rgrid_discretion") or state.get("grid_discretion"),
         # Trigger Reverse Grid ladder telemetry (rgrid standalone; dgrid's trend
         # phase emits the same grid_* keys while its delegate runs).
@@ -4178,16 +4276,6 @@ def _dispatch_strategy(strategy: str, telegram_id: int, network: str, state: dic
     )
 
 
-# MM run-duration (TWAP/participation): Mid + Dynamic Grid treat the duration as
-# a HARD cap (flatten at expiry); Grid + Reverse Grid treat it as a SOFT target
-# (keep running past it to let grid/profit conditions complete — per the docs).
-_MM_DURATION_HARD_CAP_STRATEGIES = ("mid", "dgrid")
-
-
-def _mm_duration_is_hard_cap(strategy: str) -> bool:
-    return str(strategy or "").lower() in _MM_DURATION_HARD_CAP_STRATEGIES
-
-
 # TWAP fast-move pause: when the reference price moves more than the configured
 # per-cycle threshold, the passive quoting modes pause re-quoting for that cycle
 # to avoid chasing a fast market (documented TWAP behavior). Opt-in — 0/unset =
@@ -4226,7 +4314,7 @@ def _twap_should_pause(state: dict, strategy: str, mid: float) -> bool:
     return paused
 
 
-def _resolve_mm_run_duration_minutes(state: dict, deployed_usd: float, vol_24h_usd: float) -> float:
+def _resolve_mm_run_duration_minutes(state: dict) -> float:
     """The run's WALL-CLOCK cap in minutes (0 = no cap → runs until stopped).
 
     ``mm_duration_minutes`` is the user's run duration and is honored VERBATIM —
@@ -4241,11 +4329,7 @@ def _resolve_mm_run_duration_minutes(state: dict, deployed_usd: float, vol_24h_u
     happened to succeed at start, so the cut was non-deterministic. A
     participation preset paces SIZING (the per-cycle chunk via
     ``_resolve_mm_cycle_notional_usd`` and the margin multiplier); it must never
-    impose a run cap. Never silently override an explicit user setting.
-
-    ``deployed_usd`` / ``vol_24h_usd`` are retained for signature stability (the
-    caller computes them for the chunk-sizing resolver) but no longer affect the
-    run duration."""
+    impose a run cap. Never silently override an explicit user setting."""
     try:
         custom = float(state.get("mm_duration_minutes") or 0.0)
     except (TypeError, ValueError):
@@ -4307,9 +4391,8 @@ def _best_effort_pair_24h_volume_usd(telegram_id: int, network: str, product: st
 async def _evaluate_mm_duration_rail(
     telegram_id: int, network: str, state: dict, strategy: str, product: str, *, client,
 ) -> tuple[bool, str | None] | None:
-    """Enforce the MM run duration. Hard-cap modes (Mid/D-Grid) finalize +
-    flatten at expiry; soft-target modes (Grid/R-Grid) notify once and keep
-    running. ``None`` when no duration is set or it hasn't elapsed yet."""
+    """End a maker run at the user's time limit: cancel its orders, close its position
+    and stop, in all four modes. ``None`` when there is no limit or it has not passed."""
     try:
         dur = float(state.get("mm_run_duration_minutes") or 0.0)
     except (TypeError, ValueError):
@@ -4326,22 +4409,6 @@ async def _evaluate_mm_duration_rail(
         return None
     if elapsed_min < dur:
         return None
-    if not _mm_duration_is_hard_cap(strategy):
-        # Grid / R-Grid: target only — keep running for profit conditions; tell
-        # the user once that the planned duration elapsed.
-        if not state.get("mm_duration_target_notified"):
-            state["mm_duration_target_notified"] = True
-            await _save_cycle_state(telegram_id, network, state)
-            await _notify(
-                telegram_id,
-                "⏱️ {strategy} on {market} ({network}): planned duration "
-                "({mins:.0f}m) reached — still running to let grid/profit conditions complete.",
-                strategy=_strategy_display_name(strategy),
-                market=_market_label_for_strategy(strategy, product, state),
-                network=network, mins=dur,
-            )
-        return None
-    # Mid / D-Grid: hard cap — finalize, then stop + flatten.
     state["last_action"] = "mm_duration_reached"
 
     async def _report(close_res: dict) -> None:
@@ -4407,13 +4474,54 @@ def _liq_proximity_tripped(strategy: str, snap: dict) -> bool:
         return False
 
 
-# Per-session last-observed mark for the SL overshoot buffer's VOLATILITY term.
-# Process-local (no per-poll DB write); the move between consecutive polls is the
-# live velocity the buffer projects through the flatten latency. Cleaned up when a
-# session stops (see _evaluate_session_pnl_rail); a stale entry from a crashed run
-# only ever makes the FIRST poll of a reused session id compute one wrong move,
-# which the buffer bounds anyway.
-_SLTP_MARK_CACHE: dict[int, float] = {}
+async def _report_session_stop(
+    telegram_id: int, network: str, strategy: str, market: str, reason: str,
+    pnl: float, pct: float, close_res: dict,
+) -> None:
+    """Tell the user that a run ended on its stop loss, take profit or a protective stop."""
+    if close_res.get("success"):
+        if reason == "tp_hit":
+            _msg = ("✅ {strategy} target reached on {market} ({network}) — session TP hit "
+                    "(PnL ${pnl} / {pct}% of margin).")
+        elif reason == "overlay_drawdown":
+            _msg = ("🛑 {strategy} stopped on {market} ({network}) — overlay drawdown "
+                    "kill-switch (PnL ${pnl} / {pct}% of margin).")
+        elif reason == "liq_guard":
+            _msg = ("🛡 {strategy} protectively flattened on {market} ({network}) — approaching "
+                    "venue liquidation; closed to avoid the liquidation penalty "
+                    "(PnL ${pnl} / {pct}% of margin).")
+        else:
+            _msg = ("🛑 {strategy} stopped on {market} ({network}) — session SL hit "
+                    "(PnL ${pnl} / {pct}% of margin).")
+        await _notify(
+            telegram_id,
+            _msg,
+            strategy=_strategy_display_name(strategy), market=market, network=network,
+            pnl=f"{pnl:,.2f}", pct=f"{pct:.2f}",
+        )
+        return
+    await _notify(
+        telegram_id,
+        "⚠️ {strategy} session {kind} triggered on {market} ({network}), but cleanup "
+        "failed. Please close remaining exposure on Nado. Error: {error}",
+        strategy=_strategy_display_name(strategy),
+        kind=(
+            "TP" if reason == "tp_hit"
+            else "liquidation-protection" if reason == "liq_guard"
+            else "SL"
+        ),
+        market=market, network=network, error=close_res.get("error", "unknown"),
+    )
+
+
+def _session_sl_error(pnl: float, pct: float, margin: float) -> str:
+    return f"Stopped by session SL: PnL ${pnl:,.2f} ({pct:.2f}% of ${margin:,.2f} margin)."
+
+
+# The archive lists a fill well within this. A position it still cannot explain after that
+# counts in the run's result again: a loss is never hidden for good.
+_FILL_LISTED_SECONDS = 60.0
+_beyond_since: dict[int, float] = {}         # session id -> when its position first was unexplained
 
 
 async def _evaluate_session_pnl_rail(
@@ -4445,61 +4553,13 @@ async def _evaluate_session_pnl_rail(
     # Honor the per-strategy SL/TP (rgrid/dgrid store them under rgrid_* keys);
     # previously this read sl_pct/tp_pct only, so a custom rgrid/dgrid SL was
     # ignored and the rail used the 0.8 default.
-    from src.nadobro.strategy.strategy_registry import (
-        effective_sl_tp_pct,
-        sltp_is_explicit,
-    )
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+
     sl_pct, tp_pct = effective_sl_tp_pct(strategy, state)
-    # Overlay-adaptive barriers: when the financial overlay steers this strategy
-    # and has written regime-adjusted SL/TP (widen in a trend, tighten in chop),
-    # the rail uses them instead of the user's static config. Mid Mode is the
-    # exception: its SL and TP are the user's explicit session PnL contract, so
-    # an overlay may steer quote competitiveness but must never move either
-    # barrier. The separate overlay drawdown cap below remains an independent
-    # backstop.
-    try:
-        from src.nadobro.strategy.overlay_actuator import overlay_applies
-        if overlay_applies(strategy):
-            ov_sl = state.get("overlay_sl_pct")
-            ov_tp = state.get("overlay_tp_pct")
-            # RE-CLAMP against the user's CURRENT setting, don't just adopt.
-            # overlay_actuator.rail_barriers already enforces tighten-only SL /
-            # widen-only TP — but only at WRITE time, and these keys survive in
-            # state across cycles where the overlay bailed early (candle fetch
-            # failed, product id missing, an exception). The user's settings are
-            # re-merged into state every cycle, so a mid-run SL tighten
-            # (2.0% -> 0.5%) would otherwise lose to a stale 1.6% overlay value.
-            # The user's number is the binding contract in both directions.
-            #
-            # OVERLAY-DISARMED-BARRIER-ARMS (audit 2026-08-12): the `else` half of
-            # each ternary used to ADOPT the overlay value outright when the user's
-            # own number was 0 — i.e. when they deliberately DISARMED that barrier.
-            # Reachable today: the Turbo Volume preset writes tp_pct: 0.0 for mid,
-            # mid is in OVERLAY_STRATEGIES, and overlay_tp_pct persists in bot_state
-            # across degraded overlay cycles and restarts. Reproduced closing a
-            # session at +0.96% with TP explicitly off. Same class as the documented
-            # DGRID-TP-DISARM-PHANTOM, so use the same discriminator: a key that is
-            # PRESENT-AND-ZERO is a choice, not an absence.
-            _sl_set, _tp_set = sltp_is_explicit(strategy, state)
-            if (
-                str(strategy or "").lower() != "mid"
-                and ov_sl is not None
-                and not (_sl_set and sl_pct <= 0)
-            ):
-                sl_pct = min(float(ov_sl), sl_pct) if sl_pct > 0 else float(ov_sl)
-            if (
-                str(strategy or "").lower() != "mid"
-                and ov_tp is not None
-                and not (_tp_set and tp_pct <= 0)
-            ):
-                tp_pct = max(float(ov_tp), tp_pct) if tp_pct > 0 else float(ov_tp)
-    except Exception:  # noqa: BLE001 - fall back to the user's config barriers
-        logger.debug("overlay barrier read failed", exc_info=True)
-    # NOTE: the "both barriers disarmed -> return None" short-circuit used to sit
-    # HERE, before the session/snapshot fetch — which made the live liquidation-
-    # proximity guard below unreachable for exactly the disarmed high-leverage
-    # session that needs it most. It now runs AFTER the snapshot, gated on there
-    # being no liq_guard trip (see LIQ-GUARD-PROXIMITY-ALWAYS-ON).
+    # Nothing but the user moves these two numbers (owner rule 2026-12-24). A market
+    # overlay may steer how a run quotes, never when it stops.
+    # Never return early because both are off: the liquidation guard and the built-in stop
+    # below protect exactly that run (LIQ-GUARD-PROXIMITY-ALWAYS-ON).
     from src.nadobro.trading.session_resolver import resolve_current_strategy_session
 
     sess = await run_blocking(
@@ -4542,7 +4602,6 @@ async def _evaluate_session_pnl_rail(
             telegram_id, network, state, strategy, reason="stale_session", client=client,
             close=close_coro, report=_report_stale, finalize=False,
         )
-        _SLTP_MARK_CACHE.pop(int(sess.get("id") or 0), None)   # session over — drop its mark
         return True, None
 
     from src.nadobro.trading.live_session import get_live_session_snapshot
@@ -4551,6 +4610,18 @@ async def _evaluate_session_pnl_rail(
         get_live_session_snapshot, telegram_id, network, sess,
         state=state, client=client,
     )
+    if not snap.get("beyond_fills"):
+        _beyond_since.pop(sess.get("id"), None)
+    elif time.time() - _beyond_since.setdefault(sess.get("id"), time.time()) < _FILL_LISTED_SECONDS:
+        # A fill of the run's, or a position the user just opened on the Nado site? The
+        # newest fills say. When they show neither, the archive is a moment behind or was
+        # not read: until it must have caught up, the run is judged on what is known to be
+        # its own.
+        from src.nadobro.venue.nado_sync import record_new_fills
+
+        await run_blocking(record_new_fills, client, telegram_id, network, int(snap["product_id"]))
+        snap = await run_blocking(
+            get_live_session_snapshot, telegram_id, network, sess, state=state, client=client, fills_read=True)
     from src.nadobro.strategy.engine_runtime import note_run_venue_position
     note_run_venue_position(telegram_id, network, strategy, snap)
     if float(snap.get("margin") or 0.0) <= 0:
@@ -4558,27 +4629,20 @@ async def _evaluate_session_pnl_rail(
         return None
     # POSITION-UNKNOWN (unknownoutcomesiblings-01, -03): the position could not be read
     # or priced. That is not "flat" and not a loss, so nothing may fire on it, and the
-    # resting venue stop must stay where it is; the next pass re-reads. Vol trades spot,
-    # which never appears in the perp position read, so it is unaffected.
-    if strategy != "vol" and (snap.get("position_unknown") or snap.get("position_known") is False):
+    # resting venue stop must stay where it is; the next pass re-reads.
+    if snap.get("position_unknown") or snap.get("position_known") is False:
         logger.warning(
             "session SL/TP skipped this poll: live position unreadable user=%s network=%s strategy=%s session=%s",
             telegram_id, network, strategy, sess.get("id"),
         )
         return None
-    position_estimated = bool(snap.get("position_estimated"))
+    position_estimated = bool(snap.get("position_estimated") or snap.get("unrealized_estimated"))
     # Gross figures kept ONLY as the price-vs-fees breakdown for the log/message.
     pnl_gross = float(snap.get("session_pnl") or 0.0)
     pct_gross = float(snap.get("session_pnl_pct") or 0.0)
-    # SLTP-EXACT (owner spec, 2026-08-28): the SL/TP is a TOTAL-LOSS contract on the
-    # user's OWN money. "SL 10% of a $100 margin" means REALIZE EXACTLY -$10 — no
-    # more, no less; not before, not after. What the user actually loses is the NET
-    # of everything (mark-to-market price PnL - trading fees - funding), so the rail
-    # judges the NET %-of-margin basis (``session_pnl_pct_net``), and the overshoot
-    # buffer below TARGETS the realized net loss to land AT ``sl_pct`` (it reserves
-    # only the move projected to occur during the flatten, so it centres the exit on
-    # the user's number rather than firing early or overshooting). The user-facing
-    # figures below are the NET loss too, so the message matches the SL they set.
+    # The rule (owner, 2026-08-28 and 2026-12-24): SL and TP are a percentage of the margin
+    # of THIS run, judged on realized + unrealized PnL - fees - funding. $200 with SL 5%
+    # ends at -$10, TP 50% at +$100. The message shows the same number.
     # Fees are counted EXACTLY ONCE (GRIDFAM-2026-09-27-RAIL-FEE-2X): the old note
     # here read prod #253 as "-3.56% gross = -10.90% net", but that -3.56% "price"
     # figure was replayed from fee-inclusive venue prices, so the rail subtracted
@@ -4589,68 +4653,13 @@ async def _evaluate_session_pnl_rail(
     pct_net = pct
     fees_pct = pct_gross - pct_net       # the fee/funding drag, for the log breakdown
 
-    # SLTP-EXACT overshoot buffer: to land the REALIZED net loss AT ``sl_pct`` (not
-    # before, not after), fire the trigger early by exactly the move projected to
-    # occur while the breach is detected + the flatten fills — no more. In a CALM
-    # market that projection is ~0, so the trigger sits at the user's exact number
-    # and the exit realizes ~ -sl_pct; only a genuinely fast move reserves room, and
-    # only as much as the current velocity implies (never a flat leverage haircut,
-    # which stopped #253 at half its budget). TP is never buffered. Fail-safe: any
-    # error falls back to the raw sl_pct.
-    # GRIDFAM-2026-09-27-SL-CLOSE-FEE: ``pct_net`` has the fees ALREADY paid taken
-    # out, but the flatten this rail fires is a TAKER order that pays one more fee
-    # on the whole open notional. Reserve that projected close fee (as %-of-margin)
-    # so the REALIZED net loss lands on the user's SL, and take profit only once
-    # the gain still clears the TP after paying it. 0 when flat / disabled.
-    close_cost = 0.0
-    try:
-        from src.nadobro.quant.sltp_overshoot import close_cost_pct
-        close_cost = close_cost_pct(snap.get("position_value"), snap.get("margin"))
-    except Exception:  # noqa: BLE001 - the reserve is advisory; the raw SL still governs
-        logger.debug("sltp close-fee reserve skipped", exc_info=True)
-        close_cost = 0.0
-    sl_trigger = sl_pct
-    try:
-        from src.nadobro.utils.env import env_bool
-        if sl_pct > 0 and not env_bool("NADO_SLTP_BUFFER_ENABLED", True):
-            # Velocity buffer disabled: still reserve the close fee.
-            from src.nadobro.quant.sltp_overshoot import effective_sl_trigger
-            sl_trigger = effective_sl_trigger(sl_pct, 0.0, 0.0, close_cost_pct=close_cost)
-        elif sl_pct > 0:
-            from src.nadobro.quant.sltp_overshoot import effective_sl_trigger, move_bp
-            # Effective leverage = the run's notional over the rail's OWN margin
-            # basis (both from this snapshot) — the quantity that actually drives
-            # uPnL as a %-of-margin, so the buffer is sized against the same basis
-            # the SL is measured in. Preferred over snap["leverage"] because the
-            # stale-DB -> fresh-venue position fallback hard-codes leverage 0
-            # (which no-ops the buffer exactly when the read is freshest), and the
-            # venue position leverage can diverge from the config margin basis.
-            _mg = float(snap.get("margin") or 0.0)
-            _pv = float(snap.get("position_value") or 0.0)
-            _eff_lev = (_pv / _mg) if (_mg > 0 and _pv > 0) else float(snap.get("leverage") or 0.0)
-            # Live per-poll velocity for the buffer — the mark move since THIS
-            # session's last poll. The buffer is now PURELY this: a calm session
-            # reserves ~0 (fires at the user's exact number), a fast move reserves
-            # the projected overshoot. 0 on the first poll (no prior mark) -> no
-            # reserve, so the very first poll can never fire EARLY of the number.
-            _sid = int(sess.get("id") or 0)
-            _mark = float(snap.get("mark") or 0.0)
-            _prev_mark = _SLTP_MARK_CACHE.get(_sid, 0.0)
-            if _mark > 0:
-                # Backstop against a slow leak: a session that ends OUTSIDE this rail
-                # (user stop / duration cap) never hits the pop paths, so hard-cap the
-                # cache far above any realistic concurrent-session count. Clearing only
-                # costs each live session one poll of zero buffer before its mark reseeds.
-                if len(_SLTP_MARK_CACHE) > 4096 and _sid not in _SLTP_MARK_CACHE:
-                    _SLTP_MARK_CACHE.clear()
-                _SLTP_MARK_CACHE[_sid] = _mark
-            _recent_move_bp = move_bp(_prev_mark, _mark) if (_prev_mark > 0 and _mark > 0) else 0.0
-            sl_trigger = effective_sl_trigger(
-                sl_pct, _eff_lev, _recent_move_bp, close_cost_pct=close_cost,
-            )
-    except Exception:  # noqa: BLE001 - never let the buffer math disarm the stop
-        logger.debug("sltp overshoot buffer skipped", exc_info=True)
-        sl_trigger = sl_pct
+    # The order that ends the run is a TAKER order and pays one more fee on everything
+    # still open (GRIDFAM-2026-09-27-SL-CLOSE-FEE), so SL and TP are both judged on what
+    # the user would be left with after it. 0 when flat.
+    from src.nadobro.quant.sltp_overshoot import close_cost_pct, sl_trigger_pct
+
+    close_cost = close_cost_pct(snap.get("position_value"), snap.get("margin"))
+    sl_trigger = sl_trigger_pct(sl_pct, close_cost)
 
     reason = ""
     # Live liquidation-proximity guard — HIGHEST priority, and evaluated even
@@ -4659,36 +4668,32 @@ async def _evaluate_session_pnl_rail(
     # reads the venue's own liq_price from THIS snapshot (no extra read).
     if _liq_proximity_tripped(strategy, snap):
         reason = "liq_guard"
-    # Both barriers disarmed AND not near liquidation -> nothing to enforce.
-    if not reason and sl_pct <= 0 and tp_pct <= 0:
+    if not reason and snap.get("result_unknown"):
+        # The run's own fills could not be read. That is not "no loss and no fees": it
+        # hid a $30 loss and took a profit that was not there. The next pass re-reads.
+        logger.warning(
+            "session SL/TP skipped this poll: the run's fills are unreadable user=%s network=%s strategy=%s session=%s",
+            telegram_id, network, strategy, sess.get("id"),
+        )
         return None
-    if not reason and sl_pct > 0 and pct_net <= -sl_trigger:
-        # SLTP-EXACT: fire on the NET total loss so the user realizes EXACTLY the
-        # -sl_pct they set (their real loss is price - fees - funding). The buffer
-        # above targets the realized net loss at -sl_pct.
+    # 1e-9: exactly -$10.00 or +$100.00 counts, whatever the last digit of the sum is.
+    if not reason and sl_pct > 0 and pct_net - 1e-9 <= -sl_trigger:
         reason = "sl_hit"
-    elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost >= tp_pct:
+    elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost + 1e-9 >= tp_pct:
         # Never on an estimate: profit is only taken on a position actually read.
         # Symmetric: the TP also clears NET (profit is what the user actually nets)
         # — including the flatten's own fee (GRIDFAM-2026-09-27-SL-CLOSE-FEE).
         reason = "tp_hit"
-    # Overlay drawdown kill-switch: a SECOND, independent stop for the financial
-    # overlay (10% of margin by default), armed only when the overlay steers
-    # this strategy. Either the user's session SL OR this cap trips flatten +
-    # stand-down. It reuses THIS snapshot (no extra live-session read).
-    if not reason:
-        try:
-            from src.nadobro.strategy.overlay_actuator import (
-                OVERLAY_DRAWDOWN_CAP_PCT,
-                overlay_applies,
-                overlay_drawdown_breached,
-            )
-            if overlay_applies(strategy) and overlay_drawdown_breached(
-                pct_net, OVERLAY_DRAWDOWN_CAP_PCT
-            ):
-                reason = "overlay_drawdown"
-        except Exception:  # noqa: BLE001 - overlay cap is best-effort; user SL still governs
-            logger.debug("overlay drawdown check failed", exc_info=True)
+    # The built-in 10% stop protects a run whose user set no stop loss, with or without a
+    # take profit. It never cuts short a stop loss the user chose (owner rule 2026-12-24).
+    if not reason and sl_pct <= 0:
+        from src.nadobro.strategy.overlay_actuator import (
+            OVERLAY_DRAWDOWN_CAP_PCT,
+            overlay_applies,
+            overlay_drawdown_breached,
+        )
+        if overlay_applies(strategy) and overlay_drawdown_breached(pct_net, OVERLAY_DRAWDOWN_CAP_PCT):
+            reason = "overlay_drawdown"
     if not reason:
         # VENUE-STOP (gated OFF by NADO_VENUE_STOP_ENABLED): keep an exchange-
         # enforced reduce-only stop in sync with the live position so it protects
@@ -4698,7 +4703,8 @@ async def _evaluate_session_pnl_rail(
         try:
             from src.nadobro.strategy.venue_stop import sync_session_venue_stop
             # Not off an estimate: the stop already resting was priced from a real read.
-            if not position_estimated:
+            # Not for Volume: its coins are spot, and the stop would sit on a perp.
+            if not position_estimated and strategy != "vol":
                 venue_stop_changed = await sync_session_venue_stop(client, snap, sl_pct, state)
         except Exception:  # noqa: BLE001 - backstop must never break the rail
             logger.debug("venue stop sync failed", exc_info=True)
@@ -4711,12 +4717,14 @@ async def _evaluate_session_pnl_rail(
     # any over/undershoot vs the configured number are diagnosable from logs.
     logger.info(
         "session rail fired reason=%s strategy=%s user=%s: NET=%.2f%% "
-        "(target -%.2f%%, buffered trigger -%.2f%%) = price %.2f%% - fees/funding %.2f%% "
+        "(stop -%.2f%%, trigger before the closing fee -%.2f%%) = price %.2f%% - fees/funding %.2f%% "
         "| close-fee reserve %.2f%% | fees=$%.2f margin=$%.2f",
         reason, strategy, telegram_id, pct_net, sl_pct, sl_trigger, pct_gross, fees_pct,
         close_cost, float(snap.get("fees") or 0.0), float(snap.get("margin") or 0.0),
     )
-    _SLTP_MARK_CACHE.pop(int(sess.get("id") or 0), None)   # session over — drop its mark
+    # What the user is told is what they are left with: the closing fee included.
+    pct -= close_cost
+    pnl -= close_cost * float(snap.get("margin") or 0.0) / 100.0
     if reason == "tp_hit":
         state["last_error"] = None
     elif reason == "overlay_drawdown":
@@ -4735,51 +4743,86 @@ async def _evaluate_session_pnl_rail(
             f"${float(snap.get('margin') or 0.0):,.2f} margin)."
         )
     else:
-        state["last_error"] = (
-            f"Stopped by session SL: PnL ${pnl:,.2f} ({pct:.2f}% of "
-            f"${float(snap.get('margin') or 0.0):,.2f} margin)."
-        )
+        state["last_error"] = _session_sl_error(pnl, pct, float(snap.get("margin") or 0.0))
     label = market_label or f"{product}-PERP"
-    strategy_label = _strategy_display_name(strategy)
 
     async def _report(close_res: dict) -> None:
-        if close_res.get("success"):
-            if reason == "tp_hit":
-                _msg = ("✅ {strategy} target reached on {market} ({network}) — session TP hit "
-                        "(PnL ${pnl} / {pct}% of margin).")
-            elif reason == "overlay_drawdown":
-                _msg = ("🛑 {strategy} stopped on {market} ({network}) — overlay drawdown "
-                        "kill-switch (PnL ${pnl} / {pct}% of margin).")
-            elif reason == "liq_guard":
-                _msg = ("🛡 {strategy} protectively flattened on {market} ({network}) — approaching "
-                        "venue liquidation; closed to avoid the liquidation penalty "
-                        "(PnL ${pnl} / {pct}% of margin).")
-            else:
-                _msg = ("🛑 {strategy} stopped on {market} ({network}) — session SL hit "
-                        "(PnL ${pnl} / {pct}% of margin).")
-            await _notify(
-                telegram_id,
-                _msg,
-                strategy=strategy_label, market=label, network=network,
-                pnl=f"{pnl:,.2f}", pct=f"{pct:.2f}",
-            )
-            return
-        await _notify(
-            telegram_id,
-            "⚠️ {strategy} session {kind} triggered on {market} ({network}), but cleanup "
-            "failed. Please close remaining exposure on Nado. Error: {error}",
-            strategy=strategy_label,
-            kind=(
-                "TP" if reason == "tp_hit"
-                else "liquidation-protection" if reason == "liq_guard"
-                else "SL"
-            ),
-            market=label, network=network, error=close_res.get("error", "unknown"),
-        )
+        await _report_session_stop(telegram_id, network, strategy, label, reason, pnl, pct, close_res)
 
     await _stop_session(
         telegram_id, network, state, strategy, reason=reason, client=client,
-        close=close_coro, report=_report,
+        close=close_coro, report=_report, facts=_limit_facts(
+            sl_pct, tp_pct, float(snap.get("margin") or 0.0), pnl, held=bool(snap.get("has_position"))),
+    )
+    return True, None
+
+
+# How long the Volume controller may take to sell on a stop loss or take profit before the
+# session rail does it.
+_VOL_EXIT_SECONDS = 60.0
+
+
+async def _evaluate_vol_rail(telegram_id: int, network: str, state: dict, product: str, client):
+    """The session SL/TP of a Volume run. What it sells is sized from the recorded fills
+    the result was judged on: ``state`` misses a buy that filled since the last cycle."""
+    return await _evaluate_session_pnl_rail(
+        telegram_id, network, state, "vol", product,
+        client=client,
+        close_coro=lambda: run_blocking(
+            cleanup_strategy_positions, telegram_id, network,
+            {**state, "vol_size_from_fills": bool(state.get("strategy_session_id"))}),
+        market_label=_market_label_for_strategy("vol", product, state),
+    )
+
+
+async def _evaluate_dn_result_rail(
+    telegram_id: int, network: str, state: dict, product: str, *, client,
+) -> tuple[bool, str | None] | None:
+    """Session SL/TP of a Delta Neutral run, judged on both legs together, over all its
+    cycles, net of funding and every fee, the closing one included. Same contract, reasons
+    and messages as ``_evaluate_session_pnl_rail``, which can only value one market: a
+    hedge that is flat after a 5% move read -$10 there. Both limits are off unless the
+    user set them."""
+    from src.nadobro.quant.sltp_overshoot import close_cost_pct, sl_trigger_pct
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+    from src.nadobro.trading.live_session import get_dn_run_result
+    from src.nadobro.trading.session_resolver import resolve_current_strategy_session
+
+    sess = await run_blocking(resolve_current_strategy_session, telegram_id, network, "dn", state=state)
+    if not sess:
+        return None
+    result = await run_blocking_sdk(get_dn_run_result, telegram_id, network, sess, state=state, client=client)
+    if result is None:
+        return None         # unknown, not zero: the next pass reads again
+    # The status card shows these, so it never disagrees with the stop.
+    state["dn_result"] = {k: result[k] for k in ("session_pnl", "fees", "volume")}
+    margin = result["margin"]
+    if margin <= 0:
+        return None
+    sl_pct, tp_pct = effective_sl_tp_pct("dn", state)
+    close_cost = close_cost_pct(result["position_value"], margin)
+    pct_net = result["session_pnl_pct_net"]
+    pct = pct_net - close_cost              # what the user is left with after the close
+    if sl_pct > 0 and pct_net - 1e-9 <= -sl_trigger_pct(sl_pct, close_cost):
+        reason = "sl_hit"
+    elif tp_pct > 0 and pct + 1e-9 >= tp_pct:
+        reason = "tp_hit"
+    else:
+        return None
+    pnl = margin * pct / 100.0
+    logger.info(
+        "session rail fired reason=%s strategy=dn user=%s: result $%.2f (%.2f%% of $%.2f margin) | "
+        "realized $%.2f open $%.2f fees $%.2f close-fee reserve %.2f%%",
+        reason, telegram_id, pnl, pct, margin, result["realized_pnl"], result["unrealized_pnl"],
+        result["fees"], close_cost,
+    )
+    state["last_error"] = None if reason == "tp_hit" else _session_sl_error(pnl, pct, margin)
+    label = _market_label_for_strategy("dn", product, state)
+    await _stop_session(
+        telegram_id, network, state, "dn", reason=reason, client=client,
+        report=functools.partial(_report_session_stop, telegram_id, network, "dn", label, reason, pnl, pct),
+        close=lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state),
+        facts=_limit_facts(sl_pct, tp_pct, margin, pnl),
     )
     return True, None
 
@@ -4795,20 +4838,18 @@ async def _run_sltp_safety_rails(
 
     The per-strategy close_coro / rail set mirrors ``_run_cycle`` exactly
     (grid/rgrid/dgrid/mid + legacy → ``close_all_positions``; vol →
-    ``cleanup_strategy_positions``; DN has no single-product price-move rail).
+    ``cleanup_strategy_positions``; DN → its own two-leg rail).
     Returns the rail's ``(True, ...)`` when a stop fired, else
     ``(True, _SAFETY_NOOP)`` — a clean, no-op safety pass."""
     if strategy == "dn":
-        # DN is a two-leg hedge on two products; the single-product rail would
-        # misread it (see the DN note in _run_cycle). Nothing to enforce here.
-        return True, _SAFETY_NOOP
+        from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+
+        rail = None
+        if any(limit > 0 for limit in effective_sl_tp_pct(strategy, state)):
+            rail = await _evaluate_dn_result_rail(telegram_id, network, state, product, client=client)
+        return rail if rail is not None else (True, _SAFETY_NOOP)
     if strategy == "vol":
-        rail = await _evaluate_session_pnl_rail(
-            telegram_id, network, state, strategy, product,
-            client=client,
-            close_coro=lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state),
-            market_label=_market_label_for_strategy(strategy, product, state),
-        )
+        rail = await _evaluate_vol_rail(telegram_id, network, state, product, client)
         return rail if rail is not None else (True, _SAFETY_NOOP)
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
         dur_rail = await _evaluate_mm_duration_rail(
@@ -4824,51 +4865,78 @@ async def _run_sltp_safety_rails(
     return rail if rail is not None else (True, _SAFETY_NOOP)
 
 
-_VOL_MARGIN_KEYS = ("session_margin_usd", "fixed_margin_usd", "notional_usd")
+# The settings that hold the size of a run, per strategy.
+_MARGIN_KEYS = {
+    **dict.fromkeys(("grid", "rgrid", "dgrid", "mid"), ("notional_usd", "cycle_notional_usd")),
+    "vol": ("session_margin_usd", "fixed_margin_usd", "notional_usd"),
+    "dn": ("fixed_margin_usd",),
+}
 
 
-def _vol_run_margin(state: dict) -> float | None:
-    """The margin a Volume run was started with (None for other strategies)."""
+def _fix_run_margin(strategy: str, state: dict) -> None:
+    """Write the margin this run starts with, once. Its SL and TP are a percentage of this
+    amount for as long as it runs. Call it when every start rule has settled the size."""
+    keys = _MARGIN_KEYS.get(strategy)
+    if not keys:
+        return
+    # A maker run deploys ``cycle_notional_usd`` first; older settings can hold two sizes.
+    order = ("cycle_notional_usd", "notional_usd") if "cycle_notional_usd" in keys else (*keys, "notional_usd")
+    margin = next((m for m in (_as_amount(state.get(k)) for k in order) if m > 0), 0.0)
+    if margin > 0:
+        state.update({RUN_MARGIN_KEY: margin, **dict.fromkeys(keys, margin)})
+
+
+def _as_amount(value: object) -> float:
+    try:
+        return float(value or 0.0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def run_margin(state: dict) -> float | None:
+    """The margin a live run started with, or None when it is not recorded."""
+    if (margin := _as_amount(state.get(RUN_MARGIN_KEY))) > 0:
+        return margin
     if _normalize_strategy_id(str(state.get("strategy") or "")) != "vol":
         return None
+    # A Volume run saved before the margin had its own key.
     from src.nadobro.quant.vol_fee_estimator import clamp_margin_usd
 
-    for key in _VOL_MARGIN_KEYS:
-        try:
-            margin = float(state.get(key) or 0.0)
-        except (TypeError, ValueError):
-            continue
-        if margin > 0:
-            return float(clamp_margin_usd(margin))
-    return None
+    margin = next((m for m in (_as_amount(state.get(k)) for k in _MARGIN_KEYS["vol"]) if m > 0), 0.0)
+    return float(clamp_margin_usd(margin)) if margin > 0 else None
 
 
 def _merge_saved_settings(telegram_id: int, state: dict) -> None:
     """Apply the latest saved strategy parameters (spreads, SL/TP, etc.) every
     cycle, so edits in the UI take effect without restarting the loop."""
-    vol_margin = _vol_run_margin(state)
+    margin = run_margin(state)
     try:
         strategy_key = str(state.get("strategy") or "").lower()
         if strategy_key:
             from src.nadobro.users.settings_service import get_strategy_settings
 
             _, cfg = get_strategy_settings(telegram_id, strategy_key)
+            if state.get(FROM_RECORD) and not cfg.get(FROM_RECORD):
+                cfg = None          # the record could not be read; the run keeps its numbers
             if isinstance(cfg, dict):
                 from src.nadobro.strategy.strategy_registry import drop_cleared_mm_settings
 
-                drop_cleared_mm_settings(strategy_key, state, cfg)
+                if cfg.get(FROM_RECORD):
+                    cfg = running_settings(cfg)
+                else:
+                    drop_cleared_mm_settings(strategy_key, state, cfg)
                 for k, v in cfg.items():
                     if k in _STRATEGY_SETTINGS_RUNTIME_BLOCKLIST:
                         continue
                     state[k] = v
     except Exception:
         logger.warning("Failed to merge strategy settings into runtime state for user %s", telegram_id, exc_info=True)
-    if vol_margin is not None:
-        # A Volume run keeps the size it started with, so its SL/TP basis stays
-        # with it. The merge above puts the settings DEFAULT ($100) back into the
-        # keys live_session._resolve_margin reads first, which stopped a $500 run
-        # at a fifth of its configured loss (config-vol-rail-margin-100).
-        state.update(dict.fromkeys(_VOL_MARGIN_KEYS, vol_margin))
+    if margin is not None:
+        # A run keeps the size it started with, so what its SL and TP are a percentage of
+        # stays with it. An edited margin is for the next Start
+        # (config-vol-rail-margin-100; owner rule 2026-12-24).
+        keys = _MARGIN_KEYS.get(_normalize_strategy_id(str(state.get("strategy") or "")), ())
+        state.update({RUN_MARGIN_KEY: margin, **dict.fromkeys(keys, margin)})
 
 
 async def _stop_run_of_other_wallet(telegram_id: int, network: str, state: dict) -> None:
@@ -4983,11 +5051,14 @@ async def _run_cycle(
             pending_cleanup.record_failed, telegram_id, network, state,
             "mode_switch", "loop stood down without a venue cancel",
         )
-        await _notify(
-            telegram_id,
-            "Stopped {strategy} loop on {network}: active mode changed to {new_mode}.",
-            strategy=state.get('strategy', '').upper(), network=network, new_mode=user.network_mode.value,
-        )
+        await run_endings.tell(
+            run_endings.RunEnding(
+                telegram_id, network, int(state.get("strategy_session_id") or 0), "mode_switch", closed=False),
+            functools.partial(
+                _notify, telegram_id,
+                "Stopped {strategy} loop on {network}: active mode changed to {new_mode}.",
+                strategy=state.get('strategy', '').upper(), network=network, new_mode=user.network_mode.value,
+            ))
         return True, None
 
     strategy = _normalize_strategy_id(state.get("strategy"))
@@ -5459,8 +5530,7 @@ async def _run_cycle(
                 )
 
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
-        # MM run-duration (participation/TWAP): hard cap for Mid/D-Grid, soft
-        # target for Grid/R-Grid. Checked before the SL rail so an expired run
+        # The user's time limit. Checked before the SL rail so an expired run
         # finalizes cleanly.
         dur_rail = await _evaluate_mm_duration_rail(
             telegram_id, network, state, strategy, product, client=client,
@@ -5489,30 +5559,21 @@ async def _run_cycle(
         # base sitting in the user's wallet. Merging is idempotent, and the
         # merge below still runs for the non-rail path.
         _merge_vol_order_counters(state, result)
-        # Volume strategy session SL/TP on live Nado PnL (% of margin). Replaces
-        # the dead ``result.get("done") + stop_reason`` branch — run_engine_cycle
-        # never sets those, so the vol session stop never fired either.
-        rail = await _evaluate_session_pnl_rail(
-            telegram_id, network, state, strategy, product,
-            client=client,
-            close_coro=lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state),
-            market_label=_market_label_for_strategy(strategy, product, state),
-        )
+        # The controller judges the same SL and TP and sells what it holds itself: let it
+        # finish. The rail takes over an exit that does not get done, and judges every
+        # cycle in which the controller found nothing or did not tick.
+        exiting = time.time() - float(state.get("vol_exit_since") or 0.0) < _VOL_EXIT_SECONDS
+        done = isinstance(result, dict) and result.get("done")
+        rail = None if exiting or done else await _evaluate_vol_rail(
+            telegram_id, network, state, product, client)
         if rail is not None:
             return rail
-    # DN deliberately has NO price-move session SL/TP rail. The shared
-    # _evaluate_session_pnl_rail reads get_live_session_snapshot, which measures a
-    # SINGLE product_id — but a Delta-Neutral run is a TWO-leg hedge (spot long +
-    # perp short) on two products. Measuring one leg makes a normal ~sl_pct price
-    # move look like a full session loss, so the rail fired within minutes of
-    # opening, flattened the hedge, and finalized the run — which is exactly the
-    # "doesn't hold for the configured time / cycles don't auto-restart" bug.
-    # A delta-neutral position has no directional price risk to stop out of; its
-    # real risks are covered by the controller itself: the drift gate (hedge
-    # breakage), the dead-leg gate (one leg dies), the funding-flip exit, the
-    # min/max hold, and manual close. So DN is intentionally excluded here.
-    # (A correctly NET-of-both-legs session rail could be reinstated later, but it
-    # needs a two-product snapshot — see get_live_session_snapshot.)
+    if strategy == "dn" and not result.get("done"):
+        # Never _evaluate_session_pnl_rail: it values one market, so an ordinary price
+        # move looked like a full loss and closed a hedge that had lost nothing.
+        rail = await _evaluate_dn_result_rail(telegram_id, network, state, product, client=client)
+        if rail is not None:
+            return rail
 
     # VOL-LOOP completion: the engine controller finished its work (e.g. Volume
     # reached its target volume / cycle cap) and signalled result["done"].
@@ -5520,6 +5581,9 @@ async def _run_cycle(
     # would sit "running" forever (the old idle-in-'done'-phase bug).
     if isinstance(result, dict) and result.get("done"):
         reason = str(result.get("stop_reason") or "completed")
+        # The controller's names for the user's two numbers; everything stored and shown
+        # uses the names of the shared rail.
+        reason = {"session_loss_limit": "sl_hit", "take_profit": "tp_hit"}.get(reason, reason)
         # VOL-DONE-NO-SWEEP (self-review 2026-07-31): the controller can
         # self-complete while STILL HOLDING base — _complete("unsold_inventory")
         # means exactly that. This branch finalized the session and tore the
@@ -5532,9 +5596,20 @@ async def _run_cycle(
             _merge_vol_order_counters(state, result)
         state["last_action"] = "engine_completed"
         market_label = _market_label_for_strategy(strategy, product, state)
+        from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+
         vol_usd = result.get("session_volume_usd")
+        margin = run_margin(state) or 0.0
+        pnl = float(result.get("vol_result_usd") or 0.0)
+        pct = pnl / margin * 100.0 if margin > 0 else 0.0
+        if reason == "sl_hit":
+            state["last_error"] = _session_sl_error(pnl, pct, margin)
 
         async def _report_done(close_res: dict) -> None:
+            if reason in ("sl_hit", "tp_hit"):
+                await _report_session_stop(
+                    telegram_id, network, strategy, market_label, reason, pnl, pct, close_res)
+                return
             fmt = dict(
                 strategy=_strategy_display_name(strategy), market=market_label,
                 network=network, reason=reason.replace("_", " "),
@@ -5574,6 +5649,8 @@ async def _run_cycle(
                 if strategy == "vol" else None
             ),
             finalize_after_close=True,
+            facts=(_limit_facts(*effective_sl_tp_pct(strategy, state), margin, pnl)
+                   if reason in ("sl_hit", "tp_hit") else None),
         )
         return True, None
 
@@ -5599,9 +5676,9 @@ async def _run_cycle(
         if orders_placed > 0:
             await _notify(
                 telegram_id,
-                "{strategy} is live on {market} ({network}) — {n} order(s) placed.",
+                "{strategy} is running on {market} ({network}). Orders placed: {n}",
                 strategy=_strategy_display_name(strategy), market=market_label,
-                network=network, n=orders_placed,
+                network=network.capitalize(), n=orders_placed,
             )
         else:
             reason = result.get("reason") or result.get("detail") or result.get("action") or "waiting for conditions"
@@ -5620,12 +5697,14 @@ async def _run_cycle(
                 _why = localize_text(GATE_REASON_HUMAN.get(_reason_key, "unfavourable regime"), _lang)
                 reason = f"{_why}. {localize_text(gate_resume_text(_reason_key), _lang)}"
             elif reason in ("engine_ticked", "engine_completed"):
-                reason = "no quoting opportunity this cycle; the engine keeps watching"
+                reason = ""
             await _notify(
                 telegram_id,
-                "{strategy} cycle #1 on {market} ({network}): no orders placed — {reason}",
+                "{strategy} is running on {market} ({network}). It has not placed an order yet: {reason}" if reason
+                else "{strategy} is running on {market} ({network}). It has not placed an order yet and keeps watching "
+                     "the market.",
                 strategy=_strategy_display_name(strategy), market=market_label,
-                network=network, reason=str(reason)[:300],
+                network=network.capitalize(), reason=str(reason)[:300],
             )
 
     # Surface persistent order-placement failures (cycles 2-5)

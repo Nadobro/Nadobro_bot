@@ -390,7 +390,7 @@ def test_profit_booking_scales_out_on_tier_cross():
         orch = ExecutorOrchestrator()
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=orch, adapter=adapter,
                                   inventory=inv, configs=cfg)
         # Seed a 1.0-base long @ 100 (margin 100): uPnL = net*(mark-entry).
@@ -434,7 +434,7 @@ def test_profit_booking_does_not_book_tier_on_zero_fill():
         orch = ExecutorOrchestrator()
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=orch, adapter=adapter,
                                   inventory=inv, configs=cfg)
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))
@@ -466,7 +466,7 @@ def test_profit_booking_does_not_fallback_around_live_executor_zero_fill():
         orch = ExecutorOrchestrator()
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0], dgrid_tp_fraction=0.33)
+                   tp_pct=2.0, dgrid_tp_tiers_pct=[2.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=orch, adapter=adapter,
                                   inventory=inv, configs=cfg)
         fake = ZeroReduceExecutor(c.id)
@@ -511,7 +511,7 @@ def test_profit_booking_skips_when_below_tier():
         orch = ExecutorOrchestrator()
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=orch, adapter=adapter,
                                   inventory=inv, configs=cfg)
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))
@@ -696,7 +696,7 @@ def test_tiered_tp_falls_back_to_legacy_when_no_tp_set():
         inv = InventoryRepository()
         # No tp_pct, no tp_margin_basis: margin_quote=100 is the legacy basis.
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=orch, adapter=adapter,
                                   inventory=inv, configs=cfg)
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))
@@ -945,7 +945,7 @@ def test_a_partial_fill_does_not_credit_the_tier_until_the_slice_closes():
         adapter = MockNadoAdapter(venue_held={"P": Decimal(0)}, mid=Decimal(102))
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=ExecutorOrchestrator(),
                                   adapter=adapter, inventory=inv, configs=cfg)
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))
@@ -985,7 +985,7 @@ def test_a_profit_tier_will_not_cross_when_there_is_no_executor():
         adapter = MockNadoAdapter(venue_held={"P": Decimal(0)}, mid=Decimal(109))
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=ExecutorOrchestrator(),
                                   adapter=adapter, inventory=inv, configs=cfg)
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))
@@ -1009,7 +1009,7 @@ def test_a_tier_crossing_while_a_slice_rests_extends_it_rather_than_queueing():
         adapter = MockNadoAdapter(venue_held={"P": Decimal(0)}, mid=Decimal(102))
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=ExecutorOrchestrator(),
                                   adapter=adapter, inventory=inv, configs=cfg)
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))
@@ -1039,7 +1039,7 @@ def test_going_flat_clears_a_resting_slice_instead_of_working_a_ghost():
         adapter = MockNadoAdapter(venue_held={"P": Decimal(0)}, mid=Decimal(102))
         inv = InventoryRepository()
         cfg = dict(CFG, candle_provider=lambda p: _range(), margin_quote="100",
-                   dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
+                   tp_pct=6.0, dgrid_tp_tiers_pct=[2.0, 4.0, 6.0], dgrid_tp_fraction=0.33)
         c = DynamicGridController(user_id=1, orchestrator=ExecutorOrchestrator(),
                                   adapter=adapter, inventory=inv, configs=cfg)
         inv.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("1.0"), Decimal("100"))

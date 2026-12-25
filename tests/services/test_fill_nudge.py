@@ -135,7 +135,10 @@ def test_not_running_negative_cache_skips_state_reads(monkeypatch):
 
     async def body():
         assert bot_runtime.nudge_strategy_cycle(42, "mainnet") is True
-        await asyncio.sleep(0.05)          # first nudge: reads state, caches negative
+        for _ in range(200):                # first nudge: reads state on a thread, caches negative
+            if bot_runtime._nudge_skip_until:
+                break
+            await asyncio.sleep(0.01)
         bot_runtime._last_nudge_ts.clear()  # get past the debounce, keep the neg-cache
         assert bot_runtime.nudge_strategy_cycle(42, "mainnet") is False
 

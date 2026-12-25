@@ -89,31 +89,42 @@ def unresolved_close_product(network: str, state: dict[str, Any]) -> dict[str, A
 
 
 def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -> dict[str, Any] | None:
-    """Close only the run's own position when somebody else's is netted into the same
-    product: one the user opened by hand, by copy or on the Desk
-    (sameproductcontention-1). ``None`` when no such position can be told apart: the
-    caller then closes the product as a whole.
+    """Close only the run's own position when more than that is netted into the same
+    product: something the user opened by hand (here or on the Nado site), by copy or on
+    the Desk (sameproductcontention-1). ``None`` when all of it is the run's: the caller
+    then closes the product as a whole. Never more than the run's recorded fills are
+    closed; the newest are read first when they do not explain the position.
 
     The product's resting orders are cancelled first, as on every stop. The result
-    carries ``left_open`` (signed size) so the user is told what was not closed."""
+    carries ``left_open`` (signed size) so the user is told what was not closed, and
+    ``left_unsure`` when it is not known whose that is."""
     from src.nadobro.models.database import get_strategy_session_by_id
     from src.nadobro.trading import live_session
     from src.nadobro.trading.trade_service import get_user_nado_client
+    from src.nadobro.venue.nado_sync import record_new_fills
 
     product = str(state.get("product") or "").strip()
     session_id = int(state.get("strategy_session_id") or 0)
     product_id = get_product_id(product, network=network)
     if not session_id or product_id is None:
         return None
+
+    def _ledger() -> tuple[float, float, float] | None:
+        ledger = live_session.run_ledger(telegram_id, network, session)
+        # What stood on the market before the run started is not the run's either.
+        return ledger and (ledger[0] + live_session._session_baseline(session)[0], *ledger[1:])
+
     try:
         session = get_strategy_session_by_id(session_id) or {}
-        ledger = live_session.foreign_ledger(telegram_id, network, session)
-        if not ledger[0]:
+        ledger = _ledger()
+        if ledger is None:
             return None
-    except Exception:  # noqa: BLE001 - whose position it is cannot be told: the whole product, as before
+    except Exception:  # noqa: BLE001 - whose position it is cannot be told: nothing is closed, and it can be retried
         logger.warning("close: ownership of %s unreadable user=%s session=%s", product, telegram_id, session_id,
                        exc_info=True)
-        return None
+        cancel_resting_orders_for_user(telegram_id, network, only_pid=int(product_id))
+        return {"success": False, "error": f"could not read what the strategy holds on {product}, so nothing was "
+                                           "closed - please retry in a moment"}
     client = get_user_nado_client(telegram_id, network=network)
     if client is None:
         return {"success": False, "error": "Wallet not initialized or key migration required."}
@@ -124,6 +135,14 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
             if int(p.get("product_id") or 0) == int(product_id)
         )
 
+    def _unexplained(net: float) -> bool:
+        return live_session._beyond(net - live_session.foreign_part(net, ledger), ledger[2])
+
+    try:
+        if not ledger[0] and not _unexplained(_net()):
+            return None
+    except Exception:  # noqa: BLE001 - read again below, once the orders are cancelled
+        logger.warning("close: position of %s unreadable user=%s", product, telegram_id, exc_info=True)
     # The cancel comes first: an order that fills during the close would change it.
     orders = cancel_resting_orders_for_user(telegram_id, network, only_pid=int(product_id))
     from src.nadobro.strategy.engine_runtime import RUNTIME
@@ -134,7 +153,7 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
         try:
             confirmed = _record_unseen_fills(
                 telegram_id, network, session_id, may_rest=True, off_book=bool(orders.get("success")))
-            ledger = live_session.foreign_ledger(telegram_id, network, session)
+            ledger = _ledger()
         except Exception:  # noqa: BLE001 - unknown: nothing more is closed, and the user is told
             logger.warning("close: last fills unreadable session=%s", session_id, exc_info=True)
             confirmed = False
@@ -146,7 +165,18 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
             }
     try:
         start = net = _net()
-        foreign = live_session.foreign_part(net, ledger)
+        deadline = time.monotonic() + _FILL_CONFIRM_SECONDS
+        while _unexplained(net):
+            # A fill of the run's that is not recorded yet, or something the user just
+            # opened? The archive says, a moment after the fill.
+            record_new_fills(client, telegram_id, network, int(product_id))
+            ledger = _ledger()
+            start = net = _net()
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(2.0)
+        unsure = _unexplained(net)
+        foreign = net - live_session.proven_part(net, ledger)
         if not foreign:
             return None                       # closed by its owner meanwhile
         for _round in range(_OWN_CLOSE_ROUNDS):
@@ -171,7 +201,7 @@ def close_own_part_only(telegram_id: int, network: str, state: dict[str, Any]) -
     return {
         "success": bool(orders.get("success")), "error": orders.get("error"),
         "cancelled_orders": int(orders.get("cancelled_orders") or 0),
-        "closed_base": abs(start - net), "left_open": net,
+        "closed_base": abs(start - net), "left_open": net, "left_unsure": unsure,
     }
 
 
@@ -268,15 +298,14 @@ def cleanup_after_late_cycle(telegram_id: int, network: str, state: dict[str, An
 def _volume_size_still_held(
     telegram_id: int, network: str, state: dict[str, Any], spot_pid: int,
 ) -> float | None:
-    """What a Volume stop may sell: the size in ``state``, but no more than the run's
-    recorded fills say it still holds. ``state`` was loaded before the engine stopped, so
-    a sell that filled since is missing from it, and selling that size again would take
-    the user's own coins. ``None`` = a recent order's fill could not be confirmed."""
+    """What a Volume stop sells: what the run's recorded fills say it still holds.
+    ``state`` was loaded before the engine stopped, so the last fill is missing from it:
+    after a buy the coins stayed unsold while the stop said that all was sold, and after a
+    sell the same size again would take the user's own coins. ``state`` counts only for a run
+    without any recorded fill. ``None`` = a recent order's fill could not be confirmed."""
     fills_only = bool(state.get("vol_size_from_fills"))
-    size = float("inf") if fills_only else _volume_spot_managed_size(state)
+    size = _volume_spot_managed_size(state)
     session_id = int(state.get("strategy_session_id") or 0)
-    if size <= 0:
-        return size
     if not session_id:
         return None if fills_only else size
     from src.nadobro.models.database import get_session_net_base_by_product
@@ -294,7 +323,48 @@ def _volume_size_still_held(
         return None
     if spot_pid not in held:
         return 0.0 if fills_only else size       # nothing recorded for the run at all
-    return min(size, max(0.0, float(held[spot_pid])))
+    return max(0.0, float(held[spot_pid]))
+
+
+def volume_run_so_far(
+    telegram_id: int, network: str, state: dict[str, Any], spot_pid: int,
+) -> dict[str, float] | None:
+    """What a rebuilt Volume controller goes on from: the run's result, its volume, and
+    the coins it still holds with their cost, all from its own recorded fills (never from
+    the wallet, which also holds the user's own coins). The orders of the controller that
+    is gone are taken off the book first. ``None`` = not known for certain now, ``{}`` = a
+    run that starts now."""
+    from src.nadobro.db import query_all
+    from src.nadobro.models.database import get_session_live_metrics
+
+    session_id = int(state["strategy_session_id"])
+    try:
+        if not int(state.get("runs") or 0):
+            run = get_session_live_metrics(session_id, network, user_id=telegram_id)
+            if not run:
+                return None                   # unreadable is not "no fills"
+            # An order that was sent is tagged before any fill of it is recorded.
+            if not run["fills"] and not query_all(
+                    "SELECT 1 FROM order_intents WHERE updated_at > now() - interval '10 minutes' "
+                    "AND value->>'strategy_session_id' = %s LIMIT 1", (str(session_id),)):
+                return {}
+        cleared = cancel_resting_orders_for_user(
+            telegram_id, network, only_pid=spot_pid, only_session_id=session_id)
+        if not cleared.get("success") or not _record_unseen_fills(
+                telegram_id, network, session_id, may_rest=True, off_book=True):
+            return None
+        run = get_session_live_metrics(session_id, network, user_id=telegram_id)
+    except Exception:  # noqa: BLE001 - unknown: the caller places nothing and asks again
+        logger.warning("volume rebuild: fills unreadable session=%s", session_id, exc_info=True)
+        return None
+    if not run or run["unreadable"] or (not run["fills"] and _volume_spot_managed_size(state) > 0):
+        return None
+    return {
+        "restore_session_realized_pnl_usd": run["realized_pnl"] - run["fees"],
+        "restore_session_volume_usd": run["volume"],
+        "restore_open_base": max(0.0, run["net_base"]),
+        "restore_open_cost": run["open_cost"],
+    }
 
 
 def cleanup_strategy_positions(telegram_id: int, network: str, state: dict[str, Any]) -> dict[str, Any]:

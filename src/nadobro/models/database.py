@@ -496,107 +496,8 @@ def get_curated_copy_traders() -> list:
     )
 
 
-def update_copy_trader_stats(
-    trader_id: int,
-    *,
-    total_pnl_usd: float = 0.0,
-    total_volume_usd: float = 0.0,
-    nado_points: float = 0.0,
-    win_rate: Optional[float] = None,
-    leader_roi: Optional[float] = None,
-    leader_active_days: Optional[int] = None,
-    leader_period_days: Optional[int] = None,
-    leader_last_activity_at: Optional[object] = None,
-    leader_closed_trades: Optional[int] = None,
-    leader_max_drawdown_pct: Optional[float] = None,
-) -> None:
-    """Stamp leaderboard performance stats onto a copy_traders row.
-
-    Fills the stat columns (added with idx_copy_traders_leaderboard) that had
-    no writer until the NadoExplorer discovery flow. Display-only data —
-    sizing/mirroring never read these.
-    """
-    execute(
-        """UPDATE copy_traders
-           SET total_pnl_usd = %s, total_volume_usd = %s, nado_points = %s,
-               win_rate = %s, leader_roi = %s, leader_active_days = %s,
-               leader_period_days = %s, leader_last_activity_at = %s,
-               leader_closed_trades = %s, leader_max_drawdown_pct = %s,
-               last_updated_at = NOW()
-           WHERE id = %s""",
-        (
-            float(total_pnl_usd),
-            float(total_volume_usd),
-            float(nado_points),
-            None if win_rate is None else float(win_rate),
-            None if leader_roi is None else float(leader_roi),
-            None if leader_active_days is None else int(leader_active_days),
-            None if leader_period_days is None else int(leader_period_days),
-            leader_last_activity_at,
-            None if leader_closed_trades is None else int(leader_closed_trades),
-            None if leader_max_drawdown_pct is None else float(leader_max_drawdown_pct),
-            int(trader_id),
-        ),
-    )
-
-
 def deactivate_copy_trader(trader_id: int):
     execute("UPDATE copy_traders SET active = false WHERE id = %s", (trader_id,))
-
-
-def clear_saved_copy_trader_selections(user_id: int) -> tuple[int, int]:
-    """Hide only safe-to-clear personal trader selections for one user.
-
-    A selection is intentionally distinct from an active copy mirror. The
-    statement is ownership-scoped and protects every network plus any tracked
-    open position, so a stale/crafted callback cannot deactivate a row whose
-    exposure is still being monitored. Rows are soft-deactivated rather than
-    deleted because mirrors, snapshots, and trade history reference them.
-    """
-    def _clear(cur):
-        # Lock selection rows before checking mirrors. ``create_copy_mirror_v2``
-        # takes the same lock, so Clear cannot deactivate a trader between a
-        # start's validation and its mirror insert.
-        cur.execute(
-            """SELECT t.id FROM copy_traders t
-               WHERE t.owner_user_id = %s
-                 AND t.is_curated = false
-                 AND t.active = true
-               FOR UPDATE""",
-            (int(user_id),),
-        )
-        owned = cur.fetchall() or []
-        cleared = 0
-        protected = 0
-        for selection in owned:
-            trader_id = int(selection["id"])
-            cur.execute(
-                """SELECT (
-                       EXISTS (
-                         SELECT 1 FROM copy_mirrors m
-                         WHERE m.trader_id = %s AND m.active = true
-                       )
-                       OR EXISTS (
-                         SELECT 1
-                         FROM copy_positions p
-                         JOIN copy_mirrors m ON m.id = p.mirror_id
-                         WHERE m.trader_id = %s AND p.status = 'open'
-                       )
-                     ) AS protected""",
-                (trader_id, trader_id),
-            )
-            state = cur.fetchone() or {}
-            if state.get("protected"):
-                protected += 1
-                continue
-            cur.execute(
-                "UPDATE copy_traders SET active = false WHERE id = %s AND active = true",
-                (trader_id,),
-            )
-            cleared += max(0, int(cur.rowcount or 0))
-        return cleared, protected
-
-    return run_transaction(_clear)
 
 
 def create_copy_mirror(user_id: int, trader_id: int, budget_usd: float = 100.0,
@@ -660,35 +561,38 @@ def stop_copy_mirror(mirror_id: int):
     )
 
 
-def request_copy_mirror_stop(mirror_id: int):
-    """Keep a mirror monitored while its requested flatten is retried.
+def request_copy_mirror_stop(mirror_id: int, reason: str | None = None):
+    """Keep a mirror monitored while its requested flatten is retried. ``reason``: its stop loss or
+    take profit asked for it, not its user.
 
-    A paused mirror is normally excluded from the poller. Clearing that flag,
+    Of a paused mirror the poller only judges SL and TP. Clearing that flag,
     and reactivating a legacy inactive mirror with tracked exposure, is safe
     because ``stop_requested`` makes the sync path flatten-only; it cannot
     resume copying new leader positions.
     """
     execute(
         """UPDATE copy_mirrors
-           SET active = true, stop_requested = true, paused = false, stopped_at = NULL
+           SET active = true, stop_requested = true, paused = false, stopped_at = NULL,
+               auto_stopped_reason = %s
            WHERE id = %s""",
-        (int(mirror_id),),
+        (reason, int(mirror_id)),
     )
 
 
 def pause_copy_mirror(mirror_id: int):
-    execute(
-        "UPDATE copy_mirrors SET paused = true WHERE id = %s AND active = true AND NOT stop_requested",
-        (mirror_id,),
-    )
+    pause_copy_mirrors([mirror_id])
 
 
 def pause_copy_mirrors(mirror_ids: list[int]) -> list[int]:
     """Pause these mirrors in one statement and return the ones that are paused now. Safe
-    to repeat after a lost connection."""
+    to repeat after a lost connection.
+
+    One that predates ``follower_address`` was trading on the wallet linked now: that is
+    recorded, or its stop loss and take profit could not be judged while it is paused."""
     def _pause(cur):
         cur.execute(
-            """UPDATE copy_mirrors SET paused = true
+            """UPDATE copy_mirrors SET paused = true, follower_address = COALESCE(follower_address, (
+                   SELECT NULLIF(lower(u.main_address), '') FROM users u WHERE u.telegram_id = user_id))
                WHERE id = ANY(%s) AND active = true AND NOT stop_requested
                RETURNING id""",
             ([int(i) for i in mirror_ids],),
@@ -911,25 +815,23 @@ def get_user_active_mirrors_v2(user_id: int, network: str = None) -> list:
     )
 
 
-def get_all_active_mirrors_v2(network: str = None) -> list:
+def get_all_active_mirrors_v2() -> list:
+    """What the poller works on: running and stopping mirrors, and paused ones with an open
+    position and an SL or TP to close it. A paused one on an unrecorded wallet is left out:
+    the position on the wallet linked now may be the user's own."""
     # A stop_requested mirror is flatten-only and MUST stay pollable even when
     # its trader was deactivated (remove_trader): a failed stop-race unwind
     # re-arms stop_requested on a mirror whose trader is now inactive, and the
     # old `t.active = true` filter hid it forever with the position still open.
     # Copying mirrors still require an active trader (no new opens off a
     # removed trader).
-    if network:
-        return query_all(
-            """SELECT m.*, t.wallet_address, t.label
-               FROM copy_mirrors m JOIN copy_traders t ON m.trader_id = t.id
-               WHERE m.active = true AND (NOT m.paused OR m.stop_requested = true)
-                 AND (t.active = true OR m.stop_requested = true) AND m.network = %s""",
-            (network,),
-        )
     return query_all(
         """SELECT m.*, t.wallet_address, t.label
            FROM copy_mirrors m JOIN copy_traders t ON m.trader_id = t.id
-           WHERE m.active = true AND (NOT m.paused OR m.stop_requested = true)
+           WHERE m.active = true AND (NOT m.paused OR m.stop_requested = true OR (
+               m.follower_address IS NOT NULL
+               AND (m.cumulative_stop_loss_pct > 0 OR m.cumulative_take_profit_pct > 0)
+               AND EXISTS (SELECT 1 FROM copy_positions p WHERE p.mirror_id = m.id AND p.status = 'open')))
              AND (t.active = true OR m.stop_requested = true)"""
     )
 
@@ -1064,7 +966,10 @@ def settle_closed_manual_positions(user_id: int, network: str) -> None:
           SELECT p.id AS pos_id, p.psize, p.side, p.avg_entry_price,
                  COALESCE(t.fill_size, t.size, 0) AS fsz,
                  COALESCE(NULLIF(t.fill_price, 0), t.price, 0) AS fpx,
-                 COALESCE(t.fill_fee, t.fees, 0) + COALESCE(t.builder_fee, 0) AS ffee,
+                 -- fee_x18 is the whole fee. builder_fee still holds the 1bp the engine
+                 -- recorder split out of it, so adding that counted it twice.
+                 COALESCE(NULLIF(t.fee_x18, 0) / 1e18,
+                          COALESCE(t.fill_fee, t.fees, 0) + COALESCE(t.builder_fee, 0)) AS ffee,
                  COALESCE(t.funding_paid, 0) AS ffund,
                  SUM(COALESCE(t.fill_size, t.size, 0)) OVER (
                    PARTITION BY p.id ORDER BY COALESCE(t.filled_at, t.created_at), t.id) AS cum
@@ -1162,6 +1067,48 @@ def set_mirror_unrealized(mirror_id: int, upnl_usd: float) -> None:
            WHERE id = %s""",
         (float(upnl_usd), int(mirror_id)),
     )
+
+
+def get_mirror_funding_paid(mirror_id: int, network: str) -> float:
+    """Funding the copied positions of this run have paid so far, in USD (received is
+    negative). RAISES when it cannot be read: unknown is not zero.
+
+    The venue charges the account's whole position, so a copy bears its share of it, which
+    leaves out what the user holds of the same coin. When that holding is the bigger one on
+    the other side, the copy paid what the account received, and the other way round: the
+    account's side follows from the payment and its rate (above zero, a long pays). The
+    share is taken on everything the copy opened: a later partial close does not change what
+    was already paid. A payment without a position size counts in full, because dropping it
+    would hide a cost."""
+    table = "funding_payments_testnet" if str(network).lower() == "testnet" else "funding_payments_mainnet"
+    row = query_one(
+        f"""SELECT COALESCE(SUM(f.amount_x18 / 1e18 * COALESCE(
+                       CASE WHEN c.dir * SIGN(f.amount_x18) * SIGN(COALESCE(f.rate_x18, 0)) < 0
+                            THEN -c.held * 1e18 / NULLIF(ABS(f.balance_amount_x18), 0)
+                            ELSE LEAST(1, c.held * 1e18 / NULLIF(ABS(f.balance_amount_x18), 0)) END, 1)), 0) AS paid
+            FROM (SELECT p.user_id, p.product_id, p.opened_at, p.closed_at,
+                         CASE WHEN LOWER(p.side) IN ('long', 'buy') THEN 1 ELSE -1 END AS dir,
+                         (CASE WHEN p.status = 'open' THEN COALESCE(p.size, 0) ELSE 0 END
+                          + COALESCE(p.closed_size, 0))::numeric AS held
+                  FROM copy_positions p JOIN copy_mirrors m ON m.id = p.mirror_id
+                  WHERE p.mirror_id = %s AND p.opened_at >= m.created_at) c
+            JOIN {table} f ON f.user_id = c.user_id AND f.product_id = c.product_id
+                 AND f.paid_at >= c.opened_at AND (c.closed_at IS NULL OR f.paid_at <= c.closed_at)""",
+        (int(mirror_id),),
+    )
+    return float((row or {}).get("paid") or 0.0)
+
+
+def set_mirror_exit(mirror_id: int, user_id: int, field: str, pct: float) -> bool:
+    """Save the stop loss ("sl") or take profit ("tp") of a copy, in % of its budget, and
+    nothing else. False when it is not this user's, has stopped or is stopping."""
+    column = {"sl": "cumulative_stop_loss_pct", "tp": "cumulative_take_profit_pct"}[field]
+    return bool(execute_returning(
+        f"""UPDATE copy_mirrors SET {column} = %s
+            WHERE id = %s AND user_id = %s AND active = true AND NOT stop_requested
+            RETURNING id""",
+        (float(pct), int(mirror_id), int(user_id)),
+    ))
 
 
 def set_mirror_session(mirror_id: int, session_id: int) -> None:
@@ -1506,7 +1453,10 @@ def rollup_session_from_trades(session_id: int, network: str) -> dict:
     # every session read 0 cancels (audit 2026-09-27, A5). Merge instead: the row
     # count may RAISE the counter (non-engine paths record cancel rows), never
     # lower it. GREATEST in SQL so a concurrent increment is never lost.
-    stored = {k: v for k, v in totals.items() if k != "total_orders_cancelled"}
+    # The fills carry no funding: a run's comes from the venue's payments, which other
+    # code adds up. Their zero erased it, until that was read again or for good.
+    stored = {k: v for k, v in totals.items() if k != "total_orders_cancelled"
+              and (k != "total_funding_paid" or v)}
     try:
         update_strategy_session(int(session_id), stored)
     except Exception:
@@ -1616,18 +1566,50 @@ def _session_realized_pnl(
     return float(metrics.get("realized_pnl") or 0.0)
 
 
-def _derive_session_realized_pnl(
-    table: str,
-    where: str,
-    params: list,
-    session_id: int,
-) -> float:
-    """Replay this session's fills to realize closed legs while residual inventory
-    remains (gross of fees, see ``_gross_realized``)."""
-    rows = _session_fill_rows(table, where, params, session_id)
-    realized = _gross_realized(rows)
-    _log_session_replay_diagnostics(session_id, rows, realized)
-    return realized
+def _own_lots(rows: list[dict], realized: float) -> dict[int, tuple[float, float]]:
+    """What a run's own fills leave open: ``{product_id: (signed base, entry cost)}`` at
+    their match prices, so its PnL is ``base * mark - cost`` with no fee and no funding
+    in it. ``realized`` is what the same rows booked."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    paid: dict[int, list[Decimal]] = {}
+    for row in rows:
+        fill = _fill_signed_base_price_ts(row, gross_of_fees=True)
+        if fill:
+            lot = paid.setdefault(fill[0], [Decimal(0), Decimal(0)])
+            lot[0] += fill[1]
+            lot[1] += fill[1] * fill[2]
+    return {
+        # A closed part cost ``paid`` and booked ``realized``: together, what is still open.
+        pid: (float(base), float(cost) + (
+            realized if len(paid) == 1
+            else _gross_realized([r for r in rows if int(r.get("product_id") or 0) == pid])))
+        for pid, (base, cost) in paid.items()
+    }
+
+
+def get_session_open_legs(session_id: int, network: str, user_id: int) -> dict[int, tuple[Decimal, Decimal]]:
+    """``{product_id: (signed base, average entry)}`` of what a run holds now, replayed from
+    its own fills. The entry is the match price, without fees. A leg that is closed is not
+    listed. RAISES when the fills cannot be read."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
+    where, params = _session_match_where(session_id, user_id)
+    legs: dict[int, tuple[Decimal, Decimal]] = {}
+    for row in _session_fill_rows(table, where, params, int(session_id)):
+        fill = _fill_signed_base_price_ts(row, gross_of_fees=True)
+        if fill is None:
+            continue
+        pid, base, price, _at = fill
+        held, entry = legs.get(pid, (Decimal(0), Decimal(0)))
+        now = held + base
+        if held * base >= 0:
+            entry = (entry * abs(held) + price * abs(base)) / abs(now)
+        elif held * now < 0:      # turned around: the rest was opened at this price
+            entry = price
+        legs[pid] = (now, entry)
+    return {pid: leg for pid, leg in legs.items() if abs(leg[0]) > Decimal("1e-9")}
 
 
 def _session_fill_rows(table: str, where: str, params: list, session_id: int) -> list[dict]:
@@ -1661,12 +1643,75 @@ def _session_fill_rows(table: str, where: str, params: list, session_id: int) ->
           -- tagged in from an earlier era set the entry basis and inflated
           -- realized PnL ~130x, firing the TP rail on a ~$1 run.
           AND COALESCE(filled_at, created_at) >= COALESCE(
-                (SELECT started_at FROM strategy_sessions WHERE id = %s),
+                -- Nado gives the time of a fill in whole seconds.
+                (SELECT date_trunc('second', started_at) FROM strategy_sessions WHERE id = %s),
                 '-infinity'::timestamptz)
         ORDER BY COALESCE(filled_at, created_at), id
         """,
         (int(session_id), *tuple(params), int(session_id)),
     )
+
+
+# An order the bot tagged for one run (its own id is the parameter). The tag is the proof:
+# the venue sync marks a fill it saw before the tag ``via_nadobro`` FALSE.
+_TAGGED_FOR_RUN = ("EXISTS (SELECT 1 FROM order_intents oi WHERE oi.order_digest = t.order_digest "
+                   "AND oi.value->>'strategy_session_id' = %s)")
+
+
+def get_run_fills_of_both_legs(session_id: int, user_id: int, network: str) -> list[dict]:
+    """The fills a Delta Neutral run made on its spot and its perp market, oldest first.
+
+    ``_session_fill_rows`` books a row without a product under the run's perp and leaves
+    the user's own trades from the Nado site in (the sync gives a run every untagged fill
+    of its time window, marked ``via_nadobro`` FALSE). Both would put one leg out of
+    balance here, so the product is read as stored and those rows are left out. An order
+    tagged for the run counts whoever recorded it: the close of its perp is a 'manual' row
+    until the venue sync has seen it.
+    RAISES when unreadable, and while an order the run just placed has no fill on record:
+    every order of this bot takes, so one leg would stand alone. An older order without a
+    fill never filled: the venue sync records any it finds well within ten minutes."""
+    table, sid = _trades_table(network), str(int(session_id))
+    unseen = query_one(
+        f"""
+        SELECT oi.order_digest FROM order_intents oi
+         WHERE oi.status = 'filled' AND oi.updated_at > now() - interval '10 minutes'
+           AND oi.order_digest IS NOT NULL AND oi.value->>'strategy_session_id' = %s
+           AND NOT EXISTS (SELECT 1 FROM {table} t
+                            WHERE t.user_id = %s AND t.order_digest = oi.order_digest
+                              AND t.status IN ('filled', 'closed', 'partially_filled') AND t.fill_size > 0)
+        UNION ALL
+        SELECT t.order_digest FROM {table} t
+         WHERE t.strategy_session_id = %s AND t.user_id = %s AND t.status IN ('filled', 'pending')
+           AND COALESCE(t.fill_size, 0) = 0 AND t.created_at > now() - interval '10 minutes'
+         LIMIT 1
+        """,
+        (sid, int(user_id), int(session_id), int(user_id)),
+    )
+    if unseen:
+        raise RuntimeError(f"order {unseen['order_digest']} of the run has no fill on record yet")
+    rows = query_all(
+        f"""
+        SELECT product_id, side, order_type, order_digest, submission_idx,
+               fill_size, size, fill_price, price, base_filled_x18, quote_filled_x18, fee_x18,
+               COALESCE(NULLIF(fee_x18, 0) / 1e18,
+                        COALESCE(fill_fee, fees, 0) + COALESCE(builder_fee, 0)) AS fee,
+               COALESCE(filled_at, created_at) AS filled_at
+          FROM {table} t
+         WHERE strategy_session_id = %s AND user_id = %s
+           AND status IN ('filled', 'closed', 'partially_filled')
+           AND ({_TAGGED_FOR_RUN}
+                OR (COALESCE(source, '') <> 'manual' AND via_nadobro IS DISTINCT FROM FALSE
+                    AND COALESCE(filled_at, created_at) >= COALESCE(
+                          (SELECT started_at FROM strategy_sessions WHERE id = %s), '-infinity'::timestamptz)))
+         ORDER BY COALESCE(filled_at, created_at), id
+        """,
+        (int(session_id), int(user_id), sid, int(session_id)),
+    ) or []
+    # A close leaves a row of its own; once the venue's fill of that order is here too,
+    # the same close must not count twice.
+    synced = {str(r["order_digest"]).lower() for r in rows if r["submission_idx"] is not None and r["order_digest"]}
+    return [r for r in rows if r["submission_idx"] is not None or str(r["order_digest"]).lower() not in synced
+            or "close" not in str(r["order_type"] or "").lower()]
 
 
 def _gross_realized(rows: list[dict]) -> float:
@@ -1678,6 +1723,14 @@ def _gross_realized(rows: list[dict]) -> float:
     from src.nadobro.quant.portfolio_calculator import realized_pnl_windows_from_rows
 
     return float(realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0)
+
+
+def _gross_cash_spent(rows: list[dict]) -> float:
+    """Bought minus sold, at the match prices (see ``_gross_realized``)."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    fills = (_fill_signed_base_price_ts(r, gross_of_fees=True) for r in rows)
+    return float(sum(f[1] * f[2] for f in fills if f))
 
 
 # How far a fill's recorded time may sit from the venue read that first showed it:
@@ -1789,7 +1842,13 @@ def get_session_live_metrics(
     per user AND per run — one user's fills can never leak into another's PnL/SL
     (see _session_match_where). ``user_id`` is auto-resolved from the session
     when not supplied; an unresolvable owner yields empty rather than an
-    account-wide query."""
+    account-wide query.
+
+    A row that holds figures nobody could work out carries ``unreadable: True``, and a
+    failed read is ``{}``: neither is a run without a loss.
+
+    ``net_base`` is what the run still holds and ``open_cost`` what that cost it, before
+    fees: valued at a price p the open part is worth ``net_base * p - open_cost``."""
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     if user_id is None:
         user_id = _resolve_session_user_id(session_id)
@@ -1853,20 +1912,27 @@ def get_session_live_metrics(
     # Replay fills position-aware so partial closes count even while the run has
     # residual inventory; open-only buys/sells still realize 0. If the replay read
     # fails, keep the previous safe flat-only fallback rather than surfacing raw
-    # cash spent as realized PnL.
+    # cash spent as realized PnL; with a position open the figure is then unknown.
+    unreadable, open_cost, own_lots = False, 0.0, {}
     try:
-        replayed = _derive_session_realized_pnl(table, where, params, int(session_id))
-        realized = float(replayed or 0)
+        rows = _session_fill_rows(table, where, params, int(session_id))
+        realized = _gross_realized(rows)
+        _log_session_replay_diagnostics(session_id, rows, realized)
+        own_lots = _own_lots(rows, realized)
+        open_cost = 0.0 if is_flat else _gross_cash_spent(rows) + realized
     except Exception:
-        realized = float(row.get("signed_cash") or 0) if is_flat else 0.0
+        realized, unreadable = (float(row.get("signed_cash") or 0) if is_flat else 0.0), not is_flat
     return {
+        "unreadable": unreadable,
         "fills": int(row.get("fills") or 0),
         "volume": float(row.get("volume") or 0),
         "fees": float(row.get("fees") or 0),
         "net_base": net_base,
+        "open_cost": open_cost,
         "signed_cash": float(row.get("signed_cash") or 0),
         "realized_pnl": realized,
         "last_fill_ts": float(row.get("last_fill_ts") or 0),
+        "own_lots": own_lots,
     }
 
 
@@ -1877,7 +1943,8 @@ def get_session_turnover(
     the "accumulated position value" the user expects as Session Volume. Unlike
     the strict session-tagged volume (which undercounts because position closes
     flow through a separate archive path and not every fill is tagged), this
-    reflects what Nado shows: every fill on the product in the run's window.
+    reflects what Nado shows: every fill on the product in the run's window, but
+    those of orders tagged as somebody else's (the user's own, a copy's, the Desk's).
 
     Scoped to user_id + product_id + the session time window, so it never mixes
     in another user or another product. Returns {volume, fills}."""
@@ -1894,10 +1961,13 @@ def get_session_turnover(
                 ABS(NULLIF(quote_filled_x18, 0)) / 1e18,
                 ABS(COALESCE(fill_size, size, 0)) * COALESCE(NULLIF(fill_price, 0), price, 0)
               )), 0) AS volume
-            FROM {table}
+            FROM {table} t
             WHERE user_id = %s AND product_id = %s
               AND COALESCE(filled_at, created_at) >= %s
               AND (%s IS NULL OR COALESCE(filled_at, created_at) <= %s)
+              AND (strategy_session_id IS NOT NULL OR NOT EXISTS (
+                    SELECT 1 FROM order_intents oi WHERE oi.order_digest = t.order_digest
+                       AND oi.value->>'source' IN ('manual', 'copy', 'desk')))
             """,
             (int(user_id), int(product_id), started_at, stopped_at, stopped_at),
         )
@@ -2167,6 +2237,33 @@ def attribute_venue_positions(user_id: int, network: str) -> None:
              GROUP BY strategy_session_id
           ) agg
          WHERE s.id = agg.sid AND s.user_id = %s
+        """,
+        (int(user_id), network, int(user_id)),
+    )
+    # What a stopped run left open (a restart, a close that failed) is closed by an order that is
+    # not the run's. The window has the PnL of that close, so its fee belongs to the result too.
+    execute(
+        f"""
+        UPDATE strategy_sessions s
+           SET total_fees_paid = w.fees
+          FROM (
+            SELECT strategy_session_id AS sid, SUM(open_fee + close_fee) AS fees, MAX(update_ts) AS closed_at,
+                   MAX(avg_entry_price) AS price
+              FROM venue_positions
+             WHERE user_id = %s AND network = %s AND strategy_session_id IS NOT NULL
+             GROUP BY strategy_session_id
+            HAVING bool_and(NOT is_open)
+          ) w
+         WHERE s.id = w.sid AND s.user_id = %s AND s.status <> 'running'
+           AND s.strategy IN ('grid', 'rgrid', 'dgrid', 'mid')
+           AND w.closed_at > s.stopped_at AND w.fees > s.total_fees_paid
+           AND abs(COALESCE((
+                 SELECT SUM(CASE WHEN lower(t.side) IN ('long', 'buy') THEN 1 ELSE -1 END
+                            * abs(COALESCE(NULLIF(t.base_filled_x18, 0) / 1e18, NULLIF(t.fill_size, 0), t.size, 0)))
+                   FROM {table} t
+                  WHERE t.strategy_session_id = s.id AND t.user_id = s.user_id
+                    AND t.status IN ('filled', 'closed', 'partially_filled')
+                    AND COALESCE(t.filled_at, t.created_at) >= s.started_at), 0)) * w.price >= 1
         """,
         (int(user_id), network, int(user_id)),
     )
@@ -2503,7 +2600,7 @@ def get_open_position_rows_for_product(user_id: int, network: str, product_id: i
     try:
         return query_all(
             """
-            SELECT side, size, avg_entry_price, est_liq_price, est_pnl,
+            SELECT side, size, avg_entry_price, est_liq_price, est_pnl, notional_value,
                    margin_used, leverage, isolated,
                    EXTRACT(EPOCH FROM synced_at) AS synced_ts
             FROM positions
@@ -2584,6 +2681,61 @@ def count_open_orders_for_product(user_id: int, network: str, product_id: int) -
         return 0
 
 
+def _run_funding(session_id: int, user_id: int, network: str, product_id: int, started_at, stopped_at) -> float:
+    """The funding a run paid (negative: received) in its time window. Raises when unreadable.
+
+    The venue charges the account's one netted position, which can hold more than the
+    run: a position of the user's own, a copy or a Desk plan. Each payment is size x
+    rate, so the run's part is its own signed size over the size charged; against an
+    opposite position that is more than the payment, or a payment the other way."""
+    suffix = "testnet" if str(network).lower() == "testnet" else "mainnet"
+    rows = query_all(
+        f"""
+        WITH fills AS (
+          SELECT COALESCE(filled_at, created_at) AS at, {_SIDE_SIGN} * {_FILL_BASE} AS base, submission_idx,
+                 (strategy_session_id = %s AND COALESCE(source, '') <> 'manual') IS TRUE AS counted
+            FROM {_trades_table(network)}
+           WHERE user_id = %s AND product_id = %s AND status IN ('filled', 'closed', 'partially_filled')
+        ), book AS (
+          SELECT at, 0 AS seq, CASE WHEN counted THEN base ELSE 0 END AS run,
+                 CASE WHEN counted THEN 0 ELSE base END AS other,
+                 NULL::numeric AS amount, NULL::numeric AS charged
+            FROM fills WHERE counted OR (submission_idx IS NOT NULL AND at >= %s)
+          UNION ALL
+          SELECT paid_at, 1, 0, 0, amount_x18 / 1e18, balance_amount_x18 / 1e18
+            FROM funding_payments_{suffix}
+           WHERE user_id = %s AND product_id = %s AND paid_at >= %s AND (%s IS NULL OR paid_at <= %s)
+        ), held AS (
+          SELECT seq, at, amount, charged, SUM(run) OVER (ORDER BY at, seq) AS run,
+                 SUM(other) OVER (ORDER BY at, seq) + COALESCE((
+                   SELECT (config_snapshot->>'baseline_size')::numeric FROM strategy_sessions WHERE id = %s), 0) AS other
+            FROM book
+        )
+        SELECT at, amount, charged, run, other FROM held WHERE seq = 1 ORDER BY at
+        """,
+        (int(session_id), int(user_id), int(product_id), started_at,
+         int(user_id), int(product_id), started_at, stopped_at, stopped_at, int(session_id)),
+    )
+    total = Decimal(0)
+    for r in rows:
+        amount, run, other = (Decimal(str(r[k])) for k in ("amount", "run", "other"))
+        charged = abs(Decimal(str(r["charged"] or 0)))
+        if abs(other) <= Decimal("1e-9") and charged <= abs(run) * Decimal("1.01"):
+            total += amount                     # nobody else held any
+        elif charged and abs(abs(run + other) - charged) <= Decimal("0.01") * charged:
+            total += amount * run / (run + other)
+        else:
+            # Whose it is cannot be told. A cost is kept, so it is never hidden; money
+            # received is not credited to the run.
+            logger.warning(
+                "funding share unknown session=%s at=%s amount=%s charged=%s run=%s other=%s: %s",
+                session_id, r["at"], amount, charged, run, other,
+                "counted in full" if amount > 0 else "not credited",
+            )
+            total += max(amount, Decimal(0))
+    return float(total)
+
+
 def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
     """Engine-strategy finalize: source realized PnL + funding that the legacy
     human-column rollup can't see, and write them onto the session.
@@ -2594,8 +2746,8 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
     ``realized_pnl_x18`` (back-linked to the session once the engine writes
     ``order_intents``); when the venue sync hasn't caught up we fall back to the
     recorder rows' buy/sell/fee decomposition (the same math the engine's
-    ``engine_position_hold`` would give). Funding is summed from the venue
-    ``funding_payments_<network>`` feed for the session's product/window.
+    ``engine_position_hold`` would give). Funding is the run's share of the venue's
+    ``funding_payments_<network>`` feed for the session's product/window (``_run_funding``).
 
     Must run AFTER ``rollup_session_from_trades`` (which zeroes ``realized_pnl``
     for engine sessions); this overwrites with the correct value. Gated by the
@@ -2604,7 +2756,6 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
     Returns the resolved ``{realized_pnl, total_funding_paid}`` (empty on error).
     """
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
-    funding_table = "funding_payments_testnet" if str(network).lower() == "testnet" else "funding_payments_mainnet"
     try:
         sess = query_one(
             "SELECT user_id, product_id, started_at, stopped_at FROM strategy_sessions WHERE id = %s",
@@ -2628,24 +2779,19 @@ def rollup_engine_session_pnl_funding(session_id: int, network: str) -> dict:
 
     # 2) Funding: realized funding payments on the session's product within the
     #    session window (paid-positive, matching total_funding_paid convention).
-    funding = 0.0
+    #    A copy trades many products; what it paid is added up from its mirror.
+    funding: Optional[float] = None if product_id is None else 0.0
     if product_id is not None and started_at is not None:
         try:
-            frow = query_one(
-                f"""
-                SELECT COALESCE(SUM(amount_x18), 0) / 1e18 AS funding
-                FROM {funding_table}
-                WHERE user_id = %s AND product_id = %s
-                  AND paid_at >= %s
-                  AND (%s IS NULL OR paid_at <= %s)
-                """,
-                (int(sess["user_id"]), int(product_id), started_at, stopped_at, stopped_at),
-            )
-            funding = float(frow.get("funding") or 0) if frow else 0.0
-        except Exception:
-            funding = 0.0
+            funding = _run_funding(
+                int(session_id), int(sess["user_id"]), network, int(product_id), started_at, stopped_at)
+        except Exception:  # a failed read must not erase the funding already paid
+            logger.warning("funding of session %s unreadable", session_id, exc_info=True)
+            funding = None
 
-    totals = {"realized_pnl": realized_pnl, "total_funding_paid": funding}
+    totals = {"realized_pnl": realized_pnl}
+    if funding is not None:
+        totals["total_funding_paid"] = funding
     try:
         update_strategy_session(int(session_id), totals)
     except Exception:
@@ -2672,6 +2818,15 @@ def get_strategy_sessions_by_user(
     return query_all(
         f"SELECT * FROM strategy_sessions WHERE {where} ORDER BY started_at DESC LIMIT %s",
         params,
+    )
+
+
+def get_last_strategy_session(user_id: int, network: str, strategies: tuple[str, ...]) -> Optional[dict]:
+    """The newest run of any of ``strategies``, finished or not. RAISES when unreadable."""
+    return query_one(
+        "SELECT strategy, product_name FROM strategy_sessions "
+        "WHERE user_id = %s AND network = %s AND strategy = ANY(%s) ORDER BY started_at DESC, id DESC LIMIT 1",
+        (user_id, network, list(strategies)),
     )
 
 
@@ -3032,6 +3187,8 @@ def reserve_order_intent_row(intent_id: str, payload: dict, stale_after_seconds:
 
 
 def update_order_intent_row(intent_id: str, payload: dict) -> Optional[dict]:
+    # A payload that was read from the row carries its two time columns, which are not JSON.
+    value = {k: v for k, v in payload.items() if k not in ("created_at", "updated_at")}
     return execute_returning(
         """
         UPDATE order_intents
@@ -3045,7 +3202,7 @@ def update_order_intent_row(intent_id: str, payload: dict) -> Optional[dict]:
         """,
         (
             str(payload.get("status") or "pending"),
-            json.dumps(payload),
+            json.dumps(value),
             payload.get("trade_id"),
             payload.get("order_digest"),
             str(intent_id),
@@ -3194,22 +3351,26 @@ def get_session_net_base_by_product(session_id: int, network: str) -> dict[int, 
     buy. It also survives a process restart, a worker handoff and a controller
     rebuild, which the in-memory hold does not.
 
+    A trade the user made on the Nado site meanwhile is booked to the run too (the sync
+    does so for every untagged fill of its time window). It may lower what the run holds
+    (they closed part of it) but never add to it: a stop sold the user's own coins.
+
     Keyed by product_id on purpose: the DN controller's pair strings are
     ``BASE-USDT0`` / ``BASE-PERP`` while the fill rows carry venue product names
     (``KBTC``), so names do not join.
     """
-    table = f"trades_{'testnet' if str(network).lower() == 'testnet' else 'mainnet'}"
     rows = query_all(
         f"""
         SELECT product_id,
-               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} > 0), 0) AS bought,
-               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} < 0), 0) AS sold
-          FROM {table}
-         WHERE strategy_session_id = %s
-           AND COALESCE(fill_size, 0) > 0
+               COALESCE(SUM(base) FILTER (WHERE NOT by_user), 0) AS own,
+               COALESCE(SUM(base) FILTER (WHERE by_user), 0) AS by_user
+          FROM (SELECT t.product_id, {_SIDE_SIGN} * {_FILL_BASE} AS base,
+                       (t.via_nadobro IS FALSE AND NOT {_TAGGED_FOR_RUN}) AS by_user
+                  FROM {_trades_table(network)} t
+                 WHERE t.strategy_session_id = %s AND COALESCE(t.fill_size, 0) > 0) fills
          GROUP BY product_id
         """,
-        (int(session_id),),
+        (str(int(session_id)), int(session_id)),
     )
     out: dict[int, Decimal] = {}
     for r in (rows or []):
@@ -3217,7 +3378,10 @@ def get_session_net_base_by_product(session_id: int, network: str) -> dict[int, 
             pid = int(r["product_id"])
         except (TypeError, ValueError, KeyError):
             continue
-        out[pid] = Decimal(str(r["bought"] or 0)) - Decimal(str(r["sold"] or 0))
+        own, by_user = Decimal(str(r["own"] or 0)), Decimal(str(r["by_user"] or 0))
+        if own * by_user < 0:
+            own = own + by_user if abs(by_user) < abs(own) else Decimal(0)
+        out[pid] = own
     return out
 
 

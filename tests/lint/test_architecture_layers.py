@@ -45,6 +45,7 @@ ALLOWED_EDGES = {
     ("handlers", "i18n"),
     ("handlers", "llm"),
     ("handlers", "notify"),
+    ("handlers", "screens"),
     ("handlers", "strategy"),
     ("handlers", "trading"),
     ("handlers", "users"),
@@ -71,6 +72,7 @@ ALLOWED_EDGES = {
     ("notify", "models"),
     ("notify", "users"),
     ("notify", "utils"),
+    ("portfolio", "core"),       # close all runs its blocking steps on the shared pools
     ("portfolio", "db"),
     ("portfolio", "engine"),
     ("portfolio", "trading"),
@@ -83,6 +85,10 @@ ALLOWED_EDGES = {
     ("runtime", "users"),
     ("runtime", "utils"),
     ("runtime", "venue"),
+    # screens/ is a LEAF of pure text-and-button functions, so the parts that message
+    # the user themselves (stops, fills, restarts) can use the same screens as handlers/.
+    ("screens", "i18n"),
+    ("screens", "utils"),
     ("strategy", "config"),
     ("strategy", "core"),
     ("strategy", "db"),

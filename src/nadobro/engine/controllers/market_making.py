@@ -49,6 +49,8 @@ _AUTO_LADDER_STEP_FLOOR_BP = Decimal("1")
 # back-loads sells); short bias is the mirror. Bounded so neither factor goes
 # non-positive for bias in [-1, 1].
 _BIAS_SKEW_STRENGTH = Decimal("0.2")
+# Mid quotes the side that works its inventory off this much closer.
+REDUCING_SIDE_MULT = Decimal("0.75")
 
 from src.nadobro.utils.env import env_float
 
@@ -583,7 +585,7 @@ class MarketMakingController(Controller):
         A no-op for every other profile (and for Grid / R-Grid, which resolve
         none). Also called by the live-config path, which rewrites the floor and
         the spreads from the mapped settings."""
-        if self.profile != _mp.SPREAD:
+        if self.profile != _mp.SPREAD or self.cfg("order_gap_fixed"):
             return
         floor_bp = _mp.half_spread_floor_bp(
             fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
@@ -815,8 +817,8 @@ class MarketMakingController(Controller):
             # Widen the exposure-increasing side while making the reducing side
             # more competitive. Both quotes remain active inside the hard zone.
             if base_value > 0:
-                return allow_buy, allow_sell, Decimal("1.5"), Decimal("0.75")
-            return allow_buy, allow_sell, Decimal("0.75"), Decimal("1.5")
+                return allow_buy, allow_sell, Decimal("1.5"), REDUCING_SIDE_MULT
+            return allow_buy, allow_sell, REDUCING_SIDE_MULT, Decimal("1.5")
         self.inventory_state = "neutral"
         return allow_buy, allow_sell, Decimal(1), Decimal(1)
 
@@ -925,12 +927,11 @@ class MarketMakingController(Controller):
         # Phase 6: widen for measured adverse selection and for a degraded
         # signal feed. Widening only — the mark-out ledger can prove harm, it
         # can never prove that quoting tighter is safe.
-        defensive = self._defensive_spread_mult()
-        if defensive != 1:
-            eff_bid_pct *= defensive
-            eff_ask_pct *= defensive
-        eff_bid_pct *= bid_inventory_mult
-        eff_ask_pct *= ask_inventory_mult
+        # A gap the user chose is the gap that runs.
+        if not self.cfg("order_gap_fixed"):
+            defensive = self._defensive_spread_mult()
+            eff_bid_pct *= defensive * bid_inventory_mult
+            eff_ask_pct *= defensive * ask_inventory_mult
 
         # Phase 5: quote around the RESERVATION price, not the raw mid. Long
         # inventory shifts the anchor down so the ask works the position off;

@@ -48,7 +48,7 @@ kill_timeout = '1m0s'
   # and orphan accumulation if _extract_digest/_row_is_reduce_only_stop don't
   # match the real payloads. reduce_only bounds the worst case to premature/no-op
   # closes (never grows/flips). Kill-switch: set to "0" + redeploy. The software
-  # rail (buffer + fast poll) is the primary stop and stays on regardless.
+  # rail (fast poll) is the primary stop and stays on regardless.
   NADO_VENUE_STOP_ENABLED = "1"
   # Trigger-based Reverse Grid (PR #258/#259): routes the `rgrid` strategy to the
   # native venue price-trigger ReverseGridController instead of the maker-only one

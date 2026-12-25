@@ -46,12 +46,9 @@ CORE_NAV_LABELS = [
     "🧠 Strategy Lab",
     "🌐 Execution Mode",
     "🏆 Nado Points",
-    "💬 Ask Nadobro",
-    "💰 Nado Vault",
     "🔔 Alerts",
     "🎁 Referrals",
     "⚙️ Settings",
-    "🔗 Official Links",
 ]
 
 

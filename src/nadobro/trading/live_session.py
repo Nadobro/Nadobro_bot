@@ -12,16 +12,31 @@ PnL convention
 --------------
 ``session_pnl = realized_pnl + unrealized_pnl - funding_paid``
 
-**Unrealized PnL is the LIVE VENUE POSITION uPnL** for the product (the exact
-number Nado/Portfolio shows), **baseline-adjusted**: we subtract the uPnL of any
-position that already existed when the run started, so the figure reflects only
-what THIS run did. This is the fix for the SL that failed to fire — reconstructing
-the position from recorded fills undercounted it badly (0.008 vs 0.08 on Nado), so
-the session PnL read ~0 while the real position was past the stop. Sourcing uPnL
-from the venue position makes the strategy SL agree with Portfolio.
+**The SIZE is always the LIVE VENUE POSITION** for the product, **baseline-adjusted**:
+we take out any position that already existed when the run started, so the figure
+reflects only what THIS run did. This is the fix for the SL that failed to fire —
+reconstructing the position from recorded fills undercounted it badly (0.008 vs 0.08
+on Nado), so the session PnL read ~0 while the real position was past the stop.
 
-* ``unrealized_pnl`` — ``venue_position_uPnL - baseline_uPnL`` (run-only). When no
-  position pre-existed (the common case), this is exactly the venue uPnL.
+**The unrealized PnL is price-only**, because fees and funding are subtracted once, here.
+It is priced from the run's own fills at the current mark whenever they add up to exactly
+the size the venue shows. The venue's own figures cover the ACCOUNT's position, and are
+used only when the fills do not add up (a fill not recorded yet):
+
+* a stored cross row carries the indexer's ``est_pnl`` = size x oracle - entry cost, as of
+  its sync, with the entry blended or netted with whatever else the account holds there;
+* ``v_quote_balance`` (every live read, ``unsettled``) is the account's whole running
+  balance on the market: entry cost, fees, settled funding, and PnL already realized
+  that the venue has not moved out of it yet, also from before the run. What part is
+  which cannot be read from the venue. So the lower of it and of what the recorded
+  fills say is used, and ``unrealized_estimated`` says so;
+* a position smaller than the recorded fills (or none) has a close that is not recorded
+  yet, and what that booked is unknown: also the lower of the two, and said;
+* a position larger than the recorded fills, or on the other side (``beyond_fills``), holds
+  a new fill of the run's or something the user just opened. Whoever asks reads the newest
+  fills first; what those do not show is then not the run's (``fills_read``).
+
+* ``unrealized_pnl`` — the run's part of the position, price-only (see above).
 * ``realized_pnl`` — replayed from this run's fills at the real match price
   (gross of fees: the venue fee is stripped back out of the fee-inclusive
   ``quote_filled``); the recorder cash-flow fallback is used ONLY when the run is
@@ -29,7 +44,8 @@ from the venue position makes the strategy SL agree with Portfolio.
   PnL, and ``session_pnl_net`` subtracts them exactly once.
 * ``volume`` — real traded turnover on the product since the run started
   (``get_session_turnover``), to match Nado.
-* ``funding_paid`` — paid-positive; reduces PnL.
+* ``funding_paid`` — paid-positive; reduces PnL. The run's share of each payment
+  (``database._run_funding``).
 """
 
 from __future__ import annotations
@@ -38,6 +54,7 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, NamedTuple, Optional
 
 from src.nadobro.quant.portfolio_calculator import derive_unrealized_pnl
@@ -81,11 +98,11 @@ def _epoch(value: Any) -> Optional[float]:
 def _resolve_margin(state: Optional[dict], session: Optional[dict]) -> float:
     """Allocated margin the SL/TP percentage is measured against. The user sets
     SL/TP as a % of this (SL 1% of $100 margin => stop at -$1)."""
-    state = state or {}
-    for key in ("notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd"):
-        v = _f(state.get(key), 0.0)
-        if v > 0:
-            return v
+    from src.nadobro.strategy.strategy_registry import session_margin_usd
+
+    margin = session_margin_usd(state or {}, _session_strategy(session or {}, state))
+    if margin > 0:
+        return margin
     if session:
         for key in ("notional_usd", "margin_usd", "target_quote"):
             v = _f(session.get(key), 0.0)
@@ -111,6 +128,29 @@ def _session_baseline(session: Optional[dict]) -> tuple[float, float]:
     return _f(snap.get("baseline_size")), _f(snap.get("baseline_entry"))
 
 
+def _is_price_only(row: dict, signed: float, entry: float) -> bool:
+    """Whether a stored row's PnL is the indexer's price-only one. The sync replaces it
+    with the on-chain ``unsettled`` when the two are far apart or the indexer has none
+    (``reconcile_unrealized_pnl``); then it is not what the row's own entry gives."""
+    if entry <= 0:
+        return False
+    notional = _f(row.get("notional_value"))
+    if notional <= 0 or row.get("est_pnl") is None:
+        return True
+    at_oracle = (notional if signed > 0 else -notional) - signed * entry
+    return abs(_f(row.get("est_pnl")) - at_oracle) <= 0.01 + 1e-6 * notional
+
+
+def _mid(quote: Optional[dict]) -> float:
+    """The mid of a quote; 0 (unknown) when a side of the book is missing: the SDK then
+    halves the price that is left, or averages it with a placeholder."""
+    quote = quote or {}
+    sides = [_f(quote[k]) for k in ("bid", "ask") if quote.get(k) is not None]
+    if sides and not 0 < max(sides) <= 2 * min(sides):
+        return 0.0
+    return _f(quote.get("mid"))
+
+
 def _aggregate_position_rows(rows: list) -> dict:
     """Net an open product's cross + isolated ``positions`` rows into a single
     venue view (signed size, blended entry from the dominant lot, summed uPnL)."""
@@ -126,6 +166,7 @@ def _aggregate_position_rows(rows: list) -> dict:
     entry_cost: Optional[float] = 0.0
     oldest_sync: Optional[float] = None
     unpriced = False
+    price_only = True
     for r in rows:
         size = abs(_f(r.get("size")))
         side = str(r.get("side") or "").lower()
@@ -141,6 +182,7 @@ def _aggregate_position_rows(rows: list) -> dict:
         row_upnl = derive_unrealized_pnl(r)
         unpriced = unpriced or (row_upnl is None and size > 0)
         upnl += float(row_upnl) if row_upnl is not None else 0.0
+        price_only = price_only and (size <= 0 or _is_price_only(r, signed, row_entry))
         margin_used += _f(r.get("margin_used"))
         synced = _f(r.get("synced_ts"))
         newest_sync = max(newest_sync, synced)
@@ -150,13 +192,16 @@ def _aggregate_position_rows(rows: list) -> dict:
             dominant = r
     return {
         "size_signed": net_signed,
-        "entry": _f(dominant.get("avg_entry_price")) if dominant else 0.0,
+        # An entry that does not explain the row's PnL says nothing about its cost or mark.
+        "entry": _f(dominant.get("avg_entry_price")) if dominant and price_only else 0.0,
+        "mark": _f(dominant.get("notional_value")) / dominant_abs if dominant and dominant_abs > 0 else 0.0,
         "liq": _f(dominant.get("est_liq_price")) if dominant else 0.0,
         "leverage": _f(dominant.get("leverage")) if dominant else 0.0,
         "margin_used": margin_used,
         "upnl": upnl,
         "synced_ts": newest_sync,
-        "entry_cost": entry_cost,
+        "entry_cost": entry_cost if price_only else None,
+        "price_only": price_only,
         "oldest_synced_ts": oldest_sync or 0.0,
         "unknown": unpriced,
     }
@@ -185,7 +230,7 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
     mark = None
     try:
         quote = client.get_market_price(int(product_id)) or {}
-        mark = quote.get("mid") or quote.get("mark") or quote.get("price")
+        mark = _mid(quote) or quote.get("mark") or quote.get("price")
     except Exception:  # noqa: BLE001 - guard path must never raise
         logger.debug("mark price read failed pid=%s", product_id, exc_info=True)
     for p in positions:
@@ -214,6 +259,8 @@ def _live_position_from_client(client, product_id: int) -> Optional[dict]:
         "upnl": upnl,
         "synced_ts": time.time(),
         "unknown": unknown,
+        # From ``v_quote_balance``: fees, funding and realized PnL are in it.
+        "price_only": False,
     }
 
 
@@ -317,9 +364,11 @@ def _load_foreign_fills(session_id: int, telegram_id: int, network: str, product
 
 
 def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: int) -> float:
-    """Signed base of the fills whose ORDER is tagged with this run. The row's own
-    session is no proof: the sync also gives a run the untagged fills that merely fell
-    into its time window, such as a close made on the Nado site. RAISES when unreadable."""
+    """Signed base of the fills whose ORDER is tagged with this run, or that the bot is
+    known to have placed for it although the tag was lost (``via_nadobro``: its own record
+    of the fill, or its builder id). The row's own session is no proof: the sync also gives
+    a run the untagged fills that merely fell into its time window, and a tag that says
+    somebody else's decides alone. RAISES when unreadable."""
     from src.nadobro.db import query_one
 
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
@@ -343,23 +392,32 @@ def _load_own_base(session_id: int, telegram_id: int, network: str, product_id: 
                            AND (t.status IN ('filled', 'closed', 'partially_filled')
                                 OR t.submission_idx IS NOT NULL)
                            AND COALESCE(t.product_id, 0) IN (0, %s)
-                           AND EXISTS (
+                           -- Spares every rail pass a look at the user's whole history. Nado
+                           -- gives the time of a fill in whole seconds.
+                           AND COALESCE(t.filled_at, t.created_at) >= COALESCE(
+                                (SELECT date_trunc('second', started_at) FROM strategy_sessions WHERE id = %s),
+                                '-infinity'::timestamptz)
+                           AND (EXISTS (
                                 SELECT 1 FROM order_intents oi
                                  WHERE oi.order_digest = t.order_digest
                                    AND oi.value->>'strategy_session_id' = %s)
+                                OR (t.strategy_session_id = %s AND t.via_nadobro
+                                    AND COALESCE(t.source, 'manual') NOT IN ('manual', 'copy', 'desk')
+                                    AND NOT EXISTS (SELECT 1 FROM order_intents oi
+                                                     WHERE oi.order_digest = t.order_digest)))
                        ) f
                  GROUP BY f.order_digest
                ) o
         """,
-        (int(telegram_id), int(product_id), str(session_id)),
+        (int(telegram_id), int(product_id), int(session_id), str(session_id), int(session_id)),
     )
     return _f((row or {}).get("base"))
 
 
-def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
+def _replay_foreign_fills(rows: list, taken_fills: Optional[list] = None) -> tuple[float, float, float]:
     """``(net, average entry, taken)`` of the tagged foreign position. A close only
     ever reduces it; what a hand close takes beyond it (``taken``, signed) came out
-    of the run's own position."""
+    of the run's own position (and goes into ``taken_fills`` as ``(base, price)``)."""
     orders: dict[str, dict] = {}
     for r in rows:
         o = orders.setdefault(str(r.get("order_digest")).lower(), {"fills": [], "closes": [], "close": False})
@@ -374,6 +432,8 @@ def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
             if net * signed >= 0:
                 if o["close"]:                              # nothing of theirs to close
                     taken += signed
+                    if taken_fills is not None:
+                        taken_fills.append((signed, price))
                 else:
                     net, cost = net + signed, cost + signed * price
                 continue
@@ -382,6 +442,8 @@ def _replay_foreign_fills(rows: list) -> tuple[float, float, float]:
                 net = left
             elif o["close"]:
                 taken, net = taken + left, 0.0
+                if taken_fills is not None:
+                    taken_fills.append((left, price))
             else:
                 net, entry = left, price
             cost = net * entry
@@ -394,23 +456,56 @@ def _same_base(a: float, b: float) -> bool:
     return abs(a - b) <= max(_BASE_EPS, 1e-6 * abs(b))
 
 
-def foreign_ledger(telegram_id: int, network: str, session: Optional[dict]) -> tuple[float, float, float]:
+def run_ledger(
+    telegram_id: int, network: str, session: Optional[dict], *, taken_fills: Optional[list] = None,
+) -> Optional[tuple[float, float, float]]:
     """What the order tags say about the run's product since it started: ``(net,
-    average entry)`` of what other owners hold there, and the run's own net. All zero
-    when nobody else holds any (or when the strategy sizes its close from its own fills
-    anyway). RAISES when unreadable."""
+    average entry)`` of what other owners hold there, and the run's own net. None when the
+    strategy sizes its close from its own fills anyway. ``taken_fills`` receives what a hand
+    close took from the run. RAISES when unreadable."""
     session = session or {}
     if (
         str(session.get("strategy") or "").lower() not in SINGLE_PERP_STRATEGIES
         or session.get("product_id") is None or not session.get("id") or not session.get("started_at")
     ):
-        return 0.0, 0.0, 0.0
+        return None
     sid, pid = int(session["id"]), int(session["product_id"])
     foreign, entry, taken = _replay_foreign_fills(
-        _load_foreign_fills(sid, telegram_id, network, pid, session["started_at"]))
-    if not foreign:
-        return 0.0, 0.0, 0.0
+        _load_foreign_fills(sid, telegram_id, network, pid, session["started_at"]), taken_fills)
     return foreign, entry, _load_own_base(sid, telegram_id, network, pid) + taken
+
+
+def foreign_ledger(
+    telegram_id: int, network: str, session: Optional[dict], *, taken_fills: Optional[list] = None,
+) -> tuple[float, float, float]:
+    """``run_ledger`` while somebody else holds a part of the market, else all zero.
+    RAISES when unreadable."""
+    ledger = run_ledger(telegram_id, network, session, taken_fills=taken_fills)
+    return ledger if ledger and ledger[0] else (0.0, 0.0, 0.0)
+
+
+def _beyond(size: float, own: float) -> bool:
+    """Whether ``size`` holds something that fills adding up to ``own`` do not explain: more
+    than that, or the other side. (Less is a close, and no more than ``own`` was at stake.)"""
+    return abs(size) > _BASE_EPS and not _same_base(size, own) and (size * own <= 0 or abs(size) > abs(own))
+
+
+def proven_part(net: float, ledger: tuple[float, float, float]) -> float:
+    """The signed part of the product's ``net`` venue position that the run may close: what
+    is not somebody else's, and never more than its own orders filled."""
+    part = net - foreign_part(net, ledger)
+    return ledger[2] if _beyond(part, ledger[2]) else part
+
+
+def holds_unexplained(telegram_id: int, network: str, session: Optional[dict], net: float) -> bool:
+    """Whether the product's ``net`` venue position holds something that neither this run's
+    fills nor the user's tagged ones explain, so nobody can say whose it is. RAISES when
+    unreadable."""
+    ledger = run_ledger(telegram_id, network, session)
+    if ledger is None:
+        return False
+    ledger = (ledger[0] + _session_baseline(session)[0], *ledger[1:])
+    return _beyond(net - foreign_part(net, ledger), ledger[2])
 
 
 def foreign_base_before(
@@ -521,6 +616,47 @@ def _session_strategy(session: dict, state: Optional[dict]) -> str:
     return str(session.get("strategy") or (state or {}).get("strategy") or "").lower()
 
 
+def _spot_run_position(session: dict, state: Optional[dict], network: str, metrics: dict, client) -> dict:
+    """What a Volume run holds, in the shape of ``_venue_position``. Its coins are spot, so
+    no position on the venue shows them and the wallet also holds the user's own: the size
+    and the cost come from the run's own fills, the value from the best bid."""
+    base = _f(metrics.get("net_base"))
+    flat = {"size_signed": 0.0, "upnl": 0.0, "mark": 0.0}
+    if base <= 1e-9:
+        return flat
+    if client is None:
+        return {**flat, "unknown": True}
+    from src.nadobro.config import get_spot_product_id, normalize_volume_spot_symbol
+
+    product = str(session.get("product_name") or (state or {}).get("product") or "")
+    try:
+        pid = get_spot_product_id(normalize_volume_spot_symbol(product), network=network)
+        price = client.get_market_price(int(pid)) or {}
+    except Exception:  # noqa: BLE001 - no price is unknown, not a run without a loss
+        logger.warning("spot bid unreadable session=%s", session.get("id"), exc_info=True)
+        price = {}
+    bid = _f(price.get("bid"))
+    if not 0 < bid <= _f(price.get("ask")):     # no live book, or a crossed one: not a price
+        return {**flat, "unknown": True}
+    cost = _f(metrics.get("open_cost"))
+    return {"size_signed": base, "entry": cost / base, "upnl": base * bid - cost, "mark": bid,
+            "estimated": bool(price.get("stale"))}
+
+
+_DN_NAMES = {"dn", "delta_neutral", "delta-neutral"}
+
+
+def _dn_pair_of(session: dict, state: Optional[dict], network: str) -> dict:
+    """The spot and perp market of a Delta Neutral run, {} when it cannot be resolved."""
+    from src.nadobro.venue.product_catalog import get_dn_pair
+
+    product = str(session.get("product_name") or (state or {}).get("product") or "").strip()
+    for candidate in dict.fromkeys((product, product.split("-", 1)[0])):
+        if candidate and (pair := get_dn_pair(candidate, network=network)):
+            return pair
+    return {}
+
+
 def _session_product_ids_for_turnover(session: dict, state: Optional[dict], network: str) -> list[int]:
     """Product ids whose venue turnover belongs to this session.
 
@@ -544,27 +680,85 @@ def _session_product_ids_for_turnover(session: dict, state: Optional[dict], netw
         product_ids.append(pid_int)
 
     _add(session.get("product_id"))
-    if _session_strategy(session, state) not in {"dn", "delta_neutral", "delta-neutral"}:
+    if _session_strategy(session, state) not in _DN_NAMES:
         return product_ids
 
-    product = str(session.get("product_name") or (state or {}).get("product") or "").strip()
-    candidates = [product]
-    if "-" in product:
-        candidates.append(product.split("-", 1)[0])
     try:
-        from src.nadobro.venue.product_catalog import get_dn_pair
-
-        for candidate in candidates:
-            if not candidate:
-                continue
-            dn_pair = get_dn_pair(candidate, network=network) or {}
-            for key in ("spot_product_id", "perp_product_id"):
-                _add(dn_pair.get(key))
-            if len(product_ids) > 1:
-                break
+        dn_pair = _dn_pair_of(session, state, network)
+        for key in ("spot_product_id", "perp_product_id"):
+            _add(dn_pair.get(key))
     except Exception:  # noqa: BLE001
         logger.debug("dn turnover product-id resolution failed", exc_info=True)
     return product_ids
+
+
+def _live_mid(client, product_id: int) -> Decimal:
+    """The mid price of one leg. RAISES when there is none to trust: an old quote for one
+    leg beside a fresh one for the other shows a loss or a profit nobody has."""
+    quote = client.get_market_price(int(product_id)) or {}
+    mid, bid, ask = (_f(quote.get(k)) for k in ("mid", "bid", "ask"))
+    one_sided = "bid" in quote and not (bid > 0 and 0 < ask < 2 * bid)
+    if mid <= 0 or one_sided or quote.get("stale"):
+        raise RuntimeError(f"no live price for product {product_id}")
+    return Decimal(str(mid))
+
+
+def get_dn_run_result(
+    telegram_id: int, network: str, session: dict, *, state: Optional[dict] = None, client=None,
+) -> Optional[dict]:
+    """What a Delta Neutral run has made on BOTH legs over all its cycles, or None when any
+    part of it cannot be read (never a zero). Blocking — call via ``run_blocking``.
+
+    Each leg is what its fills paid and brought in, plus what is still held at the live
+    price. That is realized + unrealized, and about zero for a hedge whose price merely
+    moved. It comes from the recorded fills, so it survives a controller rebuild.
+    ``funding_paid`` is positive when the run paid, as in the session row. ``legs`` is
+    ``(signed size, signed value)`` of the spot and of the perp side."""
+    from src.nadobro.models.database import get_run_fills_of_both_legs
+    from src.nadobro.quant.portfolio_calculator import (
+        _fill_signed_base_price_ts, realized_pnl_windows_from_rows,
+    )
+
+    try:
+        pair = _dn_pair_of(session, state, network)
+        held = {int(pair["spot_product_id"]): Decimal(0), int(pair["perp_product_id"]): Decimal(0)}
+        legs = []
+        rows = get_run_fills_of_both_legs(int(session["id"]), int(telegram_id), network)
+        total = fees = volume = position_value = Decimal(0)
+        for row in rows:
+            fill = _fill_signed_base_price_ts(row, gross_of_fees=True)
+            if fill is None or fill[0] not in held:
+                raise RuntimeError(f"a fill of the run has no size, price or known market: {row}")
+            product_id, base, price, _ts = fill
+            held[product_id] += base
+            total -= base * price
+            volume += abs(base) * price
+            fees += Decimal(str(row["fee"]))
+        for product_id, base in held.items():
+            value = base * _live_mid(client, product_id) if base else Decimal(0)
+            total += value
+            position_value += abs(value)
+            legs.append((float(base), float(value)))
+    except Exception:  # noqa: BLE001 - unknown is not zero: the caller judges nothing
+        logger.warning("delta neutral result unreadable session=%s", session.get("id"), exc_info=True)
+        return None
+    realized = Decimal(str(realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0))
+    pnl = total - Decimal(str(_f(session.get("total_funding_paid"))))
+    margin = _resolve_margin(state, session)
+    return {
+        "realized_pnl": float(realized),
+        "unrealized_pnl": float(total - realized),
+        "session_pnl": float(pnl),
+        "session_pnl_net": float(pnl - fees),
+        "session_pnl_pct": float(pnl) / margin * 100.0 if margin > 0 else 0.0,
+        "session_pnl_pct_net": float(pnl - fees) / margin * 100.0 if margin > 0 else 0.0,
+        "fees": float(fees),
+        "volume": float(volume),
+        "margin": margin,
+        "position_value": float(position_value),
+        "legs": legs,
+        "last_fill_at": rows[-1]["filled_at"] if rows else None,
+    }
 
 
 def get_live_session_snapshot(
@@ -575,6 +769,7 @@ def get_live_session_snapshot(
     state: Optional[dict] = None,
     client=None,
     mark: Optional[float] = None,
+    fills_read: bool = False,
 ) -> dict:
     """Live figures for ``session`` (a ``strategy_sessions`` row), scoped to THIS
     run only. Read-only, best-effort, never raises. Blocking — call via
@@ -584,7 +779,8 @@ def get_live_session_snapshot(
     product (baseline-adjusted to exclude any pre-existing position), so the
     strategy SL/PnL agrees with Portfolio. Realized/fees come from this run's
     own tagged fills (per user + per session); volume is the real turnover on
-    the product since the run started.
+    the product since the run started. ``fills_read``: the newest fills were just asked for,
+    so a part of the position that the recorded ones do not show is not counted as the run's.
     """
     from src.nadobro.models.database import (
         FILL_TIME_SKEW_SECONDS,
@@ -595,6 +791,11 @@ def get_live_session_snapshot(
     )
 
     session = session or {}
+    spot_run = _session_strategy(session, state) == "vol"
+    if spot_run:
+        # Coins pay no funding and are measured on the run's own fills alone. A perp on
+        # the row is the user's: neither what was held there before nor its funding counts.
+        session = {**session, "product_id": None, "config_snapshot": None, "total_funding_paid": 0.0}
     product_id = session.get("product_id")
     session_id = int(session.get("id") or 0)
 
@@ -608,9 +809,13 @@ def get_live_session_snapshot(
     funding_paid = _f(session.get("total_funding_paid"))
 
     # Live venue position (authoritative uPnL) + the run's starting baseline.
-    pos = _venue_position(
-        telegram_id, network, product_id, client, started_ts=_epoch(session.get("started_at")),
-    )
+    if spot_run:
+        pos = _spot_run_position(session, state, network, metrics, client)
+        mark = pos["mark"]
+    else:
+        pos = _venue_position(
+            telegram_id, network, product_id, client, started_ts=_epoch(session.get("started_at")),
+        )
     total_size = _f(pos.get("size_signed"))
     total_upnl = _f(pos.get("upnl"))
     position_known = bool(pos.get("known", True))
@@ -623,18 +828,17 @@ def get_live_session_snapshot(
     mark_f = _f(mark, 0.0)
     if mark_f <= 0 and client is not None and product_id is not None:
         try:
-            mp = client.get_market_price(int(product_id)) or {}
-            mark_f = _f(mp.get("mid"), 0.0)
+            mark_f = _mid(client.get_market_price(int(product_id)))
         except Exception:  # noqa: BLE001 - display/guard path must never raise
             logger.debug("live mark read failed pid=%s", product_id, exc_info=True)
     # Whose position is it? Read before the stored row is brought up to date below:
     # that step compares the row with the run's OWN fills, so another owner's size on
     # the product must not be taken for the run's.
     position_unknown = bool(pos.get("unknown"))
-    ledger = (0.0, 0.0, 0.0)
+    ledger, taken_fills = (0.0, 0.0, 0.0), []
     if not position_unknown:
         try:
-            ledger = foreign_ledger(telegram_id, network, session)
+            ledger = foreign_ledger(telegram_id, network, session, taken_fills=taken_fills)
         except Exception:  # noqa: BLE001 - unreadable ownership: judge nothing this pass
             logger.warning("foreign position unreadable session=%s", session_id, exc_info=True)
             position_unknown = True
@@ -649,7 +853,8 @@ def get_live_session_snapshot(
         try:
             missing = get_run_fills_missing_from_position(
                 session_id, int(telegram_id), network, int(product_id),
-                run_size=total_size - baseline_size - ledger[0], synced_ts=row_ts,
+                run_size=total_size - baseline_size - ledger[0] - sum(b for b, _p in taken_fills),
+                synced_ts=row_ts,
             )
         except Exception:  # noqa: BLE001 - keep the stored row: the stop stays armed
             logger.warning("fills since the stored position unreadable session=%s", session_id, exc_info=True)
@@ -657,6 +862,8 @@ def get_live_session_snapshot(
         # The venue position could not be read but the price could: value the last
         # known size/entry at the live mark instead of trusting a frozen uPnL.
         total_upnl = total_size * mark_f - _f(pos.get("entry_cost"))
+    if mark_f <= 0:
+        mark_f = _f(pos.get("mark"))        # the oracle price the stored row was valued at
     if mark_f <= 0 and abs(total_size) > 1e-12 and _f(pos.get("entry")) > 0:
         # Derive mark from the venue position: uPnL = size*(mark - entry).
         mark_f = _f(pos.get("entry")) + total_upnl / total_size
@@ -691,6 +898,42 @@ def get_live_session_snapshot(
             logger.warning("foreign position cannot be valued session=%s", session_id, exc_info=True)
             position_unknown = True
 
+    unrealized_estimated = False
+    own_base, own_cost = (metrics.get("own_lots") or {}).get(int(product_id or 0), (0.0, 0.0))
+    # One order of the user's that closed their position and the run's stays one trade of
+    # theirs, but the run's part ended at its price: it no longer moves with the market.
+    own_base += sum(base for base, _price in taken_fills)
+    own_cost += sum(base * price for base, price in taken_fills)
+    by_fills = own_base * mark_f - own_cost if mark_f > 0 else None
+    beyond_fills = (
+        not position_unknown and bool(metrics) and not metrics.get("unreadable")
+        and _session_strategy(session, state) in SINGLE_PERP_STRATEGIES and _beyond(run_size, own_base)
+    )
+    if position_unknown:
+        pass
+    elif beyond_fills and fills_read and by_fills is not None:
+        run_size, unrealized, unrealized_estimated = own_base, by_fills, True
+    elif by_fills is not None and _same_base(run_size, own_base):
+        unrealized = by_fills
+    elif not pos.get("price_only", True):
+        # The balance as it stands is the run's whole result: take out what is added
+        # and subtracted below (the ``missing`` fills' part is out already). What the
+        # recorded fills say is the other reading; neither may hide a loss that the
+        # other one shows.
+        unrealized -= realized - (missing["realized"] if missing else 0.0) - fees - funding_paid
+        unrealized = unrealized if by_fills is None else min(unrealized, by_fills)
+        unrealized_estimated = True
+        logger.warning(
+            "unrealized PnL estimated session=%s: venue size %s, own fills %s", session_id, run_size, own_base)
+    elif (
+        own_base * (own_base - run_size) > 0 and not _same_base(run_size, own_base)
+        and _session_strategy(session, state) in SINGLE_PERP_STRATEGIES
+    ):
+        # The venue holds less than the run's fills say: a close is not recorded yet, and
+        # what it booked is in neither figure. At the mark the fills still show it.
+        unrealized = unrealized if by_fills is None else min(unrealized, by_fills)
+        unrealized_estimated = True
+
     session_pnl = realized + unrealized - funding_paid
     margin = _resolve_margin(state, session)
     session_pnl_pct = (session_pnl / margin * 100.0) if margin > 0 else 0.0
@@ -702,8 +945,8 @@ def get_live_session_snapshot(
     # a net basis for the rail without changing the displayed gross PnL.
     # EXACTLY ONCE (GRIDFAM-2026-09-27-RAIL-FEE-2X): ``realized`` is replayed at
     # the real match price (the venue quote_filled is net of fee, so the replay
-    # strips fee_x18 back out — database._derive_session_realized_pnl) and the
-    # cross uPnL is the indexer's price-only est_pnl, so ``fees`` is subtracted
+    # strips fee_x18 back out — database._gross_realized) and
+    # ``unrealized`` is price-only on every path, so ``fees`` is subtracted
     # here and nowhere else. Before the fix the replay was fee-inclusive and a
     # zero-move round trip read -2 x fees on the rail.
     session_pnl_net = session_pnl - fees
@@ -741,7 +984,7 @@ def get_live_session_snapshot(
                 logger.debug("live open-orders read failed pid=%s", open_pid, exc_info=True)
         open_orders += int(product_open_orders or 0)
 
-    return {
+    snapshot = {
         "product_id": product_id,
         "fills": fills,
         "volume": volume,
@@ -773,9 +1016,25 @@ def get_live_session_snapshot(
         # True: the figures come from an old stored row (brought up to date with
         # the run's own fills since), not a current read.
         "position_estimated": position_estimated,
+        # True: the size is a real read, but the PnL of it is the lower of two readings
+        # (see the module docstring). Good enough for a stop, never for a profit.
+        "unrealized_estimated": unrealized_estimated,
+        # True: the position holds something the recorded fills do not explain.
+        "beyond_fills": beyond_fills,
+        # True: this run's own fills could not be read, so its realized PnL and fees
+        # above are placeholders. The position and its liquidation price are good.
+        "result_unknown": bool(session_id) and (not metrics or bool(metrics.get("unreadable"))),
         # True: the run's PnL cannot be judged this pass (unread, unpriced, or whose
         # position it is could not be read). Never act on the figures.
         "position_unknown": position_unknown,
         # Signed size on the product that another owner opened (excluded above).
         "foreign_size": foreign_size,
     }
+    if _session_strategy(session, state) in _DN_NAMES:
+        # The figures above value one of its two legs.
+        both = get_dn_run_result(telegram_id, network, session, state=state, client=client)
+        snapshot.update(both or dict.fromkeys(
+            ("realized_pnl", "unrealized_pnl", "session_pnl", "session_pnl_net",
+             "session_pnl_pct", "session_pnl_pct_net"), 0.0))
+        snapshot.update(volume=volume, result_unknown=both is None)
+    return snapshot

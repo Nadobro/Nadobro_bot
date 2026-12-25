@@ -36,8 +36,6 @@ CARD_CASES = [c for c in CASES if c[1] not in NOT_A_CARD]
 
 @pytest.fixture(autouse=True)
 def _deterministic_render(monkeypatch):
-    monkeypatch.setattr(F, "_fmt_uptime", lambda s: "6h 30m" if s else "—")
-    monkeypatch.setattr(F, "_fmt_age_seconds", lambda ts: "12s" if ts else "—")
     monkeypatch.setattr(F, "get_active_language", lambda: "en")
     monkeypatch.setattr(F, "localize_text", lambda text, _lang=None: text)
     yield

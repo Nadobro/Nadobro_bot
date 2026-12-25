@@ -28,6 +28,7 @@ def install_test_stubs() -> None:
         class _ParseMode:
             MARKDOWN_V2 = "MARKDOWN_V2"
             MARKDOWN = "MARKDOWN"
+            HTML = "HTML"
 
         class _ChatAction:
             TYPING = "typing"
@@ -43,8 +44,10 @@ def install_test_stubs() -> None:
                 self.url = url
 
         class _InlineKeyboardButton:
-            def __init__(self, text, callback_data=None, url=None, web_app=None):
+            def __init__(self, text, callback_data=None, url=None, web_app=None, copy_text=None, api_kwargs=None):
                 self.text = text
+                self.copy_text = copy_text
+                self.api_kwargs = api_kwargs or {}
                 self.callback_data = callback_data
                 self.url = url
                 self.web_app = web_app
@@ -59,6 +62,10 @@ def install_test_stubs() -> None:
                 self.kwargs = kwargs
 
         class _KeyboardButton:
+            def __init__(self, text):
+                self.text = text
+
+        class _CopyTextButton:
             def __init__(self, text):
                 self.text = text
 
@@ -108,6 +115,7 @@ def install_test_stubs() -> None:
         telegram_mod.InlineKeyboardMarkup = _InlineKeyboardMarkup
         telegram_mod.ReplyKeyboardMarkup = _ReplyKeyboardMarkup
         telegram_mod.KeyboardButton = _KeyboardButton
+        telegram_mod.CopyTextButton = _CopyTextButton
         telegram_mod.ReplyKeyboardRemove = _ReplyKeyboardRemove
         telegram_mod.BotCommand = _BotCommand
         telegram_mod.WebAppInfo = _WebAppInfo

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -36,7 +37,10 @@ from src.nadobro.utils.x18 import from_x18
 logger = logging.getLogger(__name__)
 
 _snapshot_cache: dict[tuple[int, str], dict[str, Any]] = {}
+_cleared: dict[int, int] = {}      # user -> how often the saved account was dropped
 _inflight: dict[tuple[int, str], asyncio.Lock] = {}
+# One writer of fills per user: a rail or a Stop also stores what it reads.
+_fill_locks: dict[int, threading.Lock] = {}
 
 # Backstop for the SDK-session timeouts in nado_client: even if a single SDK
 # call slips past its socket timeout, no one user may pin the portfolio_sync
@@ -67,6 +71,7 @@ def clear_cache(user_id: int | None = None, network: str | None = None) -> None:
     if user_id is None:
         _snapshot_cache.clear()
         return
+    _cleared[int(user_id)] = _cleared.get(int(user_id), 0) + 1
     normalized_network = _normalize_network(network) if network is not None else None
     for key in list(_snapshot_cache.keys()):
         if key[0] == int(user_id) and (normalized_network is None or key[1] == normalized_network):
@@ -568,7 +573,7 @@ async def sync_user(
                 "monotonic_ts": time.time(),
             }
 
-        started = time.perf_counter()
+        started, cleared = time.perf_counter(), _cleared.get(int(user_id))
         try:
             from src.nadobro.core.async_utils import run_blocking_sdk
 
@@ -678,13 +683,18 @@ async def sync_user(
                     "network=%s — keeping the last known list, skipping the stale sweep",
                     user_id, network,
                 )
-                orders = list(prior.get("open_orders") or [])
+                orders = [o for o in prior.get("open_orders") or [] if not o.get("is_trigger")]
+            # The trigger service is read on its own, and may refuse on its own.
+            trigger_orders_unknown = trigger_orders is None
+            if trigger_orders_unknown:
+                trigger_orders = [o for o in prior.get("open_orders") or [] if o.get("is_trigger")]
             # Freshness (2026-09-02, F6): figures the venue would not serve this
             # round — a balance the client served from Redis (budget-denied /
             # failed) or an unknown open-orders book — must not be stamped
             # "synced now"; the deck says "Cached · venue throttled" instead.
             balance_cached = isinstance(balance, dict) and bool(balance.get("_cached"))
-            venue_throttled = bool(balance_cached or open_orders_unknown or summary_throttled)
+            venue_throttled = bool(
+                balance_cached or open_orders_unknown or trigger_orders_unknown or summary_throttled)
 
             # Venue position windows (archive ``positions``): the venue's own
             # per-position ledger behind Realized PnL, History and per-session
@@ -763,6 +773,8 @@ async def sync_user(
                 "positions_unknown": summary_throttled,
                 "open_orders": all_orders,
                 "open_orders_unknown": open_orders_unknown,
+                # A stop order is a trigger order: an unread list is not "no stop order".
+                "trigger_orders_unknown": trigger_orders_unknown,
                 "open_orders_scope": open_orders_scope,
                 "venue_positions": venue_windows,
                 "heavy_pass": bool(need_heavy),
@@ -790,7 +802,8 @@ async def sync_user(
                         "venue_positions_backfill", client, int(user_id), network, venue_windows, "open_id")
                 except Exception:  # policy: degrade-ok(the mark stays behind; the next heavy pass moves it)
                     logger.debug("ledger high-water mark not saved user=%s", user_id, exc_info=True)
-            _snapshot_cache[key] = deepcopy(snapshot)
+            if _cleared.get(int(user_id)) == cleared:  # else it may have been read before that trade
+                _snapshot_cache[key] = deepcopy(snapshot)
             return deepcopy(snapshot)
         except Exception as exc:
             logger.warning("portfolio sync failed user=%s network=%s reason=%s: %s", user_id, network, reason, exc)
@@ -1357,7 +1370,29 @@ def _write_open_orders(
         )
 
 
+def record_new_fills(client: Any, user_id: int, network: str, product_id: int) -> bool:
+    """Read one market's newest fills and store them now: the sync reads them every few
+    minutes, and until then nobody can tell whose a new part of the position is. False =
+    they could not be read. Blocking, for a worker thread only."""
+    try:
+        matches = asyncio.run(client.get_matches(product_ids=[int(product_id)], limit=100))
+        if matches is None:
+            return False
+        _write_matches(int(user_id), network, matches, subaccount=getattr(client, "subaccount_hex", None))
+        return True
+    except Exception:  # noqa: BLE001 - not read: the caller must not take it for "no new fills"
+        logger.warning("newest fills unreadable user=%s network=%s pid=%s", user_id, network, product_id, exc_info=True)
+        return False
+
+
 def _write_matches(
+    user_id: int, network: str, matches: list[dict[str, Any]], *, subaccount: str | None = None,
+) -> int:
+    with _fill_locks.setdefault(int(user_id), threading.Lock()):
+        return _store_matches(user_id, network, matches, subaccount=subaccount)
+
+
+def _store_matches(
     user_id: int, network: str, matches: list[dict[str, Any]], *, subaccount: str | None = None,
 ) -> int:
     inserted = 0
@@ -1484,6 +1519,7 @@ def _write_matches(
                 f"AND order_type = 'LIMIT_CLOSE' AND source = 'manual' LIMIT 1",
                 (digest, int(user_id)),
             ))
+        routed, outside = _routed_by_the_bot(match, network), _placed_outside(match, network)
         if int(product_id or 0) == 0 and intent_pid:
             # Close tags carry the product (link_digest_intent): the only
             # product source for an instantly-filled close that never rested
@@ -1507,7 +1543,7 @@ def _write_matches(
             # policy: degrade-ok(session-inherit lookup best-effort; fill stays unattributed, window fallback still runs)
             except Exception:  # noqa: BLE001 - recovery is best-effort
                 pass
-        if session_id is None and not intent_found and inherited_session is not None:
+        if session_id is None and not intent_found and inherited_session is not None and not outside:
             # No intent row at all (best-effort link lost), but the bot's own
             # recorder row for this digest knows the session. Inherit it and
             # label the fill 'strategy' so the session rollup counts it —
@@ -1529,6 +1565,19 @@ def _write_matches(
             session_id = _resolve_session_by_window(
                 user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
+            if session_id is not None and (outside or _no_trigger_of_the_runs(match, network, session_id)):
+                session_id = _session_of_outside_order(
+                    match, session_id, user_id, network, product_id, digest, base_amount,
+                    _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
+                )
+            elif session_id is not None and not routed and _closes_what_others_hold(
+                session_id, user_id, network, product_id, base_amount, _timestamp_or_now(match.get("timestamp")),
+            ):
+                # Tagged, or the ledger would still count what it closed as the user's.
+                from src.nadobro.trading.order_intents import link_digest_intent
+
+                link_digest_intent(digest, network, source="manual", product_id=int(product_id), outside=True)
+                session_id = None
             if session_id is not None:
                 # A window-recovered fill is an engine fill whose placement
                 # link was lost (this fallback's documented purpose). Label it
@@ -1805,11 +1854,12 @@ def _write_matches(
                 session_id,
                 # A Desk trade is the user's own: History lists it with theirs.
                 "manual" if source == "desk" else source,
-                # Analytics attribution: this fill came from an order Nadobro
-                # placed iff its digest is registered in order_intents.
+                # Analytics attribution: Nadobro placed the order. Its builder id
+                # says so when known, else its digest in order_intents (where an
+                # order placed outside gets a tag too, saying whose it is).
                 # `source` cannot carry this — unlinked venue fills default to
                 # 'manual', conflating bot trades with Nado-UI trades.
-                bool(intent_found),
+                routed or (bool(intent_found) and not outside),
                 _timestamp_or_now(match.get("timestamp")),
                 # Venue routing signal (2026-09-16): the builder id from the
                 # order appendix and the venue builder fee. NULL when the match
@@ -1848,7 +1898,9 @@ def _write_matches(
             _srow = query_one("SELECT strategy FROM strategy_sessions WHERE id = %s", (_sid,))
             _strat = str((_srow or {}).get("strategy") or "").lower()
             from src.nadobro.strategy.engine_runtime import ENGINE_MAPPED_STRATEGIES
-            if _strat in ENGINE_MAPPED_STRATEGIES:
+            # A copy's fills carry no result of their own either: without this, the fill of
+            # its last close set the result on its PnL card to zero.
+            if _strat in (*ENGINE_MAPPED_STRATEGIES, "copy"):
                 rollup_engine_session_pnl_funding(_sid, network)
         except Exception:  # noqa: BLE001 - re-rollup is best-effort, never break sync
             logger.debug("post-sync session re-rollup failed sid=%s", _sid, exc_info=True)
@@ -1869,6 +1921,132 @@ def _store_fill(sql: str, params: tuple) -> bool:
             raise
         logger.warning("fill not stored, a unique index already holds it: %s", exc)
         return False
+
+
+def _routed_by_the_bot(match: dict[str, Any], network: str) -> bool:
+    """Whether the order itself carries our builder id: the bot placed it, tag or no tag."""
+    from src.nadobro.quant.user_analytics import our_builder_id
+
+    ours = our_builder_id(network)
+    return ours is not None and _builder_id_of(match) == ours
+
+
+def _appendix_of(match: dict[str, Any]) -> int | None:
+    """The signed flags of the order behind a fill; None when missing or unreadable."""
+    try:
+        return int(str((match.get("order") or {})["appendix"]))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _placed_outside(match: dict[str, Any], network: str) -> bool:
+    """Whether an order is PROVEN not to be the bot's: it was signed without our builder id,
+    which ``NadoClient`` puts in every order. A price trigger without one can be a rung or
+    a stop of a version that left it out (or a stop placed while the setting was bad), so
+    it proves nothing here (see ``_no_trigger_of_the_runs``); nor does a missing appendix,
+    or a network where we have no builder id (testnet)."""
+    from src.nadobro.quant.user_analytics import our_builder_id
+
+    ours, appendix = our_builder_id(network), _appendix_of(match)
+    if ours is None or appendix is None:
+        return False
+    builder, trigger = (appendix >> 48) & 0xFFFF, (appendix >> 12) & 3
+    return builder != ours and not (builder == 0 and trigger == 1)
+
+
+def _no_trigger_of_the_runs(match: dict[str, Any], network: str, session_id: int) -> bool:
+    """Whether an untagged price trigger is to be judged by what it closed, like any order
+    from the Nado site: it can only close (a take profit or stop the user set there for the
+    whole position), or the run beside it has no trigger ladder that could have opened it,
+    or none that opens without our builder id."""
+    from src.nadobro.quant.user_analytics import our_builder_id
+
+    appendix = _appendix_of(match)
+    if appendix is None or (appendix >> 12) & 3 != 1 or _routed_by_the_bot(match, network):
+        return False
+    if (appendix >> 11) & 1:
+        return True
+    run = query_one(
+        "SELECT strategy, config_snapshot->>'triggers_carry_builder' AS marked, "
+        "EXTRACT(EPOCH FROM started_at) AS started FROM strategy_sessions WHERE id = %s", (int(session_id),)) or {}
+    if str(run.get("strategy") or "rgrid").lower() not in ("rgrid", "dgrid"):
+        return True
+    # A rung an older version left behind can fill for up to 7 days, also beside a later
+    # run: only an order signed after this run started is certain not to be one.
+    signed = _signed_at(match)
+    return bool(run.get("marked") == "true" and our_builder_id(network) is not None
+                and signed is not None and signed >= float(run["started"]))
+
+
+def _signed_at(match: dict[str, Any]) -> float | None:
+    """When the bot would have signed this order: its nonce holds the time until which the
+    venue takes it, 90 seconds later. None when missing or unreadable."""
+    try:
+        return (int(str(match["order"]["nonce"])) >> 20) / 1000 - 90
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _session_of_outside_order(
+    match: dict[str, Any], session_id: int, user_id: int, network: str, product_id: int, digest: str,
+    base: Decimal, ts: Any, *, subaccount: str | None,
+) -> int | None:
+    """Whose an order not known to be the bot's is, while a run trades its market: the run's
+    session when it closes what the run holds (that result is the run's), else None, the
+    user's own position. Decided on its first fill and kept as a tag, so that the ledger,
+    the result, Stop, every close and the later fills read one answer.
+
+    The size of the ORDER decides: the first part of a 0.5 sale beside a run of 0.08 can
+    be as small as a close of the run's."""
+    from src.nadobro.models.database import get_run_and_other_base_at
+    from src.nadobro.trading.order_intents import link_digest_intent
+
+    try:
+        run, other = get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=ts)
+    except Exception:  # policy: degrade-ok(unknown holding: counted in the run, and without a tag never sold)
+        logger.warning("holdings beside session %s unreadable", session_id, exc_info=True)
+        return session_id
+    order = base
+    try:
+        amount = from_x18(match["order"]["amount"])
+        order = amount if amount * base > 0 else base
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        pass
+    reduce_only, held = bool((_appendix_of(match) or 0) >> 11 & 1), run + other
+    if reduce_only and held * order < 0:
+        order = max(order, -held) if order < 0 else min(order, -held)      # it cannot do more
+    # Exactly the whole position: the run's part ends too, however small it is beside theirs.
+    ends_both = other * order < 0 and abs(order) > abs(other) and abs(order + held) <= abs(order) / 10 ** 6
+    # One that adds to the account's position closes nothing, whatever its size.
+    if not ends_both and held * order <= 0 and not (other * order < 0 and abs(order) <= abs(other) * Decimal("1.01")):
+        closed = _session_of_close(
+            user_id, network, product_id, digest, order_base=order, filled_base=base if reduce_only else None,
+            tagged_session=None, source="manual", intent_found=True, ts=ts, subaccount=subaccount,
+        )
+        if closed is not None:
+            return closed
+        # Larger than what the user holds: either it closes the run's part as well, or it
+        # turns the user's own position around.
+        ends_both = other * order < 0 and (reduce_only or abs(order + held) <= abs(order) / 100)
+    link_digest_intent(
+        digest, network, source="manual", product_id=int(product_id), reduce_only=ends_both, outside=True)
+    return None
+
+
+def _closes_what_others_hold(
+    session_id: int, user_id: int, network: str, product_id: int, base: Decimal, ts: Any,
+) -> bool:
+    """Whether a fill of an order the bot knows nothing about takes down the position the
+    account holds beside a run: the user closing their own one on the Nado site. Booked to
+    the run it was a profit or an opposite position the run never had, and its SL was blind."""
+    from src.nadobro.models.database import get_run_and_other_base_at
+
+    try:
+        other = get_run_and_other_base_at(int(session_id), int(user_id), network, int(product_id), at=ts)[1]
+    except Exception:  # policy: degrade-ok(unknown holding: attributed by its time, as before)
+        logger.warning("holdings beside session %s unreadable", session_id, exc_info=True)
+        return False
+    return other * base < 0 and abs(base) <= abs(other) * Decimal("1.01")
 
 
 def _is_first_fill_of_reduce_only(table: str, user_id: int, digest: str) -> bool:
@@ -2221,6 +2399,7 @@ def _resolve_session_by_window(
 
 def _write_funding(user_id: int, network: str, payments: list[dict[str, Any]]) -> int:
     inserted = 0
+    paid: list[tuple[int, datetime]] = []
     table = f"funding_payments_{_network_table_suffix(network)}"
     for payment in payments:
         if str(payment.get("type") or "funding") != "funding":
@@ -2253,7 +2432,33 @@ def _write_funding(user_id: int, network: str, payments: list[dict[str, Any]]) -
             ),
         )
         inserted += 1
+        paid.append((product_id, paid_at))
+    if paid:
+        _count_funding_in_runs(user_id, network, paid)
     return inserted
+
+
+def _count_funding_in_runs(user_id: int, network: str, paid: list[tuple[int, datetime]]) -> None:
+    """Bring the runs that newly stored payments belong to up to date at once: their SL
+    and TP are judged after funding, and one that just ended reports it."""
+    from src.nadobro.models.database import rollup_engine_session_pnl_funding
+    from src.nadobro.strategy.engine_runtime import ENGINE_MAPPED_STRATEGIES
+
+    try:
+        runs = query_all(
+            """
+            SELECT id, product_id, started_at, stopped_at FROM strategy_sessions
+            WHERE user_id = %s AND network = %s AND strategy = ANY(%s) AND product_id = ANY(%s)
+              AND (stopped_at IS NULL OR stopped_at >= now() - interval '1 hour')
+            """,
+            (user_id, network, list(ENGINE_MAPPED_STRATEGIES), sorted({pid for pid, _at in paid})),
+        )
+        for run in runs:
+            if any(pid == run["product_id"] and run["started_at"] <= at <= (run["stopped_at"] or at)
+                   for pid, at in paid):
+                rollup_engine_session_pnl_funding(int(run["id"]), network)
+    except Exception:  # policy: degrade-ok(the run's own refresh, every few cycles, counts it)
+        logger.warning("funding not counted in the runs yet user=%s network=%s", user_id, network, exc_info=True)
 
 
 def _write_sync_log_error(user_id: int, network: str, duration_ms: int, error: str) -> None:

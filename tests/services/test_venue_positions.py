@@ -184,11 +184,12 @@ def test_attribute_venue_positions_runs_digest_window_default_and_session_rollup
     calls = []
     with mock.patch.object(db, "execute", side_effect=lambda sql, params: calls.append(sql)):
         db.attribute_venue_positions(7, "mainnet")
-    assert len(calls) == 5
+    assert len(calls) == 6
     assert "attributed_by = 'open_digest'" in calls[0] and "trades_mainnet" in calls[0]
     assert "attributed_by = 'session_window'" in calls[2] and "m.n = 1" in calls[2]
     assert "source = 'manual'" in calls[3] and "interval '10 minutes'" in calls[3]
     assert "SET venue_realized_pnl = CASE" in calls[4] and "ELSE agg.pnl" in calls[4]
+    assert "SET total_fees_paid = w.fees" in calls[5] and "s.status <> 'running'" in calls[5]
 
 
 def test_stamp_fill_venue_fields_only_fills_missing_values():
@@ -266,24 +267,11 @@ def test_write_matches_inserts_builder_columns_before_leverage():
 
 # ------------------------------------------------------------ renderers ---
 
-def test_session_card_prefers_the_venue_attributed_pnl_and_hides_funding():
-    from src.nadobro.handlers.performance_view import _render_session_card, session_realized_pnl
+def test_the_run_figure_prefers_the_venue_attributed_pnl():
+    from src.nadobro.handlers.performance_view import session_realized_pnl
 
-    session = {"id": 314, "strategy": "mid", "product_name": "BTC", "status": "stopped",
-               "total_volume_usd": 8790.34, "total_fees_paid": 1.758, "total_funding_paid": 3.0,
-               "realized_pnl": 5.256, "venue_realized_pnl": 10.4981, "venue_trade_count": 4}
-    assert session_realized_pnl(session) == (Decimal("10.4981"), "venue")
-    lines: list = []
-    rows = _render_session_card(lines, session, 1)
-    text = "\n".join(lines)
-    assert "gross +$10.50" in text and "Trades 4" in text and "funding" not in text.lower()
-    assert "bot est." not in text
-    cbs = [btn.callback_data for row in rows for btn in row]
-    assert "portfolio:session_trades:314:0" in cbs and "portfolio:share_pnl:314" in cbs
-    fallback = {**session, "venue_realized_pnl": None, "venue_trade_count": None}
-    lines2: list = []
-    _render_session_card(lines2, fallback, 2)
-    assert "gross +$5.26 (bot est.)" in "\n".join(lines2)
+    assert session_realized_pnl({"realized_pnl": 5.256, "venue_realized_pnl": 10.4981}) == (Decimal("10.4981"), "venue")
+    assert session_realized_pnl({"realized_pnl": 5.256, "venue_realized_pnl": None}) == (Decimal("5.256"), "bot")
 
 
 def test_session_trades_view_lists_the_sessions_windows():

@@ -51,14 +51,21 @@ _RGRID_SLTP_STRATEGIES: tuple[str, ...] = (STRATEGY_RGRID, STRATEGY_DGRID)
 # much to deploy, which is the opposite order. Mixing the two let R-Grid's step
 # cap size itself against a budget 2.5x larger than the rail would ever honour
 # (audit 2026-08-06). ``tests/engine/test_sltp_invariants.py`` pins the agreement.
+#
+# ``run_margin_usd`` is written at Start and never changes: the margin of THAT run.
 _SESSION_MARGIN_KEYS: tuple[str, ...] = (
-    "notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd",
+    "run_margin_usd", "notional_usd", "cycle_notional_usd", "fixed_margin_usd", "session_margin_usd",
 )
 
 
-def session_margin_usd(conf: Mapping) -> float:
+def session_margin_usd(conf: Mapping, strategy: str = "") -> float:
     """Allocated margin the user's SL/TP % is measured against (0 when unset)."""
-    for key in _SESSION_MARGIN_KEYS:
+    keys = _SESSION_MARGIN_KEYS
+    if str(strategy or conf.get("strategy") or "").lower() == "dn":
+        # Its Size is ``fixed_margin_usd``, per leg; ``notional_usd`` stays at a default
+        # nobody sets, so a $200 run was measured against $50.
+        keys = ("run_margin_usd", "fixed_margin_usd", "notional_usd")
+    for key in keys:
         try:
             value = float(conf.get(key) or 0.0)
         except (TypeError, ValueError):
@@ -88,6 +95,19 @@ def effective_sl_tp_pct(strategy: str, conf: Mapping) -> tuple[float, float]:
         tp = conf.get("tp_pct") if tp is None else tp
         return _f(sl), _f(tp)
     return _f(conf.get("sl_pct")), _f(conf.get("tp_pct"))
+
+
+# What a user may set, as % of the run's margin, tapped or typed.
+SL_LIMITS = (0.05, 100)
+TP_LIMITS = (0.05, 200)
+
+
+def sl_tp_field(strategy: str, field: str) -> str:
+    """The saved name of a stop loss or take profit. Reverse Grid and D-Grid read their
+    own keys, so a plain ``sl_pct`` for them was saved and never used."""
+    if strategy in ("rgrid", "dgrid"):
+        return {"sl_pct": "rgrid_stop_loss_pct", "tp_pct": "rgrid_take_profit_pct"}.get(field, field)
+    return field
 
 
 def sltp_is_explicit(strategy: str, conf: Mapping) -> tuple[bool, bool]:
@@ -247,52 +267,39 @@ def drop_cleared_mm_settings(strategy: str, state: dict, saved: Mapping) -> None
         state["leverage"] = resolve_mm_session_leverage(saved, state.get("pair_max_leverage"))
 
 
+# The four maker modes have no take profit until the user sets one (0 = off).
 SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
     "grid": {
-        "notional_usd": 75.0, "spread_bp": 4.0, "interval_seconds": 45, "tp_pct": 0.6,
+        "notional_usd": 75.0, "spread_bp": 4.0, "interval_seconds": 45, "tp_pct": 0.0,
         "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
-        "levels": 2, "threshold_bp": 0.0, "close_offset_bp": 24.0,
-        "reference_mode": "ema_fast",
-        "ema_fast_alpha": 0.45,
-        "ema_slow_alpha": 0.20,
-        "vol_window_points": 12,
-        "vol_sensitivity": 0.02,
+        "levels": 2,
         "min_spread_bp": 2.0,
-        "max_spread_bp": 20.0,
-        "quote_ttl_seconds": 90,
         "directional_bias": "neutral",
-        "inventory_soft_limit_usd": 45.0,
         "cycle_notional_usd": 75.0,
         "session_notional_cap_usd": 0.0,
         "grid_reset_threshold_pct": 0.2,
-        "grid_reset_timeout_seconds": 120,
     },
     "rgrid": {
         "notional_usd": 100.0, "spread_bp": 10.0, "rgrid_spread_bp": 10.0, "interval_seconds": 60,
-        "tp_pct": 1.2, "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
-        "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT, "rgrid_take_profit_pct": 1.2,
+        "tp_pct": 0.0, "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
+        "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT, "rgrid_take_profit_pct": 0.0,
         "levels": 4, "rgrid_discretion": 0.06,
-        "rgrid_reset_threshold_pct": 0.2, "rgrid_reset_timeout_seconds": 120,
-        # Legacy keys kept for one migration cycle.
-        "min_range_pct": 1.0, "max_range_pct": 1.0,
+        "rgrid_reset_threshold_pct": 0.2,
     },
     "dgrid": {
         "notional_usd": 100.0, "cycle_notional_usd": 100.0, "spread_bp": 8.0,
-        "interval_seconds": 30, "tp_pct": 1.2, "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT, "levels": 4,
+        "interval_seconds": 30, "tp_pct": 0.0, "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT, "levels": 4,
         "dgrid_trend_on_variance_ratio": 1.25,
         "dgrid_range_on_variance_ratio": 1.15,
         "dgrid_spread_bp": 8.0,
         "dgrid_min_spread_bp": 2.0,
-        "dgrid_max_spread_bp": 50.0,
         "dgrid_short_window_points": 4,
         "dgrid_long_window_points": 12,
         "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT,
-        "rgrid_take_profit_pct": 1.2,
+        "rgrid_take_profit_pct": 0.0,
         "rgrid_discretion": 0.06,
         "grid_reset_threshold_pct": 0.2,
         "rgrid_reset_threshold_pct": 0.2,
-        "grid_reset_timeout_seconds": 120,
-        "rgrid_reset_timeout_seconds": 120,
     },
     "mid": {
         # Tread Mid Mode parity: pure mid ± spread×level pricing, no anchor logic,
@@ -301,17 +308,11 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "cycle_notional_usd": 100.0,
         "spread_bp": 5.0,
         "interval_seconds": 60,
-        "tp_pct": 0.6,
+        "tp_pct": 0.0,
         "sl_pct": MID_DEFAULT_SL_PCT,
         "levels": 2,
         "min_spread_bp": -10.0,
         "max_spread_bp": 100.0,
-        "reference_mode": "mid",
-        "ema_fast_alpha": 0.45,
-        "ema_slow_alpha": 0.20,
-        "vol_window_points": 12,
-        "vol_sensitivity": 0.0,
-        "quote_ttl_seconds": 90,
         # Mid Mode accepts directional_bias as a float in [-1.0, +1.0] (Tread spec).
         # 0.0 == neutral; ±1.0 maxes the side tilt and triggers the +20% margin uplift.
         "directional_bias": 0.0,
@@ -326,7 +327,10 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "mid_execution_mode": "normal",
     },
     "dn": {
-        "notional_usd": 50.0, "spread_bp": 3.0, "interval_seconds": 90, "tp_pct": 0.8, "sl_pct": 0.6,
+        # A hedge has no stop loss or take profit until its user sets one (0 = off).
+        # Size per side: $50 was below Nado's minimum, so a new user could not start.
+        "notional_usd": 50.0, "fixed_margin_usd": 100.0, "spread_bp": 3.0, "interval_seconds": 90,
+        "tp_pct": 0.0, "sl_pct": 0.0,
         "auto_close_on_maintenance": 1.0,
         "funding_entry_mode": "wait",
     },
@@ -340,9 +344,11 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         # v3 ping-pong is timer-driven (requote/cross deadlines) — 5s ticks
         # via the fast-cadence set; the old 10s doubled every reaction lag.
         "interval_seconds": 5,
-        "tp_pct": 1.0,
-        # Session stop: cumulative realized PnL NET OF FEES reaching -5% of
-        # margin (-$5 on $100) stops the bot and flattens. Every taker round
+        # No take profit unless the user sets one: a Volume run works toward its
+        # volume target.
+        "tp_pct": 0.0,
+        # Session stop: a net result of -5% of margin (-$5 on $100, held coins
+        # and fees included) stops the bot and flattens. Every taker round
         # trip costs spread + both legs' fees by construction, so this is the
         # binding limit on how much volume a run completes.
         "sl_pct": 5.0,
@@ -400,8 +406,7 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         # Without this the session state fell back to bot_runtime._default_state's
         # generic 0.5% whenever a path skipped the settings merge.
         "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
-        "threshold_bp": 12.0,
-        "close_offset_bp": 24.0,
+        "tp_pct": 0.0,
     },
     "rgrid": {
         "notional_usd": 100.0,
@@ -410,13 +415,9 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "interval_seconds": 60,
         "levels": 4,
         "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT,
-        "rgrid_take_profit_pct": 1.2,
+        "rgrid_take_profit_pct": 0.0,
         "rgrid_discretion": 0.06,
         "rgrid_reset_threshold_pct": 0.2,
-        "rgrid_reset_timeout_seconds": 120,
-        # Legacy fallback (read-only compatibility).
-        "min_range_pct": 1.0,
-        "max_range_pct": 1.0,
     },
     "dgrid": {
         "notional_usd": 100.0,
@@ -424,22 +425,19 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "spread_bp": 8.0,
         "interval_seconds": 30,
         "levels": 4,
-        "tp_pct": 1.2,
+        "tp_pct": 0.0,
         "sl_pct": GRID_FAMILY_DEFAULT_SL_PCT,
         "dgrid_trend_on_variance_ratio": 1.25,
         "dgrid_range_on_variance_ratio": 1.15,
         "dgrid_spread_bp": 8.0,
         "dgrid_min_spread_bp": 2.0,
-        "dgrid_max_spread_bp": 50.0,
         "dgrid_short_window_points": 4,
         "dgrid_long_window_points": 12,
         "rgrid_stop_loss_pct": GRID_FAMILY_DEFAULT_SL_PCT,
-        "rgrid_take_profit_pct": 1.2,
+        "rgrid_take_profit_pct": 0.0,
         "rgrid_discretion": 0.06,
         "grid_reset_threshold_pct": 0.2,
         "rgrid_reset_threshold_pct": 0.2,
-        "grid_reset_timeout_seconds": 120,
-        "rgrid_reset_timeout_seconds": 120,
     },
     "mid": {
         "notional_usd": 100.0,
@@ -447,16 +445,10 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "spread_bp": 5.0,
         "interval_seconds": 60,
         "levels": 2,
-        "tp_pct": 0.6,
+        "tp_pct": 0.0,
         "sl_pct": MID_DEFAULT_SL_PCT,
         "min_spread_bp": -10.0,
         "max_spread_bp": 100.0,
-        "reference_mode": "mid",
-        "ema_fast_alpha": 0.45,
-        "ema_slow_alpha": 0.20,
-        "vol_window_points": 12,
-        "vol_sensitivity": 0.0,
-        "quote_ttl_seconds": 90,
         "directional_bias": 0.0,
         # MID-FIXED-DOLLAR-LIMITS (2026-12-23): 0 = AUTO. These were fixed
         # dollars ($60 / $75 / $10) regardless of size, so a $500 quote filled
@@ -470,6 +462,7 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
     },
     "dn": {
         "notional_usd": 50.0,
+        "fixed_margin_usd": 100.0,
         "spread_bp": 3.0,
         "interval_seconds": 90,
         "auto_close_on_maintenance": 1.0,
@@ -495,7 +488,7 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "vol_rsi_short_min": 50.0,
         "vol_max_spread_bp": 12.0,
         "vol_min_edge_bp": 4.0,
-        "tp_pct": 1.0,
+        "tp_pct": 0.0,
         "sl_pct": 1.0,
     },
     "bro": {

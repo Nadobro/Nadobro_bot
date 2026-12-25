@@ -27,7 +27,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from src.nadobro.utils.text_intent import command_text
+from src.nadobro.utils.text_intent import command_text, plain_numbers
 from src.nadobro.trading.desk_plans import (
     DEFAULT_TWAP_INTERVAL_SECONDS,
     EntryTrigger,
@@ -284,8 +284,8 @@ def _fast_parse(
 
     # -- size: "$500 (of|worth of)", "500 usd of", or base amount near product
     size_base = size_quote = None
-    q_m = re.search(rf"\$\s*(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\b", raw) or re.search(
-        rf"\b(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\s*(?:usd|usdt0?|dollars?|bucks)\b", low
+    q_m = re.search(rf"(?<!\d)\$\s*(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\b", raw) or re.search(
+        rf"\b(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\s*(?:(?:usd[ct]?|usdt0|dollars?|bucks)\b|\$)", low
     )
     if q_m and not spans.taken(q_m.span(1)):
         size_quote = _to_float(q_m.group(1))
@@ -451,7 +451,7 @@ def parse_desk_intent(
     """
     if not looks_like_desk_text(text):
         return DeskParseResult(not_trade=True)
-    text = command_text(text) or text
+    text = plain_numbers(command_text(text) or text)
     return _with_canonical_spot(
         _parse_desk_intent(
             text, perp_symbols=perp_symbols, spot_symbols=spot_symbols,

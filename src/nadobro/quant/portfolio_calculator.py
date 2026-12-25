@@ -96,7 +96,9 @@ def derive_unrealized_pnl(
 
         uPnL = signed_size * mark + v_quote_balance
 
-    and falls back to ``(mark - entry) * signed_size``. Returns ``None`` when
+    and falls back to ``(mark - entry) * signed_size``. The first is NOT price-only:
+    v_quote_balance also holds fees, settled funding and PnL the venue has not moved out
+    of it, so whoever subtracts those must not use it as is (``live_session``). Returns ``None`` when
     neither can be evaluated, so callers can tell "no data" from "zero PnL".
     """
     explicit = optional_decimal(_pick(row, "est_pnl", "unrealized_pnl", "unrealized_pnl_usd"))
@@ -154,8 +156,9 @@ def reconcile_unrealized_pnl(
     two: below it, keep the funding-separated ``est_pnl`` the rail's
     "price - fees - funding" basis wants (so the rail's own ``- funding_paid`` is
     not double-counted); above it, ``est_pnl`` is provably corrupt and the
-    on-chain ``unsettled`` is the only trustworthy figure. Leverage-agnostic: it
-    never overrides a legitimate PnL, only a corrupt one."""
+    on-chain ``unsettled`` is the only trustworthy figure. It is not price-only, and
+    ``live_session`` tells it by the row's entry, which no longer explains it.
+    Leverage-agnostic: it never overrides a legitimate PnL, only a corrupt one."""
     if unsettled is None:
         return est_pnl                       # isolated / no on-chain figure
     if est_pnl is None:

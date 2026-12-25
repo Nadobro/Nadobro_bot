@@ -29,8 +29,8 @@ HANDLER_MODULES = [
     "src/nadobro/handlers/bro_handler.py",
     "src/nadobro/handlers/copy_handler.py",
     "src/nadobro/handlers/portfolio_handler.py",
-    "src/nadobro/handlers/settings_handler.py",
-    "src/nadobro/handlers/wallet_handler.py",
+    "src/nadobro/handlers/taps/account.py",
+    "src/nadobro/handlers/taps/start.py",
     "src/nadobro/handlers/alerts_handler.py",
     "src/nadobro/handlers/desk_handler.py",
 ]

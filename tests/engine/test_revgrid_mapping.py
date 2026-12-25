@@ -74,43 +74,22 @@ def test_map_strategy_config_routes_rgrid_by_flag(monkeypatch):
     assert on["step_pct"] == Decimal("0.002")         # a 20bp spread is honoured
 
 
-def test_chop_guard_toggle_button_is_wired_end_to_end(monkeypatch):
-    """User report 2026-08-28: "R-Grid doesn't even place orders." Root cause is
-    the chop guard (default ON) standing the trigger ladder down until a trend
-    confirms. The config screen now exposes an On/Off toggle; this pins the whole
-    path — button callback -> set-action allowlist -> engine mapping -> the flag
-    the controller reads — so the toggle cannot silently rot at either end."""
-    from src.nadobro.handlers import strategy_handler as sh
-
-    src = open(sh.__file__).read()
-    # both button ends exist
-    assert 'callback_data="strategy:set:rgrid:rgrid_chop_stand_down:1"' in src
-    assert 'callback_data="strategy:set:rgrid:rgrid_chop_stand_down:0"' in src
-    # the set-action accepts the field (else the tap is silently dropped)
-    assert '"rgrid_chop_stand_down"' in src.split("allowed_numeric_fields = {", 1)[1].split("}", 1)[0]
-    assert '"rgrid_chop_stand_down": (0, 1)' in src          # bounds present
-    # the engine honours OFF: no chop stand-down -> the ladder quotes in every regime
+def test_the_engine_honours_a_chop_guard_that_is_off(monkeypatch):
+    """User report 2026-08-28: "R-Grid doesn't even place orders." The chop guard stands
+    the trigger ladder down until a trend confirms; off, it quotes in every regime."""
     monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
     off = er.map_strategy_config("rgrid", {"levels": 4, "rgrid_chop_stand_down": 0},
                                  Decimal("79000"), product=PAIR, leverage=5)
     assert off["revgrid_chop_stand_down"] is False
 
 
-def test_dgrid_auto_switch_default_on_and_wired_end_to_end(monkeypatch):
+def test_dgrid_auto_switch_default_on(monkeypatch):
     """User directive 2026-08-28: D-Grid switches GRID<->RGRID with the regime (via
     the rebuilt trigger ReverseGridController) so it stays in-market. Enabled by
     DEFAULT once the nested-delegate net-floor backtest went green (+207bp trend /
     -107bp chop / fee_leak 0 — see test_dgrid_autoswitch_net_floor). Pin: default ON
     under the trigger flag, routes to the trigger delegate (never the old pyramiding
-    RGridController), the toggle exists both ways, and an explicit 0 opts out."""
-    from src.nadobro.handlers import strategy_handler as sh
-
-    src = open(sh.__file__).read()
-    assert 'callback_data="strategy:set:dgrid:dgrid_trend_follow:1"' in src
-    assert 'callback_data="strategy:set:dgrid:dgrid_trend_follow:0"' in src
-    assert '"dgrid_trend_follow"' in src.split("allowed_numeric_fields = {", 1)[1].split("}", 1)[0]
-    assert '"dgrid_trend_follow": (0, 1)' in src
-
+    RGridController), and an explicit 0 opts out."""
     monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
     # default: auto-switch ON, routing to the trigger delegate (not the legacy one)
     default = er.map_strategy_config("dgrid", {"levels": 4}, Decimal("79000"),
@@ -331,27 +310,7 @@ def test_dgrid_range_on_is_clamped_below_trend_on():
     assert ok["dgrid_range_on_vr"] == 1.15 and ok["dgrid_trend_on_vr"] == 1.25
 
 
-def test_new_rgrid_and_dgrid_buttons_are_wired_end_to_end():
-    """Exits (stop / trail) and D-Grid regime knobs (drift / confirm): button ->
-    set allowlist -> limits -> custom input -> mapper key the controller reads."""
-    from src.nadobro.handlers import strategy_handler as sh
-
-    src = open(sh.__file__).read()
-    allowed = src.split("allowed_numeric_fields = {", 1)[1].split("}", 1)[0]
-    inputs = src.split("allowed_inputs = (", 1)[1].split(")", 1)[0]
-    for field in ("rgrid_stop_pct", "rgrid_trail_pct", "dgrid_trend_drift_pct", "dgrid_flip_confirm_ticks"):
-        assert f'"{field}"' in allowed, field
-        assert f'"{field}"' in inputs, field
-        assert f'"{field}": (' in src, f"{field} has no limits entry"
-    for cb in ("strategy:set:rgrid:rgrid_stop_pct:0", "strategy:set:rgrid:rgrid_trail_pct:0",
-               "strategy:input:rgrid:rgrid_stop_pct", "strategy:input:rgrid:rgrid_trail_pct",
-               "strategy:set:dgrid:dgrid_trend_drift_pct:0.3", "strategy:set:dgrid:dgrid_flip_confirm_ticks:2",
-               "strategy:input:dgrid:dgrid_trend_drift_pct", "strategy:input:dgrid:dgrid_flip_confirm_ticks"):
-        assert f'callback_data="{cb}"' in src, cb
-    # the dead maker-only controls are gone from the Reverse Grid card
-    assert 'strategy:set:rgrid:rgrid_discretion' not in src
-    assert 'strategy:set:rgrid:rgrid_reset_threshold_pct' not in src
-    # the engine reads the D-Grid knobs
+def test_the_engine_reads_the_dgrid_drift_and_confirm_settings():
     cfg = er.map_strategy_config("dgrid", {"levels": 4, "dgrid_trend_drift_pct": 0.5,
                                            "dgrid_flip_confirm_ticks": 3},
                                  Decimal("79000"), product=PAIR, leverage=5)

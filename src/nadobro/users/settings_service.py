@@ -1,7 +1,8 @@
 import json
-from datetime import datetime
+import logging
 
-from src.nadobro.models.database import get_bot_state_raw, set_bot_state
+from src.nadobro.models.database import get_bot_state, get_bot_state_raw, get_last_strategy_session, set_bot_state
+from src.nadobro.strategy import market_maker as mm
 from src.nadobro.strategy.strategy_registry import (
     GRID_FAMILY_DEFAULT_SL_PCT,
     MARKET_MAKING_STRATEGIES,
@@ -10,7 +11,11 @@ from src.nadobro.strategy.strategy_registry import (
 )
 from src.nadobro.users.user_service import get_user
 
+logger = logging.getLogger(__name__)
+
 SETTINGS_PREFIX = "user_settings:"
+# The Market Maker's one record for its four modes (strategy/market_maker.py).
+MARKET_MAKER = "market_maker"
 
 # One-time, owner-approved (2026-09-27) migration of the grid-family default
 # session stop-loss to GRID_FAMILY_DEFAULT_SL_PCT. Saved settings are persisted
@@ -45,12 +50,47 @@ _OLD_MID_LIMIT_DEFAULTS: dict[str, float] = {
 }
 
 
+# Delta Neutral saved a stop loss of 0.6% and a take profit of 0.8% that nobody chose and
+# nothing read. Now that both work, a stored value that equals the old default becomes
+# 0 (= off); any other value is the user's own and is kept.
+DN_SLTP_MIGRATION = "dn_sl_tp_off_2026_12"
+_OLD_DN_SLTP_DEFAULTS: dict[str, float] = {"sl_pct": 0.6, "tp_pct": 0.8}
+
+
+# Volume shipped a take profit of 1% until 2026-12, saved for anyone who changed any
+# setting. That value becomes 0 (= none) once; any other value is the user's own.
+VOL_TP_MIGRATION = "vol_take_profit_off_2026_12"
+_OLD_VOL_TP_DEFAULT: dict[str, float] = {"tp_pct": 1.0}
+
+
+def _keep_old_dn_size(cfg: dict, saved) -> None:
+    """Older versions saved Delta Neutral's size per side as ``notional_usd``. One the user
+    chose goes on; $50 was the default there and could never start."""
+    if isinstance(saved, dict) and not saved.get("fixed_margin_usd") and saved.get("notional_usd") not in (None, 0, 50):
+        cfg["fixed_margin_usd"] = saved["notional_usd"]
+
+
+# The four maker modes saved a take profit nobody chose with their other defaults. A stored
+# value that equals the old default becomes 0 (= off); any other value is the user's own.
+MM_TP_MIGRATION = "mm_take_profit_off_2026_12"
+_OLD_MM_TP_DEFAULTS: dict[str, dict[str, float]] = {
+    "grid": {"tp_pct": 0.6},
+    "mid": {"tp_pct": 0.6},
+    "rgrid": {"tp_pct": 1.2, "rgrid_take_profit_pct": 1.2},
+    "dgrid": {"tp_pct": 1.2, "rgrid_take_profit_pct": 1.2},
+}
+
+
 def _migrate_mid_fixed_dollar_limits(strategies: dict) -> bool:
-    cfg = strategies.get("mid") if isinstance(strategies, dict) else None
+    return _zero_old_defaults(strategies, "mid", _OLD_MID_LIMIT_DEFAULTS)
+
+
+def _zero_old_defaults(strategies: dict, sid: str, table: dict[str, float]) -> bool:
+    cfg = strategies.get(sid) if isinstance(strategies, dict) else None
     if not isinstance(cfg, dict):
         return False
     changed = False
-    for key, old_val in _OLD_MID_LIMIT_DEFAULTS.items():
+    for key, old_val in table.items():
         try:
             current = float(cfg.get(key))
         except (TypeError, ValueError):
@@ -107,7 +147,8 @@ def _default_settings() -> dict:
         "strategies": _default_strategy_settings(),
         # A brand-new blob already carries the new defaults, so it is born
         # migrated — otherwise a later explicit 0.5% would be "migrated" away.
-        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION],
+        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION, DN_SLTP_MIGRATION,
+                       VOL_TP_MIGRATION, MM_TP_MIGRATION],
     }
 
 
@@ -154,6 +195,13 @@ def _migrate_loaded_strategies(loaded_strats: dict) -> dict:
 
 
 def get_user_settings(telegram_id: int) -> tuple[str, dict]:
+    network, settings, _readable = _load_settings(telegram_id)
+    return network, settings
+
+
+def _load_settings(telegram_id: int) -> tuple[str, dict, bool]:
+    """Network, settings, and False when saved settings exist but could not be read."""
+    readable = True
     user = get_user(telegram_id)
     network = user.network_mode.value if user else "mainnet"
     key = _settings_key(telegram_id, network)
@@ -162,6 +210,7 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
     if raw:
         try:
             loaded = json.loads(raw)
+            readable = isinstance(loaded, dict)
             if isinstance(loaded, dict):
                 settings.update(loaded)
                 default_strats = _default_strategy_settings()
@@ -170,6 +219,7 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                     for sid, base in default_strats.items():
                         if sid in loaded_strats and isinstance(loaded_strats[sid], dict):
                             base.update(loaded_strats[sid])
+                    _keep_old_dn_size(default_strats["dn"], loaded_strats.get("dn"))
                     settings["strategies"] = default_strats
                 # Judge the marker from the LOADED blob (the defaults dict above
                 # carries it for new users and would otherwise mask an old blob).
@@ -187,10 +237,21 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                 if MID_LIMITS_MIGRATION not in loaded_migrations:
                     _migrate_mid_fixed_dollar_limits(settings.get("strategies"))
                     loaded_migrations.append(MID_LIMITS_MIGRATION)
+                if DN_SLTP_MIGRATION not in loaded_migrations:
+                    _zero_old_defaults(settings["strategies"], "dn", _OLD_DN_SLTP_DEFAULTS)
+                    loaded_migrations.append(DN_SLTP_MIGRATION)
+                if VOL_TP_MIGRATION not in loaded_migrations:
+                    _zero_old_defaults(settings["strategies"], "vol", _OLD_VOL_TP_DEFAULT)
+                    loaded_migrations.append(VOL_TP_MIGRATION)
+                if MM_TP_MIGRATION not in loaded_migrations:
+                    for sid, table in _OLD_MM_TP_DEFAULTS.items():
+                        _zero_old_defaults(settings["strategies"], sid, table)
+                    loaded_migrations.append(MM_TP_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
-            pass
-    return network, settings
+            readable = False
+            logger.warning("saved settings of user %s are unreadable, using the defaults", telegram_id, exc_info=True)
+    return network, settings, readable
 
 
 def save_user_settings(telegram_id: int, network: str, settings: dict):
@@ -205,27 +266,72 @@ def update_user_settings(telegram_id: int, mutator):
     return network, settings
 
 
-def sync_cycle_notional_with_margin(strategies: dict, strategy_id: str) -> None:
-    """When margin (notional_usd) changes, keep per-cycle budget aligned for MM/Grid."""
-    strategy_id = _normalize_strategy_id(strategy_id)
-    if strategy_id not in MARKET_MAKING_STRATEGIES:
-        return
-    cfg = strategies.get(strategy_id)
-    if not isinstance(cfg, dict):
-        return
-    if "notional_usd" not in cfg:
-        return
-    try:
-        n = float(cfg["notional_usd"])
-    except (TypeError, ValueError):
-        return
-    cfg["notional_usd"] = n
-    cfg["cycle_notional_usd"] = n
+def _result_cards_key(telegram_id: int) -> str:
+    return f"result_cards:{int(telegram_id)}"
+
+
+def every_result_card(telegram_id: int) -> bool:
+    """Send a PnL card for every result (the default), or only when the user asks for one.
+    One choice for both networks. Blocking (DB)."""
+    row = get_bot_state(_result_cards_key(telegram_id))
+    return not (isinstance(row, dict) and row.get("every") is False)
+
+
+def set_every_result_card(telegram_id: int, every: bool) -> None:
+    set_bot_state(_result_cards_key(telegram_id), {"every": bool(every)})
 
 
 def get_strategy_settings(telegram_id: int, strategy: str) -> tuple[str, dict]:
     network, settings = get_user_settings(telegram_id)
     strategies = settings.get("strategies", {})
     strategy = _normalize_strategy_id(strategy)
+    if strategy in MARKET_MAKING_STRATEGIES:
+        record = mm.from_saved(settings.get(MARKET_MAKER))
+        if record is not None:
+            return network, mm.engine_settings(record, strategy)
     strat = strategies.get(strategy, _default_strategy_settings().get(strategy, {}))
     return network, strat
+
+
+def get_market_maker(telegram_id: int) -> tuple[str, mm.MarketMaker]:
+    """The Market Maker's record. The first call fills it from the mode the user ran last
+    and saves it; nothing starts and the old settings stay as they are.
+
+    RAISES when the old settings or the last run could not be read: a record made of
+    defaults would replace the user's numbers for good. The caller shows "loading"."""
+    network, settings, readable = _load_settings(telegram_id)
+    record = mm.from_saved(settings.get(MARKET_MAKER))
+    if record is not None:
+        return network, record
+    if not readable:
+        raise RuntimeError("the saved settings could not be read")
+    record = _record_from_modes(telegram_id, network, settings)
+    settings[MARKET_MAKER] = mm.to_saved(record)
+    save_user_settings(telegram_id, network, settings)
+    return network, record
+
+
+def _record_from_modes(telegram_id: int, network: str, settings: dict) -> mm.MarketMaker:
+    strategies, defaults = settings["strategies"], _default_strategy_settings()
+    last = get_last_strategy_session(telegram_id, network, MARKET_MAKING_STRATEGIES)
+    if last:
+        mode = str(last["strategy"])
+        return mm.from_mode_settings(mode, strategies[mode], str(last.get("product_name") or ""))
+    for mode in MARKET_MAKING_STRATEGIES:       # never ran: the first mode with own numbers
+        record = mm.from_mode_settings(mode, strategies[mode])
+        if record != mm.from_mode_settings(mode, defaults[mode]):
+            return record
+    return mm.MarketMaker()
+
+
+def update_market_maker(telegram_id: int, **changes) -> tuple[str, mm.MarketMaker]:
+    """Save ``changes`` to the record. ``ValueError`` for a value that may not be set."""
+    network, settings, _readable = _load_settings(telegram_id)
+    record = mm.from_saved(settings.get(MARKET_MAKER))
+    if record is None:
+        _network, record = get_market_maker(telegram_id)
+        network, settings, _readable = _load_settings(telegram_id)
+    record = mm.change(record, **changes)
+    settings[MARKET_MAKER] = mm.to_saved(record)
+    save_user_settings(telegram_id, network, settings)
+    return network, record

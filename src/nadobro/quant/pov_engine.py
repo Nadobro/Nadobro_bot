@@ -12,7 +12,7 @@ One formula, one answer
 =======================
 ``cycle_notional_usd`` is what the BOT actually places each cycle, and both the
 pre-trade card and the live sizing path go through it. They used to disagree:
-the card rendered ``compute_pov_duration``'s ``notional / cycles`` over a
+the card rendered ``notional / cycles`` over a
 ``60 / multiplier`` second cycle — a cadence the bot never ran — while the live
 path used the cadence-correct ``rate x volume_per_minute x cycle_minutes``. On a
 $10M-volume pair the card promised "$4,900 every 1200s" against a real $347
@@ -52,9 +52,6 @@ MIN_CYCLE_NOTIONAL_USD = 1000.0
 # cadence did the opposite — it shrank the chunk on long intervals and made the
 # pre-trade card print a cadence the bot never ran.
 THROUGHPUT_REFERENCE_SECONDS = 200
-
-# Sentinel cap for cadence math when volume is unknown / zero.
-_MIN_VOLUME_PER_MINUTE_FLOOR = 1e-9
 
 
 def normalize_preset(preset: str | None) -> str:
@@ -113,53 +110,3 @@ def cycle_notional_usd(
     chunk = rate * vol_per_minute * cycle_minutes
     chunk = max(chunk, MIN_CYCLE_NOTIONAL_USD, max(0.0, float(venue_min_notional_usd or 0.0)))
     return min(chunk, deployed)
-
-
-def compute_pov_duration(
-    notional_usd: float,
-    preset: str,
-    pair_24h_volume_usd: float,
-    interval_seconds: object = None,
-) -> dict:
-    """Compute duration / cadence / per-cycle notional for a POV preset.
-
-    ``notional_usd`` — total USD notional the user wants to push through the
-    book over the lifetime of the strategy.
-    ``preset`` — "aggressive" / "normal" / "passive".
-    ``pair_24h_volume_usd`` — rolling 24h USD volume on the pair, sourced from
-    Nado archive ``/market_snapshots``.
-
-    Returns a dict with ``duration_minutes``, ``interval_seconds``,
-    ``cycle_notional_usd``, ``multiplier``, and the resolved preset.
-    """
-    multiplier = participation_rate(preset)
-    notional = max(0.0, float(notional_usd or 0.0))
-    pair_volume = max(0.0, float(pair_24h_volume_usd or 0.0))
-
-    # 1440 minutes in 24h. We never divide by zero — clamp the per-minute volume
-    # floor so missing/empty archive responses fall back to a long but finite
-    # duration instead of inf or NaN.
-    vol_per_minute = max(pair_volume / 1440.0, _MIN_VOLUME_PER_MINUTE_FLOOR)
-    duration_minutes = notional / max(multiplier * vol_per_minute, _MIN_VOLUME_PER_MINUTE_FLOOR)
-    # Cadence: the bot's REAL interval. The legacy fallback was
-    # ``60 / multiplier`` — 1200s for the Normal preset — which had nothing to
-    # do with how often the bot ticks and is what put "cycle $100 every 1200s"
-    # on the card for a strategy running every 60s. Callers pass the real
-    # interval; an absent one falls back to the same 60s default the rest of
-    # the sizing path uses.
-    cycle_seconds = effective_cycle_interval_seconds(interval_seconds)
-    per_cycle = cycle_notional_usd(
-        preset, pair_volume, cycle_seconds, notional
-    )
-    cycles = (notional / per_cycle) if per_cycle > 0 else 1.0
-
-    return {
-        "preset": normalize_preset(preset),
-        "multiplier": multiplier,
-        "duration_minutes": duration_minutes,
-        "interval_seconds": cycle_seconds,
-        "cycle_notional_usd": per_cycle,
-        "cycles": cycles,
-        "pair_24h_volume_usd": pair_volume,
-        "vol_per_minute_usd": vol_per_minute,
-    }

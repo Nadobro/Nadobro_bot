@@ -152,7 +152,7 @@ async def handle_managed_agent_turn(
                 "response": (
                     "I couldn't map that strategy request yet. "
  "Try: start grid BTC 3x, run dgrid BTC, run r-grid ETH 4x, start delta neutral BTC, "
-                    "start volume bot SOL, or activate alpha agent."
+                    "or start volume bot SOL."
                 ),
                 "show_menu": False,
                 "route": "strategy_start_unmapped",
@@ -162,13 +162,13 @@ async def handle_managed_agent_turn(
             _extract_product, prompt_text, telegram_id,
         )
         # Nothing starts from chat. A sentence cannot show the size, the stop or
-        # (Volume) the fees the user would be agreeing to; the card's Start button does.
+        # (Volume) the fees the user would be agreeing to; the card's review does.
         response = (
             f"Here is the start card for {product}. Check the size, leverage and stop on it, "
-            "then press Start. Nothing is running yet."
+            "then tap Review. Nothing is running yet."
         )
         if strategy == "vol":
-            response += " Volume Bot also shows its exact fee before you agree to it."
+            response += " Volume also shows its expected fees before you agree to them."
         typed = _extract_leverage(prompt_text)
         if typed > 0 and strategy != "vol":
             response += f" You asked for {typed:g}x: set it on the card if it shows something else."

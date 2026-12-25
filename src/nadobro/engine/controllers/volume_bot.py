@@ -181,11 +181,13 @@ class VolumeBotController(Controller):
         # (The v4 patient-hold gate and its hold-stop knobs are gone: with no
         # hold there is no unwatched inventory for them to protect.)
         #
-        # Session loss limit: STOP and flatten once cumulative realized PnL
-        # NET OF FEES reaches -limit. Default 5% of margin => -$5 on $100.
+        # The user's stop loss and take profit in dollars of the run's margin (5% of
+        # $200 => -$10); 0 = none. Both are judged on the result of the whole run:
+        # realized plus what the held coins would fetch at the bid, after all fees.
         self.session_loss_limit_usd = _non_negative_decimal(
             self.cfg("vol_session_loss_limit_usd", 0)
         )
+        self.profit_target_usd = _non_negative_decimal(self.cfg("vol_profit_target_usd", 0))
         # TAKER-REST-STALL (2026-07-31): a marketable LIMIT is not an IOC. If
         # the book has less size than our order within the slippage bound, the
         # remainder RESTS instead of cancelling — and taker mode disables the
@@ -206,10 +208,13 @@ class VolumeBotController(Controller):
         self.taker_slippage_bp = _non_negative_decimal(
             self.cfg("vol_taker_slippage_bp", 15.0)
         )
-        # Set when a stop fires while inventory is still held: the controller
+        # Set when the stop loss or take profit is reached: the controller
         # flattens FIRST and only then completes, so a stop can never leave the
-        # user holding base the bot opened.
-        self._emergency_exit_reason = ""
+        # user holding base the bot opened. With it the time and the result it was
+        # reached at. A rebuild in the middle of it goes on with it.
+        self._emergency_exit_reason = str(self.cfg("restore_exit_reason") or "")
+        self._exit_since = float(self.cfg("restore_exit_since") or 0.0)
+        self._exit_result = _dec(self.cfg("restore_exit_result") or 0)
         # VOL-STUCK-BAG: the open-inventory stop check reads the book, so it is
         # throttled; and a floor-blocked cross must not latch the leg (see
         # _cross_leg) nor log every tick.
@@ -241,6 +246,12 @@ class VolumeBotController(Controller):
         self.entry_price = Decimal(0)
         self.entry_fill_ts = 0.0
         self.close_base_remaining = Decimal(0)
+        # Coins the run bought and could not sell yet, and what they cost, fees
+        # included: a rest under the venue minimum, or everything a rebuilt
+        # controller finds in the run's fills. Sold together with the next buy, or
+        # alone once the venue takes that size.
+        self.left_base = _non_negative_decimal(self.cfg("restore_open_base", 0))
+        self.left_cost = _dec(self.cfg("restore_open_cost", 0) or 0) if self.left_base > 0 else Decimal(0)
         # Per-cycle accumulators across (possibly several) sell orders. Each
         # executor is booked exactly once (a tick can re-enter the terminated
         # branch if a follow-up spawn raised mid-transition).
@@ -382,23 +393,77 @@ class VolumeBotController(Controller):
             return self.entry_base * self.entry_price
         return self.total_amount_quote
 
-    def _session_loss_breached(self) -> bool:
-        """Has cumulative realized PnL, NET OF FEES, hit the session limit?
+    def _limit_hit(self, result: Decimal) -> str:
+        """Which of the user's two numbers ``result`` has reached, or ""."""
+        if self.session_loss_limit_usd > 0 and result <= -self.session_loss_limit_usd:
+            return "session_loss_limit"
+        if self.profit_target_usd > 0 and result >= self.profit_target_usd:
+            return "take_profit"
+        return ""
 
-        ``session_realized_pnl_usd`` is booked per completed round trip as
-        ``sold_quote - entry_quote - entry_fee - sold_fee`` (_finish_cycle), so
-        it is already net of both legs' venue fees. Default limit is 5% of
-        margin: -$5 on a $100 cycle. 0 disables the check.
+    def _held_base(self) -> Decimal:
+        """Everything the run bought and has not sold."""
+        return max(Decimal(0), self.entry_base - self.sold_base) + self.left_base
 
-        This lives in the CONTROLLER, not the live-session rail, because that
-        rail is structurally blind to spot (strategy_sessions.product_id is
-        resolved perp-only, so it is NULL for a spot session and unrealized
-        PnL short-circuits to 0). The controller knows exactly what it bought
-        and sold, so its own book is the authoritative stop for this strategy.
-        """
-        if self.session_loss_limit_usd <= 0:
-            return False
-        return self.session_realized_pnl_usd <= -self.session_loss_limit_usd
+    def _run_result(self, bid: Decimal) -> Decimal:
+        """The result of the run if everything it holds were sold at ``bid`` now."""
+        left = self.left_base * bid * (Decimal(1) - self._taker_all_in_rate()) - self.left_cost
+        return self.session_realized_pnl_usd + self._open_cycle_pnl(bid) + left
+
+    async def _check_limits(self) -> Optional[tuple[Decimal, Decimal]]:
+        """Judge the stop loss and the take profit, in every phase and with the coins
+        the run holds. Returns the book it was reached at, on the tick it is reached.
+
+        A book that cannot be read is unknown: it is neither a loss nor a profit."""
+        if self._emergency_exit_reason or (
+            self.session_loss_limit_usd <= 0 and self.profit_target_usd <= 0
+        ):
+            return None
+        if self.phase == "pending_fill" and self.buy_id is not None:
+            self._sync_buy_progress(self.orchestrator.get(self.buy_id))
+        result, touch = self.session_realized_pnl_usd, (Decimal(0), Decimal(0))
+        if self._held_base() > 0:
+            now = time.time()
+            if now - self._last_bag_check_ts < self._BAG_CHECK_SECONDS:
+                return None
+            self._last_bag_check_ts = now
+            read = await self._touch()
+            if read is None or read[0] > read[1]:
+                return None
+            touch, result = read, self._run_result(read[0])
+        reason = self._limit_hit(result)
+        if not reason:
+            return None
+        logger.warning(
+            "volume_bot: %s reached at a net result of %s (stop -%s, target %s) — "
+            "closing pair=%s controller=%s",
+            reason, result, self.session_loss_limit_usd, self.profit_target_usd,
+            self.trading_pair, self.id,
+        )
+        self._begin_exit(reason, result)
+        return touch
+
+    def _begin_exit(self, reason: str, result: Decimal) -> None:
+        self._emergency_exit_reason = reason
+        self._exit_since, self._exit_result = time.time(), result
+        self._retry_at = 0.0                 # the wait after a refused order was for that order
+
+    async def _exit(self, touch: tuple[Decimal, Decimal]) -> None:
+        """Leave the leg the run is on: take off its order, sell what is held."""
+        ex = self.orchestrator.get(
+            (self.buy_id if self.phase == "pending_fill" else self.sell_id) or "")
+        if self.phase == "pending_fill" and ex is not None:
+            self._leg_next = "requote"       # its last fill is known before anything is sold
+            await self._after_buy(ex)
+        elif self.phase == "pending_close_fill" and ex is not None:
+            if ex.is_terminated or self._leg_next:
+                await self._after_sell(ex)
+            else:
+                await self._cross_leg(ex, TradeType.SELL, touch)     # the book just read
+        elif self.entry_base > self.sold_base:
+            await self._start_sell_cycle()
+        else:
+            self._complete(self._emergency_exit_reason)
 
     def _open_cycle_pnl(self, bid: Decimal) -> Decimal:
         """Net PnL of the cycle in flight if the held base were sold at ``bid``
@@ -432,23 +497,6 @@ class VolumeBotController(Controller):
         if quote <= 0:
             quote = base * _dec(getattr(order, "price", 0) or 0)
         return base, quote, _dec(getattr(order, "fee_quote", 0) or 0)
-
-    def _session_loss_breached_with_bag(self, bid: Decimal) -> bool:
-        """VOL-STUCK-BAG: the session limit judged INCLUDING held inventory.
-
-        ``_session_loss_breached`` only sees completed round trips. A buy that
-        filled before the price fell is not a completed round trip, so the
-        limit never fired while the bot sat on a losing bag behind its per-cycle
-        loss floor — the one situation the limit exists for.
-        """
-        if self.session_loss_limit_usd <= 0:
-            return False
-        if self.entry_base - self.sold_base <= 0:
-            return False
-        return (
-            self.session_realized_pnl_usd + self._open_cycle_pnl(bid)
-            <= -self.session_loss_limit_usd
-        )
 
     def _target_reached(self) -> bool:
         return self.target_volume_usd > 0 and self.session_volume_usd >= self.target_volume_usd
@@ -643,8 +691,8 @@ class VolumeBotController(Controller):
                 "buy" if buying else "sell", self._refusals, reason,
                 self.trading_pair, self.id,
             )
-            # The way out of a position does not end on a counter once the session's
-            # loss limit was reached: nobody else watches what is held.
+            # The way out of a position does not end on a counter once the stop loss or
+            # take profit was reached: nobody else watches what is held.
             if self._refusals < bound or (not buying and self._emergency_exit_reason):
                 return
             if buying and self.entry_base > 0:
@@ -692,12 +740,7 @@ class VolumeBotController(Controller):
         return self.phase == "cycle_gap" or (
             self.phase == "market_closed" and self.entry_base - self.sold_base <= 0)
 
-    async def _start_buy_cycle(self) -> bool:
-        if self.loss_halt:
-            self.phase = "cycle_gap"
-            return False
-        self.sell_id = None
-        self.leg_crossed = False
+    def _clear_cycle(self) -> None:
         self.entry_base = Decimal(0)
         self.entry_quote = Decimal(0)
         self.entry_fee_quote = Decimal(0)
@@ -710,9 +753,36 @@ class VolumeBotController(Controller):
         self._accounted_sells.clear()
         self._accounted_buys.clear()
         self._booked_buy = (Decimal(0), Decimal(0), Decimal(0))
+
+    async def _start_buy_cycle(self) -> bool:
+        if self.loss_halt:
+            self.phase = "cycle_gap"
+            return False
+        self.sell_id = None
+        self.leg_crossed = False
+        self._clear_cycle()
+        if self.left_base > 0 and self._sell_remainder_placeable(
+                self.left_base, self.left_cost / self.left_base):
+            # Never buy on top of coins that can be sold: a rebuilt controller goes on
+            # with what the run holds.
+            self._take_in_leftover()
+            self.phase = "filled_wait_close"
+            return await self._start_sell_cycle()
+        if self._emergency_exit_reason:
+            return False                     # nothing is left to sell: on_tick ends the run
         if self.phase == "pending_fill":
             self.phase = "cycle_gap"         # the last buy found no taker: a new leg
         return await self._place_buy()
+
+    def _take_in_leftover(self) -> None:
+        """The coins left from before are sold with the ones just bought."""
+        if self.left_base <= 0:
+            return
+        self.entry_base += self.left_base
+        self.entry_quote += self.left_cost
+        self.entry_price = self.entry_quote / self.entry_base
+        self.entry_fill_ts = self.entry_fill_ts or time.time()
+        self.left_base = self.left_cost = Decimal(0)
 
     async def _place_buy(self) -> bool:
         """Buy what the leg still lacks at the fresh touch."""
@@ -763,16 +833,21 @@ class VolumeBotController(Controller):
         self._book_buy_fill(buy_ex)
         rest = self.total_amount_quote - self.entry_quote
         if self.entry_base > 0 and not (
-            self._leg_next == "cross" and self._buy_rest_placeable(rest)
+            self._leg_next == "cross" and not self._emergency_exit_reason
+            and self._buy_rest_placeable(rest)
         ):
             # Fully or PARTIALLY filled: round-trip what we actually hold.
             # Completing here without selling would strand the bought base in
             # the user's wallet.
             self._attribute_fill(crossed=self.taker_mode or self.leg_crossed)
             self.session_volume_usd += self.entry_quote
+            self._take_in_leftover()
             self.phase = "filled_wait_close"
             await self._start_sell_cycle()
             return True
+        if self._emergency_exit_reason:
+            self._complete(self._emergency_exit_reason)      # nothing was bought
+            return False
         if self._leg_next:
             return await self._place_buy()
         # Ended by itself with zero fill (post-only reject / venue cancel):
@@ -795,6 +870,11 @@ class VolumeBotController(Controller):
         if amount <= 0:
             self._complete("sell_nothing_to_close")
             return False
+        if self._emergency_exit_reason and not self._sell_remainder_placeable(amount):
+            # The venue takes no order this small, so trying again would keep the run
+            # alive past its limit. End it; the final sweep tells the user what is left.
+            self._complete(self._emergency_exit_reason)
+            return False
         if self.phase != "pending_close_fill":
             self.leg_crossed = False         # a new leg starts by resting
         touch = await self._touch()
@@ -812,8 +892,8 @@ class VolumeBotController(Controller):
         # back and the bot is FLAT between cycles.
         kind, crosses, price = "sell", False, Decimal(0)
         if self._emergency_exit_reason or self.leg_crossed:
-            # An emergency exit prices through the floor on purpose: the session
-            # limit is the larger budget and it has been reached.
+            # An emergency exit prices through the floor on purpose: the user's stop
+            # loss or take profit has been reached.
             if self._emergency_exit_reason or not self._cross_below_floor(bid):
                 kind, crosses = "sell_cross", True
                 price = bid * (Decimal(1) - self.cross_slippage_bp / Decimal(10000))
@@ -967,8 +1047,9 @@ class VolumeBotController(Controller):
 
     # -- fill accounting -------------------------------------------------------
 
-    def _sell_remainder_placeable(self, remaining: Decimal) -> bool:
+    def _sell_remainder_placeable(self, remaining: Decimal, price: Optional[Decimal] = None) -> bool:
         """A residue below the venue lot / min-notional cannot be re-sold."""
+        price = self.entry_price if price is None else price
         try:
             lot = self.adapter.lot_size(self.trading_pair)
             min_notional = self.adapter.min_notional(self.trading_pair)
@@ -976,7 +1057,7 @@ class VolumeBotController(Controller):
             return True
         if lot > 0 and remaining < lot:
             return False
-        if min_notional > 0 and self.entry_price > 0 and remaining * self.entry_price < min_notional:
+        if min_notional > 0 and price > 0 and remaining * price < min_notional:
             return False
         return True
 
@@ -1032,13 +1113,17 @@ class VolumeBotController(Controller):
             self.maker_fills += 1
 
     def _finish_cycle(self) -> None:
-        """Book the completed round trip and reset per-cycle state."""
+        """Book what was sold against what THAT part cost, and reset per-cycle state.
+        Coins that are still held are not a loss: they stay with the run."""
         self.session_volume_usd += self.sold_quote
-        self.session_realized_pnl_usd += (
-            self.sold_quote - self.entry_quote - self.entry_fee_quote - self.sold_fee_quote
-        )
+        cost = self.entry_quote + self.entry_fee_quote
+        left = max(Decimal(0), self.entry_base - self.sold_base)
+        left_cost = cost * left / self.entry_base if left > 0 else Decimal(0)
+        self.session_realized_pnl_usd += self.sold_quote - self.sold_fee_quote - (cost - left_cost)
+        self.left_base += left
+        self.left_cost += left_cost
+        self._clear_cycle()
         self.cycles_completed += 1
-        self.close_base_remaining = Decimal(0)
         self.buy_retries = 0
         self.sell_attempts = 0
         # _MAX_REQUOTES_PER_CYCLE says PER CYCLE, but this counter was never
@@ -1051,21 +1136,11 @@ class VolumeBotController(Controller):
         self._finish_cycle()
         self.sell_id = None
         self.phase = "cycle_gap"
+        self._last_bag_check_ts = 0.0        # judged before the next buy, a rest included
+        await self._check_limits()
         if self._emergency_exit_reason:
-            # The bag was flattened by the controller's own stop — do NOT open
-            # a fresh cycle on top of a stop that just fired.
+            # Never open a fresh cycle on top of a stop that just fired.
             self._complete(self._emergency_exit_reason)
-        elif self._session_loss_breached():
-            # Cumulative realized PnL net of fees hit the user's limit
-            # (default 5% of margin). Stop here: the cycle just closed, so the
-            # book is flat and nothing is left exposed.
-            logger.warning(
-                "volume_bot: session loss limit hit — net PnL %s <= -%s after "
-                "%s cycles; stopping pair=%s controller=%s",
-                self.session_realized_pnl_usd, self.session_loss_limit_usd,
-                self.cycles_completed, self.trading_pair, self.id,
-            )
-            self._complete("session_loss_limit")
         elif self.target_volume_usd <= 0:
             self._complete("round_trip_complete")
         elif self._target_reached():
@@ -1079,6 +1154,7 @@ class VolumeBotController(Controller):
 
     async def on_start(self) -> None:
         self.phase = "cycle_gap"             # what a start that is refused goes on from
+        await self._check_limits()           # a rebuilt run may be past one already
         await self._start_buy_cycle()
 
     async def on_tick(self) -> None:
@@ -1090,9 +1166,14 @@ class VolumeBotController(Controller):
         self._claim_unclaimed()
         if self.completed:
             return
-        if self.loss_halt and await self._hold_buys_for_loss_limit():
-            return
+        touch = await self._check_limits()
+        if (self.loss_halt and not self._emergency_exit_reason
+                and await self._hold_buys_for_loss_limit()):
+            return                       # the user's own stop comes first
         if time.time() < self._retry_at:
+            return
+        if touch is not None:
+            await self._exit(touch)
             return
 
         if self.phase == "market_closed":
@@ -1170,6 +1251,8 @@ class VolumeBotController(Controller):
 
         if self.phase == "cycle_gap":
             await self._start_buy_cycle()
+            if self._emergency_exit_reason and self.phase == "cycle_gap":
+                self._complete(self._emergency_exit_reason)
             return
 
         if self.phase == "pending_close_fill" and self.sell_id is not None:
@@ -1185,29 +1268,12 @@ class VolumeBotController(Controller):
                     )
                 quote_age = now - self.leg_quoted_ts if self.leg_quoted_ts else 0.0
                 was_cross = self.last_order_kind == "sell_cross"
-                # VOL-STUCK-BAG: stop on the session limit while inventory is
-                # held, then flatten through the floor. An emergency cross that
-                # only partly swept is re-priced at the fresh bid until flat.
+                # An emergency cross that only partly swept is re-priced at the
+                # fresh bid until flat.
                 if self._emergency_exit_reason:
                     if quote_age >= max(1.0, self.taker_fill_timeout_seconds):
                         await self._cross_leg(sell_ex, TradeType.SELL)
                     return
-                if (
-                    self.session_loss_limit_usd > 0
-                    and now - self._last_bag_check_ts >= self._BAG_CHECK_SECONDS
-                ):
-                    self._last_bag_check_ts = now
-                    touch = await self._touch()
-                    if touch is not None and self._session_loss_breached_with_bag(touch[0]):
-                        logger.warning(
-                            "volume_bot: session loss limit reached with inventory "
-                            "held — flattening pair=%s controller=%s",
-                            self.trading_pair, self.id,
-                        )
-                        self._emergency_exit_reason = "session_loss_limit"
-                        # Reuse the book just read: a second read can fail.
-                        await self._cross_leg(sell_ex, TradeType.SELL, touch)
-                        return
                 # Maker-only rescue mechanic (see the buy leg above).
                 if (
                     not self.taker_mode
@@ -1261,12 +1327,6 @@ class VolumeBotController(Controller):
             "vol_entry_fill_ts": float(self.entry_fill_ts or 0.0),
             "vol_close_size": float(self.close_base_remaining),
             # AUTHORITATIVE "how much base does the BOT still hold right now".
-            # The stop sweep sizes from this. vol_entry_size is the last cycle's
-            # BUY size and is never reset by _finish_cycle, so using it as a
-            # fallback let a FLAT bot authorise a sweep capped at the last
-            # cycle's size — which min()s against the wallet and sells the
-            # USER'S OWN pre-existing spot (self-review 2026-07-31).
-            # AUTHORITATIVE "how much base does the BOT still hold right now".
             # KNOWN WINDOW: this is refreshed when the controller ticks, so a
             # manual stop landing between a venue fill and the next tick (~5s)
             # sizes 0 and leaves that base in the wallet. Reading the executor's
@@ -1275,7 +1335,14 @@ class VolumeBotController(Controller):
             # authorise selling the user's own pre-existing spot — strictly
             # worse, since that is irreversible. The rail path is already
             # covered: bot_runtime merges these counters before it can fire.
-            "vol_open_base": float(max(Decimal(0), self.entry_base - self.sold_base)),
+            "vol_open_base": float(self._held_base()),
+            # Set while the controller closes on the user's stop loss or take profit,
+            # and what the run is worth: its realized result once it is flat.
+            "vol_exit_reason": self._emergency_exit_reason,
+            "vol_exit_since": self._exit_since,
+            "vol_result_usd": float(
+                self._exit_result if self._emergency_exit_reason and self._held_base() > 0
+                else self.session_realized_pnl_usd),
             # Expected all-in cost of one taker round trip (both legs' fees;
             # the spread is on top and varies with the book). Surfaced so the
             # user can see WHY the session loss limit approaches — with no
@@ -1294,6 +1361,7 @@ class VolumeBotController(Controller):
             ),
             "vol_round_trip_fee_bp": float(self._taker_all_in_rate() * Decimal(20000)),
             "vol_session_loss_limit_usd": float(self.session_loss_limit_usd),
+            "vol_profit_target_usd": float(self.profit_target_usd),
             "vol_requotes": int(self.requotes),
             "vol_crosses": int(self.crosses),
             "vol_market_closed": bool(self.market_closed),

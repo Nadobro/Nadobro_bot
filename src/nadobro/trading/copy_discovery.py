@@ -1,17 +1,7 @@
-"""Copy-trading leader discovery — NadoExplorer leaderboard + trader cards.
+"""Copy-trading leader discovery: the ranked traders of the NadoExplorer leaderboard.
 
-This is the DISCOVERY plane only: ranking, previews, and follow-from-
-leaderboard. The mirroring plane (position polling, sizing, TP/SL, closes)
-stays on the venue read-only client in copy_service — the venue exposes entry
-price, leverage, and the leader's TP/SL orders, which the explorer API does
-not publish.
-
-Following a trader here writes the copy_traders row exactly like the manual
-wallet-paste path (add_trader) and additionally stamps the leaderboard stat
-columns (total_pnl_usd, total_volume_usd, nado_points, win_rate,
-last_updated_at) that the schema has carried unused since the leaderboard was
-first scaffolded.
-"""
+Only which traders are shown. Copying them (position polling, sizing, stops, closes) reads
+the venue in copy_service, which publishes entry prices, leverage and the leader's orders."""
 
 from __future__ import annotations
 
@@ -19,11 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 import math
-from typing import Optional
 
 from src.nadobro.market_data import nadoexplorer_client as explorer
-from src.nadobro.models.database import update_copy_trader_stats
-from src.nadobro.trading.copy_service import add_trader
 
 logger = logging.getLogger(__name__)
 
@@ -213,86 +200,20 @@ def _load_quality_candidates(period: str) -> list[dict] | None:
     return None
 
 
-def leaderboard_page(
-    page: int = 0, *, sort: str = "quality", period: str = "30"
-) -> LeaderboardPage:
+def leaderboard_page(page: int = 0, *, period: str = "30") -> LeaderboardPage:
     """One page of ranked wallet leaders with outage-safe pagination.
 
-    ``quality`` is the recommended default: it loads every server-filtered ROI
-    candidate, rejects stale/tiny samples, then ranks the complete pool before
-    slicing. This prevents raw API page order from promoting inactive high-PnL
-    accounts or silently treating the first API page as the global result.
+    Loads every server-filtered ROI candidate, rejects stale/tiny samples, then ranks
+    the complete pool before slicing. This prevents raw API page order from promoting
+    inactive high-PnL accounts or silently treating the first API page as the global result.
     """
     page = max(0, int(page))
-    sort = sort if sort in {"quality", "pnl", "roi"} else "quality"
-    if sort == "quality":
-        candidates = _load_quality_candidates(period)
-        if candidates is None:
-            return LeaderboardPage(rows=[], has_more=False, available=False)
-        ranked = _rank_quality_rows(candidates)
-        start = page * LEADERBOARD_PAGE_SIZE
-        rows = ranked[start : start + LEADERBOARD_PAGE_SIZE]
-        has_more = len(ranked) > start + LEADERBOARD_PAGE_SIZE
-    else:
-        result = explorer.get_leaderboard_result(
-            period=period,
-            sort=sort,
-            limit=LEADERBOARD_PAGE_SIZE,
-            offset=page * LEADERBOARD_PAGE_SIZE,
-            min_equity=MIN_LEADER_EQUITY_USD,
-            min_active_days=MIN_LEADER_ACTIVE_DAYS,
-        )
-        if result is None:
-            return LeaderboardPage(rows=[], has_more=False, available=False)
-        rows = list(result.get("rows") or [])
-        has_more = bool(result.get("has_more"))
-    for rank, row in enumerate(rows):
-        row["rank"] = page * LEADERBOARD_PAGE_SIZE + rank + 1
-    return LeaderboardPage(rows=rows, has_more=has_more, available=True)
-
-
-def trader_card(wallet: str) -> dict:
-    """Everything the preview screen shows for a leaderboard trader.
-
-    Explorer-sourced; degrades field-by-field (each key may be None/[] when
-    the corresponding endpoint fails) so the card renders what it has.
-    """
-    summary = explorer.get_trader_daily_summary(wallet, range_="30d")
-    positions = explorer.get_trader_live_positions(wallet)
-    open_notional = sum(float(p.get("valueUsd") or 0.0) for p in positions)
-    return {
-        "wallet_address": wallet,
-        "summary_30d": summary,
-        "open_positions": positions,
-        "open_position_count": len(positions),
-        "open_notional_usd": open_notional,
-    }
-
-
-def follow_from_leaderboard(
-    telegram_id: int, wallet: str, row: Optional[dict] = None
-) -> tuple[bool, str, int | None]:
-    """Create (or reuse) the private copy_traders row for a leaderboard pick
-    and stamp its stat columns from the leaderboard row when provided."""
-    label = f"Top trader {wallet[:6]}…{wallet[-4:]}"
-    ok, msg, trader_id = add_trader(
-        wallet, label=label, is_curated=False, owner_user_id=telegram_id
-    )
-    if ok and trader_id and row:
-        try:
-            update_copy_trader_stats(
-                trader_id,
-                total_pnl_usd=float(row.get("pnl_usd") or 0.0),
-                total_volume_usd=float(row.get("volume_usd") or 0.0),
-                nado_points=float(row.get("nado_points") or 0.0),
-                win_rate=float(row.get("win_rate") or 0.0),
-                leader_roi=row.get("roi"),
-                leader_active_days=row.get("active_days"),
-                leader_period_days=row.get("period_days"),
-                leader_last_activity_at=row.get("last_activity_at"),
-                leader_closed_trades=row.get("closed_trades"),
-                leader_max_drawdown_pct=row.get("max_drawdown_pct"),
-            )
-        except Exception:  # noqa: BLE001 - stats are cosmetic; the follow must succeed
-            logger.warning("copy discovery: stat stamp failed for trader %s", trader_id)
-    return ok, msg, trader_id
+    candidates = _load_quality_candidates(period)
+    if candidates is None:
+        return LeaderboardPage(rows=[], has_more=False, available=False)
+    ranked = _rank_quality_rows(candidates)
+    start = page * LEADERBOARD_PAGE_SIZE
+    rows = ranked[start : start + LEADERBOARD_PAGE_SIZE]
+    for rank, row in enumerate(rows, start + 1):
+        row["rank"] = rank
+    return LeaderboardPage(rows=rows, has_more=len(ranked) > start + LEADERBOARD_PAGE_SIZE, available=True)

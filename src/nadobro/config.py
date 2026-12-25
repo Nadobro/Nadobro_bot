@@ -333,7 +333,6 @@ def is_product_isolated_only(product: str, network: str = None, client=None) -> 
     except Exception:
         return False
 
-EST_FEE_RATE = 0.0003
 EST_FILL_EFFICIENCY = 0.45
 DUAL_MODE_CARD_FLOW = env_bool("DUAL_MODE_CARD_FLOW", True)
 

@@ -2,19 +2,16 @@
 software session SL rail.
 
 The software rail (``bot_runtime._evaluate_session_pnl_rail``) polls live PnL and
-flattens when the %-of-margin SL is breached; the leverage buffer + fast poll
-tighten it. A **venue-side reduce-only trigger order** adds a second line of
+flattens when the %-of-margin SL is breached. A **venue-side reduce-only trigger order** adds a second line of
 defence that fires even if the bot is disconnected or lagging — placed at the
 mark price equivalent of the user's SL (``quant/stop_geometry``), refreshed as
 the position/entry/size change, and cancelled when the run goes flat OR ends.
 
 Design decisions that make it safe + consistent:
-  * **Same margin basis as the rail.** The stop price is derived from the run's
-    *effective* leverage (notional / rail-margin), not the venue-reported
-    position leverage, so it fires at ``sl_pct`` of the SAME margin the software
-    rail measures. That means when the venue stop fires, the rail also sees a
-    ``-sl_pct`` loss on its next look and stands the session down — no
-    surprise re-entry (``VENUE-STOP-REENTRY``).
+  * **Same result as the rail.** The stop price is where the RUN's result (realized +
+    unrealized PnL - fees - funding) reaches ``sl_pct`` of the run's own margin. So
+    when the venue stop fires, the rail also sees a ``-sl_pct`` loss on its next look
+    and stands the session down — no surprise re-entry (``VENUE-STOP-REENTRY``).
   * **reduce_only always** — the venue guarantees the order can only shrink the
     position, never grow or flip it, so even a wrong price/side is bounded.
   * **Churn-bounded.** A steady position writes nothing (idempotent), and small
@@ -37,6 +34,7 @@ import logging
 import time
 from typing import Any, Iterable, Optional
 
+from src.nadobro.quant.sltp_overshoot import close_cost_pct, sl_trigger_pct
 from src.nadobro.quant.stop_geometry import stop_loss_price
 from src.nadobro.utils.env import env_bool, env_float
 
@@ -66,18 +64,22 @@ def _rel_close(a: Any, b: float, tol: float) -> bool:
     return abs(fa - b) / b <= tol
 
 
-def _effective_leverage(snap: dict) -> float:
-    """The run's effective leverage against the rail's OWN margin basis:
-    ``position_value / margin`` (both from the snapshot). This is the quantity
-    that drives uPnL as a %-of-margin, so pricing the stop off it makes the
-    venue trigger fire at ``sl_pct`` of the same margin the software rail
-    measures. Falls back to the venue-reported leverage when the notional/margin
-    aren't both available."""
-    mg = _f(snap.get("margin"))
-    pv = _f(snap.get("position_value"))
-    if mg > 0 and pv > 0:
-        return pv / mg
-    return _f(snap.get("leverage"))
+def _stop_price(snap: dict, sl_pct: float) -> Optional[float]:
+    """The price at which the RUN's result reaches its stop loss, or None when there is
+    none to place.
+
+    The run's stop covers realized + unrealized PnL - fees - funding, so what the open
+    position may still lose is the stop plus everything the run has already banked or
+    paid. Priced on the bare percentage, it closed a run that was up $18
+    (GM-8, 2026-12-24)."""
+    margin, size, entry = _f(snap.get("margin")), abs(_f(snap.get("position_size"))), _f(snap.get("entry_price"))
+    if margin <= 0 or size <= 0 or entry <= 0:
+        return None
+    settled = _f(snap.get("session_pnl_net")) - _f(snap.get("unrealized_pnl"))
+    left_pct = (sl_trigger_pct(sl_pct, close_cost_pct(snap.get("position_value"), margin))
+                + settled / margin * 100.0)
+    # Nothing left to lose: the run's own check is about to end it.
+    return stop_loss_price(str(snap.get("position_side") or "") == "long", entry, size * entry / margin, left_pct)
 
 
 def _extract_digest(place_result: dict) -> Optional[str]:
@@ -285,16 +287,15 @@ async def sync_session_venue_stop(
                 changed = True
 
         is_long = str(snap.get("position_side") or "") == "long"
-        # Price the stop off the run's EFFECTIVE leverage (notional / rail-margin),
-        # so it fires at sl_pct of the SAME margin the software rail measures.
-        stop_price = stop_loss_price(
-            is_long, _f(snap.get("entry_price")), _effective_leverage(snap), float(sl_pct)
-        )
+        stop_price = _stop_price(snap, float(sl_pct))
         if stop_price is None:
             return changed
         size = abs(_f(snap.get("position_size")))
 
-        price_tol = env_float("NADO_VENUE_STOP_PRICE_TOL", 0.001)
+        # At a high leverage the whole stop is a small price move: never leave a stop
+        # more than a twentieth of that move away from where it belongs.
+        entry = _f(snap.get("entry_price"))
+        price_tol = min(env_float("NADO_VENUE_STOP_PRICE_TOL", 0.001), 0.05 * abs(entry - stop_price) / entry)
         size_tol = env_float("NADO_VENUE_STOP_SIZE_TOL", 0.01)
         same = (
             tracked

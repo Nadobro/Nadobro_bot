@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 from src.nadobro.venue import nado_client as nc_mod
 from src.nadobro.venue.nado_client import NadoClient
+from tests._trigger_capture import trigger_call
 
 
 def _client(monkeypatch, capture: dict):
@@ -21,8 +22,8 @@ def _client(monkeypatch, capture: dict):
     client.subaccount_hex = "0x" + "12" * 32
 
     class _TriggerClient:
-        def place_price_trigger_order(self, **kw):
-            capture.update(kw)
+        def place_trigger_order(self, params):
+            capture.update(trigger_call(params))
             return SimpleNamespace(digest="0xrungdigest")
 
     client.client = SimpleNamespace(context=SimpleNamespace(trigger_client=_TriggerClient()))
@@ -68,14 +69,16 @@ def test_sell_rung_fires_on_a_fall_not_reduce_only(monkeypatch):
 
 
 def test_dependency_is_passed_through_for_pyramiding(monkeypatch):
+    from nado_protocol.trigger_client.types.models import Dependency
+
     cap: dict = {}
     client = _client(monkeypatch, cap)
-    dep = SimpleNamespace(digest="0xrung1")
+    dep = Dependency(digest="0xrung1", on_partial_fill=False)
     res = asyncio.run(client.place_entry_trigger_order(
         product_id=2, size=1.0, trigger_price=79500.0, direction_is_buy=True, dependency=dep,
     ))
     assert res.get("success") is True, res
-    assert cap.get("dependency") is dep                    # chains rung k+1 to rung k's fill
+    assert cap.get("dependency") == dep                    # chains rung k+1 to rung k's fill
 
 
 def test_invalid_params_never_raise(monkeypatch):

@@ -29,30 +29,10 @@ def test_callbacks_shim_delegates_to_strategy_handler():
     impl.assert_awaited_once_with("query", "strategy:menu", "ctx", 7)
 
 
-def test_strategy_domain_lives_only_in_strategy_handler():
-    # The moved helpers must exist on the new module...
-    for name in (
-        "_strategy_available_products",
-        "_strategy_config_section_kb",
-        "_strategy_config_section_text",
-        "_build_strategy_preview_text",
-        "_mm_cycle_budget_preflight",
-        "_fmt_strategy_config_text",
-    ):
-        assert callable(getattr(strategy_handler, name)), name
-    # ...and not as separate copies in callbacks (the shim is the only
-    # strategy-named symbol callbacks defines itself).
-    src = open("src/nadobro/handlers/callbacks.py").read()
-    assert "def _strategy_config_section_kb" not in src
-    assert "def _build_strategy_preview_text" not in src
-    assert "def _fmt_strategy_config_text" not in src
-
-
 def test_shared_utils_are_the_same_objects():
     # strategy_handler reuses callbacks' shared UI utilities rather than
     # forking them — identity, not equality.
     assert strategy_handler._edit_loc is callbacks._edit_loc
-    assert strategy_handler._get_user_settings is callbacks._get_user_settings
     assert strategy_handler._handle_nav is callbacks._handle_nav
 
 
@@ -67,14 +47,12 @@ def test_copy_bro_portfolio_shims_delegate():
     # telegram_id before context; portfolio takes no context at all).
     # The shim must mirror its implementation exactly — a uniform shim
     # silently swaps arguments.
-    from src.nadobro.handlers import alerts_handler, settings_handler, wallet_handler
+    from src.nadobro.handlers import alerts_handler
 
     for module, name, args in (
         (copy_handler, "_handle_copy", ("query", "x:menu", "ctx", 7)),
         (bro_handler, "_handle_bro", ("query", "x:menu", 7, "ctx")),
         (portfolio_handler, "_handle_portfolio", ("query", "x:menu", 7)),
-        (settings_handler, "_handle_settings", ("query", "x:menu", 7, "ctx")),
-        (wallet_handler, "_handle_wallet", ("query", "x:menu", 7, "ctx")),
         (alerts_handler, "_handle_alert", ("query", "x:menu", 7, "ctx")),
     ):
         assert inspect.signature(getattr(callbacks, name)) == inspect.signature(

@@ -12,7 +12,7 @@ never edit, write, or commit.
 Prove that a user's configured SL/TP is honored for EVERY strategy. Trace the
 full chain and verify each link:
 
-1. **UI capture** — `handlers/settings_handler.py`, `strategy_handler.py`, `keyboards.py`. Which config keys does each strategy write? (grid/mid → `sl_pct`/`tp_pct`; rgrid/dgrid → `rgrid_stop_loss_pct`/`rgrid_take_profit_pct`.)
+1. **UI capture** — `handlers/strategy_handler.py`, `keyboards.py`. Which config keys does each strategy write? (grid/mid → `sl_pct`/`tp_pct`; rgrid/dgrid → `rgrid_stop_loss_pct`/`rgrid_take_profit_pct`.)
 2. **Resolution** — `strategy/strategy_registry.py::effective_sl_tp_pct`. Does every strategy read the key the UI actually wrote? Any shadow/dead keys?
 3. **Controller/executor consumption** — `engine_runtime.py::map_strategy_config`, the per-controller `triple_barrier_config`, `engine/executors/grid_executor.py`.
 4. **Runtime enforcement** — `strategy/bot_runtime.py::_evaluate_session_pnl_rail` and its call sites; `trading/live_session.py` (`session_pnl`); `engine/risk.py`.

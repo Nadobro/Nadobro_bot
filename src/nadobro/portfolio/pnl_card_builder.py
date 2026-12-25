@@ -17,13 +17,17 @@ Card types:
 Inputs come from:
   * ``strategy_sessions`` (filtered by ``user_id`` + ``network``) — volume,
     realized PnL, fees, strategy, product
+  * ``venue_positions``, ``copy_positions``, ``positions`` — one closed trade
   * ``invite_codes`` (filtered by ``referrer_user_id`` + ``network``) — the
     user's most recent active referral ``public_code``
+
+Every dict also carries the facts for the text under the picture, which the renderers do
+not read: ``fees`` (None when unknown), ``opened_at`` and ``closed_at``.
 """
 from __future__ import annotations
 
 import logging
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
 from src.nadobro.db import query_one
@@ -224,6 +228,11 @@ def build_type_b_card_data(
         "net_fees": float(abs(fees)),
         "pnl": float(pnl),
         "referral_code": _fetch_active_referral_code(telegram_id, network) or "",
+        "run": session.get("id"),
+        "fees": None if session.get("total_fees_paid") is None else float(abs(fees)),
+        "opened_at": session.get("started_at"),
+        "closed_at": session.get("stopped_at"),
+        "stop_reason": session.get("stop_reason"),
     }
 
 
@@ -281,7 +290,16 @@ def build_round_trip_card_data(
         "exit_price": float(_to_decimal(rt.get("close_price"))),
         "size": float(_to_decimal(rt.get("size"))),
         "referral_code": _fetch_active_referral_code(telegram_id, network) or "",
+        "fees": None,  # only the fees of the close are recorded
+        "opened_at": rt.get("opened_at"),
+        "closed_at": rt.get("closed_at"),
     }
+
+
+def position_fees(row: dict) -> float:
+    """What opening and closing it cost, from cents rounded as Postgres does it for History."""
+    return float(sum(_to_decimal(row.get(name)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+                     for name in ("open_fee", "close_fee")))
 
 
 def build_venue_position_card_data(
@@ -316,6 +334,9 @@ def build_venue_position_card_data(
         "exit_price": float(_to_decimal(row.get("avg_exit_price"))),
         "size": size,
         "referral_code": _fetch_active_referral_code(telegram_id, network) or "",
+        "fees": position_fees(row),
+        "opened_at": row.get("open_ts"),
+        "closed_at": row.get("update_ts"),
     }
 
 
@@ -364,4 +385,7 @@ def build_copy_trade_card_data(
         "exit_price": exit_price,
         "size": size,
         "referral_code": _fetch_active_referral_code(telegram_id, network) or "",
+        "fees": None,  # copies record the fees per copied trader, not per position
+        "opened_at": pos.get("opened_at"),
+        "closed_at": pos.get("closed_at"),
     }

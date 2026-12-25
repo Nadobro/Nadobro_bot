@@ -96,7 +96,7 @@ def test_stop_request_unpauses_a_mirror_so_the_retry_poller_can_see_it():
     assert "active = true" in sql
     assert "stop_requested = true" in sql
     assert "paused = false" in sql
-    assert params == (7,)
+    assert "auto_stopped_reason = %s" in sql and params == (None, 7), "its user asked for it"
 
 
 def test_pending_stop_cannot_be_paused_or_resumed_by_a_stale_callback():
@@ -122,12 +122,13 @@ def test_pending_stop_cannot_be_paused_or_resumed_by_a_stale_callback():
 
 
 def test_database_pause_and_poller_queries_keep_stop_retries_visible():
-    with patch.object(database_model, "execute") as execute, \
+    cursor = MagicMock()
+    with patch.object(database_model, "run_transaction", side_effect=lambda work: work(cursor)), \
          patch.object(database_model, "query_all", return_value=[]) as query_all:
         database_model.pause_copy_mirror(7)
         database_model.get_all_active_mirrors_v2()
 
-    assert "AND NOT stop_requested" in execute.call_args.args[0]
+    assert "AND NOT stop_requested" in cursor.execute.call_args.args[0]
     assert "NOT m.paused OR m.stop_requested = true" in query_all.call_args.args[0]
 
 
@@ -320,6 +321,7 @@ def test_stop_landing_during_the_open_unwinds_the_just_opened_position():
             return fn(*args, **kwargs)
 
         live_then_stopped = [
+            dict(mirror, active=True, stop_requested=False, paused=False),  # its SL and TP
             dict(mirror, active=True, stop_requested=False, paused=False),  # pre-open
             dict(mirror, active=False, stop_requested=False, paused=False),  # post-open
         ]
@@ -412,6 +414,7 @@ def test_network_switch_does_not_stop_a_network_scoped_mirror():
              patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "get_user_nado_client", return_value=None) as client, \
              patch.object(copy_service, "set_mirror_unrealized"), \
+             patch.object(copy_service, "get_copy_mirror", return_value=mirror), \
              patch.object(copy_service, "auto_stop_mirror") as auto_stop, \
              patch.object(copy_service, "_flatten_mirror_positions") as flatten:
             await copy_service._sync_mirror_positions(mirror, {})

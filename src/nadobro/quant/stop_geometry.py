@@ -13,10 +13,7 @@ price, in margin terms). So the adverse price move that reaches a ``sl_pct``
     long  stop = entry * (1 - sl_pct/(100*L))      (fires when price falls)
     short stop = entry * (1 + sl_pct/(100*L))      (fires when price rises)
 
-The venue stop uses the user's RAW ``sl_pct`` (not the leverage buffer the
-polled rail applies): a venue trigger fires the instant price crosses it, with
-no poll latency to reserve against, so it should cap at exactly the user's
-number. It is a redundant backstop to the software rail, and always
+The venue stop is a redundant backstop to the software rail, and always
 ``reduce_only`` — the venue guarantees it can only shrink the position.
 """
 from __future__ import annotations

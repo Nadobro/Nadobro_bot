@@ -15,7 +15,7 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
-from src.nadobro.strategy import bot_runtime, engine_runtime, mm_dashboard
+from src.nadobro.strategy import bot_runtime, engine_runtime
 
 from src.nadobro.trading import live_session
 
@@ -128,63 +128,15 @@ class SessionPnlRailTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(closed.get("called"))
         fin.assert_not_called()
 
-    async def test_buffer_tightens_sl_only_on_a_fast_move_not_leverage_alone(self):
-        # SLTP-FEE-BLEED rebalance (prod #253): a -6% PRICE draw at 50x in a CALM
-        # market must NOT fire a 10% SL — the old leverage-only buffer tightened to
-        # ~5% on leverage alone and stopped the user at half their budget. The buffer
-        # now keeps the budget when calm and only tightens on a genuinely fast move.
-        bot_runtime._SLTP_MARK_CACHE.clear()
-        calm = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
-                "leverage": 50.0, "position_value": 5000.0, "mark": 79000.0}
-        res, _c, _s, fin = await self._run_rail(calm, sl=10.0, tp=50.0)
-        self.assertIsNone(res)                 # calm: keeps the budget
-        fin.assert_not_called()
-        # A fast ~50bp per-poll move at the same leverage reserves for the overshoot,
-        # so the SAME -6% draw now fires (protection where it is actually warranted).
-        fast = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
-                "leverage": 50.0, "position_value": 5000.0, "mark": 78600.0}
-        res2, _c2, _s2, fin2 = await self._run_rail(fast, sl=10.0, tp=50.0)
-        self.assertEqual(res2, (True, None))
-        self.assertEqual(fin2.call_args.kwargs.get("stop_reason"), "sl_hit")
-
-    async def test_buffer_absent_at_low_leverage_same_draw_holds(self):
-        # The SAME -6% draw does NOT fire without leverage (buffer ~0, raw -10%
-        # barrier governs) — proving it's the leverage-scaled buffer that fired
-        # above, not a blanket tightening of every stop.
-        snap = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0, "leverage": 1.0}
-        res, _closed, _state, fin = await self._run_rail(snap, sl=10.0, tp=50.0)
-        self.assertIsNone(res)
-        fin.assert_not_called()
-
-    async def test_buffer_uses_effective_leverage_from_position_over_margin(self):
-        # SLTP-tracer MED: the stale-DB -> fresh-venue fallback hard-codes
-        # leverage 0, which would no-op the buffer's volatility term (leverage x
-        # move) exactly when the read is freshest. The rail derives effective
-        # leverage = position_value / margin ($5,000 / $100 = 50x). Prove it: seed
-        # a mark, then a fast move fires the -6% draw ONLY because eff-leverage 50x
-        # (not snap.leverage 0) scaled the overshoot reserve.
-        bot_runtime._SLTP_MARK_CACHE.clear()
-        seed = {"session_pnl": 0.0, "session_pnl_pct": 0.0, "margin": 100.0,
-                "leverage": 0.0, "position_value": 5000.0, "mark": 79000.0}
-        await self._run_rail(seed, sl=10.0, tp=50.0)
-        fast = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
-                "leverage": 0.0, "position_value": 5000.0, "mark": 78600.0}
-        res, _closed, _state, fin = await self._run_rail(fast, sl=10.0, tp=50.0)
-        self.assertEqual(res, (True, None))
-        self.assertEqual(fin.call_args.kwargs.get("stop_reason"), "sl_hit")
-
-    async def test_mark_cache_seeds_while_running_and_is_dropped_on_stop(self):
-        # The velocity buffer needs the mark to persist across polls, but the cache
-        # must not leak: a firing stop pops the session's entry (no unbounded growth).
-        bot_runtime._SLTP_MARK_CACHE.clear()
-        calm = {"session_pnl": -0.2, "session_pnl_pct": -0.2, "session_pnl_net": -0.2,
-                "session_pnl_pct_net": -0.2, "margin": 100.0, "mark": 79000.0}
-        await self._run_rail(calm, sl=1.0)                       # non-firing poll
-        self.assertEqual(bot_runtime._SLTP_MARK_CACHE.get(11), 79000.0)  # seeded
-        hit = {"session_pnl": -2.0, "session_pnl_pct": -2.0, "session_pnl_net": -2.0,
-               "session_pnl_pct_net": -2.0, "margin": 100.0, "mark": 78000.0}
-        await self._run_rail(hit, sl=1.0)                        # firing stop
-        self.assertNotIn(11, bot_runtime._SLTP_MARK_CACHE)       # dropped, no leak
+    async def test_a_fast_market_never_moves_the_stop(self):
+        # Owner rule 2026-12-24: the stop is the user's number. A reserve for a fast
+        # market used to fire a 10% stop at -6% when price jumped between two polls.
+        for mark in (79000.0, 78000.0, 80500.0):
+            snap = {"session_pnl": -6.0, "session_pnl_pct": -6.0, "margin": 100.0,
+                    "leverage": 50.0, "position_value": 5000.0, "mark": mark}
+            res, _closed, _state, fin = await self._run_rail(snap, sl=10.0, tp=50.0)
+            self.assertIsNone(res)
+            fin.assert_not_called()
 
     async def test_safety_rails_dispatch_runs_duration_then_session_rail(self):
         # SLTP-FAST-POLL: _run_sltp_safety_rails runs the MM duration rail then
@@ -239,52 +191,33 @@ class SessionPnlRailTests(unittest.IsolatedAsyncioTestCase):
             )
         return res, closed, fin
 
-    async def test_rail_prefers_overlay_sl_when_present(self):
-        # User SL loose (20%), but the overlay wrote a tight 1% SL for this
-        # regime -> the rail fires on the overlay SL at -1.5%.
-        state = {
-            "sl_pct": 20.0, "tp_pct": 50.0, "strategy": "dgrid",
-            "strategy_session_id": 11, "running": True,
-            "overlay_sl_pct": 1.0, "overlay_tp_pct": 2.0,
-        }
-        snap = {"session_pnl": -1.5, "session_pnl_pct": -1.5, "margin": 100.0}
-        res, closed, fin = await self._run_rail_with_state(snap, state)
-        self.assertEqual(res, (True, None))
-        self.assertTrue(closed.get("called"))
-        self.assertEqual(fin.call_args.kwargs.get("stop_reason"), "sl_hit")
+    async def test_the_overlay_never_moves_the_users_stop_or_target(self):
+        # Values an older release left in the state are ignored in both directions.
+        for pnl, overlay, hit in ((-1.5, {"overlay_sl_pct": 1.0}, False), (2.5, {"overlay_tp_pct": 3.0}, True)):
+            state = {"sl_pct": 20.0, "tp_pct": 2.0, "strategy": "dgrid",
+                     "strategy_session_id": 11, "running": True, **overlay}
+            snap = {"session_pnl": pnl, "session_pnl_pct": pnl, "margin": 100.0}
+            res, closed, _fin = await self._run_rail_with_state(snap, state)
+            self.assertEqual((res, bool(closed.get("called"))), ((True, None), True) if hit else (None, False))
 
-    async def test_rail_uses_overlay_tp_widened_in_trend(self):
-        # Overlay widened TP to 3% in a trend; +2.5% does NOT hit it even though
-        # the user's static TP was 2%.
-        state = {
-            "sl_pct": 1.0, "tp_pct": 2.0, "strategy": "dgrid",
-            "strategy_session_id": 11, "running": True,
-            "overlay_sl_pct": 1.3, "overlay_tp_pct": 3.0,
-        }
-        snap = {"session_pnl": 2.5, "session_pnl_pct": 2.5, "margin": 100.0}
-        res, closed, _fin = await self._run_rail_with_state(snap, state)
-        self.assertIsNone(res)               # 2.5% < overlay TP 3% -> no stop
-        self.assertFalse(closed.get("called"))
-
-    async def test_overlay_drawdown_kill_switch_fires_when_user_sl_loose(self):
-        # User SL is loose (20%) so it does NOT fire at -12%, but the overlay's
-        # separate 10% drawdown cap trips flatten + stand-down.
+    async def test_the_built_in_stop_only_covers_a_run_without_one(self):
         snap = {"session_pnl": -12.0, "session_pnl_pct": -12.0, "margin": 100.0}
-        res, closed, state, fin = await self._run_rail(snap, sl=20.0, tp=50.0)
+        res, closed, _state, fin = await self._run_rail(snap, sl=20.0, tp=50.0)
+        self.assertIsNone(res)                       # the user chose 20%
+        res, closed, state, fin = await self._run_rail(snap, sl=0.0, tp=50.0)
         self.assertEqual(res, (True, None))
         self.assertTrue(closed.get("called"))
         self.assertFalse(state["running"])
         self.assertEqual(fin.call_args.kwargs.get("stop_reason"), "overlay_drawdown")
-        self.assertIn("overlay drawdown", (state["last_error"] or "").lower())
         self._engine_stop.assert_awaited_once_with(42, "mainnet", "dgrid")
 
-    async def test_overlay_drawdown_not_fired_within_cap(self):
-        # -8% is inside both the loose user SL (20%) and the 10% overlay cap.
-        snap = {"session_pnl": -8.0, "session_pnl_pct": -8.0, "margin": 100.0}
-        res, closed, _state, fin = await self._run_rail(snap, sl=20.0, tp=50.0)
-        self.assertIsNone(res)
-        self.assertFalse(closed.get("called"))
-        fin.assert_not_called()
+    async def test_fills_that_could_not_be_read_are_not_a_result(self):
+        # GM-5: a failed read counted as no loss and no fees, and took a false profit.
+        for pnl in (-60.0, 60.0):
+            snap = {"session_pnl": pnl, "session_pnl_pct": pnl, "margin": 100.0, "result_unknown": True}
+            res, closed, _state, _fin = await self._run_rail(snap, sl=5.0, tp=50.0)
+            self.assertIsNone(res)
+            self.assertFalse(closed.get("called"))
 
     async def test_no_basis_when_margin_zero(self):
         snap = {"session_pnl": -50.0, "session_pnl_pct": 0.0, "margin": 0.0}
@@ -464,129 +397,6 @@ class LiveSnapshotMathTests(unittest.TestCase):
         self.assertEqual(snap["open_orders"], 3)
 
 
-class StatusRenderTests(unittest.TestCase):
-    def test_status_lines_show_upnl_and_session_pnl(self):
-        snap = {
-            "unrealized_pnl": -30.0, "session_pnl": -32.0, "session_pnl_pct": -32.0,
-            "margin": 100.0, "realized_pnl": -2.0, "volume": 1000.0, "fees": 0.5,
-            "fills": 4, "open_orders": 1, "has_position": True, "position_size": 0.0527,
-            "position_side": "long", "entry_price": 65558.0, "liq_price": 61765.0,
-        }
-        s = mm_dashboard.build_status_snapshot(
-            state={"running": True}, strategy_id="dgrid", network="mainnet",
-            product="BTC", open_orders_count=0, live_snapshot=snap,
-        )
-        text = "\n".join(mm_dashboard.render_status_lines(s))
-        # PnL leads with the per-run realized+unrealized session PnL, then a
-        # realized/unrealized breakdown.
-        self.assertIn("PnL (realized+unrealized): $-32.00", text)
-        self.assertIn("-32.00%", text)
-        self.assertIn("realized $-2.00 | unrealized $-30.00", text)
-        self.assertIn("Position: LONG", text)
-
-
-class DashboardSessionResolverTests(unittest.TestCase):
-    def test_mm_status_uses_state_session_id(self):
-        from src.nadobro.handlers import commands
-
-        state = {
-            "running": True,
-            "strategy": "dgrid",
-            "strategy_session_id": 22,
-            "notional_usd": 100.0,
-        }
-        status = {
-            "running": True,
-            "strategy": "dgrid",
-            "network": "mainnet",
-            "product": "BTC",
-            "open_orders_count": 0,
-            "strategy_session_id": 22,
-        }
-        state_sess = {"id": 22, "product_id": 2, "status": "running"}
-        wrong_newest = {"id": 99, "product_id": 3, "status": "running"}
-        chosen = {}
-
-        def fake_snapshot(_user, _network, sess, **_kwargs):
-            chosen["id"] = sess["id"]
-            return {
-                "unrealized_pnl": -3.0,
-                "session_pnl": -5.0,
-                "session_pnl_pct": -5.0,
-                "margin": 100.0,
-                "realized_pnl": -2.0,
-                "volume": 1000.0,
-                "fees": 0.5,
-                "fills": 4,
-                "open_orders": 1,
-                "has_position": True,
-                "position_size": 0.01,
-                "position_side": "long",
-                "entry_price": 65000.0,
-                "liq_price": 0.0,
-            }
-
-        with patch("src.nadobro.strategy.bot_runtime.get_user_bot_status", return_value=status), \
-             patch("src.nadobro.strategy.bot_runtime.get_user_bot_state", return_value=state), \
-             patch("src.nadobro.models.database.get_strategy_session_by_id", return_value=state_sess), \
-             patch("src.nadobro.models.database.get_active_strategy_session_for_strategy", return_value=wrong_newest), \
-             patch("src.nadobro.users.user_service.get_user_readonly_client", return_value=None), \
-             patch("src.nadobro.trading.live_session.get_live_session_snapshot", side_effect=fake_snapshot):
-            text, is_active = commands.build_mm_status_text(42)
-
-        self.assertTrue(is_active)
-        self.assertEqual(chosen["id"], 22)
-        self.assertIn("PnL (realized+unrealized): $-5.00", text)
-
-    def test_mm_status_includes_volume_spot_session(self):
-        from src.nadobro.handlers import commands
-
-        state = {
-            "running": True,
-            "strategy": "vol",
-            "strategy_session_id": 55,
-            "product": "WGOOGLX",
-            "network": "mainnet",
-            "vol_market": "spot",
-            "vol_phase": "pending_fill",
-            "target_volume_usd": 10_000.0,
-            "volume_done_usd": 200.0,
-            "volume_remaining_usd": 9_800.0,
-            "session_realized_pnl_usd": 0.8,
-            "order_observability": {"orders_placed": 1, "orders_filled": 0, "orders_cancelled": 0},
-        }
-        status = {
-            "running": True,
-            "strategy": "vol",
-            "network": "mainnet",
-            "product": "WGOOGLX",
-            "vol_market": "spot",
-            "strategy_session_id": 55,
-        }
-        live_snap = {
-            "volume": 200.0,
-            "realized_pnl": 1.2,
-            "fees": 0.4,
-            "fills": 0,
-            "open_orders": 1,
-        }
-
-        with patch("src.nadobro.strategy.bot_runtime.get_user_bot_status", return_value=status), \
-             patch("src.nadobro.strategy.bot_runtime.get_user_bot_state", return_value=state), \
-             patch("src.nadobro.trading.session_resolver.resolve_current_strategy_session",
-                   return_value={"id": 55, "product_id": 77, "status": "running"}), \
-             patch("src.nadobro.users.user_service.get_user_readonly_client", return_value=None), \
-             patch("src.nadobro.trading.live_session.get_live_session_snapshot", return_value=live_snap):
-            text, is_active = commands.build_mm_status_text(42)
-
-        self.assertTrue(is_active)
-        self.assertIn("VOL WGOOGLX SPOT (mainnet) — LIVE", text)
-        self.assertIn("Phase: pending_fill", text)
-        self.assertIn("Volume: $200.00 / $10,000.00 (2.0%)", text)
-        self.assertIn("PnL: realized $+1.20", text)
-        self.assertIn("Orders: 1 open / 1 placed / 0 filled / 0 cancelled", text)
-
-
 class MultiprocessTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_delegated_timeout_does_not_run_local_fallback(self):
         state = {
@@ -758,8 +568,9 @@ class LiqProximityRailTests(unittest.IsolatedAsyncioTestCase):
 
     def _near_liq_snap(self):
         # long: entry 100, liq 98 (runway 2), mark 98.4 -> 0.8 consumed (>= 0.75).
+        # The run itself is down less than the built-in 10% stop, so only the guard can fire.
         return {
-            "session_pnl": -80.0, "session_pnl_pct": -80.0, "session_pnl_pct_net": -80.0,
+            "session_pnl": -8.0, "session_pnl_pct": -8.0, "session_pnl_pct_net": -8.0,
             "margin": 100.0, "entry_price": 100.0, "mark": 98.4, "liq_price": 98.0,
             "net_base": 1.0, "leverage": 50.0,
         }
@@ -829,9 +640,12 @@ class _BotStateFake:
 
 
 def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cleanup_result: dict):
-    """Tap Execution Mode -> ``to_network`` through the real handler and return
-    (network_mode UPDATE params seen, the rendered edit call, the bot_state fake)."""
-    from src.nadobro.handlers import callbacks
+    """Tap the button that switches to ``to_network`` and return
+    (network_mode UPDATE params seen, the pages drawn, the bot_state fake)."""
+    from types import SimpleNamespace
+
+    from src.nadobro.handlers.taps import account
+    from src.nadobro.handlers.taps.router import Tap
     from src.nadobro.llm import managed_agent_state
     from src.nadobro.models.database import UserRow
     from src.nadobro.trading import copy_service, desk_store, stop_loss_service
@@ -856,10 +670,17 @@ def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cl
     async def _run_blocking(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
-    edit = AsyncMock()
-    query = AsyncMock()
-    with patch.object(callbacks, "run_blocking", _run_blocking), \
-         patch.object(callbacks, "_edit_loc", edit), \
+    drawn = []
+
+    async def _draw(_message, screen):
+        drawn.append(screen.plain)
+
+    reviewed = {"bots": [], "plans": 0, "positions": [], "stop_markets": [], "copying": False}
+    tap = Tap(uid, SimpleNamespace(user_data={}), "pf", ("switchretry", from_network[0]), object(), object())
+    with patch.object(account, "run_blocking", _run_blocking), \
+         patch.object(account, "_leaving", return_value=reviewed), \
+         patch.object(account.show, "show", _draw), \
+         patch.object(account.show, "redraw", _draw), \
          patch.object(user_service, "execute", side_effect=_execute), \
          patch.object(user_service, "_invalidate_user_caches"), \
          patch.object(bot_runtime, "query_all", side_effect=fake.query_all), \
@@ -875,17 +696,17 @@ def _drive_mode_switch(*, from_network: str, to_network: str, bot_rows: dict, cl
          patch.object(stop_loss_service, "query_all", return_value=[]), \
          patch.object(managed_agent_state, "get_managed_agent_state", return_value={"enabled": False}):
         try:
-            asyncio.run(callbacks._handle_mode(query, f"mode:{to_network}", uid))
+            asyncio.run(account.switch(tap))
         finally:
             user_service.invalidate_user_cache(uid)
-    return flips, edit, fake
+    return flips, drawn, fake
 
 
 def test_network_switch_does_not_flip_when_old_network_teardown_fails():
     # NETSWITCH-FAIL-OPEN — fixed: was a strict xfail until the fail-closed switch
     # (strategy/network_switch.py) landed.
     key = f"{bot_runtime.STATE_PREFIX}4242:testnet"
-    flips, edit, fake = _drive_mode_switch(
+    flips, drawn, fake = _drive_mode_switch(
         from_network="testnet",
         to_network="mainnet",
         bot_rows={key: {"running": True, "strategy": "grid", "product": "BTC", "strategy_session_id": 7}},
@@ -894,8 +715,7 @@ def test_network_switch_does_not_flip_when_old_network_teardown_fails():
     # Fail-closed: the venue could not confirm the old network is clean, so the
     # user must stay on it (where Stop / /status can still reach the leftovers).
     assert flips == [], f"network_mode flipped despite a failed teardown: {flips}"
-    template = str(edit.call_args.args[1]) if edit.call_args else ""
-    assert "Switched to" not in template, template
+    assert "Still on Testnet" in drawn[-1], drawn
     # ...and the unconfirmed cleanup stays retriable instead of looking clean.
     assert fake.state(key).get("running") is False
     from src.nadobro.strategy import pending_cleanup

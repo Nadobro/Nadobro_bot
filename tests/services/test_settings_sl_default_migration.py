@@ -52,10 +52,11 @@ def test_old_defaults_move_to_five_percent(store):
     for sid in ("rgrid", "dgrid"):
         assert st[sid]["sl_pct"] == GRID_FAMILY_DEFAULT_SL_PCT
         assert st[sid]["rgrid_stop_loss_pct"] == GRID_FAMILY_DEFAULT_SL_PCT
-    # Mid's old 0.5% default moves too (its own marker); the TPs are untouched.
+    # Mid's old 0.5% default moves too (its own marker). A take profit nobody chose is off.
     assert st["mid"]["sl_pct"] == 5.0
     assert ss.MID_SL_MIGRATION in settings["migrations"]
-    assert st["grid"]["tp_pct"] == 0.6 and st["rgrid"]["rgrid_take_profit_pct"] == 1.2
+    assert all(st[sid]["tp_pct"] == 0 for sid in ("grid", "rgrid", "dgrid", "mid"))
+    assert st["rgrid"]["rgrid_take_profit_pct"] == 0 and ss.MM_TP_MIGRATION in settings["migrations"]
     assert ss.GRID_FAMILY_SL_MIGRATION in settings["migrations"]
 
 
@@ -153,3 +154,37 @@ def test_mid_fixed_dollar_limits_move_to_auto_once(store):
     blob["migrations"] = [ss.MID_LIMITS_MIGRATION]
     store["user_settings:1:mainnet"] = json.dumps(blob)
     assert ss.get_user_settings(1)[1]["strategies"]["mid"]["inventory_soft_limit_usd"] == 60.0
+
+
+@pytest.mark.parametrize("network", ["mainnet", "testnet"])
+@pytest.mark.parametrize("stored,expected", [(1.0, 0.0), ("1.0", 0.0), (0.8, 0.8), (2.0, 2.0), (0.0, 0.0)])
+def test_the_old_volume_take_profit_nobody_chose_is_switched_off(store, monkeypatch, network, stored, expected):
+    """1% was the default from 2026-04 to 2026-12 and was saved with any other setting.
+    Each network has a record and a marker of its own; the stop loss stays."""
+    monkeypatch.setattr(
+        ss, "get_user", lambda _tid: SimpleNamespace(network_mode=SimpleNamespace(value=network)))
+    blob = _saved_blob(migrations=[ss.DN_SLTP_MIGRATION])
+    blob["strategies"].update({
+        "vol": {"tp_pct": stored, "sl_pct": 1.0, "vol_trade_tp_pct": 1.0}, "dn": {"tp_pct": 1.0}})
+    store[f"user_settings:1:{network}"] = json.dumps(blob)
+    settings = ss.get_user_settings(1)[1]
+    vol = settings["strategies"]["vol"]
+    assert vol["tp_pct"] == expected
+    assert vol["sl_pct"] == 1.0 and vol["vol_trade_tp_pct"] == 1.0
+    assert settings["strategies"]["dn"]["tp_pct"] == 1.0
+    assert ss.VOL_TP_MIGRATION in settings["migrations"]
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_a_volume_take_profit_of_one_percent_chosen_later_stays(store, saved):
+    """For a user with an old record and for a new one."""
+    if saved:
+        store["user_settings:1:mainnet"] = json.dumps({"strategies": {"vol": {"tp_pct": 1.0}}})
+    ss.update_user_settings(1, lambda s: s["strategies"]["vol"].__setitem__("tp_pct", 1.0))
+    assert ss.get_user_settings(1)[1]["strategies"]["vol"]["tp_pct"] == 1.0
+
+
+def test_an_unreadable_record_is_not_touched(store):
+    store["user_settings:1:mainnet"] = '{"strategies": {"vol": {"tp_pct": 1.0'
+    ss.get_user_settings(1)
+    assert store == {"user_settings:1:mainnet": '{"strategies": {"vol": {"tp_pct": 1.0'}

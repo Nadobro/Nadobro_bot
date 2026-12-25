@@ -983,51 +983,15 @@ def _apply_mid_controller_config(controller: Controller, configs: Dict[str, obje
 
 
 def _hold_vol_run_terms(state: Dict[str, Any]) -> None:
-    """Keep a Volume run inside the target and stop it was started with.
+    """Keep a Volume run inside the volume target it was started with.
 
-    config-vol-dn-midrun-edits-ignored: an edit during the run was shown but never
-    reached the controller. The start card is a consent (fees quoted for a margin, a
-    target and a stop), so an edit may tighten the run at once; a looser one waits for
-    the next run, across a rebuild too. ``state`` is re-merged from the saved settings
-    every cycle, so writing the running values back only makes /status truthful."""
+    config-vol-dn-midrun-edits-ignored: the start card is a consent to the fees of a
+    margin and a target, so a larger target waits for the next run, across a rebuild too.
+    The stop loss and take profit are the user's at any time, higher or lower."""
     if state.get("vol_run_target_usd") is None:
         state["vol_run_target_usd"] = _f(state, "target_volume_usd", 0.0)
-    if state.get("vol_run_sl_pct") is None:
-        state["vol_run_sl_pct"] = _f(state, "sl_pct", 5.0)
     target = _f(state, "vol_run_target_usd", 0.0)
     state["target_volume_usd"] = min(target, _f(state, "target_volume_usd", target))
-    # 0 = no stop at all, the loosest value there is.
-    agreed_sl = _f(state, "vol_run_sl_pct", 5.0)
-    stops = [s for s in (agreed_sl, _f(state, "sl_pct", agreed_sl)) if s > 0]
-    state["sl_pct"] = min(stops) if stops else 0.0
-
-
-def running_terms(telegram_id: int, network: str, strategy: str) -> Optional[Dict[str, Any]]:
-    """What a live Volume / Delta Neutral run is held to, or None when none is live."""
-    if strategy not in ("vol", "dn"):
-        return None
-    from src.nadobro.strategy.bot_runtime import _load_state
-
-    state = _load_state(telegram_id, network)
-    if not state.get("running") or str(state.get("strategy") or "").lower() != strategy:
-        return None
-    return {"strategy": strategy, "target_volume_usd": state.get("vol_run_target_usd"),
-            "sl_pct": state.get("vol_run_sl_pct")}
-
-
-def edit_waits_for_next_start(field: str, value: object, running: Optional[Dict[str, Any]]) -> bool:
-    """Does the live run ignore this edit? The size is fixed at Start, and
-    ``_hold_vol_run_terms`` lets a Volume run's target and stop only tighten."""
-    if not running:
-        return False
-    if field in ("session_margin_usd", "fixed_margin_usd"):
-        return True
-    if running["strategy"] != "vol" or field not in ("target_volume_usd", "sl_pct") or running.get(field) is None:
-        return False            # None: the run has not had its first cycle and takes the edit
-    held, new = float(running[field]), float(value or 0)  # type: ignore[arg-type]
-    if field == "sl_pct":       # 0 = no stop, the loosest
-        return held > 0 and (new <= 0 or new > held)
-    return new > held
 
 
 def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object]) -> None:
@@ -1036,6 +1000,7 @@ def _push_run_terms(strategy: str, controller: object, configs: Dict[str, object
     if strategy == "vol" and isinstance(controller, VolumeBotController):
         controller.target_volume_usd = _dec(configs["target_volume_usd"])
         controller.session_loss_limit_usd = _dec(configs["vol_session_loss_limit_usd"])
+        controller.profit_target_usd = _dec(configs["vol_profit_target_usd"])
     elif strategy == "dn" and isinstance(controller, DeltaNeutralController):
         controller.update_run_terms(configs)
 
@@ -1487,6 +1452,55 @@ def resolve_vol_fee_rates(product: str, network: str = "mainnet") -> tuple[float
     return float(taker), builder
 
 
+def smallest_side_usd(product: str, network: str, strategy: str) -> tuple[float, float]:
+    """``(Nado's minimum, the smallest size that can also be closed again)`` for a Volume order or
+    one side of Delta Neutral. ``run_engine_cycle`` raises a smaller size to the second. 0 = unknown."""
+    from src.nadobro.config import get_dn_pair
+    from src.nadobro.quant.mm_quote_math import min_closeable_entry_notional
+    from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd, get_spot_min_notional_usd
+
+    if strategy == "dn":
+        pair = get_dn_pair(product, network=network) or {}
+        spot = get_spot_min_notional_usd(str(pair.get("spot_symbol") or product), network=network)
+        perp = get_product_min_quote_notional_usd(product, network=network)
+        low = max(float(spot or 0), float(perp or 0))
+    else:
+        low, spot = (float(get_spot_min_notional_usd(product, network=network) or 0),) * 2
+    # The raise follows the spot minimum: only a coin can be left over.
+    return low, max(low, float(min_closeable_entry_notional(float(spot or 0))))
+
+
+def volume_run_costs(product: str, network: str, target_usd: float, quote: Optional[dict]):
+    """``VolumeCosts`` for the target, at the rates the run trades at and the price gap of
+    ``quote`` ({"bid", "ask"}). None while there is no live price: then nobody may agree to it."""
+    from src.nadobro.quant.vol_fee_estimator import price_gap, volume_costs
+    from src.nadobro.venue.product_catalog import get_spot_maker_fee_rate
+
+    gap = price_gap(quote)
+    if gap is None:
+        return None
+    taker, builder = resolve_vol_fee_rates(product, network)
+    return volume_costs(target_usd, maker=get_spot_maker_fee_rate(product, network=network),
+                        taker=taker, builder=builder, gap=gap)
+
+
+def dn_round_costs(product: str, network: str, side_usd: float, spot_quote: Optional[dict],
+                   perp_quote: Optional[dict]) -> Optional[Decimal]:
+    """Fees and price gap of one Delta Neutral round. None while a price is missing."""
+    from src.nadobro.config import get_dn_pair
+    from src.nadobro.quant.vol_fee_estimator import DEFAULT_SPOT_TAKER_FEE_RATE, hedge_round_costs, price_gap
+    from src.nadobro.venue.product_catalog import get_product_taker_fee_rate
+
+    spot_gap, perp_gap = price_gap(spot_quote), price_gap(perp_quote)
+    if spot_gap is None or perp_gap is None:
+        return None
+    pair = get_dn_pair(product, network=network) or {}
+    spot_taker, builder = resolve_vol_fee_rates(str(pair.get("spot_symbol") or product), network)
+    perp_taker = get_product_taker_fee_rate(product, network=network) or DEFAULT_SPOT_TAKER_FEE_RATE
+    return hedge_round_costs(side_usd, spot_taker=spot_taker, perp_taker=perp_taker, builder=builder,
+                             spot_gap=spot_gap, perp_gap=perp_gap)
+
+
 # Cap on the auto-derived minimum quote lifetime. Grid's 60s cadence would
 # otherwise derive a 120s hold, which is long enough to be its own stale-quote
 # problem; the churn this guards against only exists on fast cadences.
@@ -1754,12 +1768,10 @@ def map_strategy_config(
     # PRESENT and 0 is a deliberate disarm, and overriding it re-arms what they
     # switched off — DGRID-TP-DISARM-PHANTOM: an explicit TP of 0 became 0.6, so
     # D-Grid scaled out a third of the position at 0.2% of margin (a ~1bp move)
-    # for a user who had disarmed TP precisely to let a trend run. It also made
-    # dynamic_grid's documented "no TP set keeps the legacy tiers" branch
-    # unreachable from the mapper.
+    # for a user who had disarmed TP precisely to let a trend run.
     _sl_set, _tp_set = sltp_is_explicit(strategy, settings)
     if _tp_pct <= 0 and not _tp_set:
-        _tp_pct = _f(settings, "tp_pct", 0.6)
+        _tp_pct = _f(settings, "tp_pct", 0.0)
     if _sl_pct <= 0 and not _sl_set:
         _sl_pct = _f(settings, "sl_pct", 0.5)
     # UNITS INVARIANT (CLAUDE.md): a user value is either a price-move barrier OR a
@@ -1830,6 +1842,7 @@ def map_strategy_config(
         )
         return {
             "trading_pair": product,
+            "order_gap_fixed": bool(settings.get("order_gap_fixed")),
             "spread_bid_pct": spread_frac,
             "spread_ask_pct": spread_frac,
             # Mid Mode directional bias in [-1, +1]: the controller skews the
@@ -2073,6 +2086,7 @@ def map_strategy_config(
             DEFAULT_BUILDER_FEE_RATE as _VOL_DEFAULT_BUILDER_RATE,
             DEFAULT_SPOT_TAKER_FEE_RATE as _VOL_DEFAULT_TAKER_RATE,
             clamp_margin_usd as _vol_clamp_margin,
+            round_trips as _vol_round_trips,
         )
 
         interval = max(1.0, _f(settings, "interval_seconds", 60))
@@ -2130,7 +2144,10 @@ def map_strategy_config(
             # VOL-LOOP / VOL-NO-CAP: cumulative volume target (0 = single
             # round-trip) and a hard cycle ceiling so the loop can't run away.
             "target_volume_usd": Decimal(str(_f(settings, "target_volume_usd", 0.0))),
-            "max_cycles": int(max(1, _f(settings, "vol_max_cycles", 100))),
+            # Enough for the target the user agreed to: at 100 cycles a $100 order stopped
+            # near $20k of a $100k target. Double, because a cycle can fill in part.
+            "max_cycles": int(max(1, _f(settings, "vol_max_cycles", max(
+                100, 2 * _vol_round_trips(_f(settings, "target_volume_usd", 0.0), vol_notional))))),
             # v3 quoting: passive distance below the touch for the buy
             # (0 = join/improve the best bid — the v2 5bp-under-mid default
             # rested BELOW the best bid on tight books and stalled for hours).
@@ -2187,15 +2204,16 @@ def map_strategy_config(
             "vol_taker_fill_timeout_seconds": _f(
                 settings, "vol_taker_fill_timeout_seconds", 10.0
             ),
-            # SESSION LOSS LIMIT (user directive 2026-07-31): stop and flatten
-            # once cumulative realized PnL NET OF FEES reaches -sl_pct% of
-            # margin — 5% of a $100 margin is -$5. Enforced in the CONTROLLER
-            # off its own fill accounting, because the live-session rail is
-            # structurally blind to spot (session product_id is perp-only, so
-            # it is NULL for a spot session). Absolute USD so the controller
-            # needs no margin context.
+            # The user's stop loss and take profit in dollars of the run's margin: 5% of
+            # a $200 margin is -$10, 50% is +$100. The controller judges them on the
+            # whole run (realized plus the coins held, after fees) because it knows its
+            # own fills first; the session rail judges the same two numbers off the
+            # recorded fills, also while the controller does not tick.
             "vol_session_loss_limit_usd": Decimal(str(
                 vol_notional * max(0.0, _f(settings, "sl_pct", 5.0)) / 100.0
+            )),
+            "vol_profit_target_usd": Decimal(str(
+                vol_notional * max(0.0, _f(settings, "tp_pct", 0.0)) / 100.0
             )),
         }
     # grid / rgrid / dgrid family.
@@ -2721,12 +2739,9 @@ def map_strategy_config(
         # Financial overlay: below this confidence its read is not worth an extra
         # confirm tick on a flip (see DynamicGridController._required_confirm_ticks).
         cfg["dgrid_signal_min_confidence"] = _f(settings, "dgrid_signal_min_confidence", 0.45)
-        # Dynamic Grid's own min/max per-side spread bounds drive the auto-spread
-        # clamp (previously dead — _quote_defense_defaults hardcoded the band).
-        _dg_floor = Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 2.0)))) / Decimal(10000)
-        _dg_cap = Decimal(str(_f(settings, "dgrid_max_spread_bp", 50.0))) / Decimal(10000)
-        cfg["spread_floor_half_pct"] = _dg_floor
-        cfg["spread_cap_half_pct"] = max(_dg_cap, _dg_floor)
+        cfg["spread_floor_half_pct"] = (
+            Decimal(str(max(0.0, _f(settings, "dgrid_min_spread_bp", 2.0)))) / Decimal(10000)
+        )
         # Trend phase is R-Grid (add with the move, flip when it turns), not a
         # mirrored short ladder. Map the rgrid keys the delegate reads; dgrid
         # spread fills in when the user never set rgrid_spread_bp.
@@ -3153,7 +3168,6 @@ async def _maybe_apply_overlay(
             apply_overrides_to_configs,
             compute_overrides,
             overlay_applies,
-            rail_barriers,
             stabilize_overrides,
         )
 
@@ -3238,7 +3252,7 @@ async def _maybe_apply_overlay(
         signal, advisor_verdict = await _advise(
             signal, features, network=network, product=product
         )
-        overrides = compute_overrides(strategy, signal)
+        overrides = compute_overrides(strategy, signal, gap_fixed=bool(state.get("order_gap_fixed")))
         # USER-BIAS-WINS (2026-07-30): Mid's directional_bias is a user-facing
         # Long/Short/Neutral control, but the overlay stamped the AI signal's
         # bias over it every cycle (even at confidence 0.01), so the setting
@@ -3319,25 +3333,6 @@ async def _maybe_apply_overlay(
                 if _now > Decimal(str(_step_cap)):
                     configs["order_amount_quote"] = Decimal(str(_step_cap))
                     changed["order_amount_quote"] = str(_step_cap)
-
-        # Surface the regime-adjusted barriers to the session SL/TP rail (which
-        # reads state, not configs). Persisted with state at end of cycle, so
-        # the rail uses them from the next cycle. Mid owns both of its session
-        # barriers: the overlay can steer its quotes, but must not alter the
-        # user's configured SL/TP or leave stale barrier values in state.
-        rail_sl, rail_tp = rail_barriers(base_sl, base_tp, signal)
-        if str(strategy or "").lower() == "mid":
-            state.pop("overlay_sl_pct", None)
-            state.pop("overlay_tp_pct", None)
-        else:
-            if rail_sl is not None:
-                state["overlay_sl_pct"] = float(rail_sl)
-            else:
-                state.pop("overlay_sl_pct", None)
-            if rail_tp is not None:
-                state["overlay_tp_pct"] = float(rail_tp)
-            else:
-                state.pop("overlay_tp_pct", None)
 
         # Persist the signal + applied action for audit (off loop).
         # Throttled: only when the APPLIED action changed, plus a heartbeat —
@@ -3831,19 +3826,34 @@ async def _run_engine_cycle_locked(
                                 )
                 except Exception:  # noqa: BLE001 - restore is best-effort, never block start
                     logger.debug("dn progress restore skipped", exc_info=True)
-        # VOL-STOP-RESET (self-review 2026-07-31): the 5%-of-margin session loss
-        # limit is enforced against the CONTROLLER's own cumulative PnL, which
-        # lives in memory. A rebuild (recovery / worker handoff) reset it to 0
-        # and restarted the whole loss budget — and the max_cycles cap with it,
-        # so a run could bleed several multiples of the user's stop. Restore
-        # both from the state the worker already persists each cycle. Same
-        # runs>0 guard as DN: a fresh start must never inherit a prior run.
-        if strategy == "vol" and int(_f(state, "runs", 0)) > 0:
-            configs["restore_session_realized_pnl_usd"] = _f(
-                state, "session_realized_pnl_usd", 0.0
-            )
+        # VOL-STOP-RESET (self-review 2026-07-31): the controller's result, volume and
+        # coins live in memory. A rebuild (recovery / worker handoff) that forgets them
+        # restarts the user's stop loss from zero, buys on top of what is held and never
+        # sells it. The run's recorded fills say what it did, up to the last order. They
+        # are its session's own, so a fresh start never inherits a prior run.
+        if strategy == "vol":
             configs["restore_cycles_completed"] = int(_f(state, "vol_cycles_completed", 0.0))
-            configs["restore_session_volume_usd"] = _f(state, "volume_done_usd", 0.0)
+            if state.get("strategy_session_id"):
+                from src.nadobro.core.async_utils import run_blocking
+                from src.nadobro.strategy.strategy_lifecycle import volume_run_so_far
+
+                so_far = await run_blocking(
+                    volume_run_so_far, telegram_id, network, state, int(product_id))
+                if so_far is None:
+                    # Not known is not "nothing": placing an order now could buy twice.
+                    return {
+                        "success": False, "action": "engine_rebuild_waiting", "strategy": strategy,
+                        "error": "Could not read what this run has traded so far, so no new order is "
+                                 "placed. The bot tries again in a few seconds.",
+                    }
+                configs.update(so_far)
+                # A stop loss or take profit that was reached stays reached.
+                configs["restore_exit_reason"] = state.get("vol_exit_reason")
+                configs["restore_exit_since"] = state.get("vol_exit_since")
+                configs["restore_exit_result"] = state.get("vol_result_usd")
+            elif int(_f(state, "runs", 0)) > 0:
+                configs["restore_session_realized_pnl_usd"] = _f(state, "session_realized_pnl_usd", 0.0)
+                configs["restore_session_volume_usd"] = _f(state, "volume_done_usd", 0.0)
         # VENUE BASELINE RESTORE (2026-09-16): the trigger Reverse Grid and D-Grid
         # capture the run's venue baseline (always 0 — a foreign position blocks
         # arming) on their first read and persist it as telemetry every cycle. A

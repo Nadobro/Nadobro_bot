@@ -1,21 +1,24 @@
-"""Volume Bot fee estimator — the numbers behind the charges agreement.
+"""What a Volume run and a Delta Neutral round cost: the numbers a user agrees to.
 
-The user presses "Agree & Start" against this output, so the invariants are:
-never quote 0, never under-quote, and never double-count the legs.
+Never quote 0, never under-quote, never count a leg twice.
 """
 from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from src.nadobro.quant.vol_fee_estimator import (
-    DEFAULT_BUILDER_FEE_RATE,
     DEFAULT_SPOT_TAKER_FEE_RATE,
     MAX_MARGIN_USD,
     MIN_MARGIN_USD,
     clamp_margin_usd,
-    estimate_vol_fees,
+    hedge_round_costs,
+    price_gap,
+    round_trips,
     taker_breakeven_price,
     taker_sell_target,
+    volume_costs,
 )
 
 
@@ -27,70 +30,48 @@ def test_margin_band_is_100_to_500():
     assert clamp_margin_usd("garbage") == Decimal("100")
 
 
-def test_fee_is_volume_times_rate_not_double_counted():
-    """Both legs already count toward session_volume_usd, so the target volume
-    IS the fee-bearing notional. Doubling it (once per leg) would over-quote by
-    2x; using only the sell leg would halve it."""
-    est = estimate_vol_fees(
-        margin_usd=100, target_volume_usd=10_000,
-        taker_fee_rate=Decimal("0.0004"), builder_fee_rate=Decimal("0.0001"),
-    )
-    assert est.total_rate == Decimal("0.0005")
-    assert est.total_rate_bp == Decimal("5")
-    assert est.estimated_fee_usd == Decimal("5.0")   # 10_000 x 5bp
-    assert est.rate_source == "venue"
+RATES = {"maker": "0.00008", "taker": "0.00035", "builder": "0.0001"}
 
 
-def test_missing_venue_rate_falls_back_to_the_measured_default():
-    """A None/0 catalog rate must never quote a free round trip."""
-    for missing in (None, 0, Decimal(0), "0"):
-        est = estimate_vol_fees(
-            margin_usd=100, target_volume_usd=10_000, taker_fee_rate=missing,
-        )
-        assert est.taker_fee_rate == DEFAULT_SPOT_TAKER_FEE_RATE
-        assert est.rate_source == "measured_default"
-        assert est.estimated_fee_usd > 0
+def test_the_costs_of_a_target_are_rate_times_the_volume_of_both_legs():
+    """Both legs count toward the target, so doubling it (once per leg) would over-quote."""
+    costs = volume_costs(10_000, **RATES, gap=Decimal("0.00054"))
+    assert (costs.waiting, costs.at_once, costs.nadobro) == (Decimal("1.80"), Decimal("7.20"), Decimal("1.00"))
 
 
-def test_builder_fee_defaults_to_the_locked_policy_rate():
-    est = estimate_vol_fees(margin_usd=100, target_volume_usd=1000)
-    assert est.builder_fee_rate == DEFAULT_BUILDER_FEE_RATE == Decimal("0.0001")
-    # Testnet routes without a builder and pays 0 — explicitly passable.
-    testnet = estimate_vol_fees(
-        margin_usd=100, target_volume_usd=1000, builder_fee_rate=0,
-    )
-    assert testnet.builder_fee_rate == Decimal(0)
-    assert testnet.estimated_fee_usd < est.estimated_fee_usd
+@pytest.mark.parametrize("missing", [None, 0, Decimal(0), "0"])
+def test_a_missing_taker_rate_never_quotes_a_free_trade(missing):
+    costs = volume_costs(10_000, **{**RATES, "taker": missing}, gap=Decimal(0))
+    assert costs.at_once == Decimal(10_000) * (DEFAULT_SPOT_TAKER_FEE_RATE + Decimal("0.0001"))
 
 
-def test_cycle_count_rounds_up_and_uses_both_legs():
-    """Each cycle trades ~margin buying and ~margin selling = ~2x margin of
-    counted volume. A partial final cycle still trades and still pays."""
-    est = estimate_vol_fees(margin_usd=100, target_volume_usd=1000)
-    assert est.estimated_cycles == 5          # 1000 / (2 x 100)
-    partial = estimate_vol_fees(margin_usd=100, target_volume_usd=1050)
-    assert partial.estimated_cycles == 6      # rounds UP
-    assert estimate_vol_fees(margin_usd=100, target_volume_usd=0).estimated_cycles == 0
+def test_a_missing_maker_rate_is_the_usual_one_and_a_rebate_is_no_profit():
+    assert volume_costs(10_000, **{**RATES, "maker": None}, gap=Decimal(0)).waiting == Decimal("2.50")
+    assert volume_costs(10_000, **{**RATES, "maker": "-0.0005"}, gap=Decimal(0)).waiting == 0
 
 
-def test_fee_as_pct_of_margin_is_the_affordability_number():
-    est = estimate_vol_fees(
-        margin_usd=100, target_volume_usd=100_000,
-        taker_fee_rate=Decimal("0.0004"), builder_fee_rate=Decimal("0.0001"),
-    )
-    assert est.estimated_fee_usd == Decimal("50.0")
-    assert est.fee_pct_of_margin == Decimal("50.0")
+def test_no_builder_part_on_testnet_and_no_negative_charge():
+    assert volume_costs(10_000, **{**RATES, "builder": 0}, gap=Decimal(0)).nadobro == 0
+    assert volume_costs(-500, **RATES, gap=Decimal(0)).at_once == 0
 
 
-def test_out_of_band_margin_is_clamped_inside_the_estimate():
-    est = estimate_vol_fees(margin_usd=5000, target_volume_usd=10_000)
-    assert est.margin_usd == Decimal("500")
+@pytest.mark.parametrize("quote, gap", [
+    ({"bid": 99.5, "ask": 100.5}, Decimal("0.01")), ({"bid": 100, "ask": 100}, Decimal(0)),
+    (None, None), ({}, None), ({"bid": 0, "ask": 100}, None), ({"bid": 101, "ask": 100}, None),
+    ({"bid": 1, "ask": 100}, None), ({"bid": "x", "ask": 100}, None)])
+def test_the_price_gap_is_known_only_with_a_real_quote(quote, gap):
+    assert price_gap(quote) == gap
 
 
-def test_negative_target_volume_cannot_produce_a_negative_charge():
-    est = estimate_vol_fees(margin_usd=100, target_volume_usd=-500)
-    assert est.target_volume_usd == Decimal(0)
-    assert est.estimated_fee_usd == Decimal(0)
+def test_a_delta_neutral_round_pays_four_market_orders_and_both_gaps():
+    got = hedge_round_costs(500, spot_taker="0.00035", perp_taker="0.00035", builder="0.0001",
+                            spot_gap=Decimal("0.0004"), perp_gap=Decimal("0.0001"))
+    assert got == Decimal("1.15")
+
+
+@pytest.mark.parametrize("target, order, trips", [(1000, 100, 5), (1050, 100, 6), (0, 100, 0), (1000, 0, 0), (1, 500, 1)])
+def test_round_trips_round_up(target, order, trips):
+    assert round_trips(target, order) == trips
 
 
 def test_breakeven_is_above_entry_and_covers_both_legs():

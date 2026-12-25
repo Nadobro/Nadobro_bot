@@ -113,6 +113,7 @@ class DeltaNeutralController(Controller):
         self.opened_at: Optional[float] = None      # hold-clock start (both legs open)
         self.wait_until: Optional[float] = None      # WAITING → OPENING gate
         self._abort_cycles = False                   # set on a drift break
+        self._funding_flipped = False                # ... because funding turned unfavorable
         self.entry_funding_rate: Optional[Decimal] = None
         self.last_close_type: Optional[CloseType] = None
         # Funding accounting over the whole run (received-positive quote). The
@@ -120,7 +121,7 @@ class DeltaNeutralController(Controller):
         # funding feed via the adapter and accumulate it for the PnL card.
         self.first_cycle_open_ts: Optional[float] = None
         self.cumulative_funding: Decimal = _dec(self.cfg("restore_funding_usd", "0") or "0")
-        self._funding_reported: Decimal = self.cumulative_funding
+        self._funding_before = self._funding_reported = self.cumulative_funding
 
         # Last observed perp funding rate + consecutive-unfavorable debounce,
         # surfaced for status/telemetry (dn_last_funding_rate / dn_unfavorable_count).
@@ -598,6 +599,9 @@ class DeltaNeutralController(Controller):
             total = await self.adapter.funding_since(self.short_pair, self.first_cycle_open_ts)
         except Exception:  # noqa: BLE001 - funding read is non-critical
             return Decimal(0)
+        # The feed is read from this controller's first open; what an earlier one of the
+        # same run received is on top of it.
+        total += self._funding_before
         delta = total - self._funding_reported
         self._funding_reported = total
         self.cumulative_funding = total
@@ -621,6 +625,8 @@ class DeltaNeutralController(Controller):
         """Why the run ended, for the completion notification."""
         if self.hedge_broken:
             return "hedge_broken"
+        if self._funding_flipped:
+            return "funding_flip"
         if self._abort_cycles:
             return "stopped_early"
         return "cycles_complete"
@@ -900,7 +906,7 @@ class DeltaNeutralController(Controller):
                 "funding_flip",
                 f"funding flipped unfavorable ({self.last_funding_rate}/day) — closing the hedge",
             )
-            self._abort_cycles = True
+            self._abort_cycles = self._funding_flipped = True
             await self._close_both_now(CloseType.TIME_LIMIT)
             return
 

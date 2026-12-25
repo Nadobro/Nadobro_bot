@@ -224,3 +224,31 @@ def test_the_shift_is_reported_for_the_dashboard():
     assert m["profile"] == mp.SPREAD
     assert m["half_spread_floor_bp"] > 0
     assert "reservation_offset_bp" in m
+
+
+async def _dead(_pair, _mid):
+    return None
+
+
+async def _harm(_half_bp):
+    return 2.0
+
+
+def test_nothing_moves_a_gap_the_user_chose():
+    """A wide book, a dead signal feed, measured losses and a full inventory each widen or
+    narrow the automatic gap. A chosen one stays, below the fees too."""
+    def _load(c):
+        c.inventory.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("0.6"), Decimal("60"))
+
+    cfg = {**BASE, "spread_bid_pct": "0.0002", "spread_ask_pct": "0.0002", "profile_enabled": "1",
+           "mid_objective": "spread", "alpha_enabled": "1", "signal_provider": _dead,
+           "markout_provider": _harm, "mid_policy_enabled": "1", "inventory_soft_limit_quote": "50",
+           "inventory_hard_limit_quote": "500"}
+
+    def gaps(**kw):
+        _c, adapter = _run(_DepthAdapter(mid=Decimal(100)), {**cfg, **kw}, before_tick=_load)
+        prices = {o.side: o.price for o in adapter.placed}
+        return prices[TradeType.BUY], prices[TradeType.SELL]
+
+    assert gaps(order_gap_fixed=True) == (Decimal("99.98"), Decimal("100.02"))
+    assert gaps() != (Decimal("99.98"), Decimal("100.02"))

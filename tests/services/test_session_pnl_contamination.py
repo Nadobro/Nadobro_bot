@@ -71,7 +71,7 @@ def test_fills_predating_the_session_are_excluded_by_the_query():
         return []
 
     with patch.object(db, "query_all", _fake_query_all):
-        db._derive_session_realized_pnl(
+        db._session_fill_rows(
             "trades_mainnet", "strategy_session_id = %s AND user_id = %s", [7, 42], 7
         )
     # 2 literal placeholders + 2 from the injected WHERE == 4 args.

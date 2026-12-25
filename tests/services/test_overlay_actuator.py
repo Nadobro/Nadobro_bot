@@ -187,87 +187,21 @@ def test_rgrid_overlay_spread_widening_is_clamped_but_grid_is_not():
     assert Decimal(rn["spread_ask_pct"]) == Decimal("0.00075")
 
 
-def test_signal_barriers_reach_the_rail_and_never_the_executor_barrier():
-    """OVERLAY-BARRIER-UNITS. ``Signal.sl_pct``/``tp_pct`` are % of MARGIN;
-    ``TripleBarrierConfig`` holds a PRICE-return fraction from avg entry. Writing
-    the former into the latter mixed units — at leverage L the barrier landed L
-    times too far away — and it overwrote the user's own configured barrier to do
-    it. The overlay's barriers belong to the %-of-margin session rail only."""
+def test_the_signals_exit_numbers_go_nowhere():
+    """Owner rule 2026-12-24: only the user moves a stop loss or a take profit. The
+    signal's numbers reach neither the session rail nor the executor's price barrier
+    (they are % of MARGIN, that one is a price move: OVERLAY-BARRIER-UNITS)."""
     from src.nadobro.engine.types import TripleBarrierConfig
 
     sig = Signal(bias=0.7, regime="trend_up", entry_ok=True, scale=0.5,
                  spread_mult=1.2, confidence=0.8, sl_pct=0.65, tp_pct=1.6)
-    ov = oa.compute_overrides("grid", sig)
-    assert ov["sl_pct"] == 0.65 and ov["tp_pct"] == 1.6
-
-    user_barrier = TripleBarrierConfig(take_profit=Decimal("0.01"), stop_loss=Decimal("0.005"))
-    cfg = {"total_amount_quote": Decimal("400"), "triple_barrier_config": user_barrier}
-    changed = oa.apply_overrides_to_configs("grid", cfg, ov)
-    assert cfg["triple_barrier_config"] is user_barrier, "the overlay rewrote the barrier"
-    assert "barriers" not in changed
-
-    # They still reach the rail, bounded by the user's own numbers.
-    rail_sl, rail_tp = oa.rail_barriers(1.0, 1.0, sig)
-    assert rail_sl == 0.65 and rail_tp == 1.6
-
-
-def test_mid_barrier_is_rail_only_no_triple_barrier():
-    sig = Signal(bias=0.3, regime="range", entry_ok=True, scale=0.0,
-                 spread_mult=1.0, confidence=0.5, sl_pct=0.5, tp_pct=1.0)
-    ov = oa.compute_overrides("mid", sig)
-    cfg = {"order_amount_quote": Decimal("500"), "directional_bias": 0.0}   # no triple_barrier
-    changed = oa.apply_overrides_to_configs("mid", cfg, ov)
-    assert "barriers" not in changed         # nothing to apply on the config
-    assert ov["sl_pct"] == 0.5               # still surfaced for the session rail
-
-
-def test_no_barriers_when_signal_has_none():
-    ov = oa.compute_overrides("grid", Signal(bias=0.5, regime="trend_up", entry_ok=True, scale=0.3))
-    assert "sl_pct" not in ov and "tp_pct" not in ov
-
-
-def test_rail_barriers_sl_is_tighten_only():
-    # Trend regime widened the signal SL past the user's stop — the rail must
-    # stay at the user's number (the kill-switch contract).
-    sig = Signal(bias=0.7, regime="trend_up", sl_pct=0.65, tp_pct=1.6)
-    sl, tp = oa.rail_barriers(0.5, 1.0, sig)
-    assert sl == 0.5
-    assert tp == 1.6            # trend widens TP (let winners run)
-    # Chop tightened the SL below the user's stop — the tighter value governs.
-    sig = Signal(bias=0.0, regime="chop", sl_pct=0.4, tp_pct=0.8)
-    sl, tp = oa.rail_barriers(0.5, 1.0, sig)
-    assert sl == 0.4
-
-
-def test_rail_barriers_tp_is_widen_only_never_fires_early():
-    # OVERLAY-TP-NO-FLOOR: the chop regime scales the signal TP to 0.8x, which
-    # used to LOWER the user's TP and fire the session rail ~20% early. The
-    # user's TP is now a floor — the overlay may only widen it.
-    chop = Signal(bias=0.0, regime="chop", sl_pct=0.4, tp_pct=0.8)
-    _sl, tp = oa.rail_barriers(0.5, 1.0, chop)
-    assert tp == 1.0           # floored at the user's TP, NOT lowered to 0.8
-    # A trend still lets a winner run past the user's target.
-    trend = Signal(bias=0.7, regime="trend_up", sl_pct=0.65, tp_pct=1.6)
-    _sl, tp = oa.rail_barriers(0.5, 1.0, trend)
-    assert tp == 1.6
-    # Range leaves the user's TP exactly as configured.
-    rng = Signal(bias=0.1, regime="range", sl_pct=0.5, tp_pct=1.0)
-    _sl, tp = oa.rail_barriers(0.5, 1.0, rng)
-    assert tp == 1.0
-
-
-def test_rail_barriers_disarmed_stays_disarmed():
-    sig = Signal(bias=0.5, regime="trend_up", sl_pct=0.65, tp_pct=1.6)
-    sl, tp = oa.rail_barriers(0.0, 0.0, sig)
-    assert sl is None and tp is None
-    # One-sided arming is respected per side.
-    sl, tp = oa.rail_barriers(0.5, 0.0, sig)
-    assert sl == 0.5 and tp is None
-
-
-def test_rail_barriers_none_when_signal_abstains():
-    sl, tp = oa.rail_barriers(0.5, 1.0, Signal())     # cold signal: no barriers
-    assert sl is None and tp is None
+    for strategy in oa.OVERLAY_STRATEGIES:
+        ov = oa.compute_overrides(strategy, sig)
+        assert "sl_pct" not in ov and "tp_pct" not in ov
+        user_barrier = TripleBarrierConfig(take_profit=Decimal("0.01"), stop_loss=Decimal("0.005"))
+        cfg = {"total_amount_quote": Decimal("400"), "triple_barrier_config": user_barrier}
+        oa.apply_overrides_to_configs(strategy, cfg, ov)
+        assert cfg["triple_barrier_config"] is user_barrier, "the overlay rewrote the barrier"
 
 
 def test_stabilize_overrides_deadbands_wobble():
@@ -414,3 +348,11 @@ def test_mid_gets_the_regime_gate_under_suppression_and_rgrid_does_not():
     rg: dict = {}
     apply_overrides_to_configs("rgrid", rg, {"suppress_new_entries": True})
     assert not rg.get("suppress_new_entries"), "R-Grid must never be suppressed"
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "dgrid"])
+def test_a_gap_the_user_chose_is_neither_widened_nor_leaned(strategy):
+    sig = Signal(bias=0.7, regime="trend_up", entry_ok=False, scale=0.6, spread_mult=2.5, confidence=0.9)
+    ov = oa.compute_overrides(strategy, sig, gap_fixed=True)
+    assert ov["spread_factor"] == 1.0 and "directional_bias" not in ov
+    assert ov["suppress_new_entries"] is True       # holding back new orders is no change of the gap

@@ -73,6 +73,8 @@ class Rig:
         self.market: list[dict] = []
         self.maker: list[dict] = []
         self.notes: list[str] = []
+        self.endings: list[tuple] = []  # results: (closed by, position), None for the whole copy
+        self.draws_results = False      # False: the service sends its short text
         self.saved: dict[str, dict] = {}   # bot_state
         self.blocks: set[tuple[int, str]] = set()
         self.archive: dict[str, dict] = {}
@@ -91,15 +93,16 @@ class Rig:
         async def note(_uid, text, reply_markup=None):
             self.notes.append(text)
 
-        async def no_card(*_a, **_k):
-            return False
+        async def ending(mirror, closed_by, position_id=None):
+            self.endings.append((closed_by, position_id))
+            return self.draws_results
 
         def p(name, value):
             mp.setattr(cs, name, value, raising=False)
 
         p("run_blocking", inline)
         p("_notify_user", note)
-        p("_post_copy_close_card", no_card)
+        p("_tell_ending", ending)
         p("get_user", lambda _u: SimpleNamespace(
             main_address=self.linked, linked_signer_address="0xsigner", language="en"))
         p("get_user_nado_client", lambda _u, network=None: self.venue)
@@ -120,8 +123,8 @@ class Rig:
         p("auto_stop_mirror", lambda _m, _why: self.mirror.update(active=False, stop_requested=False))
         p("get_user_active_mirrors_v2", lambda _u, network=None: [dict(self.mirror)] if self.mirror["active"] else [])
         p("stop_copy_mirror", lambda _m: self.mirror.update(active=False, stop_requested=False))
-        p("request_copy_mirror_stop", lambda _m: self.mirror.update(
-            active=True, stop_requested=True, paused=False))
+        p("request_copy_mirror_stop", lambda _m, why=None: self.mirror.update(
+            active=True, stop_requested=True, paused=False, auto_stopped_reason=why))
         p("resume_copy_mirror", lambda _m: self.mirror.update(paused=False))
         p("set_mirror_follower", lambda _m, a: self.mirror.update(follower_address=a))
         p("get_reentry_blocks", lambda _m: [{"product_id": a, "side": b} for a, b in self.blocks])

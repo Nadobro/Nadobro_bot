@@ -189,31 +189,35 @@ def test_a_stop_smaller_than_the_first_orders_fees_is_refused_at_start():
     """SL-BELOW-FIRST-FILL-FEES: a 0.5%-of-$100 stop is $0.50; one $5,000 order
     at 50x costs ~$4.30 in and out. The rail would fire on fees before price
     moved, so Start refuses it and says why. The same stop at 5x is fine."""
-    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+    from src.nadobro.strategy.market_maker_plan import Market
+    from src.nadobro.strategy.start_guards import settings_refusal
     from src.nadobro.strategy.strategy_registry import runtime_strategy_default
 
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
     state = dict(runtime_strategy_default("mid"))
     state.update({"notional_usd": 100.0, "cycle_notional_usd": 100.0, "sl_pct": 0.5})
-    ok, msg = sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=60000, product="BTC", leverage=50)
-    assert ok is False
-    assert "0.5%" in msg and "fees" in msg
-    assert sl_fee_floor_verdict("mid", dict(state, leverage=5), mid=60000, product="BTC", leverage=5)[0]
-    # A disarmed stop has nothing to trip; an unknown price gives no verdict.
-    assert sl_fee_floor_verdict("mid", dict(state, sl_pct=0, leverage=50), mid=60000, product="BTC", leverage=50)[0]
-    assert sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=0, product="BTC", leverage=50)[0]
+    refusal = settings_refusal("mid", dict(state, leverage=50), btc)
+    assert refusal.reason == "tight_stop" and refusal.values["first_fees"] > 0.5
+    # The stop loss it offers instead does start.
+    works = refusal.values["works_from_pct"]
+    assert works > 0.5 and settings_refusal("mid", dict(state, leverage=50, sl_pct=works), btc) is None
+    assert settings_refusal("mid", dict(state, leverage=5), btc) is None
+    # A disarmed stop has nothing to trip.
+    assert settings_refusal("mid", dict(state, sl_pct=0, leverage=50), btc) is None
 
 
 @pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_every_default_config_clears_its_own_fee_floor(strategy):
+def test_every_default_config_clears_its_own_fee_floor(monkeypatch, strategy):
     """The shipped defaults must start: default stop vs default size, at the 5x
     default leverage AND at the pair maximum a user may still pick."""
-    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+    from src.nadobro.strategy.market_maker_plan import Market
+    from src.nadobro.strategy.start_guards import settings_refusal
     from src.nadobro.strategy.strategy_registry import runtime_strategy_default
 
+    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
     for lev in (5, 50):
-        state = dict(runtime_strategy_default(strategy), leverage=lev)
-        ok, msg = sl_fee_floor_verdict(strategy, state, mid=60000, product="BTC", leverage=lev)
-        assert ok, (strategy, lev, msg)
+        assert settings_refusal(strategy, dict(runtime_strategy_default(strategy), leverage=lev), btc) is None, lev
 
 
 @pytest.mark.parametrize("margin,lev", [(100.0, 5), (100.0, 50), (2000.0, 10)])
@@ -323,39 +327,18 @@ def test_classic_ladder_does_not_turn_a_margin_percent_into_a_level_barrier():
 #     the user's number on NET; the "stopped at $3.56" was a DISPLAY artifact —    #
 #     the message showed GROSS price PnL, not the -10.90% NET that tripped it. The #
 #     message now shows NET so the displayed loss matches the SL.                  #
-#   * EXACT buffer: the overshoot buffer reserves ONLY the move projected during   #
-#     the flatten (velocity term). A CALM market reserves ~0, so the stop fires at #
-#     the user's exact number; a fast move reserves just enough to land the        #
-#     realized loss ON the number. NO leverage-only floor (it stopped calm #253 at #
-#     half its budget — reserving for an overshoot that was not happening).        #
+#   * Nothing moves the number: a reserve for a fast market used to fire it at as  #
+#     little as half (removed 2026-12-24, owner rule). Only the closing fee counts.#
 # --------------------------------------------------------------------------- #
 
 
-def test_sltp_overshoot_buffer_only_ever_tightens_the_stop():
-    """The effective SL trigger is <= the user's sl_pct at every leverage (fires
-    at/before the user's number, never after), equals it EXACTLY when the market is
-    calm (no early reserve), and equals it when disarmed."""
-    from src.nadobro.quant.sltp_overshoot import effective_sl_trigger
+def test_the_stop_is_the_users_number_less_only_the_closing_fee():
+    """Behaviour through the real rail: tests/strategy/test_sltp_rule_perp.py."""
+    from src.nadobro.quant.sltp_overshoot import sl_trigger_pct
 
-    for lev in (1, 5, 10, 20, 50, 100):
-        eff = effective_sl_trigger(10.0, float(lev))  # calm (no recent move)
-        assert eff == pytest.approx(10.0), (lev, eff)  # calm -> fires at the exact number
-    assert effective_sl_trigger(0.0, 50.0) == 0.0     # disarmed stays disarmed
-
-
-def test_sltp_buffer_is_zero_when_calm_but_reserves_on_a_fast_move():
-    """SLTP-EXACT: with NO live volatility (recent_move_bp=0) the buffer is ZERO —
-    the stop fires at the user's exact number at ANY leverage (it is NOT stopped at
-    half its number in a calm market, the #253 defect). A genuinely fast per-poll
-    move reserves proportionally, up to the cap, to land the realized loss ON the
-    number."""
-    from src.nadobro.quant.sltp_overshoot import effective_sl_trigger
-
-    calm = effective_sl_trigger(10.0, 50.0, 0.0)      # 49-50x, no recent move
-    assert calm == pytest.approx(10.0), calm          # exact number when calm
-    fast = effective_sl_trigger(10.0, 50.0, 50.0)     # a 50 bp move this poll
-    assert fast < calm and fast <= 6.0, (calm, fast)  # overshoot risk reserves more
-    assert effective_sl_trigger(10.0, 2.0, 0.0) >= 9.5  # low leverage ~ the user's number
+    assert sl_trigger_pct(10.0) == 10.0
+    assert sl_trigger_pct(10.0, 2.0) == pytest.approx(8.0)
+    assert sl_trigger_pct(0.0, 2.0) == 0.0            # disarmed stays disarmed
 
 
 def test_sl_and_tp_judge_the_users_net_total_loss():
@@ -367,8 +350,8 @@ def test_sl_and_tp_judge_the_users_net_total_loss():
     repo = Path(__file__).resolve().parents[2]
     src = (repo / "src" / "nadobro" / "strategy" / "bot_runtime.py").read_text()
     assert "pct_net = pct" in src                          # rail judges the net basis
-    assert "pct_net <= -sl_trigger" in src                 # SL on net total loss, buffered
-    assert "pct_net - close_cost >= tp_pct" in src         # TP on net total gain, after the close fee
+    assert "pct_net - 1e-9 <= -sl_trigger" in src          # SL on net total loss, buffered
+    assert "pct_net - close_cost + 1e-9 >= tp_pct" in src  # TP on net total gain, after the close fee
     assert "pct_drawdown" not in src                       # no gross-only stop basis
 
 
@@ -378,7 +361,8 @@ def test_sltp_fast_poll_is_wired_into_the_cycle_and_scheduler():
     Verified by reading source (no import) so it runs in the pytest-only CI job:
     the cycle honours safety_only (bypasses the interval gate, runs only the
     rails via _run_sltp_safety_rails, threads the flag to the worker), and the
-    scheduler registers the poll, gates it, and skips DN/bro."""
+    scheduler registers the poll, gates it, and skips bro and vol. A DN run with a
+    limit is polled too: tests/strategy/test_sltp_rule_dn.py."""
     from pathlib import Path
 
     repo = Path(__file__).resolve().parents[2]
@@ -389,13 +373,13 @@ def test_sltp_fast_poll_is_wired_into_the_cycle_and_scheduler():
     assert "not safety_only and last_run > 0" in br
     assert "_run_sltp_safety_rails(" in br
     assert '"safety_only": _safety' in br            # threaded to the worker path
-    # Scheduler: the poll is registered, kill-switchable, and skips DN/bro/vol.
+    # Scheduler: the poll is registered, kill-switchable, and skips bro/vol.
     assert "tick_sltp_safety" in sched
     assert "NADO_SLTP_FAST_POLL_ENABLED" in sched
     assert '"safety_only": True' in sched
     # vol is SPOT (no leverage overshoot) and its high-cadence poll amplified the
     # flat-in-cycle_gap spot-sweep risk — it must be skipped by the fast poll.
-    assert '{"dn", "bro", "vol", ""}' in sched
+    assert '{"bro", "vol", ""}' in sched
 
 
 def test_sltp_safety_poll_is_gated_behind_boot_standdown():
@@ -467,13 +451,13 @@ def test_venue_stop_is_gated_off_and_wired_as_a_reduce_only_backstop():
     assert "sync_session_venue_stop(" in br
     assert "cancel_session_venue_stop(" in br
     # Lifecycle hardening (self-review 2026-08-25):
-    #  - prices off effective leverage (rail margin basis) so a venue-stop fire
+    #  - prices off the run's own result (rail margin basis) so a venue-stop fire
     #    lands where the rail also stands down (VENUE-STOP-REENTRY);
     #  - reconciles orphaned reduce-only stops by product (VENUE-STOP-ORPHAN);
     #  - min-reprice interval bounds churn (VENUE-STOP-CHURN);
     #  - cancelled on the fired + duration-cap + stale-session exits, which all
     #    end through _stop_session_steps -> _clear_stopped_run_triggers.
-    assert "_effective_leverage(" in vs
+    assert "_stop_price(snap" in vs
     assert "reconcile_venue_stops(" in vs
     assert "NADO_VENUE_STOP_MIN_REPRICE_SECONDS" in vs
     steps = br[br.index("async def _stop_session_steps("):]
@@ -673,11 +657,10 @@ def test_overlay_cannot_touch_the_executor_barrier_at_all():
     """OVERLAY-BARRIER-UNITS. The overlay's sl_pct/tp_pct are % of MARGIN; the
     executor barrier is a PRICE-return fraction. The overlay used to convert one
     into the other with a bare /100, which both mixed units (off by ``leverage``)
-    and overwrote the user's configured barrier. It must leave the barrier alone —
-    its regime-adjusted numbers belong to the %-of-margin session rail."""
+    and overwrote the user's configured barrier. It must leave the barrier alone."""
     from src.nadobro.llm.signal_engine import Signal
     from src.nadobro.strategy.overlay_actuator import (
-        apply_overrides_to_configs, compute_overrides, rail_barriers,
+        apply_overrides_to_configs, compute_overrides,
     )
 
     from src.nadobro.engine.types import TripleBarrierConfig
@@ -695,10 +678,6 @@ def test_overlay_cannot_touch_the_executor_barrier_at_all():
     cfg["triple_barrier_config"] = before
     apply_overrides_to_configs("dgrid", cfg, compute_overrides("dgrid", chop))
     assert cfg["triple_barrier_config"] is before, "the overlay rewrote the barrier"
-
-    # And on the rail the user's TP is still the floor (widen-only).
-    _, rail_tp = rail_barriers(user_sl_pct, user_tp_pct, chop)
-    assert rail_tp >= user_tp_pct
 
 
 def test_no_engine_strategy_emits_a_session_sltp_as_a_price_barrier():
@@ -1669,7 +1648,6 @@ def _run_rail_once(snap, *, sl, tp):
     state = {"sl_pct": sl, "tp_pct": tp, "strategy": "rgrid",
              "strategy_session_id": 77, "running": True}
     sess = {"id": 77, "product_id": 2, "status": "running", "started_at": None, "stopped_at": None}
-    bot_runtime._SLTP_MARK_CACHE.pop(77, None)
     with patch.object(bot_runtime, "run_blocking", _inline), \
          patch("src.nadobro.models.database.get_strategy_session_by_id", return_value=sess), \
          patch("src.nadobro.models.database.get_active_strategy_session_for_strategy"), \
@@ -1683,13 +1661,11 @@ def _run_rail_once(snap, *, sl, tp):
         res = asyncio.run(bot_runtime._evaluate_session_pnl_rail(
             42, "mainnet", state, "rgrid", "BTC", client=None, close_coro=close_coro,
         ))
-    bot_runtime._SLTP_MARK_CACHE.pop(77, None)
     reason = fin.call_args.kwargs.get("stop_reason") if fin.called else None
     return res, reason
 
 
 def _calm_snap(pct_net, *, position_value=4900.0, margin=100.0):
-    # A calm market: first poll (no prior mark) => the velocity buffer is 0.
     return {"session_pnl": pct_net, "session_pnl_pct": pct_net,
             "session_pnl_net": pct_net, "session_pnl_pct_net": pct_net,
             "margin": margin, "leverage": position_value / margin,
@@ -1722,12 +1698,12 @@ def test_the_take_profit_clears_the_target_after_paying_the_close_fee():
 
 
 def test_the_close_fee_reserve_never_turns_a_stop_into_a_hair_trigger():
-    """The close-fee reserve shares the buffer's max_fraction cap: a 2% SL at 49x
+    """The close-fee reserve is at most half of the stop: a 2% SL at 49x
     (close fee ~2.1% > the whole SL) still fires no earlier than half its SL, and a
     flat session (no open notional) reserves nothing. The rate mirrors the measured
     all-in taker fee the rest of the codebase prices with."""
     from src.nadobro.quant.sltp_overshoot import (
-        DEFAULT_CLOSE_FEE_BP, close_cost_pct, effective_sl_trigger,
+        DEFAULT_CLOSE_FEE_BP, close_cost_pct, sl_trigger_pct,
     )
     from src.nadobro.quant.vol_fee_estimator import (
         DEFAULT_BUILDER_FEE_RATE, DEFAULT_SPOT_TAKER_FEE_RATE,
@@ -1736,9 +1712,9 @@ def test_the_close_fee_reserve_never_turns_a_stop_into_a_hair_trigger():
     assert Decimal(str(DEFAULT_CLOSE_FEE_BP)) / Decimal(10000) == (
         DEFAULT_SPOT_TAKER_FEE_RATE + DEFAULT_BUILDER_FEE_RATE)
     assert close_cost_pct(0.0, 100.0) == 0.0
-    tight = effective_sl_trigger(2.0, 49.0, 0.0, close_cost_pct=close_cost_pct(4900.0, 100.0))
+    tight = sl_trigger_pct(2.0, close_cost_pct(4900.0, 100.0))
     assert tight == pytest.approx(1.0)
-    calm = effective_sl_trigger(10.0, 49.0, 0.0, close_cost_pct=close_cost_pct(4900.0, 100.0))
+    calm = sl_trigger_pct(10.0, close_cost_pct(4900.0, 100.0))
     assert calm + close_cost_pct(4900.0, 100.0) == pytest.approx(10.0)
 
 
@@ -1757,11 +1733,12 @@ def test_the_pair_leverage_cap_binds_on_the_engine():
 def test_the_fee_floor_judges_one_order_not_one_side():
     """A laddered side is split over its rungs: 10 rungs of $500 must not be
     refused as if the first order were $5,000."""
-    from src.nadobro.strategy.start_guards import first_order_notional_usd
+    from src.nadobro.strategy.market_maker_plan import Market, plan
 
-    assert first_order_notional_usd({"order_amount_quote": 5000, "ladder_levels": 10}) == 500
-    assert first_order_notional_usd({"order_amount_quote": 250}) == 250
-    assert first_order_notional_usd({"total_amount_quote": 1000, "levels_count": 4}) == 250
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
+    conf = {"notional_usd": 100.0, "leverage": 50, "levels": 10}
+    for mode in ("mid", "grid"):
+        assert plan(mode, conf, btc).order_size == 500
 
 
 def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
@@ -1777,23 +1754,28 @@ def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():
     assert cfg["inventory_soft_limit_quote"] <= Decimal("100.0")
 
 
+@pytest.mark.parametrize("builder_set", [True, False])
 @pytest.mark.parametrize("is_long", [True, False])
-def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypatch):
+def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, builder_set, monkeypatch):
     """gridengine-8: a long opened by one $100 rung has a stop worth ~$99. Our own
     client applied the RESTING-order minimum to it and refused it on every tick,
     so the position had no venue stop. It must be sent, at the size asked, and it
-    may not be grown to reach the minimum either."""
+    may not be grown to reach the minimum either.
+
+    TRIGGER-BUILDER-ID: it carries the builder id of the other orders, and a missing or bad
+    builder setting refused it. Behaviour: tests/test_trigger_builder_id.py."""
     pytest.importorskip("nado_protocol")
     import asyncio
     from types import SimpleNamespace
 
     from src.nadobro.venue import nado_client as nc
+    from tests._trigger_capture import trigger_call
 
     sent: dict = {}
 
     class _Triggers:
-        def place_price_trigger_order(self, **kw):
-            sent.update(kw)
+        def place_trigger_order(self, params):
+            sent.update(trigger_call(params))
             return SimpleNamespace(digest="0xstop")
 
     client = nc.NadoClient.from_address("0x" + "9f3c" * 10, "testnet")
@@ -1801,7 +1783,13 @@ def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypa
     client.client = SimpleNamespace(context=SimpleNamespace(trigger_client=_Triggers()))
     monkeypatch.setattr(client, "_gateway_allowed", lambda **_k: True)
     monkeypatch.setattr(client, "_warm_product_increment_cache", lambda _pid: None)
-    monkeypatch.setattr(nc, "get_nado_builder_routing_config", lambda _n: (1, 10))
+
+    def routing(_network):
+        if not builder_set:
+            raise ValueError("NADO_BUILDER_ID is required for order placement.")
+        return 1, 10
+
+    monkeypatch.setattr(nc, "get_nado_builder_routing_config", routing)
     for cache, value in (
         (nc._size_increment_cache, 0.00005), (nc._size_increment_x18_cache, 5 * 10 ** 13),
         (nc._price_increment_cache, 1.0), (nc._price_increment_x18_cache, 10 ** 18),
@@ -1813,7 +1801,7 @@ def test_a_minimum_size_position_can_always_arm_its_venue_stop(is_long, monkeypa
         product_id=2, close_size=0.001, stop_price=99200.0 if is_long else 100800.0,
         position_is_long=is_long))
     assert res["success"] is True, res
-    assert sent["reduce_only"] is True
+    assert sent["reduce_only"] is True and sent["builder"] == ((1, 10) if builder_set else None)
     assert abs(int(sent["amount_x18"])) == 10 ** 15, "a protective stop never changes size"
 
 
@@ -1984,7 +1972,7 @@ def _snapshot_with_denied_positions(monkeypatch, *, rows, mark, session=None, me
     from src.nadobro.trading import live_session
 
     monkeypatch.setattr(dbm, "get_open_position_rows_for_product", lambda *_a, **_k: rows)
-    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: metrics or {})
+    monkeypatch.setattr(dbm, "get_session_live_metrics", lambda *_a, **_k: metrics or {"fills": 0})
     monkeypatch.setattr(dbm, "get_session_turnover", lambda *_a, **_k: {})
     monkeypatch.setattr(dbm, "count_open_orders_for_product", lambda *_a, **_k: 1)
     return live_session.get_live_session_snapshot(
@@ -2557,7 +2545,7 @@ def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
     client = SimpleNamespace(get_market_price=lambda _p: {"mid": 80.0})
     for net in ({"side": "SHORT", "amount": 10.0, "unrealized_pnl": 200.0},
                 {"side": "LONG", "amount": 4.0, "unrealized_pnl": -20.0}):
-        primary, _ = asyncio.run(cs._compute_open_upnl({2: row}, {2: net}, client))
+        primary, *_ = asyncio.run(cs._compute_open_upnl({2: row}, {2: net}, client))
         assert primary == pytest.approx(-200.0)
     own = {"side": "LONG", "amount": 10.0, "unrealized_pnl": -201.0}
     assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)
@@ -2877,42 +2865,56 @@ def _needs_the_handlers():
 
 
 @pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_a_cycle_size_set_by_the_user_is_also_the_margin_the_stop_measures(strategy):
+def test_the_margin_the_user_chose_is_the_one_deployed_and_measured(strategy):
     """config-cycle-size-sl-basis: "Cycle $250" on a $75 margin deployed $1,250 behind
-    a $3.75 stop while the card said 5% of $250."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _align_session_size, _effective_margin_usd
+    a $3.75 stop while the card said 5% of $250. One margin feeds both now."""
+    pytest.importorskip("psycopg2")
+    from src.nadobro.strategy import market_maker as mm
     from src.nadobro.trading.live_session import _resolve_margin
 
-    conf = {"notional_usd": 75.0, "cycle_notional_usd": 250.0}
-    _align_session_size({strategy: conf}, strategy, "cycle_notional_usd")
-    assert _resolve_margin(conf, None) == _effective_margin_usd(conf) == 250.0
+    conf = mm.engine_settings(mm.MarketMaker(coin="BTC", mode=strategy, margin=250.0, leverage=5, stop_pct=5))
+    assert _resolve_margin(conf, None) == 250.0
+    assert map_risk_limits(conf, strategy, leverage=5).max_single_order_quote == Decimal(1250)
+    assert effective_sl_tp_pct(strategy, conf)[0] == 5.0
 
 
-def test_a_ladder_card_names_the_spread_key_its_engine_reads():
-    """config-dgrid-spread-card-wrong-key: the D-Grid card printed ``spread_bp`` while
-    the engine quoted ``dgrid_spread_bp``."""
+def test_only_dn_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero(monkeypatch):
+    """Exactly 0 is "off" on Delta Neutral and on Volume's take profit (both off by
+    default); everything else keeps its minimum. A Volume run always has a stop loss.
+    The Market Maker's own pages: tests/handlers/test_market_maker_taps.py."""
+    import asyncio
+    from types import SimpleNamespace
+
     _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _ladder_spread_text
-    from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS
+    from src.nadobro.handlers.taps import bots
 
-    keys = {"grid": "spread_bp", "rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}
-    for strategy, key in keys.items():
-        conf = {**SETTINGS_STRATEGY_DEFAULTS[strategy], "spread_bp": 77.0, key: 60.0}
-        assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
+    saved, asked = [], []
 
+    async def _open(_t, _strategy, **_k):
+        return SimpleNamespace(margin=200.0)
 
-def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
-    """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
-    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
-    _needs_the_handlers()
-    from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
+    async def _save(_t, _s, **values):
+        saved.append(values)
 
-    for field in ("sl_pct", "tp_pct"):
-        assert _zero_turns_it_off("mid", field, 0.0)
-        assert not _zero_turns_it_off("mid", field, 0.01)
-        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
-    assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
+    async def _shown(*_a, **_k):
+        return None
+
+    async def _ask(_t, strategy, what):
+        asked.append((strategy, what))
+
+    for name, fake in (("_open", _open), ("_save", _save), ("open_setup", _shown), ("ask", _ask)):
+        monkeypatch.setattr(bots, name, fake)
+
+    def answer(strategy, what, value):
+        saved.clear(), asked.clear()
+        asyncio.run(bots.set_exit(None, strategy, what, value, percent=True))
+        assert bool(saved) != bool(asked)
+        return saved[0] if saved else None
+
+    for what, field in (("sl", "sl_pct"), ("tp", "tp_pct")):
+        assert answer("dn", what, 0.0) == {field: 0.0}
+        assert answer("dn", what, 0.01) is None
+    assert answer("vol", "tp", 0.0) == {"tp_pct": 0.0} and answer("vol", "sl", 0.0) is None
     assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
 
@@ -3145,14 +3147,15 @@ def test_a_hedge_never_opens_over_an_account_it_could_not_read():
 
 
 def test_an_edit_never_loosens_a_running_volume_stop():
-    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to a target and a
-    stop. An edit during the run may tighten them, never loosen them, and what the run
-    uses is what /status reads. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to the fees of a
+    volume target, so an edit during the run may lower it, never raise it. The stop loss
+    is the user's own number at any time, higher or lower (owner rule 2026-12-24), and
+    no edit but the user's moves it. Behaviour: tests/strategy/test_mm_run_continuity.py."""
     from src.nadobro.strategy import engine_runtime as er
 
     state = {"target_volume_usd": 10_000.0, "sl_pct": 5.0}
     er._hold_vol_run_terms(state)
-    for sl, target, want in ((10.0, 100_000.0, (5.0, 10_000.0)), (0.0, 0.0, (5.0, 0.0)),
+    for sl, target, want in ((10.0, 100_000.0, (10.0, 10_000.0)), (10.0, 0.0, (10.0, 0.0)),
                              (2.0, 2_000.0, (2.0, 2_000.0)), (5.0, 10_000.0, (5.0, 10_000.0))):
         state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
         er._hold_vol_run_terms(state)
@@ -3824,3 +3827,69 @@ def test_a_stop_never_sells_more_than_the_users_part_beside_a_run(monkeypatch, u
     closes, _saved, _notices = _stop_beside_run(monkeypatch, run=0.1, user=user, stop_size=0.1)
     assert [round(c["size"], 9) for c in closes] == ([user] if user else [])
     assert all(c["never_grow"] for c in closes)
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
+def test_a_maker_run_has_no_take_profit_until_the_user_sets_one(strategy):
+    """MM-TP-NOBODY-CHOSE: a default take profit ended runs of users who never asked for one,
+    and Dynamic Grid sold in parts even with it off.
+    Behaviour: tests/engine/controllers/test_dgrid_tier_settles.py."""
+    from src.nadobro.strategy.strategy_registry import (
+        RUNTIME_STRATEGY_DEFAULTS, SETTINGS_STRATEGY_DEFAULTS, effective_sl_tp_pct,
+    )
+
+    for defaults in (SETTINGS_STRATEGY_DEFAULTS, RUNTIME_STRATEGY_DEFAULTS):
+        assert effective_sl_tp_pct(strategy, defaults[strategy])[1] == 0
+    for settings in (SETTINGS_STRATEGY_DEFAULTS[strategy], {"notional_usd": 100.0}):
+        cfg = map_strategy_config(strategy, dict(settings), MID, product=PRODUCT)
+        assert float(cfg.get("tp_pct") or 0) == 0
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "rgrid", "dgrid"])
+def test_the_time_limit_ends_a_run_in_every_mode(monkeypatch, strategy):
+    """MM-TIME-LIMIT-ONLY-A-MESSAGE: Grid and Reverse Grid only sent a message and ran on.
+    Behaviour: tests/strategy/test_rail_product_scope.py."""
+    pytest.importorskip("psycopg2")
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from src.nadobro.strategy import bot_runtime
+
+    stops = []
+
+    async def _stop(*_a, reason, **_kw):
+        stops.append(reason)
+
+    state = {"mm_run_duration_minutes": 30,
+             "started_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}
+    monkeypatch.setattr(bot_runtime, "_stop_session", _stop)
+    done = asyncio.run(bot_runtime._evaluate_mm_duration_rail(
+        1, "mainnet", state, strategy, PRODUCT, client=None))
+    assert done == (True, None) and stops == ["duration_reached"]
+
+
+def test_an_order_from_the_nado_site_is_never_the_runs_to_close(monkeypatch):
+    """ownership-P11: the user opened 0.5 on the Nado site beside a run of 0.08. The bot had
+    no tag for that order, booked it to the run, stopped the run on the user's loss and
+    closed all of it. Behaviour: tests/strategy/test_site_orders.py."""
+    from src.nadobro.quant import user_analytics
+    from src.nadobro.trading import live_session as ls
+    from src.nadobro.venue import nado_sync as ns
+
+    def outside(appendix):
+        return ns._placed_outside({"order": {"appendix": appendix}}, "mainnet")
+
+    monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: 77)
+    ours, trigger = 77 << 48, 1 << 12
+    assert outside("1") and outside(str(5 << 48 | 1)) and outside(str(5 << 48 | trigger | 1))
+    # A price trigger without one can be a rung of an older version; without flags nothing is known.
+    assert not any(outside(a) for a in (str(ours | 1), str(trigger | 1), None, "", "x"))
+    monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: None)
+    assert not outside("1")
+
+    # Whatever the venue shows, a stop closes no more than what the run's orders filled.
+    for net in (0.58, 0.5, 0.08, 0.05, 0.0, -0.42):
+        part = ls.proven_part(net, (0.0, 0.0, 0.08))
+        assert abs(part) <= 0.08 and part >= 0
+    assert ls.proven_part(0.58, (0.5, 60000.0, 0.08)) == pytest.approx(0.08)
+
