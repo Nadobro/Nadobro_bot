@@ -661,7 +661,8 @@ def get_dn_run_result(
     Each leg is what its fills paid and brought in, plus what is still held at the live
     price. That is realized + unrealized, and about zero for a hedge whose price merely
     moved. It comes from the recorded fills, so it survives a controller rebuild.
-    ``funding_paid`` is positive when the run paid, as in the session row."""
+    ``funding_paid`` is positive when the run paid, as in the session row. ``legs`` is
+    ``(signed size, signed value)`` of the spot and of the perp side."""
     from src.nadobro.models.database import get_run_fills_of_both_legs
     from src.nadobro.quant.portfolio_calculator import (
         _fill_signed_base_price_ts, realized_pnl_windows_from_rows,
@@ -670,6 +671,7 @@ def get_dn_run_result(
     try:
         pair = _dn_pair_of(session, state, network)
         held = {int(pair["spot_product_id"]): Decimal(0), int(pair["perp_product_id"]): Decimal(0)}
+        legs = []
         rows = get_run_fills_of_both_legs(int(session["id"]), int(telegram_id), network)
         total = fees = volume = position_value = Decimal(0)
         for row in rows:
@@ -682,10 +684,10 @@ def get_dn_run_result(
             volume += abs(base) * price
             fees += Decimal(str(row["fee"]))
         for product_id, base in held.items():
-            if base:
-                value = base * _live_mid(client, product_id)
-                total += value
-                position_value += abs(value)
+            value = base * _live_mid(client, product_id) if base else Decimal(0)
+            total += value
+            position_value += abs(value)
+            legs.append((float(base), float(value)))
     except Exception:  # noqa: BLE001 - unknown is not zero: the caller judges nothing
         logger.warning("delta neutral result unreadable session=%s", session.get("id"), exc_info=True)
         return None
@@ -703,6 +705,8 @@ def get_dn_run_result(
         "volume": float(volume),
         "margin": margin,
         "position_value": float(position_value),
+        "legs": legs,
+        "last_fill_at": rows[-1]["filled_at"] if rows else None,
     }
 
 

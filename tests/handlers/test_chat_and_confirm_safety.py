@@ -99,10 +99,10 @@ def test_a_close_all_typed_at_the_cards_price_step_is_gone_after_the_price(chat)
 
 
 @pytest.mark.parametrize("prompt", [
-    "pending_question", "pending_bro_input", "pending_copy_wallet", "pending_admin_copy_wallet", "vault_pending_amount",
+    "pending_question", "pending_bro_input", "pending_admin_copy_wallet", "vault_pending_amount", "x_wait",
 ])
 def test_an_alert_price_goes_to_the_alert_and_not_to_an_older_prompt(app, prompt):  # noqa: F811
-    app.ctx.user_data[prompt] = {"field": "budget_usd", "network": rig.TESTNET}
+    app.ctx.user_data[prompt] = {"field": "budget_usd", "network": rig.TESTNET, "area": "copy", "what": "total"}
 
     async def go():
         await app.tap("alert:cond:BTC:above", message_id=909)

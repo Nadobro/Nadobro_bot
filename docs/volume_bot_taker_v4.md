@@ -230,5 +230,5 @@ audit (`vol_fee_ack_*`).
 - `src/nadobro/engine/controllers/volume_bot.py` — taker buy/hold/sell path
 - `src/nadobro/strategy/engine_runtime.py` — vol config mapping
 - `src/nadobro/strategy/strategy_registry.py` — defaults + margin band
-- `src/nadobro/handlers/strategy_handler.py` — margin buttons, fee card, agreement gate
+- `src/nadobro/handlers/taps/bots.py` — the setup, the review with the costs, the agreement gate
 - `src/nadobro/handlers/messages.py` — custom-input bounds

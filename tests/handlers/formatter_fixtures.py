@@ -372,7 +372,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("managed_agent_enabled", "fmt_managed_agent_enabled", (), {}),
     ("managed_agent_globally_disabled", "fmt_managed_agent_globally_disabled", (), {}),
     ("revoke_card", "fmt_revoke_card", (), {}),
-    ("strategy_hub_intro", "fmt_strategy_hub_intro", (), {}),
     ("wallet_balance_error", "fmt_wallet_balance_error", (), {}),
     ("wallet_revoke_steps_card", "fmt_wallet_revoke_steps_card", (), {}),
 

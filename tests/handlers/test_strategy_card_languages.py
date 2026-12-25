@@ -23,8 +23,6 @@ def test_every_changed_card_renders_in_every_language(cards, lang):
                          f"strategy:set:{sid}:mm_duration_minutes:0",
                          f"strategy:preset:{sid}:turbo", f"strategy:preset:{sid}:standard"):
                 shown.append((data, cards.tap(data)))
-        cards.balance = 1.0
-        shown.append(("dn", cards.tap("strategy:preview:dn")))
         cards.tap("strategy:input:mid:mm_duration_minutes")
         cards.say("0.5")
         shown.append(("0.5 minutes", i18n.localize_text(cards.replies[-1])))
@@ -32,7 +30,7 @@ def test_every_changed_card_renders_in_every_language(cards, lang):
         assert not find_problems(text), (data, find_problems(text)[:2])
         assert "{" not in text, data
     texts = "\n".join(t for _d, t in shown)
-    for english in ("Now in force", "Cycle size", "net loss of", "Recommended balance",
+    for english in ("Now in force", "Cycle size", "net loss of",
                     "the next Start", "runs at", "Enter 1 minute", "Preset overrides cleared"):
         assert (english in texts) == (lang == "en"), english
 

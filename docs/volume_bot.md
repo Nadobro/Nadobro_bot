@@ -59,7 +59,8 @@ volume** (`target_volume_usd`).
 Engine knobs (settings passthrough, sane defaults): `vol_buy_offset_bp` (0 =
 join the touch), `vol_max_cycle_loss_bp` (20), `vol_requote_seconds` (20),
 `vol_cross_after_seconds` (75, 0 = pure maker), `vol_cross_slippage_bp` (15),
-`vol_max_cycles` (100). Tick cadence: 5s (fast-cadence set).
+`vol_max_cycles` (twice the
+round trips the target needs, at least 100). Tick cadence: 5s (fast-cadence set).
 
 ## Cost model
 

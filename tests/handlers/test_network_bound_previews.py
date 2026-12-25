@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-from decimal import Decimal
 
 import pytest
 
@@ -25,7 +24,6 @@ from src.nadobro.handlers import (  # noqa: E402
     portfolio_deck,
     positions_view,
     state_reset,
-    strategy_handler,
     vault_handler,
 )
 from src.nadobro.handlers.network_guard import (  # noqa: E402
@@ -39,7 +37,6 @@ from src.nadobro.handlers.network_guard import (  # noqa: E402
     stale_preview_text,
     unbind_cb,
 )
-from src.nadobro.quant.vol_fee_estimator import estimate_vol_fees  # noqa: E402
 from src.nadobro.trading.desk_plans import ST_DRAFT, ExecutionPlan  # noqa: E402
 
 _NON_EN = ("zh", "fr", "ar", "ru", "ko")
@@ -136,13 +133,6 @@ def test_the_longest_real_confirms_fit_in_64_bytes():
         assert len(data.encode("utf-8")) <= 64, data
 
 
-def _est():
-    return estimate_vol_fees(
-        margin_usd=100, target_volume_usd=10_000,
-        taker_fee_rate=Decimal("0.0004"), builder_fee_rate=Decimal("0.0001"),
-    )
-
-
 @pytest.mark.parametrize(
     "build",
     [
@@ -155,16 +145,14 @@ def _est():
         lambda: portfolio_deck.render_close_all_confirm(),
         lambda: vault_handler._deposit_confirm_card(100.0, nonce="0a1b2c3d"),
         lambda: vault_handler._withdraw_confirm_card(1.0, {}, nonce="0a1b2c3d"),
-        lambda: strategy_handler._vol_fee_quote_key(_est(), 0.0),
         lambda: keyboards.trade_confirm_kb(),
-        lambda: keyboards.copy_confirm_kb(setup_id="0a1b2c3d"),
         lambda: portfolio_deck.portfolio_deck_kb(True, True),
     ],
     ids=[
         "positions_kb", "close_product_kb", "confirm_close_all_kb", "strategy_action_kb",
         "cancel_callback_for", "render_cancel_all_confirm", "render_close_all_confirm",
-        "deposit_confirm_card", "withdraw_confirm_card", "vol_fee_quote_key",
-        "trade_confirm_kb", "copy_confirm_kb", "portfolio_deck_kb",
+        "deposit_confirm_card", "withdraw_confirm_card",
+        "trade_confirm_kb", "portfolio_deck_kb",
     ],
 )
 def test_every_binding_builder_requires_the_network(build):
@@ -187,7 +175,6 @@ def test_executing_buttons_are_tagged_with_the_network_they_were_rendered_on():
     assert "pos:close_all:testnet" in callbacks
     assert "pos:close_all" not in callbacks
     assert _callbacks(keyboards.trade_confirm_kb(network="testnet"))[1] == "exec_trade:pending:testnet"
-    assert _callbacks(keyboards.copy_confirm_kb(network="testnet", setup_id="0a1b2c3d"))[0] == "copy:confirm:0a1b2c3d:testnet"
     assert keyboards.confirm_close_all_kb(network="mainnet").inline_keyboard[0][0].callback_data == (
         "pos:confirm_close_all:mainnet"
     )
@@ -343,7 +330,6 @@ def test_switch_clean_up_drops_every_preview_and_keeps_live_guards(monkeypatch):
 
     assert ctx.user_data == {"vault_op_inflight": "deposit", home_card.HOME_CARD_KEY: {"message_id": 7}}
     assert "trade_card_session" in state_reset._NETWORK_SWITCH_EXTRA_KEYS
-    assert "vol_fee_quote" in state_reset._NETWORK_SWITCH_EXTRA_KEYS
     assert sorted(name for name, _uid in cleared) == [
         "clear_strategy_pending_input",
         "clear_text_close_all_pending",
@@ -377,12 +363,12 @@ def test_one_failing_clearer_does_not_stop_the_others(monkeypatch):
 
 def test_navigation_clean_up_is_unchanged(monkeypatch):
     """``clear_pending_user_state`` (every nav tap) keeps its old contract: the
-    trade card and the Volume consent survive navigation."""
+    trade card survives navigation."""
     cleared, _pooled = _patch_persisted(monkeypatch)
     ctx = _Ctx()
-    ctx.user_data.update({"trade_card_session": {"x": 1}, "vol_fee_quote": ("q",), "pending_trade": {"x": 1}})
+    ctx.user_data.update({"trade_card_session": {"x": 1}, "pending_trade": {"x": 1}})
     state_reset.clear_pending_user_state(ctx, 42)
-    assert ctx.user_data == {"trade_card_session": {"x": 1}, "vol_fee_quote": ("q",)}
+    assert ctx.user_data == {"trade_card_session": {"x": 1}}
     assert len(cleared) == 4
     cleared.clear()
     state_reset.clear_pending_user_state(None, 42)

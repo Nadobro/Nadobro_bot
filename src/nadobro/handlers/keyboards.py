@@ -827,45 +827,16 @@ def settings_language_kb(current_language: str = "en"):
     return InlineKeyboardMarkup(rows)
 
 
-def strategy_hub_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🤖 GRID", callback_data="strategy:preview:grid"),
-            InlineKeyboardButton("🧮 Reverse GRID", callback_data="strategy:preview:rgrid"),
-        ],
-        [
-            InlineKeyboardButton("⚡ Dynamic GRID", callback_data="strategy:preview:dgrid"),
-            InlineKeyboardButton("🎯 Mid Mode", callback_data="strategy:preview:mid"),
-        ],
-        [
-            InlineKeyboardButton("⚖️ Delta Neutral", callback_data="strategy:preview:dn"),
-            InlineKeyboardButton("🔁 Vol Bot", callback_data="strategy:preview:vol"),
-        ],
-        [
-            InlineKeyboardButton("🔁 Copy Trading", callback_data="copy:hub"),
-        ],
-        [
-            InlineKeyboardButton("◀ Back", callback_data="nav:main"),
-        ],
-    ])
-
-
 def strategy_action_kb(
     strategy_id: str,
     selected_product: str = "BTC",
     available_products: list[str] | None = None,
     is_running: bool = False,
-    vol_market: str = "spot",  # retained for signature compatibility; volume is spot-only.
     mid_bias: float | None = None,  # Mid Mode: current directional bias for the ✅ marker
     *,
     network: str,  # the network this card was rendered on; Start is bound to it
 ):
-    if strategy_id == "dn":
-        products = [p.upper() for p in (available_products or ["BTC", "ETH"])]
-    else:
-        products = [p.upper() for p in (available_products or _perp_products() or ["BTC", "ETH", "SOL"])]
-    if not products:
-        products = ["BTC", "ETH"] if strategy_id == "dn" else ["BTC", "ETH", "SOL"]
+    products = [p.upper() for p in (available_products or _perp_products() or ["BTC", "ETH", "SOL"])]
     selected = str(selected_product or products[0]).upper()
     if selected not in products:
         selected = products[0]
@@ -879,65 +850,42 @@ def strategy_action_kb(
         )
         for product in featured[:3]
     ]
-    if strategy_id == "vol":
-        # Volume is spot-only as of 2026-05; no perp/spot toggle, no Long/Short.
-        start_row = [
+    rows = [
+        [
             InlineKeyboardButton(
-                f"▶ Start {strategy_id.upper()} (Spot)",
+                f"▶ Start {strategy_id.upper()}",
                 callback_data=bind_cb(f"strategy:start:{strategy_id}:{selected}", network),
             ),
-        ]
-        rows = [
-            start_row,
-            [
-                InlineKeyboardButton("🎯 Choose Asset", callback_data=f"strategy:custom:{strategy_id}:0"),
-                InlineKeyboardButton("⚙️ Advanced", callback_data=f"strategy:config:{strategy_id}"),
-            ],
-            [*pair_buttons],
-        ]
-    else:
-        rows = [
-            [
-                InlineKeyboardButton(
-                    f"▶ Start {strategy_id.upper()}",
-                    callback_data=bind_cb(f"strategy:start:{strategy_id}:{selected}", network),
-                ),
-            ],
-            [
-                InlineKeyboardButton("🎯 Choose Asset", callback_data=f"strategy:custom:{strategy_id}:0"),
-                # Mid's config card is a plain setup card (margin/leverage/spread/
-                # ladder), so it reads "Setup" rather than "Advanced"; the route
-                # is unchanged. Other strategies keep the "Advanced" label.
-                InlineKeyboardButton(
-                    "⚙️ Setup" if strategy_id == "mid" else "⚙️ Advanced",
-                    callback_data=f"strategy:config:{strategy_id}",
-                ),
-            ],
-            [*pair_buttons],
-        ]
-        if strategy_id == "mid":
-            # BIAS-ON-CARD (2026-07-31): direction was only reachable via
-            # Advanced → Core (row 7 of 13) and users reported Mid had "no
-            # long/short setting". Surface it on the start card. ✅ marks the
-            # active lean; taps route through strategy:bias which saves and
-            # re-renders this card (not the Advanced section).
-            def _bias_btn(label: str, value: str, active: bool):
-                return InlineKeyboardButton(
-                    f"{'✅ ' if active else ''}{label}",
-                    callback_data=f"strategy:bias:mid:{value}",
-                )
+        ],
+        [
+            InlineKeyboardButton("🎯 Choose Asset", callback_data=f"strategy:custom:{strategy_id}:0"),
+            # Mid's config card is a plain setup card (margin/leverage/spread/
+            # ladder), so it reads "Setup" rather than "Advanced"; the route
+            # is unchanged. Other strategies keep the "Advanced" label.
+            InlineKeyboardButton(
+                "⚙️ Setup" if strategy_id == "mid" else "⚙️ Advanced",
+                callback_data=f"strategy:config:{strategy_id}",
+            ),
+        ],
+        [*pair_buttons],
+    ]
+    if strategy_id == "mid":
+        # BIAS-ON-CARD (2026-07-31): direction was only reachable via
+        # Advanced → Core (row 7 of 13) and users reported Mid had "no
+        # long/short setting". Surface it on the start card. ✅ marks the
+        # active lean; taps route through strategy:bias which saves and
+        # re-renders this card (not the Advanced section).
+        def _bias_btn(label: str, value: str, active: bool):
+            return InlineKeyboardButton(
+                f"{'✅ ' if active else ''}{label}",
+                callback_data=f"strategy:bias:mid:{value}",
+            )
 
-            rows.insert(1, [
-                _bias_btn("📉 Short", "-0.5", mid_bias is not None and mid_bias < 0),
-                _bias_btn("⚖ Neutral", "0", mid_bias is not None and mid_bias == 0),
-                _bias_btn("📈 Long", "0.5", mid_bias is not None and mid_bias > 0),
-            ])
-        if strategy_id == "dn":
-            # Rank DN pairs by perp funding so users can pick the best short carry
-            # before sizing margin (callback handled in strategy_handler).
-            rows.insert(2, [
-                InlineKeyboardButton("💹 Funding Rates", callback_data="strategy:funding:dn"),
-            ])
+        rows.insert(1, [
+            _bias_btn("📉 Short", "-0.5", mid_bias is not None and mid_bias < 0),
+            _bias_btn("⚖ Neutral", "0", mid_bias is not None and mid_bias == 0),
+            _bias_btn("📈 Long", "0.5", mid_bias is not None and mid_bias > 0),
+        ])
     if is_running:
         rows.insert(0, [
             InlineKeyboardButton("📊 Strategy snapshot", callback_data="strategy:status"),
@@ -945,36 +893,6 @@ def strategy_action_kb(
         ])
     rows.append([
         InlineKeyboardButton("◀ Back", callback_data="nav:strategy_hub"),
-        InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def dn_funding_rates_kb(ranked: list | None = None):
-    """Funding-rates ranking screen for Delta Neutral. ``ranked`` is an ordered
-    list of ``(product, daily_rate_or_None, entry_allowed)`` (most positive
-    funding first). Each row taps through to the normal pair selection
-    (``strategy:pair:dn:{PRODUCT}``), which lands back on the DN dashboard with
-    that asset pre-selected so the user can size margin and start."""
-    rows = []
-    for product, rate, entry_allowed in (ranked or [])[:8]:
-        prod = str(product).upper()
-        if rate is None:
-            rate_label = "n/a"
-        else:
-            rate_label = f"{rate * 100:+.3f}%/d"
-        lock = "" if entry_allowed else "🔒 "
-        rows.append([
-            InlineKeyboardButton(
-                f"{lock}{prod}  {rate_label}",
-                callback_data=f"strategy:pair:dn:{prod}",
-            )
-        ])
-    rows.append([
-        InlineKeyboardButton("🔄 Refresh", callback_data="strategy:funding:dn"),
-    ])
-    rows.append([
-        InlineKeyboardButton("◀ Back", callback_data="strategy:preview:dn"),
         InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
     ])
     return InlineKeyboardMarkup(rows)
@@ -1153,229 +1071,6 @@ def back_kb(target="main"):
     callback_data = target if ":" in str(target) else f"nav:{target}"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(label, callback_data=callback_data)],
-    ])
-
-
-def copy_hub_kb(traders: list, is_admin_user: bool = False):
-    rows = []
-    for t in traders:
-        label = t.get("label", t["wallet"][:10])
-        curated = " ⭐" if t.get("is_curated") else ""
-        rows.append([InlineKeyboardButton(
-            f"{label}{curated}",
-            callback_data=f"copy:trader:{t['id']}",
-        )])
-    rows.append([InlineKeyboardButton("🏆 Top Traders", callback_data="copy:lb:0")])
-    rows.append([InlineKeyboardButton("📋 My Copies", callback_data="copy:dashboard")])
-    rows.append([InlineKeyboardButton("➕ Add Custom Wallet", callback_data="copy:add_custom")])
-    if any(t.get("owner_user_id") is not None and not t.get("is_curated") for t in traders):
-        rows.append([InlineKeyboardButton("🧹 Clear Saved Traders", callback_data="copy:clear")])
-    if is_admin_user:
-        rows.append([InlineKeyboardButton("⚙️ Manage Traders", callback_data="copy:admin:menu")])
-    rows.append([InlineKeyboardButton("◀ Back", callback_data="nav:strategy_hub")])
-    return InlineKeyboardMarkup(rows)
-
-
-def copy_leaderboard_kb(rows_data: list, page: int, sort: str, *, has_more: bool = False):
-    """NadoExplorer leaderboard page: one button per ranked trader and pager.
-
-    The recommended order is activity + risk-adjusted ROI; raw PnL remains an
-    optional inspection order rather than the default. Wallets ride in callback_data (fits the 64-byte
-    Telegram limit: 'copy:lb:view:' + 42-char address = 55 bytes)."""
-    rows = []
-    for r in rows_data:
-        wallet = r["wallet_address"]
-        roi = float(r.get("roi") or 0.0) * 100.0
-        active_days = r.get("active_days")
-        period_days = r.get("period_days") or 30
-        activity = f"{int(active_days)}/{int(period_days)}d" if active_days is not None else "activity ?"
-        if sort == "pnl":
-            pnl = float(r.get("pnl_usd") or 0.0)
-            metric = f"PnL ${pnl:+,.0f}"
-        else:
-            metric = f"ROI {roi:+.1f}%"
-        label = f"#{r.get('rank', '?')} {wallet[:6]}…{wallet[-4:]} · {metric} · {activity}"
-        rows.append([InlineKeyboardButton(label, callback_data=f"copy:lb:view:{wallet}")])
-    pager = []
-    if page > 0:
-        pager.append(InlineKeyboardButton("◀ Prev", callback_data=f"copy:lb:{page - 1}:{sort}"))
-    if has_more:
-        pager.append(InlineKeyboardButton("Next ▶", callback_data=f"copy:lb:{page + 1}:{sort}"))
-    if pager:
-        rows.append(pager)
-    if sort == "quality":
-        rows.append([
-            InlineKeyboardButton("View ROI", callback_data="copy:lb:0:roi"),
-            InlineKeyboardButton("View PnL", callback_data="copy:lb:0:pnl"),
-        ])
-    else:
-        rows.append([InlineKeyboardButton("⭐ Recommended ranking", callback_data="copy:lb:0:quality")])
-    rows.append([InlineKeyboardButton("◀ Back", callback_data="copy:hub")])
-    return InlineKeyboardMarkup(rows)
-
-
-def copy_lb_trader_kb(wallet: str):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("▶ Copy This Trader", callback_data=f"copy:lb:follow:{wallet}")],
-        [InlineKeyboardButton("◀ Back to Leaderboard", callback_data="copy:lb:0")],
-    ])
-
-
-def copy_clear_selections_kb():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🧹 Clear Saved Traders", callback_data="copy:clear:confirm")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
-    ])
-
-
-def copy_trader_preview_kb(trader_id: int):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("▶ Start Copying", callback_data=f"copy:start:{trader_id}")],
-        [InlineKeyboardButton("◀ Back", callback_data="copy:hub")],
-    ])
-
-
-def copy_budget_kb():
-    # Floor is $100 — copy trading's minimum margin (copy_service.MIN_MARGIN_PER_TRADE).
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("$100", callback_data="copy:budget:100"),
-            InlineKeyboardButton("$250", callback_data="copy:budget:250"),
-            InlineKeyboardButton("$500", callback_data="copy:budget:500"),
-        ],
-        [
-            InlineKeyboardButton("$1000", callback_data="copy:budget:1000"),
-            InlineKeyboardButton("$2500", callback_data="copy:budget:2500"),
-        ],
-        [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
-    ])
-
-
-def copy_risk_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("0.5x", callback_data="copy:risk:0.5"),
-            InlineKeyboardButton("1x", callback_data="copy:risk:1"),
-            InlineKeyboardButton("1.5x", callback_data="copy:risk:1.5"),
-        ],
-        [
-            InlineKeyboardButton("2x", callback_data="copy:risk:2"),
-            InlineKeyboardButton("3x", callback_data="copy:risk:3"),
-            InlineKeyboardButton("5x", callback_data="copy:risk:5"),
-        ],
-        [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
-    ])
-
-
-def copy_leverage_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("5x", callback_data="copy:lev:5"),
-            InlineKeyboardButton("10x", callback_data="copy:lev:10"),
-            InlineKeyboardButton("20x", callback_data="copy:lev:20"),
-        ],
-        [
-            InlineKeyboardButton("30x", callback_data="copy:lev:30"),
-            InlineKeyboardButton("40x", callback_data="copy:lev:40"),
-        ],
-        [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
-    ])
-
-
-def copy_cumulative_sl_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("5%", callback_data="copy:csl:5"),
-            InlineKeyboardButton("10%", callback_data="copy:csl:10"),
-            InlineKeyboardButton("20%", callback_data="copy:csl:20"),
-        ],
-        [
-            InlineKeyboardButton("50%", callback_data="copy:csl:50"),
-            InlineKeyboardButton("⏭ Skip (No SL)", callback_data="copy:csl:0"),
-        ],
-        [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
-    ])
-
-
-def copy_cumulative_tp_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("10%", callback_data="copy:ctp:10"),
-            InlineKeyboardButton("25%", callback_data="copy:ctp:25"),
-            InlineKeyboardButton("50%", callback_data="copy:ctp:50"),
-        ],
-        [
-            InlineKeyboardButton("100%", callback_data="copy:ctp:100"),
-            InlineKeyboardButton("⏭ Skip (No TP)", callback_data="copy:ctp:0"),
-        ],
-        [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
-    ])
-
-
-def copy_confirm_kb(*, network: str, setup_id: str):
-    """``network``: the network the ``copy_setup`` wizard was run on. Confirm
-    carries it (PREVIEW-NETWORK-BIND). ``setup_id``: names the exact settings
-    this card shows; the slot is single, so a newer wizard may replace them."""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Confirm & Start", callback_data=bind_cb(f"copy:confirm:{setup_id}", network))],
-        [InlineKeyboardButton("❌ Cancel", callback_data="copy:hub")],
-    ])
-
-
-def copy_dashboard_kb(mirrors: list, lang: str = "en"):
-    from src.nadobro.i18n import localize_label
-    rows = []
-    for m in mirrors:
-        label = m.get("trader_label", "???")[:16]
-        if m.get("stop_requested"):
-            rows.append([
-                InlineKeyboardButton(f"🛑 Retry close {label}", callback_data=f"copy:stop:{m['mirror_id']}"),
-            ])
-            continue
-        is_paused = m.get("paused", False)
-        if is_paused:
-            rows.append([
-                InlineKeyboardButton(f"{localize_label('▶ Resume', lang)} {label}", callback_data=f"copy:resume:{m['mirror_id']}"),
-                InlineKeyboardButton(f"{localize_label('🛑 Stop', lang)} {label}", callback_data=f"copy:stop:{m['mirror_id']}"),
-            ])
-        else:
-            rows.append([
-                InlineKeyboardButton(f"{localize_label('⏸ Pause', lang)} {label}", callback_data=f"copy:pause:{m['mirror_id']}"),
-                InlineKeyboardButton(f"{localize_label('🛑 Stop', lang)} {label}", callback_data=f"copy:stop:{m['mirror_id']}"),
-            ])
-        rows.append([
-            InlineKeyboardButton(f"{localize_label('🛡 SL / TP', lang)} {label}", callback_data=f"copy:exits:{m['mirror_id']}"),
-        ])
-    if not mirrors:
-        rows.append([InlineKeyboardButton(localize_label("ℹ️ No active copies", lang), callback_data="copy:hub")])
-    rows.append([
-        InlineKeyboardButton(localize_label("📊 Refresh copy dashboard", lang), callback_data="copy:dashboard"),
-        InlineKeyboardButton(localize_label("◀ Back", lang), callback_data="copy:hub"),
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def copy_exits_kb(copy: dict):
-    """Set SL or TP of one copy. Each choice shows what it is in dollars of its budget."""
-    from src.nadobro.trading.copy_service import exit_value
-
-    def choices(field: str, percents: tuple) -> list:
-        return [InlineKeyboardButton(
-            f"{field.upper()} {exit_value(field, pct, float(copy['budget_usd']))}",
-            callback_data=f"copy:exits:{copy['mirror_id']}:{field}:{pct}",
-        ) for pct in percents]
-
-    ask = f"copy:exits:{copy['mirror_id']}"
-    return InlineKeyboardMarkup([
-        choices("sl", (5, 10)),
-        choices("sl", (20, 50)),
-        [InlineKeyboardButton("✏️ Type SL %", callback_data=f"{ask}:sl"),
-         InlineKeyboardButton("SL off", callback_data=f"{ask}:sl:0")],
-        choices("tp", (10, 25)),
-        choices("tp", (50, 100)),
-        [InlineKeyboardButton("✏️ Type TP %", callback_data=f"{ask}:tp"),
-         InlineKeyboardButton("TP off", callback_data=f"{ask}:tp:0")],
-        [InlineKeyboardButton("◀ Back", callback_data="copy:dashboard")],
     ])
 
 

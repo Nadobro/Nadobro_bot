@@ -11,7 +11,6 @@ from src.nadobro.handlers.formatters import (
     fmt_alert_menu_intro,
     fmt_home_command_center_card,
     fmt_mode_view,
-    fmt_strategy_hub_intro,
     fmt_positions,
     fmt_settings,
     fmt_wallet_info,
@@ -21,7 +20,6 @@ from src.nadobro.handlers.formatters import (
 from src.nadobro.handlers.keyboards import (
     home_card_kb,
     mode_kb,
-    strategy_hub_kb,
     wallet_kb,
     positions_kb,
     alerts_kb,
@@ -282,10 +280,6 @@ def _view_mode_text(telegram_id: int):
     return fmt_mode_view(current_network), mode_kb(current_network)
 
 
-def _view_strategy_text():
-    return fmt_strategy_hub_intro(), strategy_hub_kb()
-
-
 def _view_wallet_text(telegram_id: int):
     return build_wallet_view_payload(telegram_id, context=None, verify_signer=True)
 
@@ -374,8 +368,6 @@ async def resolve_home_view(callback_data: str, telegram_id: int):
         callback_data = "points:view"
     if callback_data == "home:mode":
         return _view_mode_text(telegram_id)
-    if callback_data == "nav:strategy_hub":
-        return _view_strategy_text()
     if callback_data == "wallet:view":
         # SDK pool + bounded cap: keep the live signer/balance read off the misc
         # pool and never let a hung gateway freeze the tap.

@@ -78,9 +78,8 @@ from src.nadobro.handlers import (  # noqa: E402
 )
 from src.nadobro.handlers.keyboards import SIZE_PRESETS, trade_card_cb  # noqa: E402
 from src.nadobro.models.database import UserRow  # noqa: E402
-from src.nadobro.quant.vol_fee_estimator import estimate_vol_fees  # noqa: E402
 from src.nadobro.strategy import bot_runtime, network_switch, strategy_pending_input  # noqa: E402
-from src.nadobro.trading import copy_discovery, copy_service, text_trade_pending, trade_service  # noqa: E402
+from src.nadobro.trading import copy_service, text_trade_pending, trade_service  # noqa: E402
 from src.nadobro.core import user_rate_limit  # noqa: E402
 from src.nadobro.users import (  # noqa: E402
     admin_service,
@@ -439,11 +438,6 @@ class Harness:
 
         # Domain reads the scenarios need.
         _swap(mp, nlp_vault_service, "get_user_vault_snapshot", h.vault_snapshot)
-        _swap(mp, copy_service, "get_available_traders", lambda *_a, **_k: [
-            {"id": 7, "label": "Guardrail Trader", "wallet": "0x" + "c" * 40, "is_curated": False},
-        ])
-        # Leaderboard "Copy This Trader": the private trader row is trader 7.
-        mp.setattr(copy_discovery, "follow_from_leaderboard", lambda *_a, **_k: (True, "following", 7))
         mp.setattr(portfolio_handler, "_cached_snapshot", lambda _tid, network: h.snapshot(network or h.network, cached=True))
         mp.setattr(portfolio_handler, "_spawn_background_refresh", lambda *_a, **_k: None)
 
@@ -453,11 +447,6 @@ class Harness:
         mp.setattr(portfolio_deck, "snapshot_for_user", _snapshot_for_user)
         mp.setattr(strategy_handler, "_render_strategy_preview_card",
                    lambda _tid, sid, product, *_a, **_k: (f"🧪 *{sid.upper()} {product} preview*", None))
-        mp.setattr(strategy_handler, "_vol_fee_estimate", lambda *_a, **_k: estimate_vol_fees(
-            margin_usd=100, target_volume_usd=10_000,
-            taker_fee_rate=Decimal("0.0004"), builder_fee_rate=Decimal("0.0001"),
-        ))
-        mp.setattr(strategy_handler, "_vol_record_fee_ack", lambda *_a, **_k: None)
 
         # Free text nobody claims ends here rather than in Desk / AI chat.
         async def _desk_declines(*_a, **_k):
@@ -725,28 +714,12 @@ async def _build_strategy_start(h: Harness):
     return lambda: h.tap(start)
 
 
-async def _build_vol_fee_consent(h: Harness):
-    await h.tap("strategy:preview:vol")
-    await h.tap(h.button("strategy:start:vol:"))
-    agree = h.button("strategy:startok:vol:")
-    return lambda: h.tap(agree)
-
-
 @pytest.mark.parametrize("cross_network", _same_and_cross("strategy:start:<sid>:<product> (strategy card Start)"))
 def test_strategy_start_button_is_bound_to_the_network_it_was_rendered_on(h, cross_network):
     """A GRID card rendered on TESTNET (showing testnet settings) is tapped
     after the switch: no run starts, least of all a MAINNET run with mainnet
     settings the card never showed."""
     mark = _drive(h, _build_strategy_start, cross_network=cross_network)
-    _verdict(h, mark, cross_network, "start_user_bot")
-
-
-@pytest.mark.parametrize("cross_network", _same_and_cross("strategy:startok:vol:<product> (Volume fee consent)"))
-def test_vol_fee_consent_is_bound_to_the_network_it_was_quoted_on(h, cross_network):
-    """The Volume Bot's charges were agreed on TESTNET. Consent given for
-    testnet charges is not consent for a mainnet run, even when mainnet's quote
-    matches number for number: "Agree & Start" starts nothing there."""
-    mark = _drive(h, _build_vol_fee_consent, cross_network=cross_network)
     _verdict(h, mark, cross_network, "start_user_bot")
 
 
@@ -1072,66 +1045,6 @@ async def _build_reply_keyboard_trade_flow(h: Harness):
     return lambda: h.say("✅ Confirm Trade")
 
 
-async def _copy_wizard_steps(h: Harness):
-    for prefix in ("copy:budget:250", "copy:risk:1", "copy:lev:5", "copy:csl:0", "copy:ctp:0"):
-        await h.tap(h.button(prefix))
-    confirm = h.button("copy:confirm")
-    return lambda: h.tap(confirm)
-
-
-async def _build_copy_wizard(h: Harness):
-    await h.tap("copy:start:7")
-    return await _copy_wizard_steps(h)
-
-
-async def _build_copy_leaderboard_follow(h: Harness):
-    # The leaderboard's "Copy This Trader" seeds the same wizard slot.
-    await h.tap("copy:lb:follow:0x" + "c" * 40)
-    return await _copy_wizard_steps(h)
-
-
-async def _copy_wizard(h: Harness, *steps: str) -> None:
-    for data in steps:
-        await h.tap(data)
-
-
-# authz-stale-copy-confirm: the setup slot is single, so an older card on the
-# SAME network used to start whatever the newer wizard held.
-@pytest.mark.parametrize(
-    "newer",
-    [
-        ("copy:start:7", "copy:budget:1000", "copy:risk:2", "copy:lev:20", "copy:csl:0", "copy:ctp:0"),
-        ("copy:start:7",),
-        ("copy:start:7", "copy:budget:1000"),
-        # No new wizard: older step buttons edited the one this card showed.
-        ("copy:budget:1000", "copy:risk:2", "copy:lev:20", "copy:csl:0", "copy:ctp:0"),
-        ("copy:budget:1000",),
-    ],
-    ids=["finished_wizard", "new_wizard", "partial_wizard", "edited_setup", "partly_edited_setup"],
-)
-def test_an_older_copy_confirm_never_starts_a_newer_setup(h, newer):
-    async def scenario():
-        await _copy_wizard(h, "copy:start:7", "copy:budget:100", "copy:risk:0.5", "copy:lev:5", "copy:csl:10", "copy:ctp:10")
-        old_confirm = h.button("copy:confirm")
-        await _copy_wizard(h, *newer)
-        slot = dict(h.ctx.user_data["copy_setup"])
-        mark = h.screen.mark()
-        await h.tap(old_confirm)
-        return mark, slot
-
-    mark, slot = asyncio.run(scenario())
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark, names=False)
-    assert h.ctx.user_data["copy_setup"] == slot, "the newer setup must survive"
-
-
-@pytest.mark.parametrize("step", ["copy:risk:1", "copy:lev:5", "copy:csl:10", "copy:ctp:10"])
-def test_an_old_step_button_does_not_crash_a_newer_empty_wizard(h, step):
-    asyncio.run(_copy_wizard(h, "copy:start:7", step))
-    assert h.ctx.user_data["copy_setup"]["step"] == "budget"
-    assert "No setup in progress" in h.screen.texts()[-1]
-
-
 async def _open_legacy_custom_size(h: Harness) -> str:
     await h.tap("trade:long")
     await h.tap(h.button("product:long:BTC"))
@@ -1167,12 +1080,10 @@ def _build_legacy_typed(open_flow):
         (_build_legacy_typed(_open_legacy_custom_size), "execute_market_order"),
         (_build_legacy_typed(_open_legacy_limit), "execute_limit_order"),
         (_build_reply_keyboard_trade_flow, "execute_market_order"),
-        (_build_copy_wizard, "start_copy"),
-        (_build_copy_leaderboard_follow, "start_copy"),
     ],
     ids=[
         "typed_close_all_confirm", "legacy_exec_trade", "legacy_custom_size", "legacy_limit",
-        "reply_keyboard_trade_flow", "copy_confirm", "copy_leaderboard_follow",
+        "reply_keyboard_trade_flow",
     ],
 )
 def test_in_memory_preview_is_bound_to_its_network_not_to_the_switch_clear(h, monkeypatch, build, executed, cross_network):
@@ -1255,11 +1166,10 @@ def test_reply_keyboard_trade_flow_is_neither_priced_nor_previewed_after_the_net
 @pytest.mark.parametrize(
     "build, executed, slot",
     [
-        (_build_copy_wizard, "start_copy", "copy_setup"),
         (_build_legacy_inline_trade, "execute_market_order", "pending_trade"),
         (_build_legacy_typed(_open_legacy_custom_size), "execute_market_order", "pending_trade"),
     ],
-    ids=["copy_confirm", "legacy_exec_trade", "legacy_custom_size"],
+    ids=["legacy_exec_trade", "legacy_custom_size"],
 )
 def test_stale_confirm_cannot_confirm_a_newer_preview_built_on_the_other_network(h, build, executed, slot):
     """R1-COPY-EXECTRADE-SINGLE-SLOT: these previews live in ONE user_data
@@ -1284,21 +1194,6 @@ def test_stale_confirm_cannot_confirm_a_newer_preview_built_on_the_other_network
     _assert_expired_notice(h, mark)
     assert slot_after_stale.get("network") == MAINNET, "refusing the stale card discarded the valid preview"
     _assert_executed_on(h, executed, MAINNET)
-
-
-@pytest.mark.parametrize("network", [None, "", "devnet"])
-def test_copy_start_payload_without_a_network_is_refused(h, network):
-    """R2-4: the executor never resolves a copy's network itself (that fell
-    back to the CURRENT network, i.e. failed open). A payload that does not
-    carry a valid one starts nothing."""
-    payload = {"type": "start_copy", "trader_id": 7, "budget_usd": 250.0, "risk_factor": 1.0, "max_leverage": 5.0}
-    if network is not None:
-        payload["network"] = network
-    query = _Query(h.screen, "copy:confirm", message_id=CARD_MSG)
-    mark = h.screen.mark()
-    asyncio.run(messages.execute_action_directly(query, h.ctx, UID, payload))
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark, names=False)
 
 
 def test_pending_text_trade_without_a_network_stamp_is_refused(h):
@@ -1525,7 +1420,6 @@ _SWITCH_CLEARS = [
     "copy_setup",
     "vault_pending_amount",
     trade_card.TRADE_CARD_SESSION_KEY,
-    "vol_fee_quote",
 ]
 
 
@@ -1613,12 +1507,12 @@ def test_wallet_network_switch_clears_previews_only_when_it_switches(h, monkeypa
     clean-up as Execution Mode."""
     if not switched:
         _refuse_switches(h, monkeypatch, error=network_switch.ERR_NOT_CONFIRMED)
-    for key in (trade_card.TRADE_CARD_SESSION_KEY, "vol_fee_quote", "pending_text_trade"):
+    for key in (trade_card.TRADE_CARD_SESSION_KEY, "pending_text_trade"):
         h.ctx.user_data[key] = {"network": TESTNET}
     h.bot_state[f"text_trade_pending:{UID}"] = {"network": TESTNET, "product": "BTC"}
     asyncio.run(h.tap(f"wallet:network:{MAINNET}", message_id=MODE_MSG))
     assert h.network == (MAINNET if switched else TESTNET)
-    for key in (trade_card.TRADE_CARD_SESSION_KEY, "vol_fee_quote", "pending_text_trade"):
+    for key in (trade_card.TRADE_CARD_SESSION_KEY, "pending_text_trade"):
         assert (key in h.ctx.user_data) is (not switched), key
     assert (f"text_trade_pending:{UID}" in h.bot_state) is (not switched)
 
@@ -1677,7 +1571,6 @@ def test_a_card_built_after_the_switch_trades_on_the_new_network(h):
         "pos:close:BTC",
         "portfolio:cancel_order:0",
         "strategy:start:grid:BTC",
-        "strategy:startok:vol:KBTC",
         "vault:deposit:confirm:100.0",
         "vault:withdraw:confirm:10.0",
         # Bulk openers: an untagged one cannot say which view it was on.
@@ -1704,10 +1597,9 @@ def test_untagged_legacy_confirm_button_is_refused_even_on_the_same_network(h, d
 @pytest.mark.parametrize(
     "build, untagged, slot",
     [
-        (_build_copy_wizard, "copy:confirm", "copy_setup"),
         (_build_legacy_inline_trade, "exec_trade:pending", "pending_trade"),
     ],
-    ids=["copy_confirm", "legacy_exec_trade"],
+    ids=["legacy_exec_trade"],
 )
 def test_untagged_single_slot_confirm_is_refused_and_keeps_the_valid_preview(h, build, untagged, slot):
     """A legacy untagged confirm over a valid, same-network slot is refused
@@ -1727,8 +1619,7 @@ def test_untagged_single_slot_confirm_is_refused_and_keeps_the_valid_preview(h, 
 
     mark = asyncio.run(scenario())
     _assert_expired_notice(h, mark, names=False)
-    executed = "start_copy" if slot == "copy_setup" else "execute_market_order"
-    _assert_executed_on_testnet(h, executed)
+    _assert_executed_on_testnet(h, "execute_market_order")
 
 
 def test_untagged_digest_cancel_is_still_honoured_on_its_own_network(h):
@@ -1856,27 +1747,6 @@ def test_bulk_opener_opens_no_confirm_when_the_network_is_unreadable(h, monkeypa
     mark = h.screen.mark()
     asyncio.run(h.tap(f"{opener}:{TESTNET}"))
     assert _rendered_confirms(h, mark) == []
-    _assert_expired_notice(h, mark, names=False)
-    _assert_nothing_executed(h)
-
-
-def test_copy_wizard_started_on_an_unreadable_network_never_renders_a_confirm(h, monkeypatch):
-    """A wizard that could not be stamped cannot confirm anywhere; it is
-    expired at the step that would render its confirm (never bound to a
-    guess), and the slot is dropped."""
-    _network_unreadable(monkeypatch)
-
-    async def scenario() -> int:
-        await h.tap("copy:start:7")
-        for prefix in ("copy:budget:250", "copy:risk:1", "copy:lev:5", "copy:csl:0"):
-            await h.tap(h.button(prefix))
-        mark = h.screen.mark()
-        await h.tap(h.button("copy:ctp:0"))
-        return mark
-
-    mark = asyncio.run(scenario())
-    assert _rendered_buttons(h, mark, "copy:confirm") == []
-    assert "copy_setup" not in h.ctx.user_data
     _assert_expired_notice(h, mark, names=False)
     _assert_nothing_executed(h)
 

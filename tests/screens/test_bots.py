@@ -324,7 +324,7 @@ def test_stop_copying_review():
     screen = bots.copy_stop(open_positions=2, network="mainnet", **args)
     assert "**Stop copying 0x4b1d…77e0?** · Mainnet" in text_of(screen)
     assert "|Open copies to close  **2**\n|Ends at  about **−$4.20** after fees" in text_of(screen)
-    assert actions(screen)["Stop copying"] == "x:copy:stopok:m:9:2"
+    assert actions(screen)["Stop copying"] == "x:copy:stopok:m:9"
     nothing = text_of(bots.copy_stop(open_positions=0, network="testnet", **args))
     assert "|Closes  **nothing**" in nothing and "Testnet" in nothing and "market price" not in nothing
 

@@ -31,7 +31,7 @@ def test_mid_takes_the_zero_its_prompt_offers(cards, field, label):
 
 
 @pytest.mark.parametrize("sid,field,text", [
-    ("mid", "sl_pct", "0.01"), ("mid", "tp_pct", "-1"), ("grid", "sl_pct", "0"), ("vol", "sl_pct", "0"),
+    ("mid", "sl_pct", "0.01"), ("mid", "tp_pct", "-1"), ("grid", "sl_pct", "0"),
     ("rgrid", "rgrid_stop_loss_pct", "0"),
 ])
 def test_nothing_else_opened_up(cards, sid, field, text):
@@ -41,10 +41,6 @@ def test_nothing_else_opened_up(cards, sid, field, text):
 
 
 @pytest.mark.parametrize("sid,field,text,shown", [
-    ("vol", "session_margin_usd", "300", "Session margin: $300.00"),
-    ("vol", "target_volume_usd", "25000", "Target volume: $25,000.00"),
-    ("dn", "fixed_margin_usd", "500", "Size (per leg): $500.00"),
-    ("dn", "dn_hold_seconds", "7200", "Minimum hold: 2h"),
     ("mid", "mm_leverage_override", "20", "Leverage: 20x"),
     ("mid", "inventory_soft_limit_usd", "0", "Inventory soft limit: auto"),
     ("mid", "spread_bp", "7.5", "Spread: 7.5 bp"),
@@ -62,15 +58,6 @@ def test_the_reply_leads_with_the_setting_that_changed(cards, sid, field, text, 
     assert reply.count(shown) == 1
 
 
-def test_the_volume_and_neutral_replies_name_only_what_those_bots_use(cards):
-    cards.save("dn", fixed_margin_usd=500.0)
-    vol, dn = _type(cards, "vol", "sl_pct", "4"), _type(cards, "dn", "dn_hold_seconds", "3600")
-    assert "Session margin: $100.00" in vol and "Size (per leg): $500.00" in dn
-    for reply in (vol, dn):
-        assert not re.search(r"^Margin|Spread|Interval", reply, re.M)
-    assert "SL: off" in dn and "TP: off" in dn          # both work now, and are off until set
-
-
 def test_a_spread_the_engine_raises_says_so(cards):
     cards.tap("strategy:input:dgrid:dgrid_spread_bp")
     reply = _type(cards, "dgrid", "dgrid_spread_bp", "1")
@@ -85,7 +72,7 @@ def test_every_typed_setting_renders_in_every_language(cards, lang):
 
     inputs = {
         tuple(b.callback_data.split(":")[2:4])
-        for sid in ("grid", "rgrid", "dgrid", "mid", "dn", "vol")
+        for sid in ("grid", "rgrid", "dgrid", "mid")
         for section, _label in sh._strategy_config_sections(sid)
         for row in sh._strategy_config_section_kb(sid, section).inline_keyboard
         for b in row if b.callback_data.startswith("strategy:input:")

@@ -277,13 +277,6 @@ def test_the_card_reads_the_leverage_the_run_will_deploy_at():
     )
     assert _mm_effective_leverage(conf_ov) == 7.0
 
-    # Vol is always 1x; dn is clamped to 5x. Neither may inherit a perp pair max.
-    assert _conf_for_card({"strategies": {"vol": {}}}, "vol", ctx, "mainnet")[
-        "leverage"] == 1.0
-    assert _conf_for_card(
-        {"strategies": {"dn": {}}, "default_leverage": 20}, "dn", ctx, "mainnet",
-    )["leverage"] == 5.0
-
     # mid follows the same rule as the grids: 5x default (owner go-ahead
     # 2026-12-23, replacing the 2026-08 pair-max directive), never default_leverage.
     ctx_mid = SimpleNamespace(user_data={"strategy_pair:mid": "BTC"})

@@ -29,8 +29,7 @@ result, which moves with the market: compare that one with a margin, the rest ex
   x:copy:pause:<n>:<id>        pause that copy
   x:copy:resume:<n>:<id>       resume that copy: it opens and closes trades again
   x:copy:stop:<n>:<id>         copy_stop (a review, stops nothing)
-  x:copy:stopok:<n>:<id>:<open>  stop that copy and close its positions. More open now
-                               than shown: draw the review again
+  x:copy:stopok:<n>:<id>       stop that copy and close its positions, however many there are by now
 """
 from __future__ import annotations
 
@@ -1268,6 +1267,6 @@ def copy_stop(*, trader: str, open_positions, result, copy_id: int, network: str
         say("The copies close at the market price. Your other positions stay open."),
         kit.updated(updated_at),
     ), keyboard(
-        [button("Stop copying", f"x:copy:stopok:{net(network)}:{copy_id}:{plain(open_positions)}", RED)],
+        [button("Stop copying", f"x:copy:stopok:{net(network)}:{copy_id}", RED)],
         [button("Keep copying", f"x:copy:run:{copy_id}")],
     ))
