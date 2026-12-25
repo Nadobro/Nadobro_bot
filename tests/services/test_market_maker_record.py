@@ -169,3 +169,14 @@ def test_a_live_run_follows_its_stop_loss_and_take_profit_only(store):
     store.data[KEY] = "{broken"
     br._merge_saved_settings(1, state)
     assert state == {**at_start, "sl_pct": 2, "tp_pct": 4}
+
+
+@pytest.mark.parametrize("mode", ["grid", "mid", "rgrid", "dgrid"])
+def test_a_saved_record_gives_a_start_the_same_settings_as_the_one_on_the_screen(mode):
+    """The start compares the two, so saving and loading may not change a single number."""
+    import json
+
+    shown = mm.MarketMaker(coin="ETH", mode=mode, margin=133.33, leverage=7, stop_pct=2.5, orders=6,
+                           gap_pct=0.13, profit_pct=33.3, minutes=90)
+    loaded = mm.from_saved(json.loads(json.dumps(mm.to_saved(shown))))
+    assert loaded == shown and mm.engine_settings(loaded, mode) == mm.engine_settings(shown)
