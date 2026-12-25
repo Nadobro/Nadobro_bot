@@ -253,4 +253,7 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "В сети {network} могла остаться открытая позиция. Вернитесь туда, чтобы закрыть её.",
         "ko": "{network}에 포지션이 아직 열려 있을 수 있습니다. 다시 전환해 닫으세요.",
     },
+    "Your plan": {"zh": "你的计划", "fr": "Votre plan", "ar": "خطتك", "ru": "Ваш план", "ko": "내 플랜"},
+    "**Cancelling your orders** · {network}": {"zh": "**正在撤销你的挂单** · {network}", "fr": "**Annulation de vos ordres** · {network}", "ar": "**جارٍ إلغاء أوامرك** · {network}", "ru": "**Отменяем ваши ордера** · {network}", "ko": "**주문 취소 중** · {network}"},
+    "**This result card is not available** · {network}": {"zh": "**此结果卡片无法显示** · {network}", "fr": "**Cette carte de résultat n'est pas disponible** · {network}", "ar": "**بطاقة النتيجة هذه غير متاحة** · {network}", "ru": "**Эта карточка результата недоступна** · {network}", "ko": "**이 결과 카드는 볼 수 없습니다** · {network}"},
 }

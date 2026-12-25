@@ -29,6 +29,8 @@ VOL = dict(coin="BTC", network="mainnet", run=7, traded=10080, before_fees=-1.10
 DN = dict(coin="SOL", network="mainnet", run=9, before_fees=1.21, fees=0.86, funding=1.5)
 OLD = dict(coin="BTC", side="short", network="mainnet", before_fees=-1.99, fees=0.42, opened_at=at(8, 53),
            closed_at=at(9, 41), now=at(11, 0), newer=41, older=39)
+RUN = dict(strategy="grid", coin="BTC", network="mainnet", run=61, before_fees=-3.88, fees=1.20,
+           started_at=at(8, 53), stopped_at=at(9, 41), now=at(11, 0), ended="stop_loss")
 OPEN = dict(strategy="grid", coin="BTC", network="mainnet", run=812, size=0.0012, closed=None, cancelled=True)
 RESTART = dict(strategy="grid", coin="BTC", network="mainnet", run=812, position="open", cancelled=True,
                side="long", size=0.0012, value=120)
@@ -79,6 +81,7 @@ STATES = {
     **{f"copy_{e}": (lambda e=e: r.copy_result(**COPIED, closed_by=e), ["+$6.10", "$0.29", "SOL", "0x4b1d…77e0"])
        for e in ("you", "stop_loss", "take_profit", "trade_stop_loss", "trade_take_profit", "nado")},
     "copy_over": (lambda: r.copy_result(**COPIED, copying=False), ["SOL", "0x4b1d…77e0"]),
+    "history_run": (lambda: r.run_card(**RUN), ["−$5.08", "$1.20", "BTC Grid", "08:53", "09:41"]),
     "history_long": (lambda: r.history_card(**{**OLD, "side": "long"}), ["−$2.41", "08:53", "09:41"]),
     **{f"open_{e}": (lambda e=e: r.stop_unconfirmed(**{**OPEN, "cancelled": None}, ended=e, result=-5.08),
                      ["−$5.08", "0.0012 BTC", "Market Maker", "Mainnet"])
@@ -281,6 +284,20 @@ def test_an_older_trade_shows_its_date():
     overnight = r.history_card(**{**OLD, "opened_at": at(8, 0, day=22)}).text
     assert overnight.count('format="dt"') == 2
     assert "Opened loading, closed 09:41" in text_of(r.history_card(**{**OLD, "opened_at": None}))
+
+
+def test_a_run_from_history_says_when_it_ran_and_how_it_ended():
+    text = text_of(r.run_card(**RUN))
+    assert "**−$5.08 after $1.20 in fees** · BTC Grid\n⚪ Market Maker stopped, stop loss reached\n" in text
+    assert "Started 08:53 UTC, stopped 09:41 UTC" in text or "Started 08:53, stopped 09:41" in text
+    running = text_of(r.run_card(**{**RUN, "stopped_at": None, "ended": None, "fees": None}))
+    assert "**−$3.88 before fees**" in running and "stopped" not in running
+    assert buttons_of(r.run_card(**RUN)) == ["Trades", "Close this card"]
+
+
+def test_a_run_of_a_kind_that_no_longer_exists_has_a_name():
+    assert [r.run_title(s, "BTC") for s in ("vol", "dn", "copy", "old_kind")] == [
+        "BTC spot", "BTC Delta Neutral", "BTC Copy trading", "BTC Old Kind"]
 
 
 def test_history_has_no_button_past_its_ends():

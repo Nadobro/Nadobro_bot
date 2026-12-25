@@ -1,5 +1,4 @@
 import logging
-import asyncio
 
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
@@ -11,14 +10,12 @@ from src.nadobro.handlers.formatters import (
     fmt_alert_menu_intro,
     fmt_home_command_center_card,
     fmt_strategy_hub_intro,
-    fmt_positions,
     fmt_points_dashboard,
     fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
     home_card_kb,
     strategy_hub_kb,
-    positions_kb,
     alerts_kb,
     referral_kb,
     persistent_menu_kb,
@@ -119,36 +116,6 @@ def _safe_warm_balance(client, key: str) -> None:
 async def build_home_card_text_async(telegram_id: int) -> str:
     with timed_metric("card.home.build"):
         return await run_blocking(build_home_card_text, telegram_id)
-
-
-def build_positions_view(telegram_id: int):
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
-    client = get_user_readonly_client(telegram_id, network=network)
-    if not client:
-        return localize_text("⚠️ Wallet's not set up yet\\. Hit /start to link it\\.", get_active_language()), home_card_kb()
-    try:
-        positions = client.get_all_positions() or []
-    except Exception as e:
-        logger.warning("positions_view_failed user=%s err=%s", telegram_id, e)
-        return localize_text(
-            "⚠️ Can't pull positions right now\\. Give it a sec and tap again\\.",
-            get_active_language(),
-        ), home_card_kb()
-    prices = None
-    try:
-        prices = client.get_all_market_prices()
-    except Exception as e:
-        logger.debug("positions_prices_failed user=%s err=%s", telegram_id, e)
-    return fmt_positions(positions, prices), positions_kb(positions or [], network=network)
-
-
-# NOTE: ``build_portfolio_view`` was retired during the Portfolio workflow
-# redesign (2026-05). All portfolio rendering now goes through
-# ``portfolio_deck.render_portfolio_deck`` driven by ``nado_sync`` snapshots.
-# The legacy ``portfolio_service.get_portfolio_snapshot`` and ``fmt_portfolio``
-# path duplicated the data flow and was responsible for the two-source skew
-# that produced the tz-aware datetime warning seen in production logs.
 
 
 def _remember_home_card(context: CallbackContext, chat_id: int, message_id: int) -> None:
@@ -272,54 +239,6 @@ def _view_strategy_text():
     return fmt_strategy_hub_intro(), strategy_hub_kb()
 
 
-def _view_positions_text(telegram_id: int):
-    return build_positions_view(telegram_id)
-
-
-async def _view_portfolio_text(telegram_id: int):
-    from src.nadobro.handlers.portfolio_deck import (
-        empty_portfolio_snapshot,
-        render_portfolio_deck,
-    )
-    from src.nadobro.venue.nado_sync import get_cached_snapshot, mark_user_active
-
-    try:
-        user = get_user(telegram_id)
-        network = user.network_mode.value if user else None
-        mark_user_active(int(telegram_id))
-        cached = get_cached_snapshot(int(telegram_id), network)
-        if cached:
-            return render_portfolio_deck(cached)
-        _warm_portfolio_snapshot(telegram_id)
-        return render_portfolio_deck(
-            empty_portfolio_snapshot(telegram_id, network),
-            refreshing=True,
-        )
-    except Exception as e:
-        logger.warning("portfolio_deck_unavailable user=%s err=%s", telegram_id, e)
-        return localize_text(
-            "⚠️ Can't pull your portfolio right now\\. Give it a sec and tap again\\.",
-            get_active_language(),
-        ), home_card_kb()
-
-
-def _warm_portfolio_snapshot(telegram_id: int) -> None:
-    """Kick a venue snapshot off the tap path so the next Portfolio tap is cached."""
-
-    async def _job():
-        try:
-            from src.nadobro.handlers.portfolio_deck import snapshot_for_user
-
-            await snapshot_for_user(telegram_id, reason="ui")
-        except Exception as e:
-            logger.warning("portfolio snapshot warm failed user=%s: %s", telegram_id, e)
-
-    try:
-        asyncio.get_running_loop().create_task(_job())
-    except RuntimeError:
-        pass
-
-
 def _view_points_text(telegram_id: int):
     payload = get_points_dashboard(telegram_id, scope="week")
     return fmt_points_dashboard(payload), points_scope_kb()
@@ -348,14 +267,6 @@ async def resolve_home_view(callback_data: str, telegram_id: int):
         callback_data = "points:view"
     if callback_data == "nav:strategy_hub":
         return _view_strategy_text()
-    if callback_data == "portfolio:view":
-        return await _view_portfolio_text(telegram_id)
-    if callback_data == "pos:view":
-        return await run_blocking_sdk_capped(
-            _view_positions_text, telegram_id,
-            timeout_seconds=_DATA_VIEW_CEILING_SECONDS,
-            default=_refreshing_placeholder("⏳ Refreshing positions… tap again in a sec\\."),
-        )
     if callback_data == "points:view":
         return await run_blocking(_view_points_text, telegram_id)
     if callback_data == "refer:view":
@@ -367,11 +278,9 @@ async def resolve_home_view(callback_data: str, telegram_id: int):
 
 async def open_home_card_view_from_message(update, context: CallbackContext, telegram_id: int, callback_data: str):
     text, kb = await resolve_home_view(callback_data, telegram_id)
-    parse_mode = ParseMode.HTML if callback_data == "portfolio:view" else ParseMode.MARKDOWN_V2
     await _edit_or_send_card(
         update, context, text, kb,
         prefer_reply_to_message=True,
-        parse_mode=parse_mode,
     )
 
 

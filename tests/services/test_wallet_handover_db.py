@@ -90,7 +90,7 @@ def handover(monkeypatch):
         said[NEW].append(screen.plain)
         return SimpleNamespace(chat_id=NEW, message_id=7)
 
-    async def _no_figures(_uid):
+    async def _no_figures(_uid, _network):
         return {"balance": None, "positions": None, "updated_at": None}
 
     for name in ("show", "redraw", "send"):

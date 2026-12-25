@@ -14,7 +14,7 @@ install_test_stubs()
 
 from telegram.error import BadRequest  # noqa: E402
 
-from src.nadobro.handlers import callbacks, commands, messages, portfolio_deck  # noqa: E402
+from src.nadobro.handlers import callbacks, commands, messages  # noqa: E402
 from src.nadobro.handlers.taps import account, start  # noqa: E402
 from src.nadobro.models import database  # noqa: E402
 from src.nadobro.notify import alert_service  # noqa: E402
@@ -124,8 +124,7 @@ class World:
         mp.setattr(wallet_pending_flow, "decrypt_with_server_key", lambda raw: raw[::-1])
         mp.setattr(start, "encrypt_with_server_key", lambda raw: b"sealed:" + raw)
         mp.setattr("src.nadobro.users.audit_log.record_audit_event", lambda *_a, **_k: None)
-        for name in ("clear_text_trade_pending", "clear_text_close_all_pending"):
-            swap(mp, text_trade_pending, name, lambda _uid: True)
+        swap(mp, text_trade_pending, "clear_text_trade_pending", lambda _uid: True)
         swap(mp, text_trade_pending, "load_text_trade_pending", lambda _uid: None)
         swap(mp, strategy_pending_input, "clear_strategy_pending_input", lambda _uid: None)
         swap(mp, strategy_pending_input, "load_strategy_pending_input", lambda _uid: None)
@@ -137,7 +136,7 @@ class World:
         mp.setattr(copy_service, "get_user_copies", lambda _uid, network=None: list(self.copies))
         swap(mp, alert_service, "get_user_alerts", lambda _uid: list(self.alerts))
         swap(mp, nado_sync, "get_cached_snapshot", lambda _uid, network=None: self.snapshot)
-        mp.setattr(portfolio_deck, "snapshot_for_user", self._sync)
+        swap(mp, nado_sync, "sync_user", self._sync)
         mp.setattr(nado_client, "get_or_create_readonly_client", self._client)
         mp.setattr(network_switch, "switch_network", self._switch)
         swap(mp, wallet_handover, "detach_previous_accounts", lambda *_a: list(self.detached))

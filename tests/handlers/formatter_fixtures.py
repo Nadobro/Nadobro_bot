@@ -312,7 +312,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     # --- static cards (no inputs) ---
     ("alert_menu_intro", "fmt_alert_menu_intro", (), {}),
     ("alert_product_prompt", "fmt_alert_product_prompt", (), {}),
-    ("close_all_confirm", "fmt_close_all_confirm", (), {}),
     ("dashboard_home", "fmt_dashboard_home", (), {}),
     ("home_header", "fmt_home_header", (), {}),
     ("managed_agent_disabled", "fmt_managed_agent_disabled", (), {}),
@@ -327,10 +326,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("home_command_center__na", "fmt_home_command_center_card", ("mainnet", "N/A"), {}),
 
     # --- positions / portfolio ---
-    ("positions__empty", "fmt_positions", ([],), {}),
-    ("positions__empty_with_mode", "fmt_positions", ([],), {"mode_label": "🌐 MAINNET"}),
-    ("positions__two", "fmt_positions", ([POSITION_LONG, POSITION_SHORT],), {"prices": PRICES, "mode_label": "🌐 MAINNET"}),
-    ("positions__no_prices", "fmt_positions", ([POSITION_LONG],), {}),
     ("portfolio__populated", "fmt_portfolio", (STATS, [POSITION_LONG, POSITION_SHORT]), {"prices": PRICES, "open_orders": OPEN_ORDERS, "mode_label": "🌐 MAINNET"}),
     ("portfolio__empty", "fmt_portfolio", (STATS_EMPTY, []), {"mode_label": "🌐 MAINNET"}),
     ("analytics__populated", "fmt_analytics", (STATS,), {"mode_label": "🌐 MAINNET"}),

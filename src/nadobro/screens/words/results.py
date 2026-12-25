@@ -173,4 +173,6 @@ WORDS: dict[str, dict[str, str]] = {
     "Close this card": {"zh": "关闭这张卡片", "fr": "Fermer cette carte", "ar": "إغلاق هذه البطاقة", "ru": "Закрыть карточку", "ko": "이 카드 닫기"},
     "Close both sides": {"zh": "两边都平仓", "fr": "Fermer les deux", "ar": "إغلاق الجانبين", "ru": "Закрыть обе стороны", "ko": "양쪽 모두 닫기"},
     "Cancel its orders": {"zh": "撤销它的订单", "fr": "Annuler ses ordres", "ar": "إلغاء أوامره", "ru": "Отменить его ордера", "ko": "봇 주문 취소"},
+    "Started {opened}": {"zh": "启动于 {opened}", "fr": "Démarré {opened}", "ar": "بدأ {opened}", "ru": "Запущен {opened}", "ko": "시작 {opened}"},
+    "Started {opened}, stopped {closed}": {"zh": "启动于 {opened}，停止于 {closed}", "fr": "Démarré {opened}, arrêté {closed}", "ar": "بدأ {opened}، توقف {closed}", "ru": "Запущен {opened}, остановлен {closed}", "ko": "시작 {opened}, 중지 {closed}"},
 }

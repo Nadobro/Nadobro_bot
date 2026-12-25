@@ -14,6 +14,7 @@ from src.nadobro.handlers import copy_handler
 from src.nadobro.handlers.keyboards import copy_exits_kb
 from src.nadobro.trading import copy_service as cs
 
+_GET_USER_COPIES = cs.get_user_copies  # the rig has no copies; these tests read their own rows
 LANGS = ("en", "zh", "fr", "ar", "ru", "ko")
 
 
@@ -35,6 +36,7 @@ def copies(h, monkeypatch):  # noqa: F811
                 return True
         return False
 
+    monkeypatch.setattr(cs, "get_user_copies", _GET_USER_COPIES)
     monkeypatch.setattr(cs, "get_user_active_mirrors_v2", lambda u, network=None: [
         dict(r) for r in (h.row, h.other) if r["user_id"] == u and r["active"]])
     monkeypatch.setattr(cs, "get_copy_mirror", lambda i: dict(h.row if i == 5 else h.other))

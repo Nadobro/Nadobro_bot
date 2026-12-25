@@ -195,7 +195,7 @@ def plain(value) -> str:
 
 
 def short_digest(digest: Optional[str]) -> str:
-    """The part of an order digest that fits in a callback, as handlers/orders_view.py cuts it."""
+    """The part of an order digest that fits in a callback."""
     return (digest or "").lower().removeprefix("0x")[:16]
 
 

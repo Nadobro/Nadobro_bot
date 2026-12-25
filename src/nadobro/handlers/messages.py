@@ -13,7 +13,7 @@ from src.nadobro.users.user_service import (
     ensure_active_wallet_ready, get_user_nado_client,
 )
 from src.nadobro.trading.trade_service import execute_market_order, execute_limit_order
-from src.nadobro.trading.trade_service import close_position, close_all_positions, get_trade_analytics
+from src.nadobro.trading.trade_service import close_position, get_trade_analytics
 from src.nadobro.notify.alert_service import create_alert
 from src.nadobro.llm.conversation_intent import classify_conversation_intent
 from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_trading_bro_answer
@@ -23,9 +23,9 @@ from src.nadobro.users.onboarding_service import get_resume_step
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
 from src.nadobro.handlers.formatters import (
-    alert_target_text, escape_md, format_ai_response, fmt_positions, fmt_trade_preview, fmt_strategy_update,
-    order_failure_text, fmt_trade_result, fmt_portfolio, build_trade_preview_text,
-    fmt_alert_menu_intro, fmt_close_all_confirm, fmt_strategy_hub_intro,
+    alert_target_text, escape_md, format_ai_response, fmt_trade_preview, fmt_strategy_update,
+    order_failure_text, fmt_trade_result, fmt_portfolio, build_trade_preview_text, fmt_alert_menu_intro,
+    fmt_strategy_hub_intro,
     fmt_bro_answer_card, fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
@@ -33,8 +33,7 @@ from src.nadobro.handlers.keyboards import (
     trade_direction_kb, trade_order_type_kb, trade_product_reply_kb,
     trade_leverage_reply_kb, trade_size_reply_kb, trade_tpsl_kb,
     trade_tpsl_edit_kb, trade_confirm_reply_kb, SIZE_PRESETS,
-    strategy_hub_kb, positions_kb,
-    alerts_kb, close_product_kb, confirm_close_all_kb,
+    strategy_hub_kb, alerts_kb, close_product_kb,
     bro_answer_kb, referral_kb, back_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
@@ -44,8 +43,8 @@ from src.nadobro.handlers.trade_card import (
     handle_trade_card_text_input,
     is_trade_card_mode_enabled,
 )
+from src.nadobro.handlers.taps.portfolio import open_close_all, open_portfolio
 from src.nadobro.handlers.home_card import (
-    build_positions_view,
     open_home_card_view_from_message,
 )
 from src.nadobro.handlers.render_utils import plain_text_fallback
@@ -114,9 +113,7 @@ from src.nadobro.handlers.intent_handlers import (
     handle_pending_text_trade_confirmation,
     handle_position_management_intent,
     handle_trade_intent_message,
-    pending_expired,
 )
-from src.nadobro.trading.text_trade_pending import TEXT_CLOSE_ALL_PENDING_TTL_SECONDS
 from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
 from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
@@ -124,7 +121,6 @@ from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 logger = logging.getLogger(__name__)
 
 TRADE_FLOW_STEPS = ["direction", "order_type", "product", "leverage", "size", "limit_price", "tpsl", "confirm"]
-PENDING_TEXT_CLOSE_ALL_KEY = "pending_text_close_all"
 STREAM_DRAFT_MIN_CHARS = 24
 STREAM_DRAFT_MIN_SECONDS = 0.35
 
@@ -258,19 +254,6 @@ async def _execute_authorized_action(message, context, telegram_id: int, action_
         )
         if result.get("success"):
             msg = f"✅ Closed {escape_md(str(result.get('cancelled', 0)))} {escape_md(result.get('product', product))} position size\\."
-        else:
-            msg = order_failure_text(result, "❌ Close failed:")
-        await _reply_loc(message, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=persistent_menu_kb())
-        return bool(result.get("success")), str(result.get("error", ""))
-
-    if action_type == "close_all":
-        # SDK pool, not the misc pool the click path renders cards on.
-        result = await run_blocking_sdk(
-            close_all_positions, telegram_id, network=action_data.get("network"),
-        )
-        if result.get("success"):
-            products = ", ".join(result.get("products", []))
-            msg = f"✅ Closed total size {escape_md(str(result.get('cancelled', 0)))} across {escape_md(products)}\\."
         else:
             msg = order_failure_text(result, "❌ Close failed:")
         await _reply_loc(message, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=persistent_menu_kb())
@@ -531,9 +514,6 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await handle_pending_text_trade_confirmation(update, context, telegram_id, text):
         return
 
-    if await _handle_pending_text_close_all_confirmation(update, context, telegram_id, text):
-        return
-
     if await _handle_trade_flow_free_text(update, context, telegram_id, text):
         return
 
@@ -671,9 +651,12 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         )
         return
 
+    if callback_data in ("pos:view", "portfolio:view"):
+        clear_pending_user_state(context, telegram_id)
+        await open_portfolio(update, context, telegram_id)
+        return
+
     if is_trade_card_mode_enabled() and callback_data in (
-        "pos:view",
-        "portfolio:view",
         "points:view",
         "refer:view",
         "nav:strategy_hub",
@@ -727,50 +710,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
             fmt_strategy_hub_intro(),
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(strategy_hub_kb(), lang),
-        )
-        return
-
-    if callback_data == "pos:view":
-        await update.message.chat.send_action(ChatAction.TYPING)
-        with timed_metric("msg.positions.view"):
-            msg, reply_markup = await run_blocking(build_positions_view, telegram_id)
-        await _reply_loc(update.message, 
-            msg,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(reply_markup, lang),
-        )
-        return
-
-    if callback_data == "portfolio:view":
-        await update.message.chat.send_action(ChatAction.TYPING)
-        with timed_metric("msg.portfolio.view"):
-            from src.nadobro.handlers.portfolio_deck import render_portfolio_deck
-            from src.nadobro.venue.nado_sync import get_cached_snapshot, mark_user_active
-
-            try:
-                user = get_user(telegram_id)
-                network = user.network_mode.value if user else None
-                mark_user_active(int(telegram_id))
-                cached = get_cached_snapshot(int(telegram_id), network)
-                if cached:
-                    msg, reply_markup = render_portfolio_deck(cached)
-                else:
-                    from src.nadobro.handlers.home_card import _warm_portfolio_snapshot
-                    from src.nadobro.handlers.portfolio_deck import empty_portfolio_snapshot
-
-                    _warm_portfolio_snapshot(telegram_id)
-                    msg, reply_markup = render_portfolio_deck(
-                        empty_portfolio_snapshot(telegram_id, network),
-                        refreshing=True,
-                    )
-            except Exception as e:
-                logging.getLogger(__name__).warning("message_portfolio_deck_failed user=%s err=%s", telegram_id, e)
-                msg, reply_markup = "⚠️ Portfolio refresh is temporarily unavailable. Try again shortly.", persistent_menu_kb()
-        await _reply_loc(
-            update.message,
-            msg,
-            parse_mode=ParseMode.HTML,
-            reply_markup=localize_markup(reply_markup, lang),
         )
         return
 
@@ -2186,61 +2125,6 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
     return True
 
 
-async def _handle_pending_text_close_all_confirmation(update, context, telegram_id, text):
-    pending = context.user_data.get(PENDING_TEXT_CLOSE_ALL_KEY)
-    if not pending:
-        return False
-
-    normalized = (text or "").strip().lower()
-    confirm_words = ("confirm", "yes", "y", "execute", "close all")
-    if isinstance(pending, dict) and pending_expired(pending, TEXT_CLOSE_ALL_PENDING_TTL_SECONDS):
-        context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
-        if normalized not in confirm_words or normalized == "close all":
-            return False  # nothing is pending any more: "close all" asks afresh
-        await _reply_loc(update.message,
-            "⌛ That close\\-all request expired\\. Nothing was sent\\. Send it again if you still want it\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return True
-    if normalized in ("cancel", "no", "n", "abort"):
-        context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
-        await _reply_loc(update.message, 
-            "❌ Close\\-all request cancelled\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return True
-
-    # PREVIEW-NETWORK-BIND: the prompt is bound to the network it was shown on.
-    # A legacy flag (``True``, no stamp) or another network now: fail closed.
-    built = pending.get("network") if isinstance(pending, dict) else None
-    current = await active_network(telegram_id)
-    if not same_network(built, current):
-        context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
-        await refuse_message(
-            update.message,
-            kind="text_close_all",
-            built=built,
-            current=current,
-            telegram_id=telegram_id,
-            reply_markup=persistent_menu_kb(),
-        )
-        return True
-
-    if normalized not in confirm_words:
-        await _reply_loc(update.message, 
-            "Type `confirm` to close all positions or `cancel` to discard\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=confirm_close_all_kb(network=built),
-        )
-        return True
-
-    context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
-    await execute_action_directly(update, context, telegram_id, {"type": "close_all", "network": built})
-    return True
-
-
 async def _handle_interaction_intent_message(update, context, telegram_id, text):
     user = get_user(telegram_id)
     network = user.network_mode.value if user else "mainnet"
@@ -2265,13 +2149,7 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
         return True
 
     if action == "close_all":
-        # Bound to the network this prompt was built on (PREVIEW-NETWORK-BIND).
-        context.user_data[PENDING_TEXT_CLOSE_ALL_KEY] = {"network": network, "_ts": time.time()}
-        await _reply_loc(update.message, 
-            fmt_close_all_confirm() + "\n\nType `confirm` to execute or `cancel` to discard\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=confirm_close_all_kb(network=network),
-        )
+        await open_close_all(update, context, telegram_id)
         return True
 
     if action == "close_product":

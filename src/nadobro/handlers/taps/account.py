@@ -160,8 +160,8 @@ def _free_to_use(telegram_id: int, network: str):
 
 async def wallet(t: Tap) -> None:
     from src.nadobro.handlers.callbacks import interaction_seq
-    from src.nadobro.handlers.portfolio_deck import snapshot_for_user
     from src.nadobro.handlers.taps import start
+    from src.nadobro.venue.nado_sync import sync_user
 
     user = await run_blocking_db(get_user, t.telegram_id)
     network, address = network_of(user), linked_address(user)
@@ -174,7 +174,7 @@ async def wallet(t: Tap) -> None:
         key_ok, _ = await asyncio.gather(
             run_blocking_sdk_capped(read_signer_registration, t.telegram_id, address, user.linked_signer_address,
                                     network, timeout_seconds=WALLET_CHECK_SECONDS, default=None),
-            snapshot_for_user(t.telegram_id, reason="ui"), return_exceptions=True)
+            sync_user(t.telegram_id, network=network, reason="ui", max_age_ms=2000), return_exceptions=True)
         return pf.wallet(network=network, address=address, free=_free_to_use(t.telegram_id, network),
                          key_ok=key_ok if isinstance(key_ok, bool) else None)
 

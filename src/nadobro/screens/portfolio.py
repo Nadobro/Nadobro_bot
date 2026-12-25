@@ -160,7 +160,8 @@ def _cancel_action(order: Order, network: str) -> str:
 # ── small pieces ────────────────────────────────────────────────
 
 def _bot(name: str) -> str:
-    return {"Volume": word("Volume"), "Copy trading": word("Copy trading")}.get(name, name)
+    return {"Volume": word("Volume"), "Copy trading": word("Copy trading"),
+            "Your plan": word("Your plan")}.get(name, name)
 
 
 def _named(market: str, side: str) -> Union[Html, str]:
@@ -284,6 +285,11 @@ def portfolio(*, network: str, total: Optional[Number], free: Optional[Number],
     )
 
 
+def no_account(*, network: str) -> Screen:
+    return Screen(say("**No Nado account is connected** · {network}", network=kit.network_name(network)),
+                  keyboard([button("Connect my Nado account", WALLET, BLUE)], [button("Home", HOME)]))
+
+
 # ── open orders ─────────────────────────────────────────────────
 
 def _order_line(number: int, o: Order) -> Html:
@@ -300,10 +306,11 @@ def _order_line(number: int, o: Order) -> Html:
             say("{number}  Sell **{order_size}** at **{order_price}**", **v))
 
 
-def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0, bot: str = "",
-           bot_orders: int = 0, cancel_unconfirmed: bool = False, updated: Optional[float] = None) -> Screen:
-    """The user's own orders. Those of a running bot are only counted: cancelled one by one,
-    the bot would place them again."""
+def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0,
+           others: Sequence[tuple[str, int]] = (), cancel_unconfirmed: bool = False,
+           updated: Optional[float] = None) -> Screen:
+    """The user's own orders. ``others``: (name, orders) of a running bot, copy or plan. Those are
+    only counted: cancelled one by one, the bot would place them again."""
     name = kit.network_name(network)
     found = list(orders or ())
     last_page = max(0, (len(found) - 1) // ORDERS_SHOWN)
@@ -323,8 +330,8 @@ def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0, bo
             quote(*(_order_line(n, o) for n, o in visible)) if visible else None,
             say("An order you place at your own price waits here until the market reaches it.")
             if orders is not None and not found else None,
-            say("{bot_name} has its own orders: {count}. They are cancelled when you stop it.",
-                bot_name=_bot(bot), count=bot_orders) if bot and bot_orders else None,
+            block(*(say("{bot_name} has its own orders: {count}. They are cancelled when you stop it.",
+                        bot_name=_bot(owner), count=count) for owner, count in others)) if others else None,
             None if orders is None else kit.updated(updated),
         ),
         keyboard(
@@ -339,7 +346,8 @@ def orders(*, network: str, orders: Optional[Sequence[Order]], page: int = 0, bo
     )
 
 
-def cancel_all(*, network: str, orders: Sequence[Order], bot: str = "", updated: Optional[float] = None) -> Screen:
+def cancel_all(*, network: str, orders: Sequence[Order], others: Sequence[str] = (),
+               updated: Optional[float] = None) -> Screen:
     if not orders:  # the last one filled or was cancelled since the button was drawn
         return Screen(say("**You have no open orders** · {network}", network=kit.network_name(network)),
                       keyboard([button("Trade", TRADE, BLUE)], [button("Back", PORTFOLIO)]))
@@ -350,7 +358,7 @@ def cancel_all(*, network: str, orders: Sequence[Order], bot: str = "", updated:
             quote(say("Orders  **{count}**", count=len(orders)),
                   say("Stop losses among them  **{count}**", count=stops) if stops else None),
             say("Your positions stay open, without those stop losses.") if stops else say("Your positions stay open."),
-            say("{bot_name} keeps its own orders.", bot_name=_bot(bot)) if bot else None,
+            block(*(say("{bot_name} keeps its own orders.", bot_name=_bot(b)) for b in others)) if others else None,
             kit.updated(updated),
         ),
         keyboard([button("Cancel them all", f"x:pf:cancelall:{net(network)}:{order_code(orders)}", RED)],
@@ -358,7 +366,17 @@ def cancel_all(*, network: str, orders: Sequence[Order], bot: str = "", updated:
     )
 
 
+def cancelling(*, network: str) -> Screen:
+    return Screen(block(say("**Cancelling your orders** · {network}", network=kit.network_name(network)),
+                        say("🟡 In progress")), keyboard([button("Home", HOME)]))
+
+
 # ── history ─────────────────────────────────────────────────────
+
+def no_card(*, network: str) -> Screen:
+    return Screen(say("**This result card is not available** · {network}", network=kit.network_name(network)),
+                  keyboard([button("History", HISTORY), button("Home", HOME)]))
+
 
 def _history_line(number: int, item: Closed, bots: bool) -> Html:
     v = {"number": number, "trade": _named(item.name, item.side), "result": kit.signed(item.result)}
@@ -422,9 +440,11 @@ def history(*, network: str, items: Optional[Sequence[Closed]], result: Optional
 # ── close all ───────────────────────────────────────────────────
 
 def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Optional[Sequence[Bot]],
-              plans: int = 0, updated: Optional[float] = None, stale_since: Optional[float] = None) -> Screen:
+              plans: int = 0, complete: bool = True, updated: Optional[float] = None,
+              stale_since: Optional[float] = None) -> Screen:
+    """``complete`` False: Nado did not answer, so ``positions`` are the last known ones."""
     name = kit.network_name(network)
-    unknown = positions is None or bots is None
+    unknown = positions is None or bots is None or not complete
     if not unknown and not positions and not bots and not plans:
         return Screen(
             say("**There is nothing to close** · {network}", network=name),
@@ -444,6 +464,7 @@ def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Op
     if plans:
         lines.append(say("Cancels plans  **{count}**", count=plans))
     lines.append(say("Also cancels  all open orders"))
+    code = "unknown" if unknown else open_code(positions, bots, plans)
     return Screen(
         text_page(
             block(say("**Close all your positions?** · {network}", network=name), _waiting(stale_since)),
@@ -453,7 +474,7 @@ def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Op
             say("It closes at the market price. Coins you hold on spot are not sold."),
             None if unknown or stale_since is not None else kit.updated(updated),
         ),
-        keyboard([button("Close all now", f"x:pf:closeall:{net(network)}:{open_code(positions, bots, plans)}", RED)],
+        keyboard([button("Close all now", f"x:pf:closeall:{net(network)}:{code}", RED)],
                  [button("Keep them", PORTFOLIO)]),
     )
 

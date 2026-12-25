@@ -327,7 +327,7 @@ async def _ask_key(t: Tap, network: str, key: dict, shown) -> None:
     if (await run_blocking_db(get_user_bot_state, t.telegram_id, network)).get("running"):
         await _home(t)  # the same wallet with a new key, and its bot never stopped
     else:
-        await _draw(t, screens.home_idle(network=network, just_connected=address, **await _first_figures(t.telegram_id)),
+        await _draw(t, screens.home_idle(network=network, just_connected=address, **await _first_figures(t.telegram_id, network)),
                     shown)
     if not removed:
         await show.send(shown, screens.key_left_in_chat())
@@ -346,11 +346,11 @@ def _save(telegram_id: int, key: dict) -> None:
     clear_wallet_pending_flow(telegram_id)
 
 
-async def _first_figures(telegram_id: int) -> dict:
+async def _first_figures(telegram_id: int, network: str) -> dict:
     """Balance and positions of the account just connected. None where Nado has not answered."""
-    from src.nadobro.handlers.portfolio_deck import snapshot_for_user
+    from src.nadobro.venue.nado_sync import sync_user
 
-    sync = fire_and_forget(snapshot_for_user(telegram_id, reason="ui"), name="first-figures")
+    sync = fire_and_forget(sync_user(telegram_id, network=network, reason="ui"), name="first-figures")
     done, _ = await asyncio.wait({sync}, timeout=FIRST_FIGURES_SECONDS)
     snapshot = sync.result() if done and not sync.exception() else {}
     if not snapshot or snapshot.get("stale") or snapshot.get("positions_unknown") or not snapshot.get("summary"):

@@ -8,7 +8,6 @@ from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.formatters import (
     escape_md, fmt_alert_menu_intro, fmt_alert_product_prompt, fmt_alert_target_prompt,
-    fmt_close_all_confirm, fmt_positions,
     fmt_trade_preview, fmt_trade_result,
     fmt_alerts, fmt_portfolio,
     fmt_price, fmt_points_dashboard,
@@ -17,12 +16,10 @@ from src.nadobro.handlers.formatters import (
 )
 from src.nadobro.handlers.keyboards import (
     persistent_menu_kb, trade_product_kb, trade_size_kb, trade_leverage_kb,
-    trade_confirm_kb, positions_kb, alerts_kb,
-    alert_product_kb, alert_condition_kb, alert_delete_kb,
-    close_product_kb, confirm_close_all_kb, back_kb,
-    strategy_hub_kb, strategy_action_kb, strategy_product_picker_kb,
+    trade_confirm_kb, alerts_kb, alert_product_kb, alert_condition_kb, alert_delete_kb, close_product_kb,
+    back_kb, strategy_hub_kb, strategy_action_kb, strategy_product_picker_kb,
     referral_kb,
-    home_card_kb, status_kb, portfolio_analytics_kb,
+    home_card_kb, status_kb,
     copy_hub_kb, copy_trader_preview_kb, copy_budget_kb, copy_risk_kb,
     copy_leverage_kb, copy_confirm_kb, copy_dashboard_kb, copy_admin_menu_kb,
 )
@@ -33,14 +30,13 @@ from src.nadobro.handlers.trade_card import handle_trade_card_callback, open_tra
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.home_card import (
     build_home_card_text_async,
-    build_positions_view,
 )
 from src.nadobro.handlers.commands import build_status_dashboard_parts
 from src.nadobro.handlers.state_reset import (
     clear_pending_user_state, leave_strategy_prompt,
     leave_typed_confirms, leave_typed_prompts,
 )
-from src.nadobro.handlers.network_guard import active_network, network_of, refuse_query, same_network, unbind_cb
+from src.nadobro.handlers.network_guard import active_network, refuse_query, same_network, unbind_cb
 from src.nadobro.users.user_service import (
     get_or_create_user, get_user_nado_client, get_user_readonly_client,
     get_user, ensure_active_wallet_ready,
@@ -83,9 +79,8 @@ from src.nadobro.core.async_utils import (
     fire_and_forget,
     run_blocking,
     run_blocking_sdk,
-    run_blocking_sdk_capped,
 )
-from src.nadobro.core.perf import timed_metric, log_slow
+from src.nadobro.core.perf import log_slow
 from src.nadobro.trading.trading_readiness import check_trading_readiness
 
 logger = logging.getLogger(__name__)
@@ -477,25 +472,7 @@ async def _handle_trade(query, data, telegram_id, context):
             reply_markup=close_product_kb(network=network),
         )
     elif action == "close_all":
-        # An opener: its confirm is bound to the network the opener carries,
-        # never to the one read here. Nothing renders this button any more
-        # (it only survives on old messages), so an untagged one fails closed.
-        if not same_network(built_network, network_of(user)):
-            await refuse_query(
-                query,
-                kind="close_all_open",
-                built=built_network,
-                current=network_of(user),
-                telegram_id=telegram_id,
-                reply_markup=back_kb(),
-            )
-            return
-        await _edit_loc(query, 
-            "⚠️ *Close All Positions*\n\nAre you sure you want to close ALL open orders?",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=confirm_close_all_kb(network=built_network),
-        )
-
+        await _close_all_review(query, telegram_id, context, built_network)
 
 
 async def _handle_product(query, data, telegram_id, context):
@@ -700,22 +677,7 @@ async def _handle_positions(query, data, telegram_id, context):
     action = parts[1] if len(parts) > 1 else "view"
 
     if action == "view":
-        # CLICK-PATH-BLOCKING fix: build_positions_view makes two venue reads
-        # (get_all_positions + get_all_market_prices). Route it to the SDK pool
-        # with a wall-clock cap (matching the reply-keyboard path's
-        # resolve_home_view) so it never queues behind strategy-cycle reads on
-        # the shared 8-worker MISC pool and never makes a tap wait ~30s.
-        with timed_metric("cb.positions.view"):
-            msg, reply_markup = await run_blocking_sdk_capped(
-                build_positions_view, telegram_id,
-                timeout_seconds=6.0,
-                default=("⏳ Refreshing positions… tap again in a sec\\.", back_kb()),
-            )
-        await _edit_loc(query,
-            msg,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=reply_markup,
-        )
+        await _handle_portfolio(query, "portfolio:view", telegram_id)
 
     elif action == "close" and len(parts) >= 3:
         product = parts[2]
@@ -737,47 +699,9 @@ async def _handle_positions(query, data, telegram_id, context):
             "type": "close_position", "product": product, "network": built_network,
         })
 
-    elif action == "close_all":
-        # The opener carries the network of the positions card it was on; the
-        # confirm is bound to that network, never re-read here, so a stale card
-        # can't open a close-all on the network the user switched to since. An
-        # untagged (legacy) opener fails closed.
-        current_network = await active_network(telegram_id)
-        if not same_network(built_network, current_network):
-            await refuse_query(
-                query,
-                kind="close_all_open",
-                built=built_network,
-                current=current_network,
-                telegram_id=telegram_id,
-                reply_markup=back_kb(),
-            )
-            return
-        await _edit_loc(query, 
-            fmt_close_all_confirm(),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=confirm_close_all_kb(network=built_network),
-        )
-
-    elif action == "confirm_close_all":
-        # Whatever happens next, this prompt is answered: disarm the typed
-        # "confirm" armed by the same close-all prompt, so a later "yes" can't
-        # close the account a second time.
-        from src.nadobro.handlers.messages import PENDING_TEXT_CLOSE_ALL_KEY, execute_action_directly
-
-        context.user_data.pop(PENDING_TEXT_CLOSE_ALL_KEY, None)
-        current_network = await active_network(telegram_id)
-        if not same_network(built_network, current_network):
-            await refuse_query(
-                query,
-                kind="close_all",
-                built=built_network,
-                current=current_network,
-                telegram_id=telegram_id,
-                reply_markup=back_kb(),
-            )
-            return
-        await execute_action_directly(query, context, telegram_id, {"type": "close_all", "network": built_network})
+    elif action in ("close_all", "confirm_close_all"):
+        # "confirm" was the yes of the old question, which did not list what it closes.
+        await _close_all_review(query, telegram_id, context, built_network)
 
     elif action == "confirm_text_close":
         from src.nadobro.handlers.intent_handlers import (
@@ -807,6 +731,13 @@ async def _handle_positions(query, data, telegram_id, context):
             query, "✖️ Close cancelled\\. Nothing was sent\\.",
             parse_mode=ParseMode.MARKDOWN_V2, reply_markup=back_kb(),
         )
+
+
+async def _close_all_review(query, telegram_id, context, built_network):
+    from src.nadobro.handlers.taps import portfolio, router
+
+    await portfolio.close_all_review(
+        router.Tap(int(telegram_id), context, "pf", (), query, query.message), built_network)
 
 
 async def _handle_portfolio(query, data, telegram_id):

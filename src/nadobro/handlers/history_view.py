@@ -1,80 +1,12 @@
-"""History tab — every trade on the account, from the venue's own ledger.
-
-A "trade" is a venue POSITION WINDOW (archive ``positions``): one open->close
-cycle on a product with the venue's volume-weighted entry/exit, fees and
-realized PnL — for EVERY source (strategy sessions, copy, desk, and trades made
-on the Nado app). Windows are synced into ``venue_positions`` by the portfolio
-sync and attributed to the strategy session that OPENED them.
-
-Why not the bot's own reconstruction: the old tab paired fills FIFO / listed
-the bot's ``positions`` rows, which drifted (a Sep-2026 row showed a BTC entry
-at $105k that never traded) and hid strategy trades. The venue record is the
-truth; this tab only renders it.
-"""
+"""The lines of one trade in the list of a bot run (``performance_view``). A trade is a venue
+position window: one open to close cycle, with the entry, exit, fees and PnL that Nado reports."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-
-from src.nadobro.utils.visual import b, divider, esc, money, pnl_dot, price_text, signed_money
-from src.nadobro.handlers import ui
-
-PAGE_SIZE = 5
-_FETCH_LIMIT = 200
-
-
-def render_history_view(
-    snapshot: dict[str, Any],
-    page: int = 0,
-    page_size: int = PAGE_SIZE,
-) -> tuple[str, InlineKeyboardMarkup]:
-    """Render the History tab: all venue position windows, newest first."""
-    from src.nadobro.models.database import get_venue_positions
-
-    network = str(snapshot.get("network") or "mainnet")
-    user_id = int(snapshot.get("user_id") or 0)
-    try:
-        rows = get_venue_positions(user_id, network, limit=_FETCH_LIMIT) if user_id else []
-    except Exception:
-        rows = []
-
-    total_pages = max(1, (len(rows) + page_size - 1) // page_size)
-    page = max(0, min(page, total_pages - 1))
-    visible = rows[page * page_size:(page + 1) * page_size]
-
-    lines = [
-        f"📜 <b>Trade History</b> · {esc(network.upper())} · page {page + 1}/{total_pages}",
-        "Every trade on your account, from Nado's own records",
-        divider(),
-    ]
-    kb_rows: list[list[InlineKeyboardButton]] = []
-    for idx, row in enumerate(visible, start=page * page_size + 1):
-        body = window_lines(row, network)
-        lines.append(f"{idx}. {body[0]}")
-        lines.extend(body[1:])
-        lines.append("")
-        share = window_share_callback(row)
-        if share:
-            kb_rows.append([InlineKeyboardButton(f"📤 Share PnL · #{idx}", callback_data=share)])
-    if not visible:
-        # F-06: the first screen a new user lands on must not be a dead end.
-        lines.append("No trades yet.")
-        lines.append("Your trades land here once you've opened and closed a position.")
-        kb_rows.append([InlineKeyboardButton("🤖 Make your first trade", callback_data="card:trade:start")])
-
-    nav: list[InlineKeyboardButton] = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(ui.NAV_NEWER, callback_data=f"portfolio:history:{page - 1}"))
-    if page + 1 < total_pages:
-        nav.append(InlineKeyboardButton(ui.NAV_OLDER, callback_data=f"portfolio:history:{page + 1}"))
-    if nav:
-        kb_rows.append(nav)
-    kb_rows.append([InlineKeyboardButton("📈 Performance", callback_data="portfolio:performance")])
-    kb_rows.append([InlineKeyboardButton(ui.nav_back_to("Portfolio"), callback_data="portfolio:view")])
-    return "\n".join(lines)[:3500], InlineKeyboardMarkup(kb_rows)
+from src.nadobro.utils.visual import b, esc, money, pnl_dot, price_text, signed_money
 
 
 def window_lines(row: dict[str, Any], network: str) -> list[str]:

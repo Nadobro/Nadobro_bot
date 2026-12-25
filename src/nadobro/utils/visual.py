@@ -1,7 +1,5 @@
 import html as _html
-from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Optional
 
 DIVIDER = "──────────────────"
 
@@ -122,76 +120,3 @@ def price_text(value, *, exact: bool = False) -> str:
     text = f"{_quantize(amount, decimals):,.{decimals}f}"
     whole, _, fraction = text.partition(".")
     return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}"
-
-
-def time_ago(ts: datetime) -> str:
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    delta = datetime.now(timezone.utc) - ts.astimezone(timezone.utc)
-    seconds = max(0, int(delta.total_seconds()))
-    if seconds < 5:
-        return "just now"
-    if seconds < 60:
-        return f"{seconds}s ago"
-    minutes = seconds // 60
-    if minutes < 60:
-        return f"{minutes}m ago"
-    hours = minutes // 60
-    if hours < 24:
-        return f"{hours}h ago"
-    return f"{hours // 24}d ago"
-
-
-def stale_banner(last_sync: datetime, threshold_s: int) -> Optional[str]:
-    if last_sync.tzinfo is None:
-        last_sync = last_sync.replace(tzinfo=timezone.utc)
-    age_s = (datetime.now(timezone.utc) - last_sync.astimezone(timezone.utc)).total_seconds()
-    if age_s <= int(threshold_s):
-        return None
-    return f"⚠ Stale · last sync {time_ago(last_sync)}"
-
-
-def freshness_line(
-    last_sync: Optional[datetime],
-    *,
-    threshold_s: int,
-    refreshing: bool = False,
-    degraded: bool = False,
-    cached_reason: Optional[str] = None,
-) -> str:
-    """The one-line freshness declaration for a data card backed by a sync clock.
-
-    The freshness contract (Phase 3): a card never presents a number as live
-    when it is cached or degraded. This is the shared implementation of the
-    four states ``render_portfolio_deck`` pioneered, lifted here (a leaf, beside
-    its only dependencies ``time_ago``/``stale_banner``, with no config or
-    feature-flag import) so any renderer — MarkdownV2 or HTML — can reach it.
-
-    Returns PLAIN text (no markup); MarkdownV2 callers escape it as usual. The
-    caller computes ``threshold_s`` from its own feature flags so this stays a
-    pure leaf.
-
-    - ``refreshing`` — a cached view is shown while a background sync lands.
-    - ``degraded`` — the last refresh ATTEMPT failed; don't claim "Live", say
-      what the user is actually looking at.
-    - otherwise: stale (past threshold) → a stale banner; fresh → live + age.
-
-    The glyphs and wording are byte-for-byte what the deck shipped, because the
-    deck is only partially test-pinned and not in the formatter snapshot; the
-    ⚠️ in the degraded/never states carries U+FE0F, the bare ⚠ in the stale
-    banner does not — both preserved deliberately.
-    """
-    if refreshing:
-        return f"🔄 Refreshing · showing {time_ago(last_sync) if last_sync else 'cached'} data"
-    if degraded:
-        return f"⚠️ Sync issue · showing {time_ago(last_sync) if last_sync else 'cached'} data"
-    if cached_reason:
-        # The refresh ran but the venue would not answer (budget-denied / down)
-        # and the figures came from cache: say so, with the age of what is shown.
-        return f"🕔 Cached · {cached_reason} · showing {time_ago(last_sync) if last_sync else 'cached'} data"
-    if last_sync is None:
-        return "⚠️ Never synced"
-    stale = stale_banner(last_sync, threshold_s)
-    if stale:
-        return stale
-    return f"🟢 Live · synced {time_ago(last_sync)}"

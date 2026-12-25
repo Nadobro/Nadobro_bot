@@ -129,7 +129,6 @@ def test_a_failed_clear_is_tried_again_at_the_next_tap(monkeypatch):
         return answers.pop(0)
 
     monkeypatch.setattr(sr, "clear_text_trade_pending", _clear)
-    monkeypatch.setattr(sr, "clear_text_close_all_pending", lambda _u: True)
     ctx = NS(user_data={})
 
     async def go():

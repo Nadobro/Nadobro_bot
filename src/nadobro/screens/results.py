@@ -80,6 +80,13 @@ def _run(strategy: str, coin: str) -> str:
     return say("{asset} spot", asset=coin) if strategy == "vol" else f"{coin} {_RUNS[strategy]}"
 
 
+def run_title(strategy: str, coin: str) -> str:
+    """The name of a finished run, also of a kind that Nadobro no longer has."""
+    if strategy in _RUNS or strategy == "vol":
+        return _run(strategy, coin)
+    return f"{coin} {word('Copy trading') if strategy == 'copy' else strategy.replace('_', ' ').title()}"
+
+
 def _dot(dot: str, line: str) -> Html:
     return Html(f"{dot} {line}")
 
@@ -327,6 +334,19 @@ def history_card(*, coin: str, side: str, network: str, before_fees, fees, opene
         keyboard([button("Newer", _card(newer)) if newer is not None else None,
                   button("Older", _card(older)) if older is not None else None],
                  [button("Close this card", HIDE)]),
+    )
+
+
+def run_card(*, strategy: str, coin: str, network: str, run: int, before_fees, fees, started_at, stopped_at, now,
+             ended: Optional[str] = None) -> Screen:
+    """A bot run opened from History. ``ended`` None: it still runs, or its ending has no wording."""
+    when = clock if started_at is not None and now - started_at < _DAY else _dated
+    return Screen(
+        block(_headline(before_fees, fees, run_title(strategy, coin)), _ended(ended, strategy) if ended else None,
+              say("Started {opened}", opened=when(started_at)) if stopped_at is None else
+              say("Started {opened}, stopped {closed}", opened=when(started_at), closed=when(stopped_at)),
+              _testnet(network)),
+        keyboard([button("Trades", _trades(run))], [button("Close this card", HIDE)]),
     )
 
 

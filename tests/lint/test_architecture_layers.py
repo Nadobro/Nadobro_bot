@@ -72,6 +72,7 @@ ALLOWED_EDGES = {
     ("notify", "models"),
     ("notify", "users"),
     ("notify", "utils"),
+    ("portfolio", "core"),       # close all runs its blocking steps on the shared pools
     ("portfolio", "db"),
     ("portfolio", "engine"),
     ("portfolio", "trading"),

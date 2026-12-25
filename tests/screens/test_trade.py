@@ -304,11 +304,9 @@ _Updated 14:20_"""
 
 
 def test_the_cancel_button_is_the_one_the_orders_list_uses():
-    from src.nadobro.handlers.orders_view import cancel_callback_for
-
     digest = "0x" + "AB" * 32
     assert actions(trade.order_placed(LIMIT, digest=digest))["Cancel order"] == \
-        cancel_callback_for({"digest": digest}, 0, network="mainnet")
+        "portfolio:cancel_order:d:" + "ab" * 8 + ":mainnet"
     assert "Cancel order" not in actions(trade.order_placed(LIMIT, digest=None))
 
 

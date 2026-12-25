@@ -39,13 +39,3 @@ def test_a_translation_keeps_every_placeholder(lang):
             assert set(re.findall(r"\{\w*\}", entry[lang])) == set(re.findall(r"\{\w*\}", key)), key
 
 
-@pytest.mark.parametrize("lang", ("en",) + LANGS)
-@pytest.mark.parametrize("position", [
-    {"unrealized_pnl": 1.2, "liquidation_price": 90000.0}, {},
-])
-def test_the_positions_card_renders(lang, position):
-    p = {"product_name": "BTC-PERP", "side": "LONG", "amount": 0.01, "price": 95000.0, **position}
-    with i18n.language_context(lang):
-        text = i18n.localize_text(
-            formatters.fmt_positions([p, p], prices={"BTC": {"mid": 95100.0}}, mode_label="MAINNET"), lang)
-    assert not find_problems(text)

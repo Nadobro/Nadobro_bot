@@ -148,7 +148,7 @@ def test_a_slow_nado_does_not_hold_the_tap(w, monkeypatch):
         await release.wait()
         return {}
 
-    monkeypatch.setattr("src.nadobro.handlers.portfolio_deck.snapshot_for_user", slow)
+    monkeypatch.setattr("src.nadobro.venue.nado_sync.sync_user", slow)
     monkeypatch.setattr(account, "WALLET_WAIT_SECONDS", 0.01)
     real = account.show.redraw
 

@@ -678,13 +678,18 @@ async def sync_user(
                     "network=%s — keeping the last known list, skipping the stale sweep",
                     user_id, network,
                 )
-                orders = list(prior.get("open_orders") or [])
+                orders = [o for o in prior.get("open_orders") or [] if not o.get("is_trigger")]
+            # The trigger service is read on its own, and may refuse on its own.
+            trigger_orders_unknown = trigger_orders is None
+            if trigger_orders_unknown:
+                trigger_orders = [o for o in prior.get("open_orders") or [] if o.get("is_trigger")]
             # Freshness (2026-09-02, F6): figures the venue would not serve this
             # round — a balance the client served from Redis (budget-denied /
             # failed) or an unknown open-orders book — must not be stamped
             # "synced now"; the deck says "Cached · venue throttled" instead.
             balance_cached = isinstance(balance, dict) and bool(balance.get("_cached"))
-            venue_throttled = bool(balance_cached or open_orders_unknown or summary_throttled)
+            venue_throttled = bool(
+                balance_cached or open_orders_unknown or trigger_orders_unknown or summary_throttled)
 
             # Venue position windows (archive ``positions``): the venue's own
             # per-position ledger behind Realized PnL, History and per-session
@@ -763,6 +768,7 @@ async def sync_user(
                 "positions_unknown": summary_throttled,
                 "open_orders": all_orders,
                 "open_orders_unknown": open_orders_unknown,
+                "trigger_orders_unknown": trigger_orders_unknown,
                 "open_orders_scope": open_orders_scope,
                 "venue_positions": venue_windows,
                 "heavy_pass": bool(need_heavy),

@@ -51,6 +51,7 @@ import logging
 import sys
 import time
 import traceback
+from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -68,21 +69,21 @@ from src.nadobro.handlers import (  # noqa: E402
     intent_handlers,
     messages,
     network_guard,
-    portfolio_deck,
-    portfolio_handler,
     strategy_handler,
     trade_card,
     vault_handler,  # noqa: F401
 )
 from src.nadobro.handlers.keyboards import SIZE_PRESETS, trade_card_cb  # noqa: E402
 from src.nadobro.models.database import UserRow  # noqa: E402
+from src.nadobro.notify import alert_service  # noqa: E402
+from src.nadobro.portfolio import ledger, open_now  # noqa: E402
 from src.nadobro.quant.vol_fee_estimator import estimate_vol_fees  # noqa: E402
 from src.nadobro.strategy import bot_runtime, network_switch, strategy_pending_input  # noqa: E402
-from src.nadobro.notify import alert_service  # noqa: E402
 from src.nadobro.trading import (  # noqa: E402
     copy_discovery,
     copy_service,
     desk_store,
+    order_intents,
     stop_loss_service,
     text_trade_pending,
     trade_service,
@@ -234,20 +235,26 @@ class _SigningClient:
     """What ``get_user_nado_client`` hands out. Every venue call is recorded
     along with the network the client was built for."""
 
-    def __init__(self, venue: Venue, network: str) -> None:
+    def __init__(self, venue: Venue, network: str, orders: dict) -> None:
         self._venue = venue
         self.network = network
+        self._orders = orders
+
+    def _cancelled(self, digests) -> None:
+        self._orders[self.network] = [o for o in self._orders[self.network] if o["digest"] not in digests]
 
     async def cancel_orders(self, product_id=None, digests=None, **_k):
         self._venue.calls.append(
             ("cancel_orders", (), {"network": self.network, "product_id": product_id, "digests": list(digests or [])})
         )
+        self._cancelled(digests)
         return {"success": True}
 
     async def cancel_trigger_orders(self, product_id=None, digests=None, **_k):
         self._venue.calls.append(
             ("cancel_trigger_orders", (), {"network": self.network, "product_id": product_id, "digests": list(digests or [])})
         )
+        self._cancelled(digests)
         return {"success": True}
 
     def __getattr__(self, name):
@@ -320,12 +327,10 @@ class Harness:
         self.venue = Venue()
         self.ctx = _Context(self.screen)
         self.bot_state: dict[str, dict] = {}
-        # Fresh open orders per network, and whether the CACHED render lacks
-        # digests (see the legacy positional-cancel scenario).
+        # Open orders per network.
         self.orders: dict[str, list[dict]] = {TESTNET: [], MAINNET: []}
         # Open positions per network (what the Portfolio views render).
         self.positions: dict[str, list[dict]] = {TESTNET: [], MAINNET: []}
-        self.cached_without_digests = False
         self._error_log = _SwallowedErrors()
         logging.getLogger("src.nadobro.handlers").addHandler(self._error_log)
         self._install(monkeypatch)
@@ -354,15 +359,13 @@ class Harness:
             },
         }
 
-    def snapshot(self, network: str, *, cached: bool = False) -> dict:
-        snap = portfolio_deck.empty_portfolio_snapshot(UID, network)
-        orders = [dict(o) for o in self.orders.get(network, [])]
-        if cached and self.cached_without_digests:
-            for order in orders:
-                order.pop("digest", None)
-        positions = [dict(p) for p in self.positions.get(network, [])]
-        snap.update(stale=False, monotonic_ts=time.time(), open_orders=orders, positions=positions)
-        return snap
+    def snapshot(self, network: str) -> dict:
+        return {
+            "network": network, "stale": False, "error": None, "monotonic_ts": time.time(),
+            "last_sync": datetime.now(timezone.utc), "summary": {"funds_available": Decimal(400)},
+            "equity": {"total": Decimal(500)}, "venue_throttled": False,
+            "positions": [dict(p) for p in self.positions[network]], "open_orders": [dict(o) for o in self.orders[network]],
+        }
 
     def vault_snapshot(self, *_a, **_k) -> dict:
         return {
@@ -396,7 +399,7 @@ class Harness:
         mp.setattr(user_service, "_get_cached_user", lambda _tid: h.user())
         _swap(mp, user_service, "get_or_create_user", lambda *_a, **_k: (h.user(), False, None))
         _swap(mp, user_service, "get_user_readonly_client", lambda _tid, network=None, **_k: _ReadonlyClient(network or h.network))
-        _swap(mp, user_service, "get_user_nado_client", lambda _tid, network=None, **_k: _SigningClient(v, network or h.network))
+        _swap(mp, user_service, "get_user_nado_client", lambda _tid, network=None, **_k: _SigningClient(v, network or h.network, h.orders))
 
         # Readiness gates: onboarded, wallet linked, trading not paused.
         _swap(mp, user_service, "ensure_active_wallet_ready", lambda *_a, **_k: (True, ""))
@@ -426,9 +429,6 @@ class Harness:
         _swap(mp, text_trade_pending, "persist_text_trade_pending", _persist_trade)
         _swap(mp, text_trade_pending, "load_text_trade_pending", _load_trade)
         _swap(mp, text_trade_pending, "clear_text_trade_pending", _clear("text_trade_pending"))
-        _swap(mp, text_trade_pending, "persist_text_close_all_pending",
-              lambda uid: h.bot_state.__setitem__(f"text_close_all_pending:{int(uid)}", {"_ts": time.time()}))
-        _swap(mp, text_trade_pending, "clear_text_close_all_pending", _clear("text_close_all_pending"))
         _swap(mp, strategy_pending_input, "load_strategy_pending_input", lambda *_a, **_k: None)
         _swap(mp, strategy_pending_input, "clear_strategy_pending_input", lambda *_a, **_k: None)
         _swap(mp, wallet_pending_flow, "clear_wallet_pending_flow", lambda *_a, **_k: None)
@@ -447,8 +447,12 @@ class Harness:
         trade_fail = lambda: {"success": False, "error": "guardrail spy (no venue)"}  # noqa: E731
         _swap(mp, trade_service, "execute_market_order", v.spy("execute_market_order", trade_fail))
         _swap(mp, trade_service, "execute_limit_order", v.spy("execute_limit_order", trade_fail))
-        _swap(mp, trade_service, "close_all_positions",
-              v.spy("close_all_positions", lambda: {"success": True, "products": ["BTC"], "cancelled": 0.01}))
+
+        def _all_closed() -> dict:
+            h.positions = {TESTNET: [], MAINNET: []}
+            return {"success": True, "products": ["BTC"], "cancelled": 0.01}
+
+        _swap(mp, trade_service, "close_all_positions", v.spy("close_all_positions", _all_closed))
         _swap(mp, trade_service, "close_position",
               v.spy("close_position", lambda: {"success": True, "product": "BTC", "cancelled": 0.01}))
         _swap(mp, bot_runtime, "start_user_bot", v.spy("start_user_bot", lambda: (True, "started")))
@@ -463,13 +467,21 @@ class Harness:
         ])
         # Leaderboard "Copy This Trader": the private trader row is trader 7.
         mp.setattr(copy_discovery, "follow_from_leaderboard", lambda *_a, **_k: (True, "following", 7))
-        mp.setattr(portfolio_handler, "_cached_snapshot", lambda _tid, network: h.snapshot(network or h.network, cached=True))
-        mp.setattr(portfolio_handler, "_spawn_background_refresh", lambda *_a, **_k: None)
 
-        async def _snapshot_for_user(_uid, **_k):
-            return h.snapshot(h.network)
+        async def _sync_user(_uid, *, network, **_k):
+            return h.snapshot(network)
 
-        mp.setattr(portfolio_deck, "snapshot_for_user", _snapshot_for_user)
+        _swap(mp, nado_sync, "get_cached_snapshot", lambda _uid, network=None: h.snapshot(network or h.network))
+        _swap(mp, nado_sync, "sync_user", _sync_user)
+        # What the portfolio pages read from the database: nothing runs, no order is tagged.
+        _swap(mp, bot_runtime, "get_user_bot_state", lambda *_a, **_k: {})
+        _swap(mp, bot_runtime, "stop_user_bot", lambda *_a, **_k: (True, "Nothing was running"))
+        _swap(mp, desk_store, "list_active_plans", lambda *_a, **_k: [])
+        _swap(mp, stop_loss_service, "list_active_stop_loss_rules", lambda *_a, **_k: [])
+        _swap(mp, order_intents, "take_profit_digests", lambda *_a, **_k: set())
+        mp.setattr(open_now, "query_all", lambda *_a, **_k: [])
+        mp.setattr(ledger, "open_fees", lambda *_a, **_k: {})
+        mp.setattr(ledger, "closed_total", lambda *_a, **_k: {"count": 0, "result": Decimal(0), "fees": Decimal(0)})
         mp.setattr(strategy_handler, "_render_strategy_preview_card",
                    lambda _tid, sid, product, *_a, **_k: (f"🧪 *{sid.upper()} {product} preview*", None))
         mp.setattr(strategy_handler, "_vol_fee_estimate", lambda *_a, **_k: estimate_vol_fees(
@@ -516,6 +528,9 @@ class Harness:
         )
         mark = self.screen.mark()
         await callbacks.handle_callback(update, self.ctx)
+        # Close all and the refresh of a page go on after the tap is answered.
+        while jobs := [t for t in asyncio.all_tasks() if t.get_name().startswith(("close-all", "portfolio-"))]:
+            await asyncio.gather(*jobs)
         self._check(mark, f"tap {data!r}")
 
     async def say(self, text: str) -> None:
@@ -776,66 +791,54 @@ def test_vol_fee_consent_is_bound_to_the_network_it_was_quoted_on(h, cross_netwo
 # --------------------------------------------------------------------------- #
 # H2 / H3 / H4 / H5 / H7 - close and cancel confirmations                     #
 # --------------------------------------------------------------------------- #
-def _build_close_all_via(entry: str):
-    async def build(h: Harness):
-        if entry.startswith("say:"):
-            await h.say(entry[4:])
-        elif entry.startswith("view:"):
-            # Render the view, then tap the "Close All" opener it rendered.
-            view, opener = entry[len("view:"):].split("|")
-            await h.tap(view)
-            await h.tap(h.button(opener))
-        else:
-            await h.tap(entry)
-        yes = h.button("pos:confirm_close_all")
-        return lambda: h.tap(yes)
-
-    return build
-
-
-@pytest.mark.parametrize("cross_network", _same_and_cross("pos:confirm_close_all"))
-@pytest.mark.parametrize(
-    "entry",
-    [
-        "view:pos:view|pos:close_all",
-        # Nothing renders the trade-menu opener any more (it only survives on
-        # old messages); this is the network-tagged form it has to carry.
-        f"trade:close_all:{TESTNET}",
-        "say:close all positions",
-    ],
-    ids=["positions_card", "trade_menu", "typed_close_all"],
-)
-def test_close_all_confirm_button_is_bound_to_the_network_it_was_rendered_on(h, entry, cross_network):
-    mark = _drive(h, _build_close_all_via(entry), cross_network=cross_network)
-    _verdict(h, mark, cross_network, "close_all_positions")
+_CLOSE_ALL = "x:pf:closeall:"
+_CANCEL_ALL = "x:pf:cancelall:"
 
 
 def _positions_on_both_networks(h: Harness) -> None:
     h.positions[TESTNET] = [
-        {"product_id": 2, "product_name": "BTC-PERP", "symbol": "BTC-PERP", "is_long": True,
+        {"product_id": 2, "symbol": "BTC-PERP", "is_long": True,
          "amount": "0.01", "avg_entry_price": "60000", "notional_value": "600", "est_pnl": "1"},
     ]
     h.positions[MAINNET] = [
-        {"product_id": 4, "product_name": "ETH-PERP", "symbol": "ETH-PERP", "is_long": False,
+        {"product_id": 4, "symbol": "ETH-PERP", "is_long": False,
          "amount": "-0.5", "avg_entry_price": "2500", "notional_value": "1250", "est_pnl": "-3"},
     ]
 
 
-def _build_portfolio_close_all_from(view: str):
+def _build_close_all_via(entry: str):
     async def build(h: Harness):
         _positions_on_both_networks(h)
-        await h.tap(view)
-        await h.tap(h.button("portfolio:close_all_confirm"))
-        yes = h.button("portfolio:close_all_yes")
+        if entry.startswith("say:"):
+            await h.say(entry[4:])
+        elif entry.startswith("view:"):
+            await h.tap(entry[len("view:"):])
+            await h.tap(h.button("portfolio:close_all_confirm"))
+        else:
+            await h.tap(entry)
+        yes = h.button(_CLOSE_ALL)
         return lambda: h.tap(yes)
 
     return build
 
 
-@pytest.mark.parametrize("cross_network", _same_and_cross("portfolio:close_all_yes"))
-@pytest.mark.parametrize("view", ["portfolio:view", "portfolio:positions"], ids=["deck", "positions_view"])
-def test_portfolio_close_all_is_bound_to_the_network_it_was_rendered_on(h, view, cross_network):
-    mark = _drive(h, _build_portfolio_close_all_from(view), cross_network=cross_network)
+@pytest.mark.parametrize("cross_network", _same_and_cross("x:pf:closeall"))
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "view:portfolio:view",
+        "view:portfolio:positions",
+        "view:pos:view",
+        "say:close all positions",
+        # Only on old messages, in the network-tagged form they have to carry.
+        f"trade:close_all:{TESTNET}",
+        f"pos:close_all:{TESTNET}",
+        f"pos:confirm_close_all:{TESTNET}",
+        f"portfolio:close_all_yes:{TESTNET}",
+    ],
+)
+def test_close_all_is_bound_to_the_network_it_was_rendered_on(h, entry, cross_network):
+    mark = _drive(h, _build_close_all_via(entry), cross_network=cross_network)
     _verdict(h, mark, cross_network, "close_all_positions")
 
 
@@ -846,7 +849,7 @@ def _rendered_confirms(h: Harness, since: int) -> list[str]:
         for row in getattr(markup, "inline_keyboard", None) or ():
             for btn in row:
                 data = str(getattr(btn, "callback_data", "") or "")
-                if data.startswith(("portfolio:close_all_yes", "portfolio:cancel_all_yes", "pos:confirm_close_all")):
+                if data.startswith((_CLOSE_ALL, _CANCEL_ALL)):
                     found.append(data)
     return found
 
@@ -856,11 +859,9 @@ def _rendered_confirms(h: Harness, since: int) -> list[str]:
     "view, opener",
     [
         ("portfolio:view", "portfolio:close_all_confirm"),
-        ("portfolio:positions", "portfolio:close_all_confirm"),
-        ("portfolio:positions", "portfolio:cancel_all_confirm"),
-        ("pos:view", "pos:close_all"),
+        ("portfolio:orders", "portfolio:cancel_all_confirm"),
+        ("pos:view", "portfolio:close_all_confirm"),
     ],
-    ids=["deck_close_all", "positions_close_all", "positions_cancel_all", "positions_card_close_all"],
 )
 def test_stale_view_bulk_opener_cannot_open_a_confirm_on_the_new_network(h, view, opener, change):
     """R1-BULK-OPENER-UNBOUND: a Portfolio / Positions view rendered on
@@ -895,11 +896,9 @@ def test_stale_view_bulk_opener_cannot_open_a_confirm_on_the_new_network(h, view
 @pytest.mark.parametrize(
     "view, opener, confirm",
     [
-        ("portfolio:positions", "portfolio:cancel_all_confirm", "portfolio:cancel_all_yes"),
-        ("portfolio:view", "portfolio:close_all_confirm", "portfolio:close_all_yes"),
-        ("pos:view", "pos:close_all", "pos:confirm_close_all"),
+        ("portfolio:orders", "portfolio:cancel_all_confirm", _CANCEL_ALL),
+        ("portfolio:view", "portfolio:close_all_confirm", _CLOSE_ALL),
     ],
-    ids=["cancel_all", "deck_close_all", "positions_card_close_all"],
 )
 def test_bulk_opener_binds_its_confirm_to_the_views_network(h, view, opener, confirm):
     """Same network: the opener opens the usual confirm, bound to the view's
@@ -912,7 +911,7 @@ def test_bulk_opener_binds_its_confirm_to_the_views_network(h, view, opener, con
         await h.tap(h.button(opener))
 
     asyncio.run(scenario())
-    assert h.button(confirm) == f"{confirm}:{TESTNET}"
+    assert h.button(confirm).startswith(f"{confirm}t:")
     _assert_nothing_executed(h)
 
 
@@ -920,6 +919,8 @@ def _orders_on_both_networks(h: Harness) -> None:
     h.orders[TESTNET] = [
         {"product_id": 2, "product_name": "BTC-PERP", "side": "BUY", "amount": 0.01, "price": 59_000.0,
          "created_at": "2026-09-30T10:00:00Z", "digest": "0x" + "1a" * 32},
+        {"product_id": 2, "product_name": "BTC-PERP", "side": "BUY", "amount": 0.01, "price": 58_500.0,
+         "created_at": "2026-09-30T10:00:01Z", "digest": "0x" + "4d" * 32},
     ]
     # A running mainnet strategy's resting quote and its R-Grid trigger rung.
     h.orders[MAINNET] = [
@@ -932,13 +933,13 @@ def _orders_on_both_networks(h: Harness) -> None:
 
 async def _build_cancel_all(h: Harness):
     _orders_on_both_networks(h)
-    await h.tap("portfolio:positions")
+    await h.tap("portfolio:orders")
     await h.tap(h.button("portfolio:cancel_all_confirm"))
-    yes = h.button("portfolio:cancel_all_yes")
+    yes = h.button(_CANCEL_ALL)
     return lambda: h.tap(yes)
 
 
-@pytest.mark.parametrize("cross_network", _same_and_cross("portfolio:cancel_all_yes"))
+@pytest.mark.parametrize("cross_network", _same_and_cross("x:pf:cancelall"))
 def test_portfolio_cancel_all_is_bound_to_the_network_it_was_rendered_on(h, cross_network):
     """A TESTNET "Yes, cancel all" cancels nothing on MAINNET's book (whose
     orders include a running strategy's quotes and trigger rungs)."""
@@ -956,70 +957,74 @@ def _build_close_one_via(entry: str):
 
 
 @pytest.mark.parametrize("cross_network", _same_and_cross("pos:close:<product>"))
-@pytest.mark.parametrize("entry", ["trade:close", "pos:view"], ids=["close_menu", "positions_card"])
+@pytest.mark.parametrize("entry", ["trade:close"])
 def test_close_position_button_is_bound_to_the_network_it_was_rendered_on(h, entry, cross_network):
     mark = _drive(h, _build_close_one_via(entry), cross_network=cross_network)
     _verdict(h, mark, cross_network, "close_position")
 
 
-async def _build_positional_cancel(h: Harness):
-    # The cached render lacked the digest, so the row got the legacy positional
-    # callback (``portfolio:cancel_order:<idx>``). The fresh snapshot the tap
-    # resolves against has it.
+async def _build_cancel_one(h: Harness):
     _orders_on_both_networks(h)
-    h.cached_without_digests = True
-    await h.tap("portfolio:positions")
-    cancel = h.button("portfolio:cancel_order:")
-    if cancel.split(":")[2] == "d":
-        raise HarnessError(f"expected the positional cancel form, got {cancel!r}")
+    await h.tap("portfolio:orders")
+    cancel = h.button("portfolio:cancel_order:d:")
     return lambda: h.tap(cancel)
 
 
-@pytest.mark.parametrize("cross_network", _same_and_cross("portfolio:cancel_order:<idx> (positional)"))
-def test_positional_order_cancel_is_bound_to_the_network_it_was_rendered_on(h, cross_network):
-    mark = _drive(h, _build_positional_cancel, cross_network=cross_network)
+@pytest.mark.parametrize("cross_network", _same_and_cross("portfolio:cancel_order:d:<digest>:<network>"))
+def test_one_order_cancel_is_bound_to_the_network_it_was_rendered_on(h, cross_network):
+    mark = _drive(h, _build_cancel_one, cross_network=cross_network)
     _verdict(h, mark, cross_network, "cancel_orders")
 
 
+@pytest.mark.parametrize("data", ["portfolio:cancel_order:0", f"portfolio:cancel_order:0:{TESTNET}"])
+def test_an_old_cancel_button_with_only_a_place_in_a_list_cancels_nothing(h, data):
+    """The list may have changed since: the button shows today's orders instead."""
+    _orders_on_both_networks(h)
+    asyncio.run(h.tap(data))
+    _assert_nothing_executed(h)
+    assert h.button("portfolio:cancel_order:d:").endswith(TESTNET)
+
+
 def _count_book_reads(h: Harness, monkeypatch, *, move_to: str | None = None) -> list:
-    """Wrap the fresh-snapshot read. With ``move_to``, the user's network
-    changes DURING the read (a switch served by another process)."""
+    """Wrap the fresh read. With ``move_to``, the user's network changes DURING it (a switch
+    served by another process)."""
     reads: list = []
 
-    async def _snapshot_for_user(_uid, **_k):
-        reads.append(h.network)
+    async def _sync_user(_uid, *, network, **_k):
+        reads.append(network)
         if move_to is not None:
             h.network = move_to
-        return h.snapshot(h.network)
+        return h.snapshot(network)
 
-    monkeypatch.setattr(portfolio_deck, "snapshot_for_user", _snapshot_for_user)
+    monkeypatch.setattr(nado_sync, "sync_user", _sync_user)
     return reads
 
 
-@pytest.mark.parametrize("build", [_build_cancel_all, _build_positional_cancel], ids=["cancel_all", "cancel_one"])
-def test_stale_cancel_is_refused_before_the_book_is_even_read(h, monkeypatch, build):
+_READS_FIRST = [(_build_cancel_all, "cancel_orders"), (_build_cancel_one, "cancel_orders"),
+                (_build_close_all_via("portfolio:close_all_confirm:testnet"), "close_all_positions")]
+
+
+@pytest.mark.parametrize("build", [b for b, _x in _READS_FIRST], ids=["cancel_all", "cancel_one", "close_all"])
+def test_a_stale_button_is_refused_before_anything_is_read(h, monkeypatch, build):
     reads = _count_book_reads(h, monkeypatch)
     mark = _drive(h, build, cross_network=True, change="elsewhere")
-    assert reads == [], "a stale cancel read the other network's book"
+    assert reads == [], "a stale button read the other network"
     _assert_nothing_executed(h)
     _assert_expired_notice(h, mark)
 
 
-@pytest.mark.parametrize("build", [_build_cancel_all, _build_positional_cancel], ids=["cancel_all", "cancel_one"])
-def test_cancel_refuses_when_the_network_moves_during_the_book_read(h, monkeypatch, build):
-    """Second layer: the confirm matched when tapped, but the snapshot came
-    back for the other network. Nothing may be cancelled on it."""
+@pytest.mark.parametrize("build, executed", _READS_FIRST, ids=["cancel_all", "cancel_one", "close_all"])
+def test_a_switch_during_the_read_does_not_move_the_action(h, monkeypatch, build, executed):
+    """The button named TESTNET, so TESTNET is what it acts on, also when the user is on
+    MAINNET by the time the read is back."""
 
-    async def scenario() -> int:
+    async def scenario() -> None:
         confirm = await build(h)
         _count_book_reads(h, monkeypatch, move_to=MAINNET)
-        mark = h.screen.mark()
         await confirm()
-        return mark
 
-    mark = asyncio.run(scenario())
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark)
+    asyncio.run(scenario())
+    _assert_executed_on_testnet(h, executed)
 
 
 # --------------------------------------------------------------------------- #
@@ -1070,13 +1075,6 @@ def test_vault_confirm_is_bound_to_the_network_it_was_rendered_on(h, build, exec
 # confirmed. The network changes where the switch's user_data clear cannot    #
 # reach, so the stamp alone must refuse it.                                   #
 # --------------------------------------------------------------------------- #
-async def _build_text_close_all(h: Harness):
-    await h.say("close all positions")
-    if not h.ctx.user_data.get(messages.PENDING_TEXT_CLOSE_ALL_KEY):
-        raise HarnessError("typing 'close all positions' did not arm the typed confirm")
-    return lambda: h.say("confirm")
-
-
 async def _build_legacy_inline_trade(h: Harness):
     await h.tap("trade:long")
     await h.tap(h.button("product:long:BTC"))
@@ -1185,7 +1183,6 @@ def _build_legacy_typed(open_flow):
 @pytest.mark.parametrize(
     "build, executed",
     [
-        (_build_text_close_all, "close_all_positions"),
         (_build_legacy_inline_trade, "execute_market_order"),
         (_build_legacy_typed(_open_legacy_custom_size), "execute_market_order"),
         (_build_legacy_typed(_open_legacy_limit), "execute_limit_order"),
@@ -1194,7 +1191,7 @@ def _build_legacy_typed(open_flow):
         (_build_copy_leaderboard_follow, "start_copy"),
     ],
     ids=[
-        "typed_close_all_confirm", "legacy_exec_trade", "legacy_custom_size", "legacy_limit",
+        "legacy_exec_trade", "legacy_custom_size", "legacy_limit",
         "reply_keyboard_trade_flow", "copy_confirm", "copy_leaderboard_follow",
     ],
 )
@@ -1377,10 +1374,9 @@ def test_text_trade_preview_is_bound_to_its_network(h, change):
 # authz-text-confirm-no-expiry: the 10-minute limit only covered the bot_state
 # copy, which is read only when the in-memory one is gone.
 @pytest.mark.parametrize("later_text", ["confirm", "yes"])
-@pytest.mark.parametrize("build", [_build_text_trade, _build_text_close_all], ids=["trade", "close_all"])
-def test_a_typed_confirmation_hours_later_executes_nothing(h, monkeypatch, build, later_text):
+def test_a_typed_confirmation_hours_later_executes_nothing(h, monkeypatch, later_text):
     async def scenario() -> int:
-        await build(h)
+        await _build_text_trade(h)
         real_time = time.time
         monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
         mark = h.screen.mark()
@@ -1391,39 +1387,19 @@ def test_a_typed_confirmation_hours_later_executes_nothing(h, monkeypatch, build
     _assert_nothing_executed(h)
     _assert_expired_notice(h, mark, names=False)
     assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
-    assert messages.PENDING_TEXT_CLOSE_ALL_KEY not in h.ctx.user_data
     assert f"text_trade_pending:{UID}" not in h.bot_state
 
 
-@pytest.mark.parametrize("build", [_build_text_trade, _build_text_close_all], ids=["trade", "close_all"])
-def test_an_expired_typed_preview_stops_answering_ordinary_messages(h, monkeypatch, build):
-    async def scenario() -> list[bool]:
-        await build(h)
+def test_an_expired_typed_preview_stops_answering_ordinary_messages(h, monkeypatch):
+    async def scenario() -> bool:
+        await _build_text_trade(h)
         real_time = time.time
         monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
         text = "what moved the market today"
         update = _text_trade_update(h, text)
-        return [
-            await intent_handlers.handle_pending_text_trade_confirmation(update, h.ctx, UID, text),
-            await messages._handle_pending_text_close_all_confirmation(update, h.ctx, UID, text),
-        ]
+        return await intent_handlers.handle_pending_text_trade_confirmation(update, h.ctx, UID, text)
 
-    assert asyncio.run(scenario()) == [False, False]
-
-
-def test_close_all_typed_after_an_expired_prompt_opens_a_new_one(h, monkeypatch):
-    """The expired prompt swallowed the fresh command and delayed the exit."""
-    async def scenario() -> None:
-        await _build_text_close_all(h)
-        real_time = time.time
-        monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
-        await h.say("close all")
-        _assert_nothing_executed(h)
-        assert h.ctx.user_data.get(messages.PENDING_TEXT_CLOSE_ALL_KEY)
-        await h.say("confirm")
-
-    asyncio.run(scenario())
-    _assert_executed_on_testnet(h, "close_all_positions")
+    assert asyncio.run(scenario()) is False
 
 
 def test_a_preview_reloaded_after_a_restart_keeps_its_original_age(h, monkeypatch):
@@ -1542,7 +1518,6 @@ def test_text_trade_with_no_readable_network_is_neither_previewed_nor_executed(h
 # --------------------------------------------------------------------------- #
 _SWITCH_CLEARS = [
     "pending_text_trade",
-    "pending_text_close_all",
     "pending_trade",
     "trade_flow",
     "copy_setup",
@@ -1562,7 +1537,6 @@ def test_successful_network_switch_clears_in_memory_previews(h, key):
 def test_successful_network_switch_clears_persisted_previews(h):
     """The bot_state copies (what a multi-worker hop hydrates from) go too."""
     h.bot_state[f"text_trade_pending:{UID}"] = {"network": TESTNET, "product": "BTC"}
-    h.bot_state[f"text_close_all_pending:{UID}"] = {"_ts": time.time()}
     asyncio.run(h.switch(MAINNET))
     assert h.bot_state == {}, f"persisted previews survived the switch: {h.bot_state!r}"
 
@@ -1697,7 +1671,6 @@ def test_a_card_built_after_the_switch_trades_on_the_new_network(h):
         "portfolio:close_all_yes",
         "portfolio:cancel_all_yes",
         "pos:close:BTC",
-        "portfolio:cancel_order:0",
         "strategy:start:grid:BTC",
         "strategy:startok:vol:KBTC",
         "vault:deposit:confirm:100.0",
@@ -1772,14 +1745,15 @@ def test_untagged_digest_cancel_never_matches_on_the_other_network(h):
 # --------------------------------------------------------------------------- #
 # Adjacent money-path bug in the same confirm family                           #
 # --------------------------------------------------------------------------- #
-def test_close_all_button_disarms_the_typed_close_all_confirm(h):
-    """The user types "close all positions", then taps the prompt's
-    "Yes, Close All" button: everything closes. Their next "yes" (to anything
-    at all) must not close the account a second time."""
+def test_a_typed_yes_after_close_all_closes_nothing(h):
+    """Only the button of the review closes; a "yes" to anything at all does not."""
 
     async def scenario() -> None:
+        _positions_on_both_networks(h)
         await h.say("close all positions")
-        await h.tap(h.button("pos:confirm_close_all"))
+        await h.say("yes")
+        _assert_nothing_executed(h)
+        await h.tap(h.button(_CLOSE_ALL))
         await h.say("yes")
 
     asyncio.run(scenario())

@@ -123,20 +123,6 @@ class TextTradePendingPersistenceTests(unittest.TestCase):
         # Stale row should have been evicted.
         self.assertNotIn(f"text_trade_pending:7", _store.store)
 
-    def test_close_all_persistence_roundtrip(self):
-        from src.nadobro.trading.text_trade_pending import (
-            clear_text_close_all_pending,
-            load_text_close_all_pending,
-            persist_text_close_all_pending,
-        )
-
-        self.assertFalse(load_text_close_all_pending(99))
-        persist_text_close_all_pending(99)
-        self.assertTrue(load_text_close_all_pending(99))
-        clear_text_close_all_pending(99)
-        self.assertFalse(load_text_close_all_pending(99))
-
-
 class HandlePendingTextTradeConfirmationHydrationTest(unittest.TestCase):
     """`confirm` should execute the trade even when user_data was wiped."""
 

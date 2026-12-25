@@ -4,7 +4,7 @@ import time
 
 from telegram.constants import ParseMode
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from src.nadobro.handlers.keyboards import confirm_close_all_kb
+from src.nadobro.handlers.taps.portfolio import open_close_all
 from telegram.ext import CallbackContext
 from telegram.error import BadRequest
 
@@ -22,7 +22,6 @@ from src.nadobro.handlers.network_guard import (
 from src.nadobro.handlers.formatters import (
     escape_md,
     build_trade_preview_text,
-    fmt_close_all_confirm,
     fmt_bracket_result,
     fmt_limit_close_result,
     order_failure_text,
@@ -48,7 +47,6 @@ from src.nadobro.trading.text_trade_pending import (
     TEXT_TRADE_PENDING_TTL_SECONDS,
     clear_text_trade_pending,
     load_text_trade_pending,
-    persist_text_close_all_pending,
     persist_text_trade_pending,
 )
 
@@ -407,27 +405,7 @@ async def handle_position_management_intent(update, context: CallbackContext, te
     action = intent.get("action")
 
     if action == "close_all":
-        if is_trading_paused():
-            await _reply_md_safe(update.message, localize_text("⏸ Trading is temporarily paused by admin\\.", lang))
-            return True
-        # Bound to the network this prompt was built on (PREVIEW-NETWORK-BIND):
-        # both the typed "confirm" and the button check it before closing.
-        context.user_data["pending_text_close_all"] = {"network": network, "_ts": time.time()}
-        try:
-            await run_blocking(persist_text_close_all_pending, int(telegram_id))
-        except Exception:
-            logger.exception("Failed to persist pending text close_all for uid=%s", telegram_id)
-        try:
-            await update.message.reply_text(
-                fmt_close_all_confirm() + "\n\nType `confirm` to execute or `cancel` to discard\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=confirm_close_all_kb(network=network),
-            )
-        except BadRequest:
-            await update.message.reply_text(
-                "⚠️ Close all positions? Type confirm or cancel.",
-                reply_markup=confirm_close_all_kb(network=network),
-            )
+        await open_close_all(update, context, telegram_id)  # closing is never paused
         return True
 
     if is_trading_paused():
