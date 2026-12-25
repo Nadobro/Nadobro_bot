@@ -4068,6 +4068,13 @@ _TEXTS = {
         "ru": "Бот перезапускается. Ничего не запущено, попробуйте снова через минуту.",
         "ko": "봇이 다시 시작되는 중입니다. 아무것도 시작되지 않았습니다. 1분 후에 다시 시도해 주세요.",
     },
+    "You are on another network now. Nothing was started - please open the setup again.": {
+        "zh": "您现在位于另一个网络，未启动任何策略。请重新打开设置。",
+        "fr": "Vous êtes maintenant sur un autre réseau. Rien n'a été lancé : rouvrez les réglages.",
+        "ar": "أنت الآن على شبكة أخرى. لم يبدأ أي شيء، يرجى فتح الإعدادات من جديد.",
+        "ru": "Вы сейчас в другой сети. Ничего не запущено, откройте настройки заново.",
+        "ko": "지금은 다른 네트워크에 있습니다. 아무것도 시작되지 않았습니다. 설정을 다시 열어 주세요.",
+    },
     "Your copied {product} position is below the exchange's minimum order size, and you hold more {product} "
     "outside this copy. It is still open. Close the whole {product} position to end it.": {
         "zh": "您跟单的 {product} 仓位低于交易所的最小下单量，而您在跟单之外还持有更多 {product}。该仓位仍未平仓。请平掉整个 {product} 仓位以结束它。",
