@@ -81,9 +81,9 @@ so. The Reverse Grid refuses to start there.
 | PnL SL / TP (% of margin, both phases) | `rgrid_stop_loss_pct`, `rgrid_take_profit_pct` |
 | Trend-phase exits (auto = 2 × step) | `rgrid_stop_pct`, `rgrid_trail_pct` |
 
-`/status` shows the phase, variance ratio, realized move, auto-reset, the
-trigger ladder while the trend phase runs (rungs armed / step / stop / trail)
-and any pre-existing position the run left alone.
+`/status` shows the result after fees, the distance to the stop loss, the
+position, and why the bot waits when it does. It no longer lists the phase, the
+variance ratio or the trigger ladder.
 
 ## Validation
 

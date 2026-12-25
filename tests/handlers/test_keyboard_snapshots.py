@@ -50,8 +50,6 @@ PARAMETERISED: list[tuple[str, str, tuple, dict]] = [
     ("close_product_kb__mainnet", "close_product_kb", (), {"network": "mainnet"}),
     # The button carries the network of the preview it showed.
     ("copy_confirm_kb__mainnet", "copy_confirm_kb", (), {"network": "mainnet", "setup_id": "0a1b2c3d"}),
-    ("status_overview_kb__running", "compose_status_overview_kb", (), {"is_running": True, "strategy_label": "grid"}),
-    ("status_overview_kb__stopped", "compose_status_overview_kb", (), {"is_running": False, "strategy_label": None}),
 ]
 
 

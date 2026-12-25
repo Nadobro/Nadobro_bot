@@ -15,9 +15,10 @@ install_test_stubs()
 from telegram.error import BadRequest  # noqa: E402
 
 from src.nadobro.handlers import callbacks, commands, messages  # noqa: E402
-from src.nadobro.handlers.taps import account, start  # noqa: E402
+from src.nadobro.handlers.taps import account, daily, start  # noqa: E402
 from src.nadobro.models import database  # noqa: E402
 from src.nadobro.notify import alert_service  # noqa: E402
+from src.nadobro.screens.kit import Screen  # noqa: E402
 from src.nadobro.strategy import bot_runtime, network_switch, strategy_pending_input  # noqa: E402
 from src.nadobro.trading import copy_service, desk_store, stop_loss_service  # noqa: E402
 from src.nadobro.users import user_service, wallet_handover, wallet_pending_flow  # noqa: E402
@@ -139,8 +140,8 @@ class World:
         mp.setattr(network_switch, "switch_network", self._switch)
         swap(mp, wallet_handover, "detach_previous_accounts", lambda *_a: list(self.detached))
 
-        async def home_text(_uid):
-            return "HOME " + self.row["network_mode"]
+        async def home(tap, _build, **_facts):
+            await tap.show(Screen("HOME " + self.row["network_mode"], None))
 
         async def ai_chat(_u, _c, _uid, _name, text):
             self.to_chat.append(text)
@@ -149,7 +150,7 @@ class World:
         async def declines(*_a, **_k):
             return False
 
-        mp.setattr(callbacks, "build_home_card_text_async", home_text)
+        mp.setattr(daily, "draw", home)
         mp.setattr(messages, "_handle_managed_agent_message", ai_chat)
         mp.setattr("src.nadobro.handlers.desk_handler.handle_desk_text", declines)
         mp.setattr(messages, "handle_trade_intent_message", declines)

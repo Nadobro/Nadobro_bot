@@ -4,9 +4,7 @@ Phase 0 of the interface overhaul: freeze the current rendered surface so the
 mechanical refactors in later phases produce a reviewable diff instead of an
 act of faith. See ``test_formatter_snapshots.py``.
 
-Every fixture here is a plain literal — no clock, no DB, no venue. The two
-time-dependent helpers in ``formatters`` (``_fmt_uptime`` / ``_fmt_age_seconds``)
-are frozen by the test module, not here.
+Every fixture here is a plain literal — no clock, no DB, no venue.
 
 Cases deliberately cover BOTH the populated and the zero/empty branch of every
 data-driven card, because the empty branches are what Phase 4 rewrites.
@@ -151,18 +149,6 @@ STATUS_RUNNING = {
     "worker_last_heartbeat": 1_756_000_000.0,
 }
 
-STATUS_STOPPED = {
-    "running": False,
-    "strategy": "grid",
-    "network": "mainnet",
-    "funded": False,
-    "has_key": False,
-    "onboarding_complete": False,
-    "missing_step": "wallet",
-}
-
-ONBOARDING_DONE = {"onboarding_complete": True, "funded": True, "has_key": True}
-ONBOARDING_TODO = {"onboarding_complete": False, "funded": False, "has_key": False, "missing_step": "wallet"}
 
 OPS = {
     "runtime": {"NADO_RUNTIME_MODE": "webhook", "NADO_STRATEGY_WORKERS": "4"},
@@ -284,7 +270,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     # --- static cards (no inputs) ---
     ("alert_menu_intro", "fmt_alert_menu_intro", (), {}),
     ("alert_product_prompt", "fmt_alert_product_prompt", (), {}),
-    ("dashboard_home", "fmt_dashboard_home", (), {}),
     ("home_header", "fmt_home_header", (), {}),
     ("managed_agent_disabled", "fmt_managed_agent_disabled", (), {}),
     ("managed_agent_enabled", "fmt_managed_agent_enabled", (), {}),
@@ -292,10 +277,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("strategy_hub_intro", "fmt_strategy_hub_intro", (), {}),
 
     # --- home ---
-    ("home_command_center__mainnet", "fmt_home_command_center_card", ("mainnet", "$2,481.09"), {}),
-    ("home_command_center__testnet", "fmt_home_command_center_card", ("testnet", "$0.00"), {}),
-    ("home_command_center__updating", "fmt_home_command_center_card", ("mainnet", "updating…"), {}),
-    ("home_command_center__na", "fmt_home_command_center_card", ("mainnet", "N/A"), {}),
 
     # --- positions / portfolio ---
     ("portfolio__populated", "fmt_portfolio", (STATS, [POSITION_LONG, POSITION_SHORT]), {"prices": PRICES, "open_orders": OPEN_ORDERS, "mode_label": "🌐 MAINNET"}),
@@ -324,12 +305,8 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("bracket_result__failed", "fmt_bracket_result", (BRACKET_FAILED,), {}),
     ("limit_close__ok", "fmt_limit_close_result", (LIMIT_CLOSE_OK,), {}),
     ("limit_close__fail", "fmt_limit_close_result", (LIMIT_CLOSE_FAIL,), {}),
-    ("stop_all__ok", "fmt_stop_all_result", (True, "3 strategies stopped", "Check Positions if exposure remains."), {}),
-    ("stop_all__fail", "fmt_stop_all_result", (False, "gateway timeout", "Retry in a moment."), {}),
 
     # --- strategy / status / ops ---
-    ("status_overview__running", "fmt_status_overview", (STATUS_RUNNING, ONBOARDING_DONE), {}),
-    ("status_overview__stopped", "fmt_status_overview", (STATUS_STOPPED, ONBOARDING_TODO), {}),
     ("strategy_update", "fmt_strategy_update", ("grid", "mainnet", STRATEGY_CONF), {}),
     ("ops_overview", "fmt_ops_overview", (STATUS_RUNNING, OPS), {}),
 

@@ -213,7 +213,7 @@ def setup_bot():
 
     from src.nadobro.config import BOT_USERNAME
     from src.nadobro.handlers.commands import (
-        cmd_start, cmd_help, cmd_status, cmd_ops, cmd_stop_all, cmd_revoke,
+        cmd_start, cmd_help, cmd_status, cmd_ops, cmd_stop, cmd_stop_all, cmd_revoke,
         cmd_mm_status, cmd_mm_fills, cmd_airdrop, cmd_portfolio, cmd_trade,
     )
     from src.nadobro.handlers.managed_agent import cmd_agent_on, cmd_agent_off, cmd_agent_status
@@ -322,6 +322,7 @@ def setup_bot():
     app.add_handler(CommandHandler("portfolio", with_user_serialized(cmd_portfolio)))
     app.add_handler(CommandHandler("trade", with_user_serialized(cmd_trade)))
     app.add_handler(CommandHandler("ops", with_user_serialized(cmd_ops)))
+    app.add_handler(CommandHandler("stop", with_user_serialized(cmd_stop)))
     app.add_handler(CommandHandler("stop_all", with_user_serialized(cmd_stop_all)))
     app.add_handler(CommandHandler("revoke", with_user_serialized(cmd_revoke)))
     app.add_handler(CommandHandler("agent_on", with_user_serialized(cmd_agent_on)))

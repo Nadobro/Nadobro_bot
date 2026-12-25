@@ -58,9 +58,9 @@ async def no_network(t: Tap) -> None:
 
 
 async def _home(t: Tap) -> None:
-    from src.nadobro.handlers.callbacks import _show_dashboard
+    from src.nadobro.handlers.taps import daily
 
-    await _show_dashboard(t.query, t.telegram_id)
+    await daily.home(t)
 
 
 def _button_of(t: Tap) -> tuple:
@@ -378,8 +378,7 @@ async def opens(t: Tap, data: str) -> bool:
     if data == "nav:help":
         await start.help_page(t)
     elif data in ("nav:quick_start", "onboarding:resume"):
-        if not await start.not_connected(t):
-            await _home(t)
+        await _home(t)
     elif data in ("home:mode", "nav:mode"):
         await network_review(t)
     elif area == "mode":

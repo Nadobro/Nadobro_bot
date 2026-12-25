@@ -1,4 +1,4 @@
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from src.nadobro.config import PRODUCTS, DUAL_MODE_CARD_FLOW, get_perp_products
 from src.nadobro.handlers.network_guard import bind_cb
 
@@ -173,16 +173,6 @@ def bro_answer_kb(mode: str | None = None):
         ])
     rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:main")])
     return InlineKeyboardMarkup(rows)
-
-
-def compose_status_overview_kb(
-    *,
-    is_running: bool,
-    strategy_label: str | None,
-) -> InlineKeyboardMarkup:
-    """Return the primary /status controls (Refresh/Stop/Home)."""
-    base_rows = list(status_kb(is_running=is_running, strategy_label=strategy_label).inline_keyboard)
-    return InlineKeyboardMarkup(base_rows)
 
 
 def status_kb(is_running: bool = False, strategy_label: str | None = None):

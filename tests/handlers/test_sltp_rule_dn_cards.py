@@ -7,7 +7,6 @@ import pytest
 from tests.handlers.md2 import find_problems
 from tests.handlers.strategy_card_rig import cards, plain  # noqa: F401 - cards is a fixture
 from src.nadobro import i18n
-from src.nadobro.handlers.formatters import fmt_status_overview
 
 SAFETY = "strategy:config_section:dn:safety"
 
@@ -52,20 +51,6 @@ def test_a_limit_can_be_typed_and_turned_off_again(dn, field, label):
     dn.tap(f"strategy:set:dn:{field}:5")
     dn.tap(f"strategy:set:dn:{field}:0")
     assert dn.conf("dn")[field] == 0.0
-
-
-def test_the_status_card_shows_the_result_the_stop_judges():
-    status = {
-        "running": True, "strategy": "dn", "product": "BTC", "runs": 4, "interval_seconds": 90,
-        "dn_size_usd": 200.0, "notional_usd": 50.0, "sl_pct": 5.0, "tp_pct": 0.0,
-        "session_analytics_pnl_usd": -77.0, "session_fees_usd": 1.0, "session_volume_usd": 100.0,
-        "dn_result": {"session_pnl": -3.25, "fees": 0.75, "volume": 800.0},
-    }
-    text = fmt_status_overview(status, {"onboarding_complete": True})
-    shown = plain(text)
-    assert "PnL: -$3.25" in shown and "Fees: $0.75" in shown and "77" not in shown
-    assert "Stop loss: 5% (-$10.00) · Take profit: off" in shown
-    assert not find_problems(text), find_problems(text)[:2]
 
 
 @pytest.mark.parametrize("lang", ["zh", "fr", "ar", "ru", "ko"])

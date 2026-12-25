@@ -14,6 +14,7 @@ from tests.handlers import test_preview_network_binding as rig
 from tests.handlers.test_preview_network_binding import MAINNET, TESTNET, UID, h  # noqa: F401
 from tests.handlers.trade_rig import OFF, settle
 from src.nadobro.handlers import desk_handler, messages
+from src.nadobro.handlers.taps import daily
 from src.nadobro.handlers.taps import trade as taps
 from src.nadobro.trading import trade_service, trading_readiness
 
@@ -715,10 +716,12 @@ def test_an_old_trade_card_sends_nothing(app, data):
 
 
 @pytest.mark.parametrize("data", ["cancel_trade", "card:trade:1a2b3c4d:cancel", "card:trade:1a2b3c4d:home"])
-def test_cancel_goes_home_and_drops_the_ticket(app, data):
+def test_cancel_goes_home_and_drops_the_ticket(app, monkeypatch, data):
+    home = AsyncMock()
+    monkeypatch.setattr(daily, "home", home)
     _walk(app, START, data)
     assert taps.DRAFT not in app.ctx.user_data
-    assert START in [b.callback_data for row in app.screen.events[-1][1].inline_keyboard for b in row]
+    home.assert_awaited_once()
 
 
 @pytest.mark.parametrize("data, coin, long", [

@@ -8,10 +8,7 @@ from telegram.error import BadRequest
 from telegram.ext import CallbackContext
 from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, resolve_reply_button_text
-from src.nadobro.users.user_service import (
-    get_or_create_user, get_user, get_user_nado_client,
-)
-from src.nadobro.trading.trade_service import get_trade_analytics
+from src.nadobro.users.user_service import get_or_create_user, get_user
 from src.nadobro.notify.alert_service import create_alert
 from src.nadobro.llm.conversation_intent import classify_conversation_intent
 from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_trading_bro_answer
@@ -19,9 +16,8 @@ from src.nadobro.users.settings_service import get_user_settings, update_user_se
 from src.nadobro.strategy.bot_runtime import start_user_bot
 from src.nadobro.config import DUAL_MODE_CARD_FLOW, get_product_max_leverage
 from src.nadobro.handlers.formatters import (
-    alert_target_text, escape_md, format_ai_response, fmt_strategy_update, order_failure_text,
-    fmt_portfolio, fmt_alert_menu_intro, fmt_strategy_hub_intro,
-    fmt_bro_answer_card, fmt_referral_dashboard,
+    alert_target_text, escape_md, format_ai_response, fmt_strategy_update, fmt_alert_menu_intro,
+    fmt_strategy_hub_intro, fmt_bro_answer_card, fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
     persistent_menu_kb, REPLY_BUTTON_MAP,
@@ -37,8 +33,8 @@ from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.state_reset import (
     clear_pending_user_state, leave_strategy_prompt, leave_typed_prompts,
 )
-from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
-from src.nadobro.handlers.taps import account, start
+from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message
+from src.nadobro.handlers.taps import account, daily, start
 from src.nadobro.handlers.taps import trade as trade_tap
 from src.nadobro.handlers.taps.router import Tap, typed
 from src.nadobro.handlers.formatters import fmt_points_dashboard
@@ -54,12 +50,7 @@ from src.nadobro.strategy.strategy_pending_input import (
 )
 from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS, sl_tp_field
 from src.nadobro.users.referral_service import (
-    auto_generate_referral_code,
-    claim_referral_code,
-    get_referral_dashboard,
-    get_user_referral_code,
-    normalize_referral_payload,
-    redeem_referral_code,
+    claim_referral_code, get_referral_dashboard, normalize_referral_payload, redeem_referral_code,
     validate_custom_code,
 )
 from src.nadobro.llm.managed_agent_state import is_managed_agent_enabled
@@ -99,7 +90,7 @@ from src.nadobro.handlers.intent_handlers import (
     handle_trade_intent_message,
 )
 from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
-from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
+from src.nadobro.core.async_utils import run_blocking, run_blocking_db
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
 logger = logging.getLogger(__name__)
@@ -415,21 +406,15 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
 
-    if callback_data in ("nav:main", "nav:trade", "portfolio:view"):
+    if callback_data == "nav:main":
+        clear_pending_user_state(context, telegram_id)
+        await daily.home(Tap(telegram_id, context, "home", message=update.message))
+        return
+
+    if callback_data in ("nav:trade", "portfolio:view"):
         clear_pending_user_state(context, telegram_id)
         if await start.not_connected(Tap(telegram_id, context, "start", message=update.message)):
             return
-
-    if callback_data == "nav:main":
-        if is_trade_card_mode_enabled():
-            await open_home_card_view_from_message(update, context, telegram_id, "nav:main")
-            return
-        await _reply_loc(update.message, 
-            localize_text("Use /start to open the dashboard\\.", lang),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(persistent_menu_kb(), lang),
-        )
-        return
 
     if callback_data in ("pos:view", "portfolio:view"):
         clear_pending_user_state(context, telegram_id)

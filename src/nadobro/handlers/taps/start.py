@@ -112,14 +112,13 @@ async def first_language(t: Tap, code: str) -> None:
 
         await run_blocking_db(save)
         _ACTIVE_LANG.set(code)
-    if not await not_connected(t):
-        await _home(t)
+    await _home(t)
 
 
 async def _home(t: Tap) -> None:
-    from src.nadobro.handlers.callbacks import _show_dashboard
+    from src.nadobro.handlers.taps import daily
 
-    await _show_dashboard(t.query, t.telegram_id)
+    await daily.home(t)
 
 
 # ── buttons ─────────────────────────────────────────────────────
@@ -129,8 +128,7 @@ async def tap(t: Tap) -> None:
     if action == "net":
         await _go_to(t)
     elif action == "later":
-        if not await not_connected(t):
-            await _home(t)
+        await _home(t)
     elif action in ("account", "key"):
         await _check(t, action)
     else:

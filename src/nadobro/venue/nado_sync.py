@@ -768,6 +768,7 @@ async def sync_user(
                 "positions_unknown": summary_throttled,
                 "open_orders": all_orders,
                 "open_orders_unknown": open_orders_unknown,
+                # A stop order is a trigger order: an unread list is not "no stop order".
                 "trigger_orders_unknown": trigger_orders_unknown,
                 "open_orders_scope": open_orders_scope,
                 "venue_positions": venue_windows,

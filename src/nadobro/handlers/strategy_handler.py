@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 
 from src.nadobro.config import get_dn_pair, get_dn_products, get_perp_products, get_product_id, get_product_max_leverage, get_spot_product_id, list_volume_spot_product_names, normalize_volume_spot_symbol
-from src.nadobro.handlers.commands import build_status_dashboard_parts
 from src.nadobro.handlers.formatters import escape_md, fmt_price
 from src.nadobro.utils.visual import money
 from src.nadobro.handlers.keyboards import back_kb, dn_funding_rates_kb, strategy_action_kb, strategy_product_picker_kb
@@ -25,7 +24,7 @@ from src.nadobro.handlers.network_guard import (
     same_network,
     unbind_cb,
 )
-from src.nadobro.strategy.bot_runtime import stop_user_bot, get_user_bot_status
+from src.nadobro.strategy.bot_runtime import get_user_bot_status
 from src.nadobro.users.onboarding_service import is_new_onboarding_complete
 from src.nadobro.core.perf import timed_metric
 from src.nadobro.users.settings_service import (
@@ -1679,29 +1678,13 @@ async def _handle_strategy(query, data, context, telegram_id):
         if strategy_id == "vol":
             start_payload["vol_market"] = vol_m
         await execute_action_directly(query, context, telegram_id, start_payload)
-    elif action == "status":
-        # Same merged dashboard as /status (Refresh/Stop) whether opened from
-        # strategy cards (GRID/RGRID/DGRID/MID/DN/VOL/BRO) or commands.
-        body, merged_kb = await build_status_dashboard_parts(telegram_id)
-        await _edit_loc(
-            query,
-            body,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=merged_kb,
-        )
-    elif action == "stop":
-        ok, msg = await run_blocking(stop_user_bot, telegram_id, True)
-        body, merged_kb = await build_status_dashboard_parts(telegram_id)
-        prefix = "🛑" if ok else "⚠️"
-        await _edit_loc(
-            query,
-            "{body}\n\n{prefix} {msg}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=merged_kb,
-            body=body,
-            prefix=prefix,
-            msg=escape_md(msg),
-        )
+    elif action in ("status", "stop"):
+        # A stop asks first (taps/stopping.py), also from the buttons of old cards.
+        from src.nadobro.handlers.taps import daily, stopping
+        from src.nadobro.handlers.taps.router import Tap
+
+        page = daily.bot if action == "status" else stopping.review
+        await page(Tap(telegram_id, context, "run", query=query, message=query.message))
 
 
 def _mm_cycle_budget_preflight(

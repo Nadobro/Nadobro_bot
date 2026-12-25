@@ -105,7 +105,8 @@ def _ack_and_capture(data):
 
 def test_action_taps_get_a_present_tense_toast():
     """The Phase 2 win: a tap that does real work says so, instantly."""
-    assert _ack_and_capture("strategy:stop") == "Stopping strategy…"
+    assert _ack_and_capture("x:res:check:m:1") == "Refreshing…"
+    assert _ack_and_capture("strategy:stop") is None  # it opens the check and stops nothing
     assert _ack_and_capture("portfolio:view") == "Loading portfolio…"
     # These two compare with Nado before they send, so the toast does not promise an order.
     assert _ack_and_capture("x:tr:go:m:ab12cd34:0011aabb") == "Checking the price…"
