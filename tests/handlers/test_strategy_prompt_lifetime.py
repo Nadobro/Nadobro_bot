@@ -50,7 +50,6 @@ def chat(cards, monkeypatch):
         return None
 
     p("src.nadobro.handlers.taps.start.unasked", _no)
-    p(messages, "handle_pending_text_trade_confirmation", _no)
     p(messages, "handle_position_management_intent", _records("position"))
     p(messages, "_handle_interaction_intent_message", _records("view"))
     p(messages, "handle_trade_intent_message", _no)
@@ -62,7 +61,7 @@ def chat(cards, monkeypatch):
     p(callbacks, "get_user", lambda *_a: cards.user)
     p(callbacks, "_handle_portfolio", _drawn)
     p(callbacks, "_handle_points", _drawn)
-    p(callbacks, "handle_trade_card_callback", _drawn)
+    p(callbacks.trade_tap, "old_button", _drawn)
 
     async def _relay_idle(*_a):
         return {"handled": False}
@@ -229,14 +228,13 @@ def test_a_slash_command_ends_the_typed_prompts(chat, desk):
     seen = []
 
     async def _cmd_desk(_update, context):
-        seen.append((KEY in chat.cards.kv, "pending_alert" in context.user_data,
-                     context.user_data["trade_card_session"].get("text_input_paused")))
+        seen.append((KEY in chat.cards.kv, "pending_alert" in context.user_data, "x_wait" in context.user_data))
 
     chat.tap("strategy:input:grid:notional_usd")
-    chat.ctx.user_data.update(pending_alert={"product": "BTC"}, trade_card_session={"state": "size_custom_input"})
+    chat.ctx.user_data.update(pending_alert={"product": "BTC"}, x_wait={"area": "tr", "what": "margin:1", "network": "testnet"})
     update = SimpleNamespace(message=SimpleNamespace(text="/desk"), effective_user=SimpleNamespace(id=UID))
     asyncio.run(with_user_serialized(_cmd_desk)(update, chat.ctx))
-    assert seen == [(False, False, True)] and "pending_strategy_input" not in chat.ctx.user_data
+    assert seen == [(False, False, False)] and "pending_strategy_input" not in chat.ctx.user_data
     margin = _margin(chat)
     chat.say("95000")
     assert _margin(chat) == margin and not chat.cards.alerts

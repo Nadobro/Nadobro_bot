@@ -19,7 +19,7 @@ from src.nadobro.handlers.taps import account, start  # noqa: E402
 from src.nadobro.models import database  # noqa: E402
 from src.nadobro.notify import alert_service  # noqa: E402
 from src.nadobro.strategy import bot_runtime, network_switch, strategy_pending_input  # noqa: E402
-from src.nadobro.trading import copy_service, desk_store, stop_loss_service, text_trade_pending  # noqa: E402
+from src.nadobro.trading import copy_service, desk_store, stop_loss_service  # noqa: E402
 from src.nadobro.users import user_service, wallet_handover, wallet_pending_flow  # noqa: E402
 from src.nadobro.venue import nado_client, nado_sync  # noqa: E402
 
@@ -124,8 +124,6 @@ class World:
         mp.setattr(wallet_pending_flow, "decrypt_with_server_key", lambda raw: raw[::-1])
         mp.setattr(start, "encrypt_with_server_key", lambda raw: b"sealed:" + raw)
         mp.setattr("src.nadobro.users.audit_log.record_audit_event", lambda *_a, **_k: None)
-        swap(mp, text_trade_pending, "clear_text_trade_pending", lambda _uid: True)
-        swap(mp, text_trade_pending, "load_text_trade_pending", lambda _uid: None)
         swap(mp, strategy_pending_input, "clear_strategy_pending_input", lambda _uid: None)
         swap(mp, strategy_pending_input, "load_strategy_pending_input", lambda _uid: None)
         swap(mp, bot_runtime, "get_user_bot_state", lambda _uid, network=None: dict(self.runs.get(network, {})))

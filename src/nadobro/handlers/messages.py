@@ -9,52 +9,37 @@ from telegram.ext import CallbackContext
 from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, resolve_reply_button_text
 from src.nadobro.users.user_service import (
-    get_or_create_user, get_user_readonly_client, get_user,
-    ensure_active_wallet_ready, get_user_nado_client,
+    get_or_create_user, get_user, get_user_nado_client,
 )
-from src.nadobro.trading.trade_service import execute_market_order, execute_limit_order
-from src.nadobro.trading.trade_service import close_position, get_trade_analytics
+from src.nadobro.trading.trade_service import get_trade_analytics
 from src.nadobro.notify.alert_service import create_alert
 from src.nadobro.llm.conversation_intent import classify_conversation_intent
 from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_trading_bro_answer
 from src.nadobro.users.settings_service import get_user_settings, update_user_settings
 from src.nadobro.strategy.bot_runtime import start_user_bot
-from src.nadobro.users.onboarding_service import get_resume_step
-from src.nadobro.users.admin_service import is_trading_paused
-from src.nadobro.config import get_product_id, get_product_max_leverage, get_perp_products
+from src.nadobro.config import DUAL_MODE_CARD_FLOW, get_product_max_leverage
 from src.nadobro.handlers.formatters import (
-    alert_target_text, escape_md, format_ai_response, fmt_trade_preview, fmt_strategy_update,
-    order_failure_text, fmt_trade_result, fmt_portfolio, build_trade_preview_text, fmt_alert_menu_intro,
-    fmt_strategy_hub_intro,
+    alert_target_text, escape_md, format_ai_response, fmt_strategy_update, order_failure_text,
+    fmt_portfolio, fmt_alert_menu_intro, fmt_strategy_hub_intro,
     fmt_bro_answer_card, fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
-    persistent_menu_kb, trade_confirm_kb, REPLY_BUTTON_MAP,
-    trade_direction_kb, trade_order_type_kb, trade_product_reply_kb,
-    trade_leverage_reply_kb, trade_size_reply_kb, trade_tpsl_kb,
-    trade_tpsl_edit_kb, trade_confirm_reply_kb, SIZE_PRESETS,
+    persistent_menu_kb, REPLY_BUTTON_MAP,
     strategy_hub_kb, alerts_kb, close_product_kb,
-    bro_answer_kb, referral_kb, back_kb,
+    bro_answer_kb, referral_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
-from src.nadobro.handlers.trade_card import (
-    _get_trade_card_session,
-    open_trade_card_from_message,
-    handle_trade_card_text_input,
-    is_trade_card_mode_enabled,
-)
 from src.nadobro.handlers.taps.portfolio import open_close_all, open_portfolio
 from src.nadobro.handlers.home_card import (
     open_home_card_view_from_message,
 )
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.state_reset import (
-    TRADE_CARD_TEXT_STATES, clear_pending_user_state, leave_strategy_prompt, leave_typed_confirms,
-    leave_typed_prompts,
-    pause_trade_card_input,
+    clear_pending_user_state, leave_strategy_prompt, leave_typed_prompts,
 )
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
 from src.nadobro.handlers.taps import account, start
+from src.nadobro.handlers.taps import trade as trade_tap
 from src.nadobro.handlers.taps.router import Tap, typed
 from src.nadobro.handlers.formatters import fmt_points_dashboard
 from src.nadobro.users.points_service import (
@@ -110,7 +95,6 @@ async def _reply_loc(message, text, parse_mode=None, reply_markup=None, **fmt):
 
 
 from src.nadobro.handlers.intent_handlers import (
-    handle_pending_text_trade_confirmation,
     handle_position_management_intent,
     handle_trade_intent_message,
 )
@@ -120,177 +104,16 @@ from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
 logger = logging.getLogger(__name__)
 
-TRADE_FLOW_STEPS = ["direction", "order_type", "product", "leverage", "size", "limit_price", "tpsl", "confirm"]
 STREAM_DRAFT_MIN_CHARS = 24
 STREAM_DRAFT_MIN_SECONDS = 0.35
 
 
-_STATE_REQUIRED_ACTIONS = {
-    "trade_flow:direction:long": "direction",
-    "trade_flow:direction:short": "direction",
-    "trade_flow:order_type:market": "order_type",
-    "trade_flow:order_type:limit": "order_type",
-    "trade_flow:tpsl:set": "tpsl",
-    "trade_flow:tpsl:skip": "tpsl",
-    "trade_flow:tpsl:set_tp": "tpsl_edit",
-    "trade_flow:tpsl:set_sl": "tpsl_edit",
-    "trade_flow:tpsl:done": "tpsl_edit",
-    "trade_flow:confirm": "confirm",
-}
-
-
-
-def _is_contextual_button(callback_data: str, context) -> bool:
-    if not callback_data.startswith("trade_flow:"):
-        return True
-
-    if callback_data in ("trade_flow:home", "trade_flow:back", "trade_flow:cancel"):
-        return True
-
-    flow = context.user_data.get("trade_flow")
-    if not flow:
-        return callback_data in ("trade_flow:home", "trade_flow:back", "trade_flow:cancel")
-
-    state = flow.get("state", "")
-
-    if callback_data in _STATE_REQUIRED_ACTIONS:
-        return state == _STATE_REQUIRED_ACTIONS[callback_data]
-
-    if callback_data.startswith("trade_flow:product:"):
-        return state == "product"
-    if callback_data.startswith("trade_flow:leverage:"):
-        return state == "leverage"
-    if callback_data.startswith("trade_flow:size:"):
-        return state == "size"
-
-    return True
+def is_trade_card_mode_enabled() -> bool:
+    return bool(DUAL_MODE_CARD_FLOW)
 
 
 async def _execute_authorized_action(message, context, telegram_id: int, action_data: dict) -> tuple[bool, str]:
     action_type = action_data.get("type")
-
-    if action_type == "execute_trade":
-        payload = action_data.get("payload", {})
-        from src.nadobro.handlers.intent_handlers import _execute_trade_payload
-        result = await run_blocking(_execute_trade_payload, telegram_id, payload)
-        await _reply_loc(message, 
-            fmt_trade_result(result),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return bool(result.get("success")), str(result.get("error", ""))
-
-    if action_type == "execute_trade_flow":
-        flow = action_data.get("flow", {})
-        direction = flow.get("direction", "long")
-        order_type = flow.get("order_type", "market")
-        product = flow.get("product", "BTC")
-        size = flow.get("size", 0)
-        leverage = flow.get("leverage", 1)
-        slippage_pct = flow.get("slippage_pct", 1)
-
-        # The network the flow was built and verified on (PREVIEW-NETWORK-BIND).
-        network = flow.get("network")
-        if order_type == "limit":
-            price = flow.get("limit_price", flow.get("price", 0))
-            is_long = direction == "long"
-            result = await run_blocking(
-                execute_limit_order, telegram_id, product, size, price,
-                is_long=is_long, leverage=leverage,
-                tp_price=flow.get("tp"), sl_price=flow.get("sl"),
-                network=network,
-            )
-        else:
-            is_long = direction == "long"
-            result = await run_blocking(
-                execute_market_order, telegram_id, product, size,
-                is_long=is_long, leverage=leverage, slippage_pct=slippage_pct,
-                tp_price=flow.get("tp"), sl_price=flow.get("sl"),
-                network=network,
-            )
-        await _reply_loc(message, 
-            fmt_trade_result(result),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return bool(result.get("success")), str(result.get("error", ""))
-
-    if action_type == "exec_trade_callback":
-        pending = action_data.get("pending", {})
-        action = pending.get("action", "long")
-        product = pending.get("product", "BTC")
-        size = pending.get("size", 0)
-        leverage = pending.get("leverage", 1)
-        slippage_pct = pending.get("slippage_pct", 1)
-
-        network = pending.get("network")
-        if action in ("limit_long", "limit_short"):
-            price = pending.get("price", 0)
-            is_long = action == "limit_long"
-            result = await run_blocking(
-                execute_limit_order, telegram_id, product, size, price,
-                is_long=is_long, leverage=leverage, network=network,
-            )
-        else:
-            is_long = action == "long"
-            result = await run_blocking(
-                execute_market_order, telegram_id, product, size,
-                is_long=is_long, leverage=leverage, slippage_pct=slippage_pct,
-                network=network,
-            )
-        await _reply_loc(message, 
-            fmt_trade_result(result),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return bool(result.get("success")), str(result.get("error", ""))
-
-    if action_type == "close_position":
-        product = action_data.get("product")
-        # Off the 8-thread misc pool (which the click/card-render path shares) so
-        # a throttled venue close can't starve unrelated taps. SDK pool = 24.
-        result = await run_blocking_sdk(
-            close_position, telegram_id, product, network=action_data.get("network"),
-        )
-        if result.get("success"):
-            msg = f"✅ Closed {escape_md(str(result.get('cancelled', 0)))} {escape_md(result.get('product', product))} position size\\."
-        else:
-            msg = order_failure_text(result, "❌ Close failed:")
-        await _reply_loc(message, msg, parse_mode=ParseMode.MARKDOWN_V2, reply_markup=persistent_menu_kb())
-        return bool(result.get("success")), str(result.get("error", ""))
-
-    if action_type == "trade_card":
-        flow = action_data.get("flow", {})
-        order_type = flow.get("order_type", "market")
-        product = flow.get("product", "BTC")
-        size = flow.get("size", 0)
-        direction = flow.get("direction", "long")
-        leverage = flow.get("leverage", 1)
-        slippage_pct = flow.get("slippage_pct", 1)
-
-        network = flow.get("network")
-        if order_type == "limit":
-            price = float(flow.get("limit_price", flow.get("price", 0)) or 0)
-            result = await run_blocking(
-                execute_limit_order, telegram_id, product, size, price,
-                is_long=(direction == "long"), leverage=leverage,
-                tp_price=flow.get("tp"), sl_price=flow.get("sl"),
-                network=network,
-            )
-        else:
-            result = await run_blocking(
-                execute_market_order, telegram_id, product, size,
-                is_long=(direction == "long"), leverage=leverage, slippage_pct=slippage_pct,
-                tp_price=flow.get("tp"), sl_price=flow.get("sl"),
-                network=network,
-            )
-        result_msg = fmt_trade_result(result)
-        await _reply_loc(message, 
-            f"{result_msg}\n\nUse the menu for your next action\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return bool(result.get("success")), str(result.get("error", ""))
 
     if action_type == "start_copy":
         trader_id = action_data.get("trader_id")
@@ -401,22 +224,6 @@ async def execute_action_directly(update_or_query, context, telegram_id: int, ac
         await _execute_authorized_action(target_message, context, telegram_id, action_data)
 
 
-def _get_trade_flow(context):
-    return context.user_data.get("trade_flow")
-
-
-def _set_trade_flow(context, flow):
-    context.user_data["trade_flow"] = flow
-
-
-def _clear_trade_flow(context):
-    context.user_data.pop("trade_flow", None)
-    context.user_data.pop("trade_flow_custom_size", None)
-    context.user_data.pop("trade_flow_tp_input", None)
-    context.user_data.pop("trade_flow_sl_input", None)
-    context.user_data.pop("trade_flow_limit_price_input", None)
-
-
 async def handle_message(update: Update, context: CallbackContext):
     started = time.perf_counter()
     try:
@@ -462,36 +269,22 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
             return
 
     resolved_text = resolve_reply_button_text(text, prefer=REPLY_BUTTON_MAP.__contains__)
-    flow = context.user_data.get("trade_flow") or {}
-    current_state = flow.get("state")
-    if current_state == "product":
-        user = get_user(telegram_id)
-        network = user.network_mode.value if user else "mainnet"
-        dynamic_products = {p.upper() for p in get_perp_products(network=network)}
-        if resolved_text.upper() in dynamic_products and resolved_text not in REPLY_BUTTON_MAP:
-            callback_data = f"trade_flow:product:{resolved_text.upper()}"
-            try:
-                await _dispatch_reply_button(update, context, telegram_id, callback_data, text)
-            except Exception as e:
-                logger.error(f"Dynamic button dispatch error for '{text}': {e}", exc_info=True)
-            return
     if resolved_text in REPLY_BUTTON_MAP:
         callback_data = REPLY_BUTTON_MAP[resolved_text]
-        if _is_contextual_button(callback_data, context):
+        try:
+            await _dispatch_reply_button(update, context, telegram_id, callback_data, text)
+        except Exception as e:
+            logger.error(f"Button dispatch error for '{text}': {e}", exc_info=True)
+            lang = get_active_language()
             try:
-                await _dispatch_reply_button(update, context, telegram_id, callback_data, text)
-            except Exception as e:
-                logger.error(f"Button dispatch error for '{text}': {e}", exc_info=True)
-                lang = get_active_language()
-                try:
-                    await _reply_loc(update.message, 
-                        localize_text("⚠️ Something went wrong\\. Please try again\\.", lang),
-                        parse_mode=ParseMode.MARKDOWN_V2,
-                        reply_markup=localize_markup(persistent_menu_kb(), lang),
-                    )
-                except Exception:
-                    pass
-            return
+                await _reply_loc(update.message, 
+                    localize_text("⚠️ Something went wrong\\. Please try again\\.", lang),
+                    parse_mode=ParseMode.MARKDOWN_V2,
+                    reply_markup=localize_markup(persistent_menu_kb(), lang),
+                )
+            except Exception:
+                pass
+        return
 
     # A page that says "or type an amount" takes it; anything else goes on below.
     if await typed(update, context, telegram_id, text):
@@ -506,18 +299,6 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_pending_bro_input(update, context, telegram_id, text):
         return
     if await _handle_pending_question(update, context, telegram_id, text):
-        return
-
-    if await _handle_trade_card_text(update, context, telegram_id, text):
-        return
-
-    if await handle_pending_text_trade_confirmation(update, context, telegram_id, text):
-        return
-
-    if await _handle_trade_flow_free_text(update, context, telegram_id, text):
-        return
-
-    if await _handle_pending_trade(update, context, telegram_id, text):
         return
 
     if await _handle_pending_alert(update, context, telegram_id, text):
@@ -629,7 +410,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     lang = get_active_language()
     leave_typed_prompts(context)
     await leave_strategy_prompt(context, telegram_id)
-    await leave_typed_confirms(context, telegram_id)
     if await account.opens(Tap(telegram_id, context, "account", message=update.message), callback_data):
         return
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
@@ -667,42 +447,18 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         return
 
     if callback_data == "nav:trade":
-        if is_trade_card_mode_enabled():
-            await open_trade_card_from_message(
-                update,
-                context,
-                telegram_id,
-                prefer_reply_to_message=True,
-            )
-            return
-        await _reply_loc(update.message, 
-            "🤖 *Trade Console*\n\nSelect direction:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(trade_direction_kb(), lang),
-        )
-        _clear_trade_flow(context)
-        # PREVIEW-NETWORK-BIND: the flow is bound to the network it starts on.
-        _set_trade_flow(context, {"state": "direction", "network": await active_network(telegram_id)})
+        await trade_tap.open_from_message(update, context, telegram_id)
         return
 
-    if callback_data.startswith("trade_flow:"):
-        if is_trade_card_mode_enabled():
-            if callback_data in ("trade_flow:home", "trade_flow:cancel"):
-                _clear_trade_flow(context)
-                await _reply_loc(update.message, 
-                    localize_text("↩️ Returned to home\\.", lang),
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                    reply_markup=localize_markup(persistent_menu_kb(), lang),
-                )
-                return
-            await open_trade_card_from_message(
-                update,
-                context,
-                telegram_id,
-                prefer_reply_to_message=True,
+    if callback_data.startswith("trade_flow:"):  # keyboards of older versions
+        if callback_data in ("trade_flow:home", "trade_flow:cancel"):
+            await _reply_loc(update.message, 
+                localize_text("↩️ Returned to home\\.", lang),
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=localize_markup(persistent_menu_kb(), lang),
             )
             return
-        await _handle_trade_flow_button(update, context, telegram_id, callback_data)
+        await trade_tap.open_from_message(update, context, telegram_id, callback_data)
         return
 
     if callback_data == "nav:strategy_hub":
@@ -767,644 +523,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     )
 
 
-async def _handle_trade_flow_button(update, context, telegram_id, callback_data):
-    parts = callback_data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
-    value = parts[2] if len(parts) > 2 else ""
-
-    flow = _get_trade_flow(context)
-
-    if action == "home" or action == "cancel":
-        _clear_trade_flow(context)
-        await _reply_loc(update.message, 
-            "↩️ Returned to home\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return
-
-    if action == "back":
-        if not flow:
-            _clear_trade_flow(context)
-            await _reply_loc(update.message, 
-                "↩️ Returned to home\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=persistent_menu_kb(),
-            )
-            return
-        state = flow.get("state", "direction")
-        await _go_back(update, context, flow, state, telegram_id)
-        return
-
-    if action == "direction":
-        step = get_resume_step(telegram_id)
-        if step != "complete":
-            await _reply_loc(update.message, 
-                f"⚠️ Setup incomplete\\. Resume onboarding at *{escape_md(step.upper())}*\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=persistent_menu_kb(),
-            )
-            _clear_trade_flow(context)
-            return
-        wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
-        if not wallet_ready:
-            await _reply_loc(update.message, 
-                f"⚠️ {escape_md(wallet_msg)}",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=persistent_menu_kb(),
-            )
-            _clear_trade_flow(context)
-            return
-
-        direction = value
-        direction_label = "🟢 LONG" if direction == "long" else "🔴 SHORT"
-        _set_trade_flow(context, {
-            "state": "order_type",
-            "direction": direction,
-            "network": (flow or {}).get("network"),
-        })
-        await _reply_loc(update.message, 
-            f"{direction_label} → Select order type:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_order_type_kb(),
-        )
-        return
-
-    if action == "order_type":
-        if not flow:
-            return
-        flow["order_type"] = value
-        flow["state"] = "product"
-        _set_trade_flow(context, flow)
-        order_label = "📈 MARKET" if value == "market" else "📉 LIMIT"
-        user = get_user(telegram_id)
-        network = user.network_mode.value if user else "mainnet"
-        await _reply_loc(update.message, 
-            f"{order_label} → Select product:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_product_reply_kb(network=network),
-        )
-        return
-
-    if action == "product":
-        if not flow:
-            return
-        flow["product"] = value
-        flow["state"] = "leverage"
-        _set_trade_flow(context, flow)
-        await _reply_loc(update.message, 
-            f"🪙 {escape_md(value)}\\-PERP → Select leverage:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_leverage_reply_kb(value),
-        )
-        return
-
-    if action == "leverage":
-        if not flow:
-            return
-        lev_str = value.replace("x", "").replace("X", "")
-        try:
-            leverage = int(lev_str)
-        except ValueError:
-            leverage = 1
-        product = flow.get("product", "BTC")
-        user = get_user(telegram_id)
-        network = user.network_mode.value if user else "mainnet"
-        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
-        if leverage > max_leverage:
-            await _reply_loc(update.message, 
-                f"⚠️ Max leverage for {escape_md(product)} is {escape_md(str(max_leverage))}x\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=trade_leverage_reply_kb(product),
-            )
-            return
-        flow["leverage"] = leverage
-        flow["state"] = "size"
-        _set_trade_flow(context, flow)
-        await _reply_loc(update.message, 
-            f"⚡ {escape_md(str(leverage))}x → Select size for {escape_md(product)}:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_size_reply_kb(product),
-        )
-        return
-
-    if action == "size":
-        if not flow:
-            return
-        if value == "custom":
-            context.user_data["trade_flow_custom_size"] = True
-            await _reply_loc(update.message, 
-                "✏️ Enter custom size \\(e\\.g\\. `0\\.01`\\):",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return
-
-        try:
-            size = float(value)
-        except ValueError:
-            return
-        flow["size"] = size
-        if flow.get("order_type") == "limit":
-            flow["state"] = "limit_price"
-            _set_trade_flow(context, flow)
-            context.user_data["trade_flow_limit_price_input"] = True
-            await _reply_loc(update.message, 
-                f"📏 Size: {escape_md(str(size))} → Enter limit price:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-        else:
-            flow["state"] = "tpsl"
-            _set_trade_flow(context, flow)
-            await _reply_loc(update.message, 
-                f"📏 Size: {escape_md(str(size))} → Set TP/SL or skip:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=trade_tpsl_kb(),
-            )
-        return
-
-    if action == "tpsl":
-        if not flow:
-            return
-        if value == "skip":
-            await _move_to_confirm(update, context, telegram_id, flow)
-            return
-        if value == "set":
-            flow["state"] = "tpsl_edit"
-            _set_trade_flow(context, flow)
-            tp_val = flow.get("tp")
-            sl_val = flow.get("sl")
-            tp_str = f"TP: {escape_md(str(tp_val))}" if tp_val else "TP: not set"
-            sl_str = f"SL: {escape_md(str(sl_val))}" if sl_val else "SL: not set"
-            await _reply_loc(update.message, 
-                f"📐 *TP/SL Settings*\n{tp_str} \\| {sl_str}\n\nTap Set TP or Set SL to enter values:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=trade_tpsl_edit_kb(),
-            )
-            return
-        if value == "set_tp":
-            context.user_data["trade_flow_tp_input"] = True
-            await _reply_loc(update.message, 
-                "Enter take profit price:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return
-        if value == "set_sl":
-            context.user_data["trade_flow_sl_input"] = True
-            await _reply_loc(update.message, 
-                "Enter stop loss price:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return
-        if value == "done":
-            await _move_to_confirm(update, context, telegram_id, flow)
-            return
-        return
-
-    if action == "confirm":
-        if not flow:
-            return
-        await _execute_trade_flow(update, context, telegram_id, flow)
-        return
-
-
-async def _go_back(update, context, flow, state, telegram_id):
-    if state in ("direction", "order_type"):
-        _clear_trade_flow(context)
-        await _reply_loc(update.message, 
-            "↩️ Returned to home\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return
-
-    back_map = {
-        "product": ("order_type", trade_order_type_kb, "Select order type:"),
-        "leverage": ("product", trade_product_reply_kb, "Select product:"),
-        "size": ("leverage", None, "Select leverage:"),
-        "limit_price": ("size", None, None),
-        "tpsl": ("size", None, None),
-        "tpsl_edit": ("tpsl", trade_tpsl_kb, "Set TP/SL or skip:"),
-        "confirm": ("tpsl", trade_tpsl_kb, "Set TP/SL or skip:"),
-    }
-
-    if state == "confirm" and flow.get("order_type") == "limit":
-        state = "tpsl"  # a limit order has no TP/SL step to go back to
-    if state in back_map:
-        prev_state, kb_fn, prompt = back_map[state]
-        flow["state"] = prev_state
-        context.user_data.pop("trade_flow_custom_size", None)
-        context.user_data.pop("trade_flow_tp_input", None)
-        context.user_data.pop("trade_flow_sl_input", None)
-        context.user_data.pop("trade_flow_limit_price_input", None)
-        _set_trade_flow(context, flow)
-
-        if prev_state == "size":
-            product = flow.get("product", "BTC")
-            await _reply_loc(update.message, 
-                f"Select size for {escape_md(product)}:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=trade_size_reply_kb(product),
-            )
-        elif kb_fn and prompt:
-            await _reply_loc(update.message, 
-                prompt,
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=kb_fn(),
-            )
-        else:
-            if prev_state == "leverage":
-                product = flow.get("product", "BTC")
-                await _reply_loc(update.message, 
-                    prompt,
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                    reply_markup=trade_leverage_reply_kb(product),
-                )
-    else:
-        _clear_trade_flow(context)
-        await _reply_loc(update.message, 
-            "↩️ Returned to home\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-
-
-async def _refuse_stale_trade_flow(update, context, telegram_id, built, current) -> None:
-    _clear_trade_flow(context)
-    await refuse_message(
-        update.message,
-        kind="trade_flow",
-        notice="trade",
-        built=built,
-        current=current,
-        telegram_id=telegram_id,
-        reply_markup=persistent_menu_kb(),
-    )
-
-
-def _preview_mid(telegram_id: int, product: str, network: str | None) -> float:
-    """Blocking: the market price a trade preview shows (0 when it cannot be read)."""
-    client = get_user_readonly_client(telegram_id, network=network)
-    pid = get_product_id(product, network=network, client=client) if client else None
-    if pid is None:
-        return 0.0
-    return float((client.get_market_price(pid) or {}).get("mid", 0) or 0)
-
-
-async def _move_to_confirm(update, context, telegram_id, flow):
-    # PREVIEW-NETWORK-BIND: only preview (and later confirm) on the network the
-    # flow started on.
-    network = flow.get("network")
-    current_network = await active_network(telegram_id)
-    if not same_network(network, current_network):
-        await _refuse_stale_trade_flow(update, context, telegram_id, network, current_network)
-        return
-
-    product = flow.get("product", "BTC")
-    size = flow.get("size", 0)
-    leverage = flow.get("leverage", 1)
-    direction = flow.get("direction", "long")
-    order_type = flow.get("order_type", "market")
-
-    if order_type == "limit":
-        action = "limit_long" if direction == "long" else "limit_short"
-        # Left over from a market draft: a limit order cannot carry them.
-        flow.pop("tp", None)
-        flow.pop("sl", None)
-    else:
-        action = direction
-
-    price = 0
-    try:
-        if order_type == "limit":
-            price = flow.get("limit_price", 0)
-        else:
-            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
-    except Exception:
-        # Preview falls through with price=0 and est_margin=None below — safe
-        # for the user, but we want a log line so a broken price endpoint
-        # isn't invisible to operators. (Audit 2026-05.)
-        logger.warning(
-            "trade preview: market-price fetch failed user=%s product=%s",
-            telegram_id, product, exc_info=True,
-        )
-
-    est_margin = (size * price) / leverage if leverage > 0 and price else None
-
-    flow["state"] = "confirm"
-    flow["price"] = price
-    flow["est_margin"] = est_margin
-    _set_trade_flow(context, flow)
-
-    preview = build_trade_preview_text(
-        action=action,
-        product=product,
-        size=size,
-        price=price,
-        leverage=leverage,
-        est_margin=est_margin,
-        tp=flow.get("tp"),
-        sl=flow.get("sl"),
-    )
-
-    await _reply_loc(update.message, 
-        preview,
-        parse_mode=ParseMode.MARKDOWN_V2,
-        reply_markup=trade_confirm_reply_kb(),
-    )
-
-
-async def _execute_trade_flow(update, context, telegram_id, flow):
-    # Taken before the first wait: updates run side by side, and a second Confirm must
-    # find nothing to place.
-    _clear_trade_flow(context)
-    direction = flow.get("direction", "long")
-    order_type = flow.get("order_type", "market")
-    product = flow.get("product", "BTC")
-    size = flow.get("size", 0)
-    leverage = flow.get("leverage", 1)
-    slippage_pct = _get_user_settings(telegram_id, context).get("slippage", 1)
-
-    # PREVIEW-NETWORK-BIND: confirm only on the network the preview was built on.
-    network = flow.get("network")
-    current_network = await active_network(telegram_id)
-    if not same_network(network, current_network):
-        await _refuse_stale_trade_flow(update, context, telegram_id, network, current_network)
-        return
-
-    if is_trading_paused():
-        await _reply_loc(update.message, 
-            "⏸ Trading is temporarily paused by admin\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return
-
-    wallet_ready, wallet_msg = await run_blocking_sdk(ensure_active_wallet_ready, telegram_id)
-    if not wallet_ready:
-        await _reply_loc(update.message, 
-            f"⚠️ {escape_md(wallet_msg)}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return
-
-    await execute_action_directly(update, context, telegram_id, {
-        "type": "execute_trade_flow",
-        "flow": {
-            "direction": direction,
-            "order_type": order_type,
-            "product": product,
-            "size": size,
-            "leverage": leverage,
-            "slippage_pct": slippage_pct,
-            "limit_price": flow.get("limit_price", flow.get("price", 0)),
-            "tp": flow.get("tp"),
-            "sl": flow.get("sl"),
-            "network": network,
-        },
-    })
-
-
-async def _handle_trade_flow_free_text(update, context, telegram_id, text):
-    if context.user_data.get("trade_flow_custom_size"):
-        context.user_data.pop("trade_flow_custom_size", None)
-        flow = _get_trade_flow(context)
-        if not flow:
-            return False
-        try:
-            size = float(text.strip())
-        except ValueError:
-            await _reply_loc(update.message, 
-                "⚠️ Invalid size\\. Enter a number \\(e\\.g\\. `0\\.01`\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            context.user_data["trade_flow_custom_size"] = True
-            return True
-        flow["size"] = size
-        if flow.get("order_type") == "limit":
-            flow["state"] = "limit_price"
-            _set_trade_flow(context, flow)
-            context.user_data["trade_flow_limit_price_input"] = True
-            await _reply_loc(update.message, 
-                f"📏 Size: {escape_md(str(size))} → Enter limit price:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-        else:
-            flow["state"] = "tpsl"
-            _set_trade_flow(context, flow)
-            await _reply_loc(update.message, 
-                f"📏 Size: {escape_md(str(size))} → Set TP/SL or skip:",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=trade_tpsl_kb(),
-            )
-        return True
-
-    if context.user_data.get("trade_flow_limit_price_input"):
-        context.user_data.pop("trade_flow_limit_price_input", None)
-        flow = _get_trade_flow(context)
-        if not flow:
-            return False
-        try:
-            price = float(text.strip())
-        except ValueError:
-            await _reply_loc(update.message, 
-                "⚠️ Invalid price\\. Enter a number \\(e\\.g\\. `95000`\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            context.user_data["trade_flow_limit_price_input"] = True
-            return True
-        flow["limit_price"] = price
-        await _move_to_confirm(update, context, telegram_id, flow)
-        return True
-
-    if context.user_data.get("trade_flow_tp_input"):
-        context.user_data.pop("trade_flow_tp_input", None)
-        flow = _get_trade_flow(context)
-        if not flow:
-            return False
-        try:
-            tp = float(text.strip())
-        except ValueError:
-            await _reply_loc(update.message, 
-                "⚠️ Invalid price\\. Enter a number\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            context.user_data["trade_flow_tp_input"] = True
-            return True
-        flow["tp"] = tp
-        _set_trade_flow(context, flow)
-        tp_str = f"TP: {escape_md(str(tp))}"
-        sl_val = flow.get("sl")
-        sl_str = f"SL: {escape_md(str(sl_val))}" if sl_val else "SL: not set"
-        await _reply_loc(update.message, 
-            f"✅ TP set\\!\n{tp_str} \\| {sl_str}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_tpsl_edit_kb(),
-        )
-        return True
-
-    if context.user_data.get("trade_flow_sl_input"):
-        context.user_data.pop("trade_flow_sl_input", None)
-        flow = _get_trade_flow(context)
-        if not flow:
-            return False
-        try:
-            sl = float(text.strip())
-        except ValueError:
-            await _reply_loc(update.message, 
-                "⚠️ Invalid price\\. Enter a number\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            context.user_data["trade_flow_sl_input"] = True
-            return True
-        flow["sl"] = sl
-        _set_trade_flow(context, flow)
-        tp_val = flow.get("tp")
-        tp_str = f"TP: {escape_md(str(tp_val))}" if tp_val else "TP: not set"
-        sl_str = f"SL: {escape_md(str(sl))}"
-        await _reply_loc(update.message, 
-            f"✅ SL set\\!\n{tp_str} \\| {sl_str}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_tpsl_edit_kb(),
-        )
-        return True
-
-    return False
-
-
-async def _handle_pending_trade(update, context, telegram_id, text):
-    pending = context.user_data.get("pending_trade")
-    if not pending:
-        return False
-
-    step = pending.get("step", "")
-    if step not in ("custom_size", "limit_input"):
-        return False
-
-    # PREVIEW-NETWORK-BIND: the product was picked on the network stamped into
-    # the pending trade; a typed size/price is only priced on that network.
-    network = pending.get("network")
-    current_network = await active_network(telegram_id)
-    if not same_network(network, current_network):
-        context.user_data.pop("pending_trade", None)
-        await refuse_message(
-            update.message,
-            kind="trade_legacy_text",
-            notice="trade",
-            built=network,
-            current=current_network,
-            telegram_id=telegram_id,
-            reply_markup=back_kb(),
-        )
-        return True
-
-    if step == "custom_size":
-        try:
-            parts = text.split()
-            size = float(parts[0])
-            leverage = _get_user_settings(telegram_id, context).get("default_leverage", 3)
-            explicit_leverage = False
-            if len(parts) >= 2:
-                lev_str = parts[1].replace("x", "").replace("X", "")
-                leverage = int(float(lev_str))
-                explicit_leverage = True
-        except (ValueError, IndexError):
-            await _reply_loc(update.message, 
-                "⚠️ Invalid size\\. Enter a number \\(e\\.g\\. `0\\.01`\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return True
-
-        action = pending["action"]
-        product = pending["product"]
-        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
-        if leverage > max_leverage:
-            if explicit_leverage:
-                await _reply_loc(update.message, 
-                    f"⚠️ Max leverage for {escape_md(product)} is {escape_md(str(max_leverage))}x\\.",
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                )
-                return True
-            leverage = max_leverage
-
-        price = 0
-        try:
-            price = await run_blocking_sdk(_preview_mid, telegram_id, product, network)
-        except Exception:
-            # Same fallback as the other preview branch — est_margin=None is
-            # safe; we only need the log line for visibility. (Audit 2026-05.)
-            logger.warning(
-                "trade preview: market-price fetch failed user=%s product=%s",
-                telegram_id, product, exc_info=True,
-            )
-
-        est_margin = (size * price) / leverage if leverage > 0 and price else None
-
-        context.user_data["pending_trade"] = {
-            "action": action,
-            "product": product,
-            "size": size,
-            "leverage": leverage,
-            "price": price,
-            "est_margin": est_margin,
-            "slippage_pct": _get_user_settings(telegram_id, context).get("slippage", 1),
-            "network": network,
-        }
-
-        preview = fmt_trade_preview(action, product, size, price, leverage, est_margin)
-        await _reply_loc(update.message, 
-            preview,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_confirm_kb(network=network),
-        )
-        return True
-
-    if step == "limit_input":
-        try:
-            parts = text.split()
-            size = float(parts[0])
-            price = float(parts[1])
-        except (ValueError, IndexError):
-            await _reply_loc(update.message, 
-                "⚠️ Enter size and price \\(e\\.g\\. `0\\.01 95000`\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return True
-
-        action = pending["action"]
-        product = pending["product"]
-        leverage = _get_user_settings(telegram_id, context).get("default_leverage", 3)
-        max_leverage = await run_blocking_sdk(get_product_max_leverage, product, network=network)
-        if leverage > max_leverage:
-            leverage = max_leverage
-
-        context.user_data["pending_trade"] = {
-            "action": action,
-            "product": product,
-            "size": size,
-            "leverage": leverage,
-            "price": price,
-            "slippage_pct": _get_user_settings(telegram_id, context).get("slippage", 1),
-            "network": network,
-        }
-
-        preview = fmt_trade_preview(
-            action,
-            product,
-            size,
-            price,
-            leverage,
-        )
-        await _reply_loc(update.message, 
-            preview,
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=trade_confirm_kb(network=network),
-        )
-        return True
-
-    return False
-
-
 async def _typing_heartbeat(chat, stop_event: asyncio.Event, interval_seconds: float = 3.0):
     """Keep Telegram's typing indicator alive while a response is being prepared."""
     while not stop_event.is_set():
@@ -1448,35 +566,6 @@ def _alert_target(text: str, condition: str) -> float | None:
     if not math.isfinite(value) or (value <= 0 and condition in ("above", "below")):
         return None
     return value
-
-
-CARD_WAITS_FOR_A_NUMBER = (
-    "⌨️ Your trade card is waiting for a number, like `0\\.05`\\. "
-    "Type it, or tap *🏠 Home* to do something else\\."
-)
-
-
-async def _handle_trade_card_text(update, context, telegram_id, text) -> bool:
-    """Typed text for the guided card: only while the user is on it, only a number.
-
-    A command is obeyed instead ("close all" used to vanish), and anything else gets
-    a visible answer. Neither renews the card's 15 minutes; a valid number does."""
-    session = _get_trade_card_session(context)
-    if not session or session.get("text_input_paused") or session.get("state") not in TRADE_CARD_TEXT_STATES:
-        return False
-    try:
-        value = float(text)
-    except ValueError:
-        value = 0.0
-    if math.isfinite(value) and value > 0:
-        # The card's own preview may come next: "confirm" must not mean an older one.
-        await leave_typed_confirms(context, telegram_id)
-        return await handle_trade_card_text_input(update, context, telegram_id, text)
-    if await run_blocking(_is_chat_command, text, session.get("network") or "mainnet"):
-        pause_trade_card_input(context)
-        return False
-    await _reply_loc(update.message, CARD_WAITS_FOR_A_NUMBER, parse_mode=ParseMode.MARKDOWN_V2)
-    return True
 
 
 async def _handle_pending_alert(update, context, telegram_id, text):
@@ -2156,12 +1245,7 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
         product = intent.get("product")
         if not product:
             return False
-        from src.nadobro.handlers.intent_handlers import prompt_text_close_confirmation
-
-        await prompt_text_close_confirmation(
-            update.message, context, telegram_id,
-            network=await active_network(telegram_id), product=str(product),
-        )
+        await trade_tap.review_close(update, context, telegram_id, str(product))
         return True
 
     return False

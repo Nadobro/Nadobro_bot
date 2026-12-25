@@ -28,8 +28,3 @@ def test_init_db_contains_portfolio_sync_columns():
         assert required in source
 
 
-def test_trade_card_has_markdown_fallback_for_edits():
-    source = (ROOT / "src/nadobro/handlers/trade_card.py").read_text()
-
-    assert "Can't parse entities" in source
-    assert "plain_text_fallback" in source

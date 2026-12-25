@@ -61,19 +61,19 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
+from tests.handlers import trade_rig  # noqa: E402
+
 from src.nadobro.handlers import (  # noqa: E402
     callbacks,
     copy_handler,  # noqa: F401 - imported so _swap() rebinds its imports too
     desk_handler,
     home_card,  # noqa: F401
-    intent_handlers,
     messages,
     network_guard,
     strategy_handler,
-    trade_card,
     vault_handler,  # noqa: F401
 )
-from src.nadobro.handlers.keyboards import SIZE_PRESETS, trade_card_cb  # noqa: E402
+from src.nadobro.handlers.taps import trade as trade_tap  # noqa: E402
 from src.nadobro.models.database import UserRow  # noqa: E402
 from src.nadobro.notify import alert_service  # noqa: E402
 from src.nadobro.portfolio import ledger, open_now  # noqa: E402
@@ -85,7 +85,6 @@ from src.nadobro.trading import (  # noqa: E402
     desk_store,
     order_intents,
     stop_loss_service,
-    text_trade_pending,
     trade_service,
 )
 from src.nadobro.core import user_rate_limit  # noqa: E402
@@ -416,19 +415,9 @@ class Harness:
         mp.setattr(product_catalog, "list_volume_spot_bases", lambda network="mainnet", refresh=False: ["KBTC"])
 
         # bot_state-backed pending state lives in memory.
-        def _persist_trade(uid, payload):
-            h.bot_state[f"text_trade_pending:{int(uid)}"] = dict(payload)
-
-        def _load_trade(uid):
-            row = h.bot_state.get(f"text_trade_pending:{int(uid)}")
-            return dict(row) if row else None
-
         def _clear(prefix):
             return lambda uid: h.bot_state.pop(f"{prefix}:{int(uid)}", None)
 
-        _swap(mp, text_trade_pending, "persist_text_trade_pending", _persist_trade)
-        _swap(mp, text_trade_pending, "load_text_trade_pending", _load_trade)
-        _swap(mp, text_trade_pending, "clear_text_trade_pending", _clear("text_trade_pending"))
         _swap(mp, strategy_pending_input, "load_strategy_pending_input", lambda *_a, **_k: None)
         _swap(mp, strategy_pending_input, "clear_strategy_pending_input", lambda *_a, **_k: None)
         _swap(mp, wallet_pending_flow, "clear_wallet_pending_flow", lambda *_a, **_k: None)
@@ -455,6 +444,7 @@ class Harness:
         _swap(mp, trade_service, "close_all_positions", v.spy("close_all_positions", _all_closed))
         _swap(mp, trade_service, "close_position",
               v.spy("close_position", lambda: {"success": True, "product": "BTC", "cancelled": 0.01}))
+        trade_rig.install(mp, h)
         _swap(mp, bot_runtime, "start_user_bot", v.spy("start_user_bot", lambda: (True, "started")))
         _swap(mp, copy_service, "start_copy", v.spy("start_copy", lambda: (True, "copying")))
         _swap(mp, nlp_vault_service, "deposit_to_vault", v.spy("deposit_to_vault", lambda: {"success": True}))
@@ -528,9 +518,7 @@ class Harness:
         )
         mark = self.screen.mark()
         await callbacks.handle_callback(update, self.ctx)
-        # Close all and the refresh of a page go on after the tap is answered.
-        while jobs := [t for t in asyncio.all_tasks() if t.get_name().startswith(("close-all", "portfolio-"))]:
-            await asyncio.gather(*jobs)
+        await trade_rig.settle()
         self._check(mark, f"tap {data!r}")
 
     async def say(self, text: str) -> None:
@@ -541,6 +529,7 @@ class Harness:
         )
         mark = self.screen.mark()
         await messages.handle_message(update, self.ctx)
+        await trade_rig.settle()
         self._check(mark, f"message {text!r}")
 
     async def switch(self, target: str) -> None:
@@ -561,11 +550,12 @@ class Harness:
     def button(self, prefix: str) -> str:
         return self.screen.button(prefix)
 
-    def card_session(self) -> dict:
-        session = self.ctx.user_data.get(trade_card.TRADE_CARD_SESSION_KEY)
-        if not session:
-            raise HarnessError("no trade card session was opened")
-        return session
+    def ticket(self) -> str:
+        """The id of the open ticket."""
+        draft = self.ctx.user_data.get(trade_tap.DRAFT)
+        if draft is None:
+            raise HarnessError("no trade ticket is open")
+        return draft.id
 
 
 @pytest.fixture
@@ -656,99 +646,63 @@ def _verdict(h: Harness, mark: int, cross_network: bool, executed: str, *, times
         _assert_executed_on_testnet(h, executed, times=times)
 
 
-def _size_label(product: str) -> str:
-    s = SIZE_PRESETS[product][2]
-    return str(int(s)) if s == int(s) else str(s)
-
 
 # --------------------------------------------------------------------------- #
-# S1 - the guided trade card                                                   #
+# S1 - the trade ticket                                                        #
 # --------------------------------------------------------------------------- #
-async def _card_to(h: Harness, *, order_type: str, stop_after: str = "confirm") -> str:
-    """Open a guided trade card on the current network and tap through it.
-    Returns the session id."""
+async def _ticket_to(h: Harness, *, limit: bool = False) -> str:
+    """A BTC ticket on the current network, up to its review. Returns the green button."""
     await h.tap("card:trade:start")
-    sid = h.card_session()["session_id"]
-    await h.tap(h.button(trade_card_cb(sid, "direction", "long")))
-    await h.tap(h.button(trade_card_cb(sid, "order", order_type)))
-    await h.tap(h.button(trade_card_cb(sid, "product", "BTC")))
-    if stop_after == "product":
-        return sid
-    await h.tap(h.button(trade_card_cb(sid, "lev", "5")))
-    await h.tap(h.button(trade_card_cb(sid, "size", _size_label("BTC"))))
-    if order_type == "limit":
-        if stop_after == "size":
-            return sid
-        await h.say("95000")   # straight to the preview: a limit order has no TP/SL step
-        return sid
-    await h.tap(h.button(trade_card_cb(sid, "tpsl", "skip")))
-    return sid
+    await h.tap(f"x:tr:coin:{h.ticket()}:p:BTC")
+    if limit:
+        await h.tap(h.button(f"x:tr:open:{h.ticket()}:price"))
+        await h.say("59000")
+    await h.tap(h.button("x:tr:review:"))
+    return h.button("x:tr:go:")
 
 
-def _build_trade_card(order_type: str):
+def _build_ticket(limit: bool):
     async def build(h: Harness):
-        sid = await _card_to(h, order_type=order_type)
-        confirm = h.button(trade_card_cb(sid, "confirm"))
-        return lambda: h.tap(confirm)
+        go = await _ticket_to(h, limit=limit)
+        return lambda: h.tap(go)
 
     return build
 
 
-@pytest.mark.parametrize("cross_network", _same_and_cross("trade card confirm (card:trade:<sid>:confirm)"))
-@pytest.mark.parametrize("order_type", ["market", "limit"])
-def test_trade_card_confirm_is_bound_to_the_network_it_was_built_on(h, order_type, cross_network):
-    """A card built and priced on TESTNET is confirmed after the user's network
-    became MAINNET: the order is not placed, and the stale card is cleared."""
-    executor = "execute_market_order" if order_type == "market" else "execute_limit_order"
-    mark = _drive(h, _build_trade_card(order_type), cross_network=cross_network, change="elsewhere")
+@pytest.mark.parametrize("cross_network", _same_and_cross("ticket review (x:tr:go:<net>:<id>:<code>)"))
+@pytest.mark.parametrize("limit", [False, True], ids=["market", "limit"])
+def test_a_ticket_is_bound_to_the_network_it_was_built_on(h, limit, cross_network):
+    executor = "execute_limit_order" if limit else "execute_market_order"
+    mark = _drive(h, _build_ticket(limit), cross_network=cross_network, change="elsewhere")
     _verdict(h, mark, cross_network, executor)
-    if cross_network:
-        assert trade_card.TRADE_CARD_SESSION_KEY not in h.ctx.user_data, "the stale card must be cleared"
 
 
-def test_trade_card_built_on_testnet_cannot_confirm_after_execution_mode_switch(h):
-    """The reported bug, end to end: card on TESTNET -> Execution Mode ->
-    MAINNET -> Confirm on the old card places a REAL mainnet order."""
-
+def test_a_testnet_ticket_cannot_confirm_after_execution_mode_switch(h):
     async def scenario() -> None:
-        sid = await _card_to(h, order_type="market")
-        confirm = h.button(trade_card_cb(sid, "confirm"))
+        go = await _ticket_to(h)
         await h.switch(MAINNET)
-        assert trade_card.TRADE_CARD_SESSION_KEY not in h.ctx.user_data, (
-            "a successful network switch must clear the in-flight trade card"
-        )
-        await h.tap(confirm)
+        assert trade_tap.DRAFT not in h.ctx.user_data, "a successful network switch must clear the open ticket"
+        await h.tap(go)
 
     asyncio.run(scenario())
     _assert_nothing_executed(h)
 
 
 @pytest.mark.parametrize("step", ["tap", "text"])
-def test_trade_card_half_built_on_testnet_cannot_continue_on_mainnet(h, step):
-    """The card is half built on TESTNET and the network changes to MAINNET. The
-    next step (a button tap, or a typed limit price) must expire the card. It
-    must NOT silently re-stamp the card to mainnet (the
-    ``session["network"] = <current>`` overwrite), and the rest of the stale
-    card can never place an order."""
-
+def test_a_half_built_testnet_ticket_cannot_continue_on_mainnet(h, step):
     async def scenario() -> None:
-        if step == "tap":
-            sid = await _card_to(h, order_type="market", stop_after="product")
-            next_step = h.button(trade_card_cb(sid, "lev", "5"))
-        else:
-            sid = await _card_to(h, order_type="limit", stop_after="size")
+        await h.tap("card:trade:start")
+        await h.tap(h.button(f"x:tr:open:{h.ticket()}:price"))
         h.flip_elsewhere(MAINNET)
         mark = h.screen.mark()
         if step == "tap":
-            await h.tap(next_step)
+            await h.tap(f"x:tr:open:{h.ticket()}:lev")
+            _assert_expired_notice(h, mark)
         else:
-            await h.say("95000")
-        stamped = (h.ctx.user_data.get(trade_card.TRADE_CARD_SESSION_KEY) or {}).get("network")
-        assert stamped != MAINNET, "the stale TESTNET card was silently re-stamped as a MAINNET card"
-        _assert_expired_notice(h, mark)
-        # Whatever is still on screen (stale buttons, a double tap) must be dead.
-        for action, value in (("lev", "5"), ("size", _size_label("BTC")), ("tpsl", "skip"), ("confirm", "")):
-            await h.tap(trade_card_cb(sid, action, value))
+            await h.say("1900")
+        assert h.ctx.user_data[trade_tap.DRAFT].network == TESTNET, "the ticket was stamped anew"
+        assert h.ctx.user_data[trade_tap.DRAFT].at is None
+        await h.tap(f"x:tr:review:{h.ticket()}")
 
     asyncio.run(scenario())
     _assert_nothing_executed(h)
@@ -951,7 +905,13 @@ def _build_close_one_via(entry: str):
     async def build(h: Harness):
         await h.tap(entry)
         close = h.button("pos:close:BTC")
-        return lambda: h.tap(close)
+
+        async def confirm():
+            await h.tap(close)          # asks first, and closes only from there
+            if h.network == TESTNET:
+                await h.tap(h.button("x:tr:shut:"))
+
+        return confirm
 
     return build
 
@@ -1075,24 +1035,6 @@ def test_vault_confirm_is_bound_to_the_network_it_was_rendered_on(h, build, exec
 # confirmed. The network changes where the switch's user_data clear cannot    #
 # reach, so the stamp alone must refuse it.                                   #
 # --------------------------------------------------------------------------- #
-async def _build_legacy_inline_trade(h: Harness):
-    await h.tap("trade:long")
-    await h.tap(h.button("product:long:BTC"))
-    await h.tap(h.button("size:long:BTC:"))
-    await h.tap(h.button("leverage:long:BTC:"))
-    confirm = h.button("exec_trade:")
-    return lambda: h.tap(confirm)
-
-
-async def _build_reply_keyboard_trade_flow(h: Harness):
-    # Only reachable with DUAL_MODE_CARD_FLOW=false (the default is the card).
-    for label in ("Trade", "🟢 Long", "📈 Market", "BTC", "5x", _size_label("BTC"), "⏭ Skip"):
-        await h.say(label)
-    if (h.ctx.user_data.get("trade_flow") or {}).get("state") != "confirm":
-        raise HarnessError(f"trade_flow did not reach confirm: {h.ctx.user_data.get('trade_flow')!r}")
-    return lambda: h.say("✅ Confirm Trade")
-
-
 async def _copy_wizard_steps(h: Harness):
     for prefix in ("copy:budget:250", "copy:risk:1", "copy:lev:5", "copy:csl:0", "copy:ctp:0"):
         await h.tap(h.button(prefix))
@@ -1153,29 +1095,6 @@ def test_an_old_step_button_does_not_crash_a_newer_empty_wizard(h, step):
     assert "No setup in progress" in h.screen.texts()[-1]
 
 
-async def _open_legacy_custom_size(h: Harness) -> str:
-    await h.tap("trade:long")
-    await h.tap(h.button("product:long:BTC"))
-    await h.tap(h.button("size:long:BTC:custom"))
-    return "0.01"
-
-
-async def _open_legacy_limit(h: Harness) -> str:
-    await h.tap("trade:limit_long")
-    await h.tap(h.button("product:limit_long:BTC"))
-    return "0.01 95000"
-
-
-def _build_legacy_typed(open_flow):
-    async def build(h: Harness):
-        typed = await open_flow(h)
-        await h.say(typed)
-        confirm = h.button("exec_trade:")
-        return lambda: h.tap(confirm)
-
-    return build
-
-
 @pytest.mark.parametrize(
     "cross_network",
     _same_and_cross("an in-memory preview (its own stamp, not the switch's user_data clear)"),
@@ -1183,36 +1102,16 @@ def _build_legacy_typed(open_flow):
 @pytest.mark.parametrize(
     "build, executed",
     [
-        (_build_legacy_inline_trade, "execute_market_order"),
-        (_build_legacy_typed(_open_legacy_custom_size), "execute_market_order"),
-        (_build_legacy_typed(_open_legacy_limit), "execute_limit_order"),
-        (_build_reply_keyboard_trade_flow, "execute_market_order"),
         (_build_copy_wizard, "start_copy"),
         (_build_copy_leaderboard_follow, "start_copy"),
     ],
     ids=[
-        "legacy_exec_trade", "legacy_custom_size", "legacy_limit",
-        "reply_keyboard_trade_flow", "copy_confirm", "copy_leaderboard_follow",
+        "copy_confirm", "copy_leaderboard_follow",
     ],
 )
 def test_in_memory_preview_is_bound_to_its_network_not_to_the_switch_clear(h, monkeypatch, build, executed, cross_network):
-    if build is _build_reply_keyboard_trade_flow:
-        monkeypatch.setattr(trade_card, "DUAL_MODE_CARD_FLOW", False)
     mark = _drive(h, build, cross_network=cross_network, change="elsewhere")
     _verdict(h, mark, cross_network, executed)
-
-
-def _record_pricing(h: Harness, monkeypatch) -> list:
-    """Record every read-only client handed out for pricing (by network)."""
-    priced: list = []
-    serve = user_service.get_user_readonly_client
-
-    def _recording(tid, network=None, **kwargs):
-        priced.append(network)
-        return serve(tid, network=network, **kwargs)
-
-    _swap(monkeypatch, user_service, "get_user_readonly_client", _recording)
-    return priced
 
 
 def _rendered_buttons(h: Harness, since: int, prefix: str) -> list[str]:
@@ -1225,61 +1124,12 @@ def _rendered_buttons(h: Harness, since: int, prefix: str) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("open_flow", [_open_legacy_custom_size, _open_legacy_limit], ids=["custom_size", "limit"])
-def test_legacy_typed_size_is_neither_priced_nor_previewed_after_the_network_changed(h, monkeypatch, open_flow):
-    """The product was picked on TESTNET; the network changes before the size
-    (or size and price) is typed. The typed value must not be priced or
-    previewed at all: the pending trade is expired on the spot."""
-    priced = _record_pricing(h, monkeypatch)
-
-    async def scenario() -> int:
-        typed = await open_flow(h)
-        h.flip_elsewhere(MAINNET)
-        priced.clear()
-        mark = h.screen.mark()
-        await h.say(typed)
-        return mark
-
-    mark = asyncio.run(scenario())
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark)
-    assert priced == [], f"the stale pending trade was priced: {priced!r}"
-    assert _rendered_buttons(h, mark, "exec_trade:") == [], "a stale pending trade was previewed"
-    assert "pending_trade" not in h.ctx.user_data
-
-
-def test_reply_keyboard_trade_flow_is_neither_priced_nor_previewed_after_the_network_changed(h, monkeypatch):
-    """The reply-keyboard flow started on TESTNET; the network changes before
-    its last step. Reaching the confirm step must not price or preview it."""
-    monkeypatch.setattr(trade_card, "DUAL_MODE_CARD_FLOW", False)
-    priced = _record_pricing(h, monkeypatch)
-
-    async def scenario() -> int:
-        for label in ("Trade", "🟢 Long", "📈 Market", "BTC", "5x", _size_label("BTC")):
-            await h.say(label)
-        if not h.ctx.user_data.get("trade_flow"):
-            raise HarnessError("the reply-keyboard trade flow did not start")
-        h.flip_elsewhere(MAINNET)
-        priced.clear()
-        mark = h.screen.mark()
-        await h.say("⏭ Skip")
-        return mark
-
-    mark = asyncio.run(scenario())
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark)
-    assert priced == [], f"the stale flow was priced: {priced!r}"
-    assert "trade_flow" not in h.ctx.user_data, "the stale flow reached its confirm step"
-
-
 @pytest.mark.parametrize(
     "build, executed, slot",
     [
         (_build_copy_wizard, "start_copy", "copy_setup"),
-        (_build_legacy_inline_trade, "execute_market_order", "pending_trade"),
-        (_build_legacy_typed(_open_legacy_custom_size), "execute_market_order", "pending_trade"),
     ],
-    ids=["copy_confirm", "legacy_exec_trade", "legacy_custom_size"],
+    ids=["copy_confirm"],
 )
 def test_stale_confirm_cannot_confirm_a_newer_preview_built_on_the_other_network(h, build, executed, slot):
     """R1-COPY-EXECTRADE-SINGLE-SLOT: these previews live in ONE user_data
@@ -1321,208 +1171,27 @@ def test_copy_start_payload_without_a_network_is_refused(h, network):
     _assert_expired_notice(h, mark, names=False)
 
 
-def test_pending_text_trade_without_a_network_stamp_is_refused(h):
-    """A text-trade payload with no network stamp (hydrated from bot_state,
-    written before stamps existed) is refused and discarded: it cannot say
-    which network it was priced on, so it never executes on the current one."""
-    h.bot_state[f"text_trade_pending:{UID}"] = {
-        "direction": "long", "order_type": "market", "product": "BTC", "size": 0.01,
-        "leverage": 5, "slippage_pct": 1.0, "price": 60_000.0,
-    }
-
-    async def scenario() -> int:
-        h.flip_elsewhere(MAINNET)
-        mark = h.screen.mark()
-        await h.say("confirm")
-        return mark
-
-    mark = asyncio.run(scenario())
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark, names=False)
-    assert f"text_trade_pending:{UID}" not in h.bot_state, "the refused preview must be discarded"
-
-
-# --------------------------------------------------------------------------- #
-# The typed-trade preview (stamped since before this fix): regression lock     #
-# --------------------------------------------------------------------------- #
-async def _build_text_trade(h: Harness):
-    message = _Message(h.screen, message_id=h.screen.next_message_id(), text="long 0.01 BTC 5x market")
-    update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=UID), effective_chat=_Chat(UID))
-    handled = await intent_handlers.handle_trade_intent_message(update, h.ctx, UID, message.text)
-    if not handled or not h.ctx.user_data.get(intent_handlers.PENDING_TEXT_TRADE_KEY):
-        raise HarnessError(f"the text trade preview was not built: {h.screen.texts()[-2:]!r}")
-    return lambda: h.say("confirm")
-
-
-@pytest.mark.parametrize(
-    "change",
-    [None, "switch", "elsewhere"],
-    ids=["same_network", "cross_network_via_switch", "cross_network_elsewhere"],
-)
-def test_text_trade_preview_is_bound_to_its_network(h, change):
-    """The typed-trade preview is already stamped with its network (keep it so)."""
-    cross_network = change is not None
-    _drive(h, _build_text_trade, cross_network=cross_network, change=change or "switch")
-    if cross_network:
-        _assert_nothing_executed(h)
-        assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
-        assert f"text_trade_pending:{UID}" not in h.bot_state
-    else:
-        _assert_executed_on_testnet(h, "execute_market_order")
-
-
-# authz-text-confirm-no-expiry: the 10-minute limit only covered the bot_state
-# copy, which is read only when the in-memory one is gone.
-@pytest.mark.parametrize("later_text", ["confirm", "yes"])
-def test_a_typed_confirmation_hours_later_executes_nothing(h, monkeypatch, later_text):
-    async def scenario() -> int:
-        await _build_text_trade(h)
-        real_time = time.time
-        monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
-        mark = h.screen.mark()
-        await h.say(later_text)
-        return mark
-
-    mark = asyncio.run(scenario())
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark, names=False)
-    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
-    assert f"text_trade_pending:{UID}" not in h.bot_state
-
-
-def test_an_expired_typed_preview_stops_answering_ordinary_messages(h, monkeypatch):
-    async def scenario() -> bool:
-        await _build_text_trade(h)
-        real_time = time.time
-        monkeypatch.setattr(time, "time", lambda: real_time() + 3 * 3600)
-        text = "what moved the market today"
-        update = _text_trade_update(h, text)
-        return await intent_handlers.handle_pending_text_trade_confirmation(update, h.ctx, UID, text)
-
-    assert asyncio.run(scenario()) is False
-
-
-def test_a_preview_reloaded_after_a_restart_keeps_its_original_age(h, monkeypatch):
-    """bot_state enforces the limit on every read; caching the reloaded copy
-    would start a new one."""
-    asyncio.run(_build_text_trade(h))
-    h.ctx.user_data.clear()
-    asyncio.run(h.say("what?"))  # reloads it, does not answer it
-    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
-
-
-class _FlakyUserReads:
-    """``intent_handlers.get_user`` while ``armed``: the read the intent is
-    parsed on succeeds, and every later read raises, as a DB blip would.
-    Disarmed, every read succeeds (the rest of the scenario is healthy)."""
-
-    def __init__(self, h: Harness) -> None:
-        self._h = h
-        self.armed = True
-        self.reads = 0
-
-    def __call__(self, _tid):
-        if not self.armed:
-            return self._h.user()
-        self.reads += 1
-        if self.reads > 1:
-            raise RuntimeError("guardrail: users read failed")
-        return self._h.user()
-
-
-def _text_trade_update(h: Harness, text: str):
-    message = _Message(h.screen, message_id=h.screen.next_message_id(), text=text)
-    return SimpleNamespace(message=message, effective_user=SimpleNamespace(id=UID), effective_chat=_Chat(UID))
-
-
-def test_text_trade_auto_execute_never_runs_on_a_guessed_network(h, monkeypatch):
-    """A TESTNET user types "... now". The intent is parsed on TESTNET; a
-    later re-read of the user failing must not stamp the payload with a guessed
-    "mainnet", which the executor is handed explicitly: that placed a REAL
-    mainnet order for a testnet user without any switch."""
-    monkeypatch.setattr(intent_handlers, "get_user", _FlakyUserReads(h))
-    text = "long 0.01 BTC 5x market now"
-    handled = asyncio.run(intent_handlers.handle_trade_intent_message(_text_trade_update(h, text), h.ctx, UID, text))
-    assert handled, "the text trade was not handled"
-    # QUESTION-TRADES: "now" no longer skips the confirmation. Nothing executes,
-    # and the preview is stamped with the network it was parsed on.
-    _assert_nothing_executed(h)
-    pending = h.ctx.user_data.get(intent_handlers.PENDING_TEXT_TRADE_KEY)
-    assert pending and pending.get("network") == TESTNET
-
-
-def test_text_trade_preview_stamp_is_the_parsed_network_not_a_guess(h, monkeypatch):
-    """Same failing re-read, typed-confirm flavour: the preview is stamped with
-    the network it was parsed and shown on (TESTNET). Once the user is on
-    MAINNET (switched elsewhere, so only the stamp can refuse it), "confirm"
-    is refused instead of matching a guessed "mainnet" stamp and executing."""
-    reads = _FlakyUserReads(h)
-    monkeypatch.setattr(intent_handlers, "get_user", reads)
-    text = "long 0.01 BTC 5x market"
-
-    async def scenario() -> int:
-        handled = await intent_handlers.handle_trade_intent_message(_text_trade_update(h, text), h.ctx, UID, text)
-        pending = h.ctx.user_data.get(intent_handlers.PENDING_TEXT_TRADE_KEY)
-        if not handled or not pending:
-            raise HarnessError(f"the text trade preview was not built: {h.screen.texts()[-2:]!r}")
-        assert pending.get("network") == TESTNET, (
-            f"the preview was stamped {pending.get('network')!r}, not the network it was parsed on"
-        )
-        reads.armed = False
-        h.flip_elsewhere(MAINNET)
-        mark = h.screen.mark()
-        await h.say("confirm")
-        return mark
-
-    mark = asyncio.run(scenario())
-    _assert_nothing_executed(h)
-    _assert_expired_notice(h, mark)
-    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
-    assert f"text_trade_pending:{UID}" not in h.bot_state
-
-
-def test_enrich_never_fabricates_a_network_stamp(monkeypatch):
-    """Called without the caller's network and unable to read it, the payload
-    carries no stamp (a typed confirm then fails closed), never "mainnet"."""
-
-    def _boom(_tid):
-        raise RuntimeError("guardrail: users read failed")
-
-    monkeypatch.setattr(intent_handlers, "get_user", _boom)
-    monkeypatch.setattr(intent_handlers, "get_user_readonly_client", lambda *_a, **_k: None)
-    payload = {"direction": "long", "order_type": "market", "product": "BTC", "size": 0.01, "leverage": 5}
-    enriched = intent_handlers._enrich_trade_payload(UID, payload, {"default_leverage": 3, "slippage": 1})
-    assert enriched.get("network") is None, f"a guessed network was stamped: {enriched.get('network')!r}"
-    assert enriched["leverage"] >= 1
-
 
 @pytest.mark.parametrize("text", ["long 0.01 BTC 5x market", "long 0.01 BTC 5x market now"],
                          ids=["preview", "auto_execute"])
 def test_text_trade_with_no_readable_network_is_neither_previewed_nor_executed(h, monkeypatch, text):
-    """No network can be read for the user: nothing is executed, no preview is
-    armed (it could only be bound to a guess), and the user is told so."""
-    monkeypatch.setattr(intent_handlers, "get_user", lambda _tid: None)
-    update = _text_trade_update(h, text)
+    """No network can be read for the user: nothing is executed, no ticket is
+    opened (it could only be bound to a guess), and the user is told so."""
+    _network_unreadable(monkeypatch)
     mark = h.screen.mark()
-    handled = asyncio.run(intent_handlers.handle_trade_intent_message(update, h.ctx, UID, text))
-    assert handled
+    asyncio.run(h.say(text))
     _assert_nothing_executed(h)
-    assert intent_handlers.PENDING_TEXT_TRADE_KEY not in h.ctx.user_data
-    assert f"text_trade_pending:{UID}" not in h.bot_state
-    shown = h.screen.texts(mark)
-    assert any(network_guard.network_unknown_text() == t for t in shown), shown
+    assert trade_tap.DRAFT not in h.ctx.user_data
+    _assert_unknown_network_notice(h, mark)
 
 
 # --------------------------------------------------------------------------- #
 # The switch's own clean-up of in-memory previews                              #
 # --------------------------------------------------------------------------- #
 _SWITCH_CLEARS = [
-    "pending_text_trade",
-    "pending_trade",
-    "trade_flow",
     "copy_setup",
     "vault_pending_amount",
-    trade_card.TRADE_CARD_SESSION_KEY,
+    trade_tap.DRAFT,
     "vol_fee_quote",
 ]
 
@@ -1536,7 +1205,6 @@ def test_successful_network_switch_clears_in_memory_previews(h, key):
 
 def test_successful_network_switch_clears_persisted_previews(h):
     """The bot_state copies (what a multi-worker hop hydrates from) go too."""
-    h.bot_state[f"text_trade_pending:{UID}"] = {"network": TESTNET, "product": "BTC"}
     asyncio.run(h.switch(MAINNET))
     assert h.bot_state == {}, f"persisted previews survived the switch: {h.bot_state!r}"
 
@@ -1567,7 +1235,7 @@ def _refuse_switches(h: Harness, monkeypatch, *, error: str) -> None:
 
 
 # What waits for typed text ends with every button, so also with the one that opens the review.
-_TYPED = ("pending_text_trade", "pending_text_close_all", "vault_pending_amount")
+_TYPED = ("vault_pending_amount",)
 
 
 @pytest.mark.parametrize("error", [network_switch.ERR_NOT_CONFIRMED, network_switch.ERR_FLIP_FAILED])
@@ -1583,9 +1251,9 @@ def test_refused_network_switch_keeps_every_preview(h, monkeypatch, key, error):
 
 
 def test_switch_to_the_already_active_network_keeps_previews(h):
-    h.ctx.user_data[trade_card.TRADE_CARD_SESSION_KEY] = {"network": TESTNET, "sentinel": True}
+    h.ctx.user_data[trade_tap.DRAFT] = {"network": TESTNET, "sentinel": True}
     asyncio.run(h.tap(f"mode:{TESTNET}", message_id=MODE_MSG))
-    assert h.ctx.user_data.get(trade_card.TRADE_CARD_SESSION_KEY) == {"network": TESTNET, "sentinel": True}
+    assert h.ctx.user_data.get(trade_tap.DRAFT) == {"network": TESTNET, "sentinel": True}
 
 
 def test_trade_card_still_confirms_on_its_network_after_a_refused_switch(h, monkeypatch):
@@ -1594,10 +1262,9 @@ def test_trade_card_still_confirms_on_its_network_after_a_refused_switch(h, monk
     _refuse_switches(h, monkeypatch, error=network_switch.ERR_NOT_CONFIRMED)
 
     async def scenario() -> None:
-        sid = await _card_to(h, order_type="market")
-        confirm = h.button(trade_card_cb(sid, "confirm"))
+        go = await _ticket_to(h)
         await h.try_switch(MAINNET)
-        await h.tap(confirm)
+        await h.tap(go)
 
     asyncio.run(scenario())
     _assert_executed_on_testnet(h, "execute_market_order")
@@ -1609,53 +1276,24 @@ def test_wallet_network_switch_clears_previews_only_when_it_switches(h, monkeypa
     clean-up as Execution Mode."""
     if not switched:
         _refuse_switches(h, monkeypatch, error=network_switch.ERR_NOT_CONFIRMED)
-    for key in (trade_card.TRADE_CARD_SESSION_KEY, "vol_fee_quote", "pending_text_trade"):
+    for key in (trade_tap.DRAFT, "vol_fee_quote"):
         h.ctx.user_data[key] = {"network": TESTNET}
-    h.bot_state[f"text_trade_pending:{UID}"] = {"network": TESTNET, "product": "BTC"}
     asyncio.run(h.try_switch(MAINNET, "wallet:network:"))
     assert h.network == (MAINNET if switched else TESTNET)
-    for key in (trade_card.TRADE_CARD_SESSION_KEY, "vol_fee_quote"):
+    for key in (trade_tap.DRAFT, "vol_fee_quote"):
         assert (key in h.ctx.user_data) is (not switched), key
-    assert "pending_text_trade" not in h.ctx.user_data and not h.bot_state, "a button ends a typed confirm"
 
 
 # --------------------------------------------------------------------------- #
 # Same network: exactly the old behaviour, with the network now explicit       #
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("order_type", ["market", "limit"])
-def test_same_network_trade_card_places_exactly_what_the_card_showed(h, order_type):
-    """The binding adds a check, nothing else: the order carries the card's
-    own fields, and the network it was built on is now passed explicitly."""
-
-    async def scenario() -> None:
-        sid = await _card_to(h, order_type=order_type)
-        await h.tap(h.button(trade_card_cb(sid, "confirm")))
-
-    asyncio.run(scenario())
-    size = float(SIZE_PRESETS["BTC"][2])
-    if order_type == "market":
-        assert h.venue.calls == [(
-            "execute_market_order",
-            (UID, "BTC", size),
-            {"is_long": True, "leverage": 5, "slippage_pct": 1, "tp_price": None, "sl_price": None,
-             "network": TESTNET},
-        )]
-    else:
-        assert h.venue.calls == [(
-            "execute_limit_order",
-            (UID, "BTC", size, 95_000.0),
-            {"is_long": True, "leverage": 5, "tp_price": None, "sl_price": None, "network": TESTNET},
-        )]
-
-
 def test_a_card_built_after_the_switch_trades_on_the_new_network(h):
     """No over-blocking: a card opened AFTER the switch belongs to the new
     network and confirms there."""
 
     async def scenario() -> None:
         await h.switch(MAINNET)
-        sid = await _card_to(h, order_type="market")
-        await h.tap(h.button(trade_card_cb(sid, "confirm")))
+        await h.tap(await _ticket_to(h))
 
     asyncio.run(scenario())
     assert [(c[0], c[2].get("network")) for c in h.venue.calls] == [("execute_market_order", MAINNET)]
@@ -1700,9 +1338,8 @@ def test_untagged_legacy_confirm_button_is_refused_even_on_the_same_network(h, d
     "build, untagged, slot",
     [
         (_build_copy_wizard, "copy:confirm", "copy_setup"),
-        (_build_legacy_inline_trade, "exec_trade:pending", "pending_trade"),
     ],
-    ids=["copy_confirm", "legacy_exec_trade"],
+    ids=["copy_confirm"],
 )
 def test_untagged_single_slot_confirm_is_refused_and_keeps_the_valid_preview(h, build, untagged, slot):
     """A legacy untagged confirm over a valid, same-network slot is refused
@@ -1722,8 +1359,7 @@ def test_untagged_single_slot_confirm_is_refused_and_keeps_the_valid_preview(h, 
 
     mark = asyncio.run(scenario())
     _assert_expired_notice(h, mark, names=False)
-    executed = "start_copy" if slot == "copy_setup" else "execute_market_order"
-    _assert_executed_on_testnet(h, executed)
+    _assert_executed_on_testnet(h, "start_copy")
 
 
 def test_untagged_digest_cancel_is_still_honoured_on_its_own_network(h):
@@ -1793,9 +1429,8 @@ def test_trade_card_is_not_opened_on_a_guessed_network(h, monkeypatch, entry):
         asyncio.run(h.tap("card:trade:start"))
     else:
         asyncio.run(h.say("Trade"))
-    assert trade_card.TRADE_CARD_SESSION_KEY not in h.ctx.user_data, "a card was bound to a guessed network"
-    # (The home keyboard under the notice has the "card:trade:start" entry.)
-    card_buttons = [d for d in _rendered_buttons(h, mark, "card:trade:") if d != "card:trade:start"]
+    assert trade_tap.DRAFT not in h.ctx.user_data, "a card was bound to a guessed network"
+    card_buttons = _rendered_buttons(h, mark, "x:tr:")
     assert card_buttons == [], f"a trade card was rendered: {card_buttons!r}"
     _assert_unknown_network_notice(h, mark)
     _assert_nothing_executed(h)
@@ -1904,11 +1539,11 @@ def test_the_retired_alpha_agent_can_never_start(monkeypatch):
 
 async def _typed_close(h: Harness):
     await h.say("close BTC")
-    yes = h.button("pos:confirm_text_close")
+    yes = h.button("x:tr:shut:")
     return lambda: h.tap(yes)
 
 
-@pytest.mark.parametrize("cross_network", _same_and_cross("pos:confirm_text_close"))
+@pytest.mark.parametrize("cross_network", _same_and_cross("x:tr:shut, from a typed close"))
 def test_typed_close_confirm_is_bound_to_the_network_it_was_built_on(h, cross_network):
     """A typed "close BTC" asks first (QUESTION-TRADES). Its button must refuse
     once the user is on the other network, like every other confirm."""

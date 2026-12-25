@@ -64,7 +64,7 @@ src/nadobro/
 - **Callback query router** in `handlers/callbacks.py` dispatches all button taps
 - **Message handler** (`handlers/messages.py`) handles free-text input including natural language trade intents
 - A "home card" pattern (`handlers/home_card.py`) acts as a persistent dashboard message that gets edited in place rather than sending new messages
-- Trade flow runs as an inline "trade card" (`handlers/trade_card.py`) with session state stored in `context.user_data`
+- A manual trade is a ticket and its review (`handlers/taps/trade.py`, drawn by `screens/trade.py`); the ticket lives in `context.user_data` only
 
 ### Backend Services
 | Service | Purpose |

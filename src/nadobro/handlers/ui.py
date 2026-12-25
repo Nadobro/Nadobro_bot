@@ -222,7 +222,7 @@ NAV_NEXT = "Next ›"
 # takes two seconds looks identical to one that did nothing.
 #
 # ``toast_for`` turns that same single answer into a one-line present-tense
-# acknowledgement — "Placing your order…", "Loading portfolio…" — derived from
+# acknowledgement — "Closing everything…", "Loading portfolio…" — derived from
 # ``callback_data`` ALONE, because the pre-ack fires before the handler has run
 # and before the lock is held. No lookup, no IO: a pure string map.
 #
@@ -254,12 +254,11 @@ def toast_for(data: str) -> str | None:
         return any(data.startswith(p) for p in prefixes)
 
     # --- actions that execute something (verb = what is happening now) ---
-    if pre("card:trade:") and data.endswith(":confirm"):
-        return "Placing your order…"
-    if pre("exec_trade:"):
-        return "Placing your order…"
-    if pre("pos:close:"):
-        return "Closing position…"
+    # An order and a close first compare what they showed with Nado; only then do they send.
+    if pre("x:tr:go:"):
+        return "Checking the price…"
+    if pre("x:tr:shut:"):
+        return "Checking the position…"
     if pre("strategy:startok:", "strategy:start:"):
         return "Starting strategy…"
     if data == "strategy:stop":
@@ -299,7 +298,7 @@ def toast_for(data: str) -> str | None:
     if data == "desk:view":
         return "Opening Nadobro…"
     if data == "card:trade:start":
-        return "Opening trade console…"
+        return "Opening the ticket…"
     if data == "nav:strategy_hub":
         return "Loading strategies…"
 

@@ -217,34 +217,6 @@ REFERRAL_EMPTY = {
     "referred_users": [],
 }
 
-TRADE_OK = {
-    "success": True,
-    "status": "filled",
-    "product": "BTC",
-    "side": "LONG",
-    "size": 0.05,
-    "price": 92000.0,
-    "fee": 4.14,
-    "type": "market",
-    "network": "mainnet",
-    "tp_requested": True,
-    "tp_set": True,
-    "tp_price": 96000.0,
-    "sl_requested": True,
-    "sl_armed": True,
-    "sl_price": 88000.0,
-}
-
-TRADE_FAIL = {
-    "success": False,
-    "status": "rejected",
-    "product": "BTC",
-    "side": "LONG",
-    "size": 0.05,
-    "network": "mainnet",
-    "error": "insufficient margin (need $412.00, have $180.20)",
-}
-
 BRACKET_OK = {
     "success": True,
     "product": "BTC",
@@ -347,9 +319,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("ink_airdrop_card", "fmt_ink_airdrop_card", ("0x1111111111111111111111111111111111111111", Decimal("1234.5678")), {}),
 
     # --- trading results ---
-    ("trade_preview", "fmt_trade_preview", ("LONG", "BTC", 0.05, 92000.0), {"leverage": 10, "est_margin": 460.0}),
-    ("trade_result__filled", "fmt_trade_result", (TRADE_OK,), {}),
-    ("trade_result__rejected", "fmt_trade_result", (TRADE_FAIL,), {}),
     ("bracket_result__both_set", "fmt_bracket_result", (BRACKET_OK,), {}),
     ("bracket_result__partial", "fmt_bracket_result", (BRACKET_PARTIAL,), {}),
     ("bracket_result__failed", "fmt_bracket_result", (BRACKET_FAILED,), {}),

@@ -105,11 +105,12 @@ def _ack_and_capture(data):
 
 def test_action_taps_get_a_present_tense_toast():
     """The Phase 2 win: a tap that does real work says so, instantly."""
-    assert _ack_and_capture("exec_trade:abc") == "Placing your order…"
-    assert _ack_and_capture("pos:close:BTC") == "Closing position…"
-    assert _ack_and_capture("pos:close:BTC:mainnet") == "Closing position…"  # network-tagged
     assert _ack_and_capture("strategy:stop") == "Stopping strategy…"
     assert _ack_and_capture("portfolio:view") == "Loading portfolio…"
+    # These two compare with Nado before they send, so the toast does not promise an order.
+    assert _ack_and_capture("x:tr:go:m:ab12cd34:0011aabb") == "Checking the price…"
+    assert _ack_and_capture("x:tr:shut:m:ETH:all:0011aabb") == "Checking the position…"
+    assert _ack_and_capture("x:tr:close:m:ETH:all") is None
 
 
 def test_unmapped_tap_keeps_the_silent_bare_ack():
@@ -123,6 +124,10 @@ def test_confirm_screen_is_not_mislabelled_as_the_action():
     """These only open the review; they must not say 'Closing…'."""
     for data in ("portfolio:close_all_confirm:testnet", "pos:close_all:testnet", "pos:confirm_close_all:testnet"):
         assert _ack_and_capture(data) is None
+    # The buttons of older messages ask first, or say that they are out of date.
+    assert _ack_and_capture("pos:close:BTC:mainnet") is None
+    assert _ack_and_capture("exec_trade:abc") is None
+    assert _ack_and_capture("card:trade:sess-1:confirm") is None
 
 
 def test_toast_resolution_does_no_io():

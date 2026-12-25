@@ -554,9 +554,9 @@ def test_typed_close_all_opens_the_review_also_while_trading_is_paused(app, monk
 
 
 def test_the_menu_keyboard_leaves_a_waiting_question(app):
-    app.ctx.user_data["pending_trade"] = {"x": 1}
+    app.ctx.user_data["copy_setup"] = {"x": 1}
     asyncio.run(_steps(app.say("📁 Portfolio")))
-    assert "pending_trade" not in app.ctx.user_data
+    assert "copy_setup" not in app.ctx.user_data
 
 
 # ── what a slow Nado must not do ────────────────────────────────

@@ -22,12 +22,12 @@ class WalletOnboardingFlowTests(unittest.TestCase):
         from src.nadobro.users.onboarding_service import set_new_onboarding_tos_accepted
         from src.nadobro.users.user_service import get_or_create_user
 
-        query = SimpleNamespace(edit_message_text=AsyncMock())
+        query = SimpleNamespace(edit_message_text=AsyncMock(), message=None)
         context = SimpleNamespace(user_data={})
         try:
             get_or_create_user(tid, username="pytest_wallet_flow")
             set_new_onboarding_tos_accepted(tid)
-            asyncio.run(callbacks._handle_trade(query, "trade:long", tid, context))
+            asyncio.run(callbacks.trade_tap.old_button(context, query, "trade:long", tid))
         finally:
             execute("DELETE FROM bot_state WHERE key = %s", (f"onboarding_v2:{tid}",))
             execute("DELETE FROM users WHERE telegram_id = %s", (tid,))
@@ -41,10 +41,8 @@ class WalletOnboardingFlowTests(unittest.TestCase):
         context = SimpleNamespace(
             user_data={
                 "pending_alert": {"product": "BTC"},
-                "pending_trade": {"step": "custom_size"},
                 "pending_strategy_input": {"strategy": "grid", "field": "spread_bp"},
                 "pending_bro_input": {"field": "tp_sl"},
-                "trade_flow": {"state": "size"},
                 "pending_copy_wallet": True,
                 "pending_admin_copy_wallet": True,
                 "vault_pending_amount": "deposit",

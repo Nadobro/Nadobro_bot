@@ -11,7 +11,6 @@ from _stubs import install_test_stubs
 install_test_stubs()
 
 from src.nadobro.config import get_product_max_leverage
-from src.nadobro.handlers.intent_handlers import _enrich_trade_payload
 from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
 from src.nadobro.handlers import formatters
 from src.nadobro.i18n import get_active_language, language_context
@@ -61,31 +60,6 @@ class RuntimeAndLeverageTests(unittest.TestCase):
                 execution_queue._workers = old_workers
 
         asyncio.run(_run())
-
-    def test_enrich_trade_payload_clamps_leverage_by_product_cap(self):
-        cap = get_product_max_leverage("LINK", network="mainnet")
-        payload = {
-            "direction": "long",
-            "order_type": "market",
-            "product": "LINK",
-            "size": 1.0,
-            "leverage": 40,
-        }
-        settings = {"default_leverage": 3, "slippage": 1}
-        enriched = _enrich_trade_payload(telegram_id=1, payload=payload, settings=settings)
-        self.assertEqual(enriched["leverage"], min(40, cap))
-
-    def test_enrich_trade_payload_enforces_minimum_leverage(self):
-        payload = {
-            "direction": "long",
-            "order_type": "market",
-            "product": "BTC",
-            "size": 1.0,
-            "leverage": 0,
-        }
-        settings = {"default_leverage": 0, "slippage": 1}
-        enriched = _enrich_trade_payload(telegram_id=1, payload=payload, settings=settings)
-        self.assertEqual(enriched["leverage"], 1)
 
     def test_start_user_bot_rejects_product_leverage_over_cap(self):
         cap = get_product_max_leverage("LINK", network="mainnet")

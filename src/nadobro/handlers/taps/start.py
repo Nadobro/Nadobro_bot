@@ -46,7 +46,7 @@ WELCOME_PICTURE = Path(__file__).resolve().parents[4] / "assets/ui/welcome.png"
 NADO_SECONDS = 10.0  # the longest a page waits for Nado's answer about a wallet or its key
 FIRST_FIGURES_SECONDS = 3.0
 # Built for the wallet before this one, so they must not trade with it.
-_OLD_WALLET_PREVIEWS = ("trade_card_session", "pending_trade", "vol_fee_quote", "vault_confirm")
+_OLD_WALLET_PREVIEWS = ("trade_card_session", "vol_fee_quote", "vault_confirm")
 
 _picture_id = None  # Telegram's name for the picture, so it is uploaded once per process
 

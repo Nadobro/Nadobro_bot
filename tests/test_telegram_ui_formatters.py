@@ -66,12 +66,5 @@ class TelegramUiFormatterTests(unittest.TestCase):
         self.assertTrue(any(t == "⚙️ Settings" for t in texts))
         self.assertFalse(any("Alert Engine" in t or "Control Panel" in t for t in texts))
 
-    def test_trade_confirm_puts_cancel_left_of_confirm(self):
-        first_row = keyboards.trade_confirm_kb(network="mainnet").inline_keyboard[0]
-        self.assertEqual(len(first_row), 2)
-        self.assertIn("Cancel", first_row[0].text)
-        self.assertIn("Confirm", first_row[1].text)
-
-
 if __name__ == "__main__":
     unittest.main()
