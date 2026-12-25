@@ -55,6 +55,7 @@ def _run_sync(mirror, leader_map=None, client=None):
              patch.object(copy_service, "get_open_copy_positions",
                           return_value=mirror.pop("_open_rows", [])), \
              get_client, \
+             patch.object(copy_service, "get_copy_mirror", return_value=dict(mirror)), \
              patch.object(copy_service, "set_mirror_unrealized") as set_upnl, \
              patch.object(copy_service, "_flatten_mirror_positions",
                           return_value=(1, 0.0, 0.0, [])) as flatten, \
@@ -154,7 +155,7 @@ def test_swept_close_fee_lands_in_the_same_poll_rail_basis():
         mirror = _mirror(cumulative_pnl=0.0, cumulative_take_profit_pct=0.0)
         judged = {}
 
-        def _spy_rail(net, alloc, sl, tp):
+        def _spy_rail(net, *_limits):
             judged.setdefault("net", net)
             return None
 
