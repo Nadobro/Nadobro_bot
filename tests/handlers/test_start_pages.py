@@ -427,6 +427,11 @@ def test_the_portfolio_button_without_an_account_too(w, button):
     assert w.button("Connect my Nado account") == "x:start:connect" and "$0" not in w.last.text
 
 
+def test_starting_a_bot_without_an_account_too(w):
+    w.tap("strategy:start:grid:BTC:mainnet")
+    assert w.button("Connect my Nado account") == "x:start:connect"
+
+
 @pytest.mark.parametrize("command, view", [("portfolio", "portfolio:view"), ("trade", "nav:trade")])
 def test_portfolio_and_trade_open_the_same_page_as_their_buttons(w, monkeypatch, command, view):
     from src.nadobro.handlers import messages

@@ -118,7 +118,21 @@ def empty_database(monkeypatch):
     monkeypatch.setattr(db, "get_pool", lambda: MagicMock(getconn=lambda *_a, **_k: connection))
 
 
-@pytest.mark.parametrize("data", [d for d in BUTTONS if not _later(d)])
+# Buttons of messages that were sent before these screens. They stay in the chats.
+OLD = [
+    "home:mode", "mode:mainnet", "nav:main", "settings:view", "settings:leverage_menu", "settings:leverage:5",
+    "settings:risk_menu", "settings:risk:balanced", "settings:language_menu", "desk:view", "points:view", "resources:home",
+    "wallet:view", "wallet:balance", "wallet:revoke_steps", "wallet:revoke_confirm", "onboarding:resume",
+    "onb:accept_tos", "onb:lang:en", "nav:trade", "trade:long", "trade:limit_short", "trade:close", "trade:close_all:mainnet", "product:long:BTC",
+    "size:long:BTC:0.5", "leverage:long:BTC:0.5:5", "exec_trade:mainnet", "cancel_trade", "card:trade:side:long",
+    "pos:view", "pos:close:BTC:mainnet", "pos:close_all:mainnet", "pos:confirm_close_all:mainnet", "pos:close_all",
+    "mm:status:refresh", "status:refresh", "status:stop", "strategy:status", "strategy:stop",
+    "portfolio:positions", "portfolio:hours", "portfolio:close_all_confirm:mainnet", "portfolio:close_all_yes:mainnet",
+    "portfolio:cancel_all_yes:mainnet",
+]
+
+
+@pytest.mark.parametrize("data", [d for d in BUTTONS if not _later(d)] + OLD)
 def test_a_tap_draws_a_screen(daily, empty_database, caplog, data):  # noqa: F811
     daily.user.salt = daily.user.created_at = None
     daily.user.telegram_id = UID

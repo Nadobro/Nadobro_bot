@@ -15,7 +15,7 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
-from src.nadobro.strategy import bot_runtime, engine_runtime, mm_dashboard
+from src.nadobro.strategy import bot_runtime, engine_runtime
 
 from src.nadobro.trading import live_session
 
@@ -395,27 +395,6 @@ class LiveSnapshotMathTests(unittest.TestCase):
         self.assertAlmostEqual(snap["volume"], 500.0)
         self.assertEqual(snap["fills"], 4)
         self.assertEqual(snap["open_orders"], 3)
-
-
-class StatusRenderTests(unittest.TestCase):
-    def test_status_lines_show_upnl_and_session_pnl(self):
-        snap = {
-            "unrealized_pnl": -30.0, "session_pnl": -32.0, "session_pnl_pct": -32.0,
-            "margin": 100.0, "realized_pnl": -2.0, "volume": 1000.0, "fees": 0.5,
-            "fills": 4, "open_orders": 1, "has_position": True, "position_size": 0.0527,
-            "position_side": "long", "entry_price": 65558.0, "liq_price": 61765.0,
-        }
-        s = mm_dashboard.build_status_snapshot(
-            state={"running": True}, strategy_id="dgrid", network="mainnet",
-            product="BTC", open_orders_count=0, live_snapshot=snap,
-        )
-        text = "\n".join(mm_dashboard.render_status_lines(s))
-        # PnL leads with the per-run realized+unrealized session PnL, then a
-        # realized/unrealized breakdown.
-        self.assertIn("PnL (realized+unrealized): $-32.00", text)
-        self.assertIn("-32.00%", text)
-        self.assertIn("realized $-2.00 | unrealized $-30.00", text)
-        self.assertIn("Position: LONG", text)
 
 
 class MultiprocessTimeoutTests(unittest.IsolatedAsyncioTestCase):

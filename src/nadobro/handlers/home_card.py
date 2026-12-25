@@ -12,27 +12,12 @@ from src.nadobro.handlers.formatters import (
     fmt_points_dashboard,
     fmt_referral_dashboard,
 )
-from src.nadobro.handlers.keyboards import (
-    home_card_kb,
-    strategy_hub_kb,
-    alerts_kb,
-    referral_kb,
-    persistent_menu_kb,
-)
+from src.nadobro.handlers.keyboards import strategy_hub_kb, alerts_kb, referral_kb, persistent_menu_kb
 from src.nadobro.users.points_ui import points_scope_kb
-from src.nadobro.users.user_service import get_user, get_user_readonly_client
+from src.nadobro.users.user_service import get_user
 from src.nadobro.users.points_service import get_points_dashboard
 from src.nadobro.users.referral_service import get_referral_dashboard
 from src.nadobro.core.async_utils import run_blocking
-
-# Wall-clock ceiling for the data views (positions/wallet) that still issue a
-# live SDK call on the click path. Generous enough for a warm gateway, short
-# enough that a hung host yields a "refreshing" placeholder instead of a 30s
-# freeze. These also run on the SDK pool (not the misc pool) so a slow gateway
-# can never starve unrelated DB reads. Tunable via env.
-from src.nadobro.utils.env import env_float as _env_float
-
-_DATA_VIEW_CEILING_SECONDS = _env_float("NADO_DATA_VIEW_CEILING_SECONDS", 6.0)
 
 logger = logging.getLogger(__name__)
 
@@ -216,13 +201,6 @@ def _view_referral_text(telegram_id: int):
 
 def _view_alerts_text():
     return fmt_alert_menu_intro(), alerts_kb()
-
-
-def _refreshing_placeholder(message_key: str):
-    return (
-        localize_text(message_key, get_active_language()),
-        home_card_kb(),
-    )
 
 
 async def resolve_home_view(callback_data: str, telegram_id: int):

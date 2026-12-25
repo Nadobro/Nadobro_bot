@@ -37,14 +37,6 @@ def _ctx(**data):
     return chat, SimpleNamespace(user_data=data, bot=chat)
 
 
-@pytest.fixture(autouse=True)
-def _network(monkeypatch):
-    async def _active(_uid):
-        return "mainnet"
-
-    monkeypatch.setattr(M, "active_network", _active)
-
-
 def test_a_typed_limit_trade_with_a_stop_is_refused_before_the_preview(monkeypatch):
     p = monkeypatch.setattr
     p(ih, "get_user", lambda _u: SimpleNamespace(network_mode=SimpleNamespace(value="mainnet")))

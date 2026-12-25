@@ -18,98 +18,6 @@ from decimal import Decimal
 # building blocks
 # --------------------------------------------------------------------------
 
-POSITION_LONG = {
-    "product_name": "BTC-PERP",
-    "side": "LONG",
-    "amount": 0.05,
-    "price": 92000.0,
-    "liquidation_price": 84150.25,
-}
-
-POSITION_SHORT = {
-    "product_name": "ETH-PERP",
-    "side": "SHORT",
-    "amount": 1.5,
-    "price": 3120.40,
-    "liquidation_price": 3480.0,
-}
-
-PRICES = {
-    "BTC": {"mid": 93250.75},
-    "ETH": {"mid": 3080.10},
-}
-
-STATS = {
-    "total_trades": 128,
-    "total_volume": 1_284_500.0,
-    "total_pnl": 842.19,
-    "total_fees": 61.44,
-    "total_funding": -12.08,
-    "win_rate": 57.8,
-    "wins": 74,
-    "losses": 54,
-    "closed": 128,
-    "filled": 126,
-    "failed": 2,
-    "count": 128,
-    "volume_windows": {"24h": 41_200.0, "7d": 288_400.0, "30d": 1_101_900.0},
-    "by_product": {"BTC": {"count": 80, "pnl": 611.02}, "ETH": {"count": 48, "pnl": 231.17}},
-}
-
-STATS_EMPTY = {
-    "total_trades": 0,
-    "total_volume": 0.0,
-    "total_pnl": 0.0,
-    "total_fees": 0.0,
-    "total_funding": 0.0,
-    "win_rate": 0.0,
-    "wins": 0,
-    "losses": 0,
-    "closed": 0,
-    "filled": 0,
-    "failed": 0,
-    "count": 0,
-    "volume_windows": {"24h": 0.0, "7d": 0.0, "30d": 0.0},
-    "by_product": {},
-}
-
-OPEN_ORDERS = [
-    {
-        "product_name": "BTC-PERP",
-        "product": "BTC",
-        "side": "LONG",
-        "amount": 0.02,
-        "price": 90500.0,
-        "limit_price": 90500.0,
-        "requested_size": 0.02,
-        "filled_size": 0.0,
-        "status": "open",
-        "type": "limit",
-        "created_at": "2026-08-30T11:04:00+00:00",
-    }
-]
-
-TRADES = [
-    {
-        "product": "BTC",
-        "side": "LONG",
-        "price": 91000.0,
-        "close_price": 92400.0,
-        "pnl": 70.0,
-        "status": "closed",
-        "created_at": "2026-08-30T09:15:00+00:00",
-    },
-    {
-        "product": "ETH",
-        "side": "SHORT",
-        "price": 3200.0,
-        "close_price": 3260.0,
-        "pnl": -90.0,
-        "status": "closed",
-        "created_at": "2026-08-30T10:02:00+00:00",
-    },
-]
-
 ALERTS = [
     {"id": 11, "product": "BTC", "kind": "price", "condition": "above", "target": 95000.0, "network": "mainnet"},
     {"id": 12, "product": "ETH", "kind": "price", "condition": "below", "target": 2900.0, "network": "mainnet"},
@@ -253,9 +161,6 @@ LIMIT_CLOSE_FAIL = {
     "error": "no open position",
 }
 
-BALANCE = {"exists": True, "balances": {"0": 2481.09}}
-BALANCE_MISSING = {"exists": False, "balances": {}}
-
 STRATEGY_CONF = {"notional_usd": 100.0, "spread_bp": 8, "interval_seconds": 60, "tp_pct": 1.5, "sl_pct": 0.75}
 
 
@@ -279,14 +184,8 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     # --- home ---
 
     # --- positions / portfolio ---
-    ("portfolio__populated", "fmt_portfolio", (STATS, [POSITION_LONG, POSITION_SHORT]), {"prices": PRICES, "open_orders": OPEN_ORDERS, "mode_label": "🌐 MAINNET"}),
-    ("portfolio__empty", "fmt_portfolio", (STATS_EMPTY, []), {"mode_label": "🌐 MAINNET"}),
-    ("analytics__populated", "fmt_analytics", (STATS,), {"mode_label": "🌐 MAINNET"}),
-    ("analytics__empty", "fmt_analytics", (STATS_EMPTY,), {}),
 
     # --- history ---
-    ("trade_history__populated", "fmt_trade_history", (TRADES,), {"mode_label": "🌐 MAINNET"}),
-    ("trade_history__empty", "fmt_trade_history", ([],), {}),
 
     # --- alerts ---
     ("alerts__populated", "fmt_alerts", (ALERTS,), {}),
@@ -295,8 +194,6 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     ("alert_target_prompt", "fmt_alert_target_prompt", ("BTC", "above", "95000"), {}),
 
     # --- balance ---
-    ("balance__present", "fmt_balance", (BALANCE,), {"wallet_addr": "0x1111111111111111111111111111111111111111"}),
-    ("balance__missing", "fmt_balance", (BALANCE_MISSING,), {}),
     ("ink_airdrop_card", "fmt_ink_airdrop_card", ("0x1111111111111111111111111111111111111111", Decimal("1234.5678")), {}),
 
     # --- trading results ---

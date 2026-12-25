@@ -27,6 +27,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
 from src.nadobro.handlers.callbacks import _edit_loc  # noqa: E402
+from src.nadobro.handlers.taps import start  # noqa: E402
+from src.nadobro.handlers.taps.router import Tap  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -544,14 +546,7 @@ async def _handle_copy(query, data, context, telegram_id):
             )
             return
         if not is_new_onboarding_complete(telegram_id):
-            await _edit_loc(query,
-                "⚠️ Complete setup first \\(language \\+ accept terms\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("▶ Complete setup", callback_data="onboarding:resume")],
-                    [InlineKeyboardButton("Exit", callback_data="nav:main")],
-                ]),
-            )
+            await start.not_connected(Tap(telegram_id, context, "start", query=query, message=query.message))
             return
 
         wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)

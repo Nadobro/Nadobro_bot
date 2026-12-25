@@ -901,11 +901,8 @@ def test_portfolio_cancel_all_is_bound_to_the_network_it_was_rendered_on(h, cros
     _verdict(h, mark, cross_network, "cancel_orders")
 
 
-def _build_close_one_via(entry: str):
+def _build_close_one_via(close: str):
     async def build(h: Harness):
-        await h.tap(entry)
-        close = h.button("pos:close:BTC")
-
         async def confirm():
             await h.tap(close)          # asks first, and closes only from there
             if h.network == TESTNET:
@@ -916,10 +913,10 @@ def _build_close_one_via(entry: str):
     return build
 
 
-@pytest.mark.parametrize("cross_network", _same_and_cross("pos:close:<product>"))
-@pytest.mark.parametrize("entry", ["trade:close"])
-def test_close_position_button_is_bound_to_the_network_it_was_rendered_on(h, entry, cross_network):
-    mark = _drive(h, _build_close_one_via(entry), cross_network=cross_network)
+@pytest.mark.parametrize("cross_network", _same_and_cross("the close of one position"))
+@pytest.mark.parametrize("close", [f"pos:close:BTC:{TESTNET}", "x:tr:close:t:BTC:all"])
+def test_close_position_button_is_bound_to_the_network_it_was_rendered_on(h, close, cross_network):
+    mark = _drive(h, _build_close_one_via(close), cross_network=cross_network)
     _verdict(h, mark, cross_network, "close_position")
 
 

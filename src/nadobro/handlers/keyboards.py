@@ -1,9 +1,6 @@
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
-from src.nadobro.config import PRODUCTS, DUAL_MODE_CARD_FLOW, get_perp_products
+from src.nadobro.config import DUAL_MODE_CARD_FLOW, get_perp_products
 from src.nadobro.handlers.network_guard import bind_cb
-
-PERP_PRODUCTS = [name for name, info in PRODUCTS.items() if info["type"] == "perp"]
-
 
 def _perp_products(network: str = "mainnet", client=None):
     return get_perp_products(network=network, client=client)
@@ -103,39 +100,6 @@ def persistent_menu_kb():
         resize_keyboard=True,
         is_persistent=True,
     )
-
-
-def home_card_kb():
-    # Hierarchy via row width — Telegram's only weighting lever (F-09). The
-    # primary action is full-width and alone; the two "do stuff" areas pair
-    # under it; setup + AI next; the rest descend to utilities last. Same
-    # twelve destinations as before, reordered and reweighted only — the
-    # callback set is asserted stable by test_home_card_destinations_are_stable.
-    rows = [
-        [InlineKeyboardButton("🤖 Trade Console", callback_data="card:trade:start")],
-        [
-            InlineKeyboardButton("📁 Portfolio Deck", callback_data="portfolio:view"),
-            InlineKeyboardButton("🧠 Strategy Lab", callback_data="nav:strategy_hub"),
-        ],
-        [
-            InlineKeyboardButton("💼 Wallet Vault", callback_data="wallet:view"),
-            InlineKeyboardButton("💬 Ask Nadobro", callback_data="desk:view"),
-        ],
-        [
-            InlineKeyboardButton("🏆 Nado Points", callback_data="points:view"),
-            InlineKeyboardButton("💰 Nado Vault", callback_data="vault:home"),
-        ],
-        [
-            InlineKeyboardButton("🔔 Alerts", callback_data="alert:menu"),
-            InlineKeyboardButton("🎁 Referrals", callback_data="refer:view"),
-        ],
-        [
-            InlineKeyboardButton("⚙️ Settings", callback_data="settings:view"),
-            InlineKeyboardButton("🌐 Execution Mode", callback_data="home:mode"),
-        ],
-        [InlineKeyboardButton("🔗 Official Links", callback_data="resources:home")],
-    ]
-    return InlineKeyboardMarkup(rows)
 
 
 def resources_kb() -> InlineKeyboardMarkup:
@@ -560,24 +524,6 @@ def bro_config_section_kb(section: str):
         ]
 
     rows.append([InlineKeyboardButton("◀ Back", callback_data="bro:config")])
-    return InlineKeyboardMarkup(rows)
-
-
-
-
-def close_product_kb(*, network: str):
-    """One-tap closes, bound to ``network`` (PREVIEW-NETWORK-BIND). No default:
-    a ``"mainnet"`` default is exactly how a testnet card closed mainnet."""
-    rows = []
-    row = []
-    for name in _perp_products(network=network):
-        row.append(InlineKeyboardButton(name, callback_data=bind_cb(f"pos:close:{name}", network)))
-        if len(row) == 4:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([InlineKeyboardButton("◀ Back", callback_data="nav:main")])
     return InlineKeyboardMarkup(rows)
 
 

@@ -1,6 +1,5 @@
 import logging
 import time
-import asyncio
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 from telegram.ext import CallbackContext
@@ -9,7 +8,7 @@ from src.nadobro.i18n import language_context, get_user_language, localize_text,
 from src.nadobro.handlers.formatters import (
     escape_md, fmt_points_dashboard, fmt_strategy_hub_intro, fmt_referral_dashboard,
 )
-from src.nadobro.handlers.keyboards import close_product_kb, back_kb, strategy_hub_kb, referral_kb
+from src.nadobro.handlers.keyboards import back_kb, strategy_hub_kb, referral_kb
 from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.taps import account, daily, stopping
 from src.nadobro.handlers.taps import trade as trade_tap
@@ -19,9 +18,7 @@ from src.nadobro.handlers.state_reset import (
     clear_pending_user_state, leave_strategy_prompt, leave_typed_prompts,
 )
 from src.nadobro.handlers.network_guard import active_network, refuse_query, same_network, unbind_cb
-from src.nadobro.users.user_service import get_or_create_user, get_user
-from src.nadobro.trading.trade_service import execute_market_order, execute_limit_order, close_position
-from src.nadobro.notify.alert_service import get_user_alerts
+from src.nadobro.users.user_service import get_user
 from src.nadobro.users.points_service import (
     get_points_dashboard,
     relay_option_reply_to_lowiqpts,
@@ -36,22 +33,11 @@ from src.nadobro.core.async_utils import (
     run_blocking,
 )
 from src.nadobro.core.perf import log_slow
-from src.nadobro.trading.trading_readiness import check_trading_readiness
 
 logger = logging.getLogger(__name__)
 
 
 async def _show_trading_readiness_block(query, readiness) -> None:
-    if readiness.code == "onboarding_incomplete":
-        await _edit_loc(query,
-            "⚠️ Complete setup first \\(language \\+ accept terms\\)\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("▶ Complete setup", callback_data="onboarding:resume")],
-                [InlineKeyboardButton("Exit", callback_data="nav:main")],
-            ]),
-        )
-        return
     # F-09: don't strand the user at a bare wall. The common not-ready case is a
     # wallet that isn't linked/funded yet — hand them the button that fixes it
     # instead of only "Back". Other codes (e.g. admin pause) have no user action,
@@ -68,16 +54,6 @@ async def _show_trading_readiness_block(query, readiness) -> None:
         parse_mode=ParseMode.MARKDOWN_V2,
         reply_markup=wall_kb,
     )
-
-
-
-
-
-
-
-
-
-
 
 
 async def _edit_loc(query, text, parse_mode=None, reply_markup=None, **fmt):
@@ -368,24 +344,8 @@ async def _handle_trade(query, data, telegram_id, context):
     data, built_network = unbind_cb(data)
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
-    readiness = await run_blocking(
-        check_trading_readiness,
-        telegram_id,
-        require_wallet=False,
-        block_when_paused=False,
-    )
-    if not readiness.ok:
-        await _show_trading_readiness_block(query, readiness)
-        return
-    user = await run_blocking(get_user, telegram_id)
-    network = user.network_mode.value if user else "mainnet"
-
     if action == "close":
-        await _edit_loc(query, 
-            "*Close Position*\n\nSelect the product to close:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=close_product_kb(network=network),
-        )
+        await _handle_portfolio(query, "portfolio:view", telegram_id)
     elif action == "close_all":
         await _close_all_review(query, telegram_id, context, built_network)
 
@@ -449,8 +409,6 @@ async def _handle_portfolio(query, data, telegram_id):
     from src.nadobro.handlers.portfolio_handler import _handle_portfolio as _impl
 
     return await _impl(query, data, telegram_id)
-
-
 
 
 async def _handle_status_callback(query, data: str, telegram_id: int):
@@ -560,8 +518,6 @@ async def _handle_alert(query, data, telegram_id, context):
     return await _impl(query, data, telegram_id, context)
 
 
-
-
 async def _handle_strategy(query, data, context, telegram_id):
     """Shim: the strategy domain lives in handlers/strategy_handler.py.
 
@@ -573,8 +529,6 @@ async def _handle_strategy(query, data, context, telegram_id):
     return await _impl(query, data, context, telegram_id)
 
 
-
-
 async def _handle_bro(query, data, telegram_id, context):
     """Shim: the Bro AI domain lives in bro_handler.py (lazy import avoids a cycle)."""
     from src.nadobro.handlers.bro_handler import _handle_bro as _impl
@@ -582,33 +536,9 @@ async def _handle_bro(query, data, telegram_id, context):
     return await _impl(query, data, telegram_id, context)
 
 
-
-
 def _get_user_settings(telegram_id: int, context: CallbackContext) -> dict:
     from src.nadobro.handlers import shared_get_user_settings
     return shared_get_user_settings(telegram_id, context)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 async def _handle_mm_dashboard(query, data: str, telegram_id: int):
@@ -619,18 +549,8 @@ async def _handle_mm_dashboard(query, data: str, telegram_id: int):
     await page(Tap(telegram_id, None, "run", query=query, message=query.message))
 
 
-async def _delete_message_later(query, chat_id: int, message_id: int, delay_seconds: int = 30):
-    await asyncio.sleep(delay_seconds)
-    try:
-        await query.bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception:
-        pass
-
-
 async def _handle_copy(query, data, context, telegram_id):
     """Shim: the copy-trading domain lives in copy_handler.py (lazy import avoids a cycle)."""
     from src.nadobro.handlers.copy_handler import _handle_copy as _impl
 
     return await _impl(query, data, context, telegram_id)
-
-

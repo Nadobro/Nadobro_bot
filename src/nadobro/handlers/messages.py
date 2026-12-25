@@ -12,7 +12,7 @@ from src.nadobro.users.user_service import get_or_create_user, get_user
 from src.nadobro.notify.alert_service import create_alert
 from src.nadobro.llm.conversation_intent import classify_conversation_intent
 from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_trading_bro_answer
-from src.nadobro.users.settings_service import get_user_settings, update_user_settings
+from src.nadobro.users.settings_service import update_user_settings
 from src.nadobro.strategy.bot_runtime import start_user_bot
 from src.nadobro.config import DUAL_MODE_CARD_FLOW, get_product_max_leverage
 from src.nadobro.handlers.formatters import (
@@ -20,9 +20,7 @@ from src.nadobro.handlers.formatters import (
     fmt_strategy_hub_intro, fmt_bro_answer_card, fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
-    persistent_menu_kb, REPLY_BUTTON_MAP,
-    strategy_hub_kb, alerts_kb, close_product_kb,
-    bro_answer_kb, referral_kb,
+    persistent_menu_kb, REPLY_BUTTON_MAP, strategy_hub_kb, alerts_kb, bro_answer_kb, referral_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.taps.portfolio import open_close_all, open_portfolio
@@ -33,7 +31,7 @@ from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.state_reset import (
     clear_pending_user_state, leave_strategy_prompt, leave_typed_prompts,
 )
-from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message
+from src.nadobro.handlers.network_guard import normalize_network, refuse_message
 from src.nadobro.handlers.taps import account, daily, start
 from src.nadobro.handlers.taps import trade as trade_tap
 from src.nadobro.screens.kit import maybe_key
@@ -1220,11 +1218,7 @@ async def _handle_interaction_intent_message(update, context, telegram_id, text)
         return True
 
     if action == "close_menu":
-        await _reply_loc(update.message, 
-            "*Close Position*\n\nSelect the product to close:",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=close_product_kb(network=network),
-        )
+        await open_portfolio(update, context, telegram_id)      # each position there has its own close
         return True
 
     if action == "close_all":

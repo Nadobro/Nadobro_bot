@@ -138,7 +138,6 @@ def _est():
 @pytest.mark.parametrize(
     "build",
     [
-        lambda: keyboards.close_product_kb(),
         lambda: keyboards.strategy_action_kb("grid"),
         lambda: vault_handler._deposit_confirm_card(100.0, nonce="0a1b2c3d"),
         lambda: vault_handler._withdraw_confirm_card(1.0, {}, nonce="0a1b2c3d"),
@@ -146,7 +145,7 @@ def _est():
         lambda: keyboards.copy_confirm_kb(setup_id="0a1b2c3d"),
     ],
     ids=[
-        "close_product_kb", "strategy_action_kb",
+        "strategy_action_kb",
         "deposit_confirm_card", "withdraw_confirm_card", "vol_fee_quote_key",
         "copy_confirm_kb",
     ],

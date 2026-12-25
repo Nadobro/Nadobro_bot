@@ -44,6 +44,8 @@ from src.nadobro.handlers.callbacks import (  # noqa: E402
     _get_user_settings,
     _handle_nav,
 )
+from src.nadobro.handlers.taps import daily, start, stopping  # noqa: E402
+from src.nadobro.handlers.taps.router import Tap  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -1513,14 +1515,7 @@ async def _handle_strategy(query, data, context, telegram_id):
             )
             return
         if not is_new_onboarding_complete(telegram_id):
-            await _edit_loc(query, 
-                "⚠️ Complete setup first \\(language \\+ accept terms\\)\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("▶ Complete setup", callback_data="onboarding:resume")],
-                    [InlineKeyboardButton("Exit", callback_data="nav:main")],
-                ]),
-            )
+            await start.not_connected(Tap(telegram_id, context, "start", query=query, message=query.message))
             return
         wallet_ready, wallet_msg = ensure_active_wallet_ready(telegram_id)
         if not wallet_ready:
@@ -1680,9 +1675,6 @@ async def _handle_strategy(query, data, context, telegram_id):
         await execute_action_directly(query, context, telegram_id, start_payload)
     elif action in ("status", "stop"):
         # A stop asks first (taps/stopping.py), also from the buttons of old cards.
-        from src.nadobro.handlers.taps import daily, stopping
-        from src.nadobro.handlers.taps.router import Tap
-
         page = daily.bot if action == "status" else stopping.review
         await page(Tap(telegram_id, context, "run", query=query, message=query.message))
 

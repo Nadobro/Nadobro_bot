@@ -30,10 +30,6 @@ class TelegramUiFormatterTests(unittest.TestCase):
 
     # --- navigation / workflow uplift ---------------------------------------
 
-    @staticmethod
-    def _buttons(markup):
-        return [b for row in markup.inline_keyboard for b in row]
-
     def test_module_labels_are_standardized(self):
         # No legacy names; one name per module.
         self.assertEqual(keyboards.HOME_BTN_ALERTS, "🔔 Alerts")
@@ -43,14 +39,6 @@ class TelegramUiFormatterTests(unittest.TestCase):
         self.assertEqual(keyboards.REPLY_BUTTON_MAP.get("Control Panel"), "settings:view")
         self.assertEqual(keyboards.REPLY_BUTTON_MAP.get("Alert Engine"), "alert:menu")
 
-    def test_home_card_surfaces_ask_nadobro_and_clean_names(self):
-        cbs = [b.callback_data for b in self._buttons(keyboards.home_card_kb())]
-        texts = [b.text for b in self._buttons(keyboards.home_card_kb())]
-        self.assertIn("desk:view", cbs)  # Ask Nadobro surfaced
-        self.assertIn("💬 Ask Nadobro", texts)
-        self.assertTrue(any(t == "🔔 Alerts" for t in texts))
-        self.assertTrue(any(t == "⚙️ Settings" for t in texts))
-        self.assertFalse(any("Alert Engine" in t or "Control Panel" in t for t in texts))
 
 if __name__ == "__main__":
     unittest.main()
