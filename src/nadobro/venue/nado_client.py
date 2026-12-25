@@ -2279,9 +2279,9 @@ class NadoClient:
 
     @staticmethod
     def _isolated_trigger_refusal(product_id: int) -> dict:
-        """gridengine-11: the SDK's price-trigger call cannot carry the isolated
-        flag or its margin, so the order went out as CROSS margin on a market that
-        only takes isolated orders. Refuse rather than sign something else."""
+        """gridengine-11: a trigger is signed without the isolated flag and its margin,
+        so the order went out as CROSS margin on a market that only takes isolated
+        orders. Refuse rather than sign something else."""
         logger.warning("trigger order refused: product_id=%s is isolated-margin only", product_id)
         return {
             "success": False,
@@ -2423,11 +2423,14 @@ class NadoClient:
             trigger_price_x18 = self._align_x18_to_increment(trigger_price_x18, int(price_increment_x18))
         trigger_type = "mid_price_below" if position_is_long else "mid_price_above"
 
-        if not await run_blocking_exec(
-            self._gateway_allowed,
-            weight=5, kind="execute", wallet=self.subaccount_hex, user_scoped=False
-        ):
-            return {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
+        async def _budget() -> bool:
+            return await run_blocking_exec(
+                self._gateway_allowed,
+                weight=5, kind="execute", wallet=self.subaccount_hex, user_scoped=False)
+
+        rate_limited = {"success": False, "error": "Rate limited — please retry in a moment.", "rate_limited": True}
+        if not await _budget():
+            return rate_limited
         try:
             send = dict(product_id=int(product_id), trigger_price_x18=trigger_price_x18, trigger_type=trigger_type)
             try:
@@ -2438,6 +2441,8 @@ class NadoClient:
                     raise
                 logger.error("venue refused the builder id on a stop, sending it without: %s", _format_sdk_error(e))
                 params.order.appendix = bare
+                if not await _budget():            # a second request, so it is paid for too
+                    return rate_limited
                 res = await self._send_price_trigger(trigger_client, params.order, **send)
             return {
                 **res,

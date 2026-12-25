@@ -18,9 +18,9 @@ OK = '{"status":"success","data":{"digest":"0x' + "ab" * 32 + '"}}'
 REFUSED = '{"status":"failure","error_code":%s,"error":"%s"}'
 
 
-def _entry(client, **kw):  # noqa: F811
+def _entry(client, *, direction_is_buy=True, **kw):  # noqa: F811
     return asyncio.run(client.place_entry_trigger_order(
-        product_id=PID, size=0.01, trigger_price=60000.0, direction_is_buy=True, **kw))
+        product_id=PID, size=0.01, trigger_price=60000.0, direction_is_buy=direction_is_buy, **kw))
 
 
 def _stop(client, *, long=True):  # noqa: F811
@@ -118,6 +118,39 @@ def test_a_stop_whose_reply_is_lost_is_never_sent_again(client, venue):  # noqa:
     res = _stop(client)
     assert res["outcome_unknown"] and len(venue.executes) == 1
     assert res["digest"] == _wire_digest(client, venue.executes[0])
+
+
+def test_the_second_request_of_a_refused_stop_is_paid_for(client, venue, monkeypatch):  # noqa: F811
+    budget = [True, True, True, False]
+    spent = []
+    monkeypatch.setattr(client, "_gateway_allowed", lambda **kw: spent.append(kw["weight"]) or budget.pop(0))
+    refusal = _response(200, REFUSED % (2118, "Invalid builder"))
+    venue.reply = [refusal, _response(200, OK), refusal]
+    assert _stop(client)["success"]
+    assert spent == [5, 5] and len(venue.executes) == 2
+    res = _stop(client)                                    # no budget left: the caller tries again
+    assert not res["success"] and res["rate_limited"] and len(venue.executes) == 3
+
+
+@pytest.mark.parametrize("place,buys,low_bits", [
+    (_entry, True, 0x1201), (lambda c: _entry(c, order_type="default"), True, 0x1001),
+    (lambda c: _entry(c, direction_is_buy=False), False, 0x1201),
+    (_stop, False, 0x1801), (lambda c: _stop(c, long=False), True, 0x1801)])
+def test_the_flags_the_digest_and_the_signature_belong_to_one_order(client, venue, place, buys, low_bits):  # noqa: F811
+    """Flags bit by bit: version 1, order type (IOC = 1 << 9), reduce-only 1 << 11, price
+    trigger 1 << 12, fee rate 10 << 38, builder 1 << 48. The signature is the bot's key over
+    the digest the caller tracks."""
+    from eth_account import Account
+
+    venue.reply = _response(200, OK)
+    res = place(client)
+    order = venue.executes[0]["place_order"]["order"]
+    assert int(order["appendix"]) == 1 << 48 | 10 << 38 | low_bits
+    assert (int(order["amount"]) > 0) is buys
+    assert res["local_digest"] == _wire_digest(client, venue.executes[0])
+    signer = Account._recover_hash(
+        bytes.fromhex(res["local_digest"][2:]), signature=venue.executes[0]["place_order"]["signature"])
+    assert signer == client.client.context.trigger_client.linked_signer.address
 
 
 def test_a_trigger_costs_what_it_did(client, venue, monkeypatch):  # noqa: F811

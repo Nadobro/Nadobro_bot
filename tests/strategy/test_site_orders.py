@@ -2,8 +2,8 @@
 
 The bot has no tag for such an order. What tells it from one of the run's whose tag was
 lost is the builder id: every order the bot sends carries it, its price triggers only since
-2026-12-25 (a run that sends them so says it in its session). The database, the fill sync, the ledger, the result, the rail and the close are the real
-ones; only the venue is a fake."""
+2026-12-25 (a run that sends them so says it in its session). The database, the fill sync,
+the ledger, the result, the rail and the close are the real ones; only the venue is a fake."""
 from __future__ import annotations
 
 import os
@@ -230,6 +230,19 @@ def test_a_trigger_with_our_builder_id_is_the_runs_without_its_tag(run, site, mo
     assert _rows("rung")[0] == {"source": "strategy", "sid": run.sid, "via_nadobro": True}
     assert ls._load_own_base(run.sid, UID, NET, PID) == pytest.approx(0.0 if flags else 2 * SIZE)
     assert _stop(run, monkeypatch)["success"] and run.venue.pos == pytest.approx(0.0)
+
+
+def test_rungs_of_both_versions_in_one_run(run, site, monkeypatch):  # noqa: F811
+    """A run an update did not end: the rung with our id is closed with the run, the one
+    without it stays unknown, also when it was signed after the start."""
+    _ladder_run(run, marked=False)
+    site("new", SIZE, appendix=ROUTED | PRICE_TRIGGER, signed=250)
+    site("old", 0.05, appendix=1 | PRICE_TRIGGER, signed=290)
+    assert [_rows(n)[0]["sid"] for n in ("new", "old")] == [run.sid, run.sid]
+    _arrange(run, "live", ENTRY - 50)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-FEE - 50 * (2 * SIZE + 0.05))
+    res = _stop(run, monkeypatch)
+    assert run.venue.pos == pytest.approx(0.05) and res["left_unsure"]
 
 
 @pytest.mark.parametrize("strategy", ["rgrid", "dgrid"])
