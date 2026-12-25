@@ -1669,30 +1669,43 @@ def _session_fill_rows(table: str, where: str, params: list, session_id: int) ->
     )
 
 
+# An order the bot tagged for one run (its own id is the parameter). The tag is the proof:
+# the venue sync marks a fill it saw before the tag ``via_nadobro`` FALSE.
+_TAGGED_FOR_RUN = ("EXISTS (SELECT 1 FROM order_intents oi WHERE oi.order_digest = t.order_digest "
+                   "AND oi.value->>'strategy_session_id' = %s)")
+
+
 def get_run_fills_of_both_legs(session_id: int, user_id: int, network: str) -> list[dict]:
     """The fills a Delta Neutral run made on its spot and its perp market, oldest first.
 
     ``_session_fill_rows`` books a row without a product under the run's perp and leaves
     the user's own trades from the Nado site in (the sync gives a run every untagged fill
     of its time window, marked ``via_nadobro`` FALSE). Both would put one leg out of
-    balance here, so the product is read as stored and those rows are left out.
+    balance here, so the product is read as stored and those rows are left out. An order
+    tagged for the run counts whoever recorded it: the close of its perp is a 'manual' row
+    until the venue sync has seen it.
     RAISES when unreadable, and while an order the run just placed has no fill on record:
     every order of this bot takes, so one leg would stand alone. An older order without a
     fill never filled: the venue sync records any it finds well within ten minutes."""
+    table, sid = _trades_table(network), str(int(session_id))
     unseen = query_one(
         f"""
         SELECT oi.order_digest FROM order_intents oi
          WHERE oi.status = 'filled' AND oi.updated_at > now() - interval '10 minutes'
            AND oi.order_digest IS NOT NULL AND oi.value->>'strategy_session_id' = %s
-           AND NOT EXISTS (SELECT 1 FROM {_trades_table(network)} t
-                            WHERE t.user_id = %s AND t.order_digest = oi.order_digest)
+           AND NOT EXISTS (SELECT 1 FROM {table} t
+                            WHERE t.user_id = %s AND t.order_digest = oi.order_digest
+                              AND t.status IN ('filled', 'closed', 'partially_filled') AND t.fill_size > 0)
+        UNION ALL
+        SELECT t.order_digest FROM {table} t
+         WHERE t.strategy_session_id = %s AND t.user_id = %s AND t.status IN ('filled', 'pending')
+           AND COALESCE(t.fill_size, 0) = 0 AND t.created_at > now() - interval '10 minutes'
          LIMIT 1
         """,
-        (str(int(session_id)), int(user_id)),
+        (sid, int(user_id), int(session_id), int(user_id)),
     )
     if unseen:
         raise RuntimeError(f"order {unseen['order_digest']} of the run has no fill on record yet")
-    where, params = _session_match_where(session_id, user_id)
     rows = query_all(
         f"""
         SELECT product_id, side, order_type, order_digest, submission_idx,
@@ -1700,15 +1713,16 @@ def get_run_fills_of_both_legs(session_id: int, user_id: int, network: str) -> l
                COALESCE(NULLIF(fee_x18, 0) / 1e18,
                         COALESCE(fill_fee, fees, 0) + COALESCE(builder_fee, 0)) AS fee,
                COALESCE(filled_at, created_at) AS filled_at
-          FROM {_trades_table(network)}
-         WHERE {where}
+          FROM {table} t
+         WHERE strategy_session_id = %s AND user_id = %s
            AND status IN ('filled', 'closed', 'partially_filled')
-           AND via_nadobro IS DISTINCT FROM FALSE
-           AND COALESCE(filled_at, created_at) >= COALESCE(
-                 (SELECT started_at FROM strategy_sessions WHERE id = %s), '-infinity'::timestamptz)
+           AND ({_TAGGED_FOR_RUN}
+                OR (COALESCE(source, '') <> 'manual' AND via_nadobro IS DISTINCT FROM FALSE
+                    AND COALESCE(filled_at, created_at) >= COALESCE(
+                          (SELECT started_at FROM strategy_sessions WHERE id = %s), '-infinity'::timestamptz)))
          ORDER BY COALESCE(filled_at, created_at), id
         """,
-        (*params, int(session_id)),
+        (int(session_id), int(user_id), sid, int(session_id)),
     ) or []
     # A close leaves a row of its own; once the venue's fill of that order is here too,
     # the same close must not count twice.
@@ -3250,22 +3264,26 @@ def get_session_net_base_by_product(session_id: int, network: str) -> dict[int, 
     buy. It also survives a process restart, a worker handoff and a controller
     rebuild, which the in-memory hold does not.
 
+    A trade the user made on the Nado site meanwhile is booked to the run too (the sync
+    does so for every untagged fill of its time window). It may lower what the run holds
+    (they closed part of it) but never add to it: a stop sold the user's own coins.
+
     Keyed by product_id on purpose: the DN controller's pair strings are
     ``BASE-USDT0`` / ``BASE-PERP`` while the fill rows carry venue product names
     (``KBTC``), so names do not join.
     """
-    table = f"trades_{'testnet' if str(network).lower() == 'testnet' else 'mainnet'}"
     rows = query_all(
         f"""
         SELECT product_id,
-               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} > 0), 0) AS bought,
-               COALESCE(SUM({_FILL_BASE}) FILTER (WHERE {_SIDE_SIGN} < 0), 0) AS sold
-          FROM {table}
-         WHERE strategy_session_id = %s
-           AND COALESCE(fill_size, 0) > 0
+               COALESCE(SUM(base) FILTER (WHERE NOT by_user), 0) AS own,
+               COALESCE(SUM(base) FILTER (WHERE by_user), 0) AS by_user
+          FROM (SELECT t.product_id, {_SIDE_SIGN} * {_FILL_BASE} AS base,
+                       (t.via_nadobro IS FALSE AND NOT {_TAGGED_FOR_RUN}) AS by_user
+                  FROM {_trades_table(network)} t
+                 WHERE t.strategy_session_id = %s AND COALESCE(t.fill_size, 0) > 0) fills
          GROUP BY product_id
         """,
-        (int(session_id),),
+        (str(int(session_id)), int(session_id)),
     )
     out: dict[int, Decimal] = {}
     for r in (rows or []):
@@ -3273,7 +3291,10 @@ def get_session_net_base_by_product(session_id: int, network: str) -> dict[int, 
             pid = int(r["product_id"])
         except (TypeError, ValueError, KeyError):
             continue
-        out[pid] = Decimal(str(r["bought"] or 0)) - Decimal(str(r["sold"] or 0))
+        own, by_user = Decimal(str(r["own"] or 0)), Decimal(str(r["by_user"] or 0))
+        if own * by_user < 0:
+            own = own + by_user if abs(by_user) < abs(own) else Decimal(0)
+        out[pid] = own
     return out
 
 

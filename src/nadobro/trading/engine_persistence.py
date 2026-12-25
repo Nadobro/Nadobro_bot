@@ -445,6 +445,9 @@ class DbTradeRecorder:
             except Exception:  # noqa: BLE001 - dedupe probe is best-effort
                 pass
             if already_synced and session_id is not None:
+                # The sync saw it first, perhaps before (or without) its tag, and took it
+                # for a trade the user made on the Nado site.
+                self._link_intent(str(order_id), int(session_id), network)
                 return
             if already_synced:
                 # Desk fill: only the ROW is a duplicate. Its volume is credited

@@ -175,3 +175,98 @@ def test_a_leg_whose_fill_is_not_recorded_yet_makes_the_result_unknown(run):
     assert _result(run) is None
     execute("UPDATE order_intents SET updated_at = now() - interval '11 minutes' WHERE order_digest = '0xdnrulenofill'")
     assert _result(run)["session_pnl_net"] == pytest.approx(-0.2)
+
+
+def test_a_leg_the_sync_saw_before_its_tag_is_still_the_runs(run):
+    """The indexer can show a fill before the placement has tagged its order. The row was
+    marked as the user's own trade for good, and a 6% drop read -$12 on a sound hedge."""
+    from src.nadobro.db import query_one
+    from src.nadobro.trading.engine_persistence import DbTradeRecorder
+
+    _record(run, "BTC-USDT0", "buy", 2, 100, 0.1, "0xdnrulespot")
+    _venue(9141, PERP, -2, 100, 0.1, "0xdnruleperp")
+    assert query_one("SELECT via_nadobro FROM trades_testnet WHERE order_digest = '0xdnruleperp'")["via_nadobro"] is False
+    DbTradeRecorder().link_placement(f"dn:{UID}:{NET}", "0xdnruleperp")
+    assert _result(run, spot=94.0, perp=94.0)["session_pnl_net"] == pytest.approx(-0.2)
+
+
+def test_a_leg_whose_placement_tag_was_lost_is_still_the_runs(run):
+    from src.nadobro.engine.types import TradeType
+    from src.nadobro.trading.engine_persistence import DbTradeRecorder
+
+    _record(run, "BTC-USDT0", "buy", 2, 100, 0.1, "0xdnrulespot")
+    _venue(9142, PERP, -2, 100, 0.1, "0xdnruleperp")
+    DbTradeRecorder().record(f"dn:{UID}:{NET}", "BTC-PERP", TradeType.SELL, 2, 100, 0.1, "0xdnruleperp")
+    assert _result(run, spot=94.0, perp=94.0)["session_pnl_net"] == pytest.approx(-0.2)
+
+
+def _close_as_a_rebuild_does(sid, *, perp_fill):
+    """What close_delta_neutral_legs leaves behind: the perp close is a 'manual' row."""
+    from src.nadobro.db import execute
+    from src.nadobro.trading.order_intents import link_digest_intent
+    from src.nadobro.trading.trade_service import _record_close_in_db
+
+    link_digest_intent("0xdnruleclose", NET, source="dn_rebuild_reconcile", strategy_session_id=sid, product_id=PERP)
+    _record_close_in_db(UID, PERP, 2, 2, "long", None, fill_price=100, network=NET, fill_data=perp_fill,
+                        order_digest="0xdnruleclose", strategy_session_id=sid)
+    execute(
+        "INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, fill_size, price, "
+        "fill_price, fill_fee, status, order_digest, source, strategy_session_id, filled_at) VALUES "
+        "(%s, %s, 'KBTC', 'MARKET', 'short', 2, 2, 100, 100, 0.1, 'filled', '0xdnrulesell', 'dn_rebuild_reconcile', %s, now())",
+        (UID, SPOT, sid))
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_rebuild_in_the_middle_of_a_run_does_not_unbalance_the_result(run, known):
+    """A rebuilt controller closes the old hedge and opens a new one. Until the sync saw the
+    perp close, the result held two shorts against one spot leg: +6% read -$12."""
+    _open_hedge(run)
+    _venue(9151, SPOT, 2, 100, 0.1, "0xdnrulespot")
+    _venue(9152, PERP, -2, 100, 0.1, "0xdnruleperp")
+    _close_as_a_rebuild_does(run, perp_fill={"fill_price": 100, "fill_size": 2, "fee": 0.1} if known else None)
+    _record(run, "BTC-USDT0", "buy", 2, 100, 0.1, "0xdnrulespot3")
+    _record(run, "BTC-PERP", "sell", 2, 100, 0.1, "0xdnruleperp3")
+    before = _result(run, spot=106.0, perp=106.0)
+    if known:
+        assert before["session_pnl_net"] == pytest.approx(-0.6) and before["volume"] == pytest.approx(1200.0)
+    else:
+        assert before is None
+    _venue(9153, PERP, 2, 100, 0.1, "0xdnruleclose")
+    after = _result(run, spot=106.0, perp=106.0)
+    assert after["session_pnl_net"] == pytest.approx(-0.6) and after["volume"] == pytest.approx(1200.0)
+
+
+def test_a_spot_sale_without_a_confirmed_fill_makes_the_result_unknown(run):
+    from src.nadobro.db import execute
+
+    _open_hedge(run)
+    execute(
+        "INSERT INTO trades_testnet (user_id, product_id, product_name, order_type, side, size, status, source, "
+        "strategy_session_id, created_at) VALUES (%s, %s, 'KBTC', 'MARKET', 'short', 2, 'pending', 'dn', %s, now())",
+        (UID, SPOT, run))
+    assert _result(run) is None
+
+
+def test_the_runs_own_fill_counts_even_when_its_time_is_before_the_start(run):
+    """Venue times are whole seconds: a leg that filled in the second the run started is
+    stamped before it."""
+    from src.nadobro.db import execute
+
+    _open_hedge(run)
+    execute("UPDATE trades_testnet SET filled_at = (SELECT started_at - interval '1 second' FROM strategy_sessions "
+            "WHERE id = %s) WHERE order_digest = '0xdnruleperp'", (run,))
+    assert _result(run, spot=94.0, perp=94.0)["session_pnl_net"] == pytest.approx(-0.2)
+
+
+def test_a_stop_closes_only_what_the_run_opened(run):
+    """Trades the user makes on the Nado site during the run are booked to it. They may
+    lower what the run holds, never add to it: a stop sold the user's own coins."""
+    from src.nadobro.trading.trade_service import _dn_session_owned_base
+
+    _open_hedge(run)
+    _venue(9161, SPOT, 1, 100, 0.1, "0xdnruleown1")
+    _venue(9162, PERP, -5, 100, 0.1, "0xdnruleown2")
+    assert _dn_session_owned_base(run, NET) == {SPOT: 2, PERP: -2}
+    _venue(9163, SPOT, -1.5, 100, 0.1, "0xdnruleown3")      # sold 0.5 more than they had bought
+    _venue(9164, PERP, 9, 100, 0.1, "0xdnruleown4")
+    assert _dn_session_owned_base(run, NET) == {SPOT: pytest.approx(1.5), PERP: 0}
