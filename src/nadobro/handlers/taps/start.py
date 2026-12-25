@@ -47,7 +47,6 @@ NADO_SECONDS = 10.0  # the longest a page waits for Nado's answer about a wallet
 FIRST_FIGURES_SECONDS = 3.0
 # Built for the wallet before this one, so they must not trade with it.
 _OLD_WALLET_PREVIEWS = ("trade_card_session", "pending_trade", "vol_fee_quote", "vault_confirm")
-_PRIVATE_KEY = re.compile(r"(0x)?[0-9a-fA-F]{64}")
 
 _picture_id = None  # Telegram's name for the picture, so it is uploaded once per process
 
@@ -207,13 +206,11 @@ async def typed(t: Tap, what: str, text: str) -> bool:
 
 
 async def unasked(t: Tap, text: str) -> bool:
-    """A wallet address or a private key sent while no page asks for one: the page was left, or
-    the bot restarted. A private key must never go on to the chat."""
-    waiting = t.context.user_data
-    if waiting.get("pending_copy_wallet") or waiting.get("pending_admin_copy_wallet"):
-        return False
-    secret = _PRIVATE_KEY.fullmatch(text)
-    if not secret and not _address(text):
+    """A wallet address, a private key or a recovery phrase sent while no page asks for one: the
+    page was left, or the bot restarted. A secret must never go on to the chat."""
+    waiting, secret = t.context.user_data, maybe_secret(text)
+    if not secret and (not _address(text) or waiting.get("pending_copy_wallet")
+                       or waiting.get("pending_admin_copy_wallet")):
         return False
     user = await run_blocking_db(_read, t.telegram_id)
     if user.linked or not (secret or user.accepted):
@@ -374,11 +371,12 @@ async def _hand_over(t: Tap, shown, address: str, network: str) -> None:
             notice = screens.replaced_by_another_account(network=network)
         try:
             await t.context.bot.send_message(
-                chat_id=other["telegram_id"], text=notice.text, parse_mode=notice.parse_mode)
+                chat_id=other["telegram_id"], text=notice.text, parse_mode=notice.parse_mode,
+                reply_markup=notice.keyboard)
         except Exception as exc:  # policy: degrade-ok(that account may have blocked the bot)
             logger.warning("wallet handover: notice not delivered uid=%s: %s", other["telegram_id"], exc)
     if any(other["was_running"] for other in detached):
-        await show.send(shown, screens.other_account_stopped())
+        await show.send(shown, screens.other_account_stopped(network=network))
 
 
 # ── messages that show the key ──────────────────────────────────

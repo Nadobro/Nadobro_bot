@@ -218,6 +218,20 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Nadobro удалил свой торговый ключ. Чтобы отключить его и на Nado, откройте Settings, 1-Click Trading.",
         "ko": "Nadobro가 거래 키를 삭제했습니다. Nado에서도 끄려면 Settings, 1-Click Trading을 여세요.",
     },
+    "**Your network is not known right now**": {
+        "zh": "**目前无法确认你所在的网络**",
+        "fr": "**Votre réseau n'est pas connu pour le moment**",
+        "ar": "**شبكتك غير معروفة الآن**",
+        "ru": "**Сейчас неизвестно, в какой вы сети**",
+        "ko": "**지금 어떤 네트워크인지 확인할 수 없습니다**",
+    },
+    "The switch from {network} did not finish cleanly, so a bot may have stopped. Check your network before you trade.": {
+        "zh": "从 {network} 切换的过程没有正常完成，机器人可能已停止。交易前请先确认你的网络。",
+        "fr": "Le passage depuis {network} ne s'est pas terminé correctement, un bot a peut-être été arrêté. Vérifiez votre réseau avant de trader.",
+        "ar": "لم يكتمل التبديل من {network} بشكل سليم، وربما توقف بوت. تحقق من شبكتك قبل التداول.",
+        "ru": "Переход из сети {network} не завершился как надо, и бот мог остановиться. Проверьте сеть, прежде чем торговать.",
+        "ko": "{network}에서의 전환이 정상적으로 끝나지 않아 봇이 중지됐을 수 있습니다. 거래하기 전에 네트워크를 확인하세요.",
+    },
     "**You are on {network} now**": {
         "zh": "**你现在使用 {network}**",
         "fr": "**Vous êtes maintenant sur {network}**",

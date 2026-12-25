@@ -228,13 +228,15 @@ def key_removed() -> Screen:
 
 
 def key_left_in_chat() -> Screen:
-    return Screen(say("Your trading key is still visible in an older message here. Delete that message now."))
+    return Screen(say("Your trading key is still visible in an older message here. Delete that message now."),
+                  keyboard([button("Home", HOME)]))
 
 
-def other_account_stopped() -> Screen:
+def other_account_stopped(*, network: str) -> Screen:
     """For the user who connected a wallet that another Telegram account was trading."""
     return Screen(say("Another Telegram account was running a bot on this wallet. The bot was stopped, but it could "
-                      "not cancel its orders or close its position. Check your orders and positions on Nado now."))
+                      "not cancel its orders or close its position. Check your orders and positions on Nado now."),
+                  keyboard([_open_nado(network, color=BLUE), button("Home", HOME)]))
 
 
 def replaced_by_another_account(*, network: str) -> Screen:
@@ -242,7 +244,8 @@ def replaced_by_another_account(*, network: str) -> Screen:
     return Screen(say("The trading key this account used on Nado {network} was replaced from another Telegram "
                       "account. Nadobro can no longer trade that wallet from here, and any bot that ran on it was "
                       "stopped. If this was not you, check 1-Click Trading in the Nado settings now.",
-                      network=network_name(network)))
+                      network=network_name(network)),
+                  keyboard([_open_nado(network, color=BLUE), button("Home", HOME)]))
 
 
 # ── Home ────────────────────────────────────────────────────────

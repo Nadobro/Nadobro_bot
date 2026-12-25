@@ -652,7 +652,7 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
         callback_data = "points:view"
 
-    if callback_data in ("nav:main", "nav:trade"):
+    if callback_data in ("nav:main", "nav:trade", "portfolio:view"):
         clear_pending_user_state(context, telegram_id)
         if await start.not_connected(Tap(telegram_id, context, "start", message=update.message)):
             return

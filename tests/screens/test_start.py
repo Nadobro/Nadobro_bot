@@ -249,7 +249,7 @@ EVERY = [
     (lambda: start.key_expired(network="testnet"), ["Testnet"]),
     (start.key_removed, []),
     (start.key_left_in_chat, []),
-    (start.other_account_stopped, []),
+    (lambda: start.other_account_stopped(network="mainnet"), []),
     (lambda: start.replaced_by_another_account(network="mainnet"), ["Mainnet"]),
 ]
 

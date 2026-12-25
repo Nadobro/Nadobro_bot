@@ -18,7 +18,7 @@ from src.nadobro.handlers.taps.router import NETWORK, Tap
 from src.nadobro.i18n import _ACTIVE_LANG, LANGUAGE_LABELS, get_active_language
 from src.nadobro.notify.alert_service import get_user_alerts
 from src.nadobro.screens import portfolio as pf
-from src.nadobro.screens.kit import MORE
+from src.nadobro.screens.kit import HOME, MORE, button, keyboard
 from src.nadobro.screens.start import LATER
 from src.nadobro.strategy import network_switch
 from src.nadobro.strategy.bot_runtime import get_user_bot_state
@@ -40,19 +40,21 @@ logger = logging.getLogger(__name__)
 # How long a tap waits for Nado before the page is shown without the answer.
 WALLET_WAIT_SECONDS = 1.0
 WALLET_CHECK_SECONDS = 10.0
-# Older than this, the positions are not listed in the switch review.
-POSITIONS_FRESH_SECONDS = 120.0
+# Older than this, a stored position or balance is not shown as a fact.
+FRESH_SECONDS = 120.0
 DONE_KEY = "x_done"  # user_data: (message, button) of the last switch or disconnect that went through
+PLANS_KEY = "x_switch_plans"  # user_data: how many plans the user agreed to cancel with a switch
 
 
 # ── small pieces ────────────────────────────────────────────────
 
 async def no_network(t: Tap) -> None:
     """The user's network could not be read, so nothing is done."""
+    home = keyboard([button("Home", HOME)])
     if t.query is not None:
-        await network_unknown_query(t.query, kind="account", telegram_id=t.telegram_id)
+        await network_unknown_query(t.query, kind="account", telegram_id=t.telegram_id, reply_markup=home)
     else:
-        await network_unknown_message(t.message, kind="account", telegram_id=t.telegram_id)
+        await network_unknown_message(t.message, kind="account", telegram_id=t.telegram_id, reply_markup=home)
 
 
 async def _home(t: Tap) -> None:
@@ -138,11 +140,21 @@ async def cards(t: Tap) -> None:
 
 # ── wallet ──────────────────────────────────────────────────────
 
-def _free_to_use(telegram_id: int, network: str):
-    """What Nado lets the user open new trades with, from the last sync. None: not known."""
+def _fresh_account(telegram_id: int, network: str) -> dict:
+    """The last sync of the account, or {} when it is old, failed or incomplete."""
     snapshot = get_cached_snapshot(telegram_id, network) or {}
-    if snapshot.get("positions_unknown"):
-        return None
+    if snapshot.get("positions_unknown") or snapshot.get("stale") or _old(snapshot.get("monotonic_ts")):
+        return {}
+    return snapshot
+
+
+def _old(ts) -> bool:
+    return time.time() - float(ts or 0) > FRESH_SECONDS
+
+
+def _free_to_use(telegram_id: int, network: str):
+    """What Nado lets the user open new trades with. None: not known."""
+    snapshot = _fresh_account(telegram_id, network)
     return (snapshot.get("summary") or {}).get("funds_available")
 
 
@@ -185,8 +197,8 @@ async def wallet(t: Tap) -> None:
 
 
 async def disconnect(t: Tap) -> None:
-    """x:pf:disconnect:<n>:<tail> removes the key. Anything else opens the review."""
-    confirmed = len(t.args) == 3
+    """x:pf:disconnect:<n>:<tail>:<stop losses> removes the key. Anything else opens the review."""
+    confirmed = len(t.args) == 4
     if confirmed and t.context.user_data.get(DONE_KEY) == _button_of(t):
         return
     user = await run_blocking_db(get_user, t.telegram_id)
@@ -195,11 +207,12 @@ async def disconnect(t: Tap) -> None:
         return await no_network(t)
     if not address:
         return await more(t)
-    if confirmed and NETWORK.get(t.args[1]) == network and address.lower().endswith(t.args[2].lower()):
+    bot, where, refusal, stops = await run_blocking_db(_what_needs_the_key, t.telegram_id)
+    if (confirmed and NETWORK.get(t.args[1]) == network and address.lower().endswith(t.args[2].lower())
+            and not bot and not refusal and t.args[3] == pf.stops_code(stops)):
         return await _remove_key(t, network, address)
 
     t.context.user_data.pop(DONE_KEY, None)
-    bot, where, refusal, stops = await run_blocking_db(_what_needs_the_key, t.telegram_id)
     if bot:
         screen = pf.disconnect(network=where, address=address, stop_markets=[], bot=bot)
     elif refusal:
@@ -237,11 +250,12 @@ async def _remove_key(t: Tap, network: str, address: str) -> None:
 
 # ── network ─────────────────────────────────────────────────────
 
-def _holding(telegram_id: int, network: str, state: dict):
+def _holding(telegram_id: int, network: str, state: dict, markets):
     """What the run holds, and whether the user holds something of their own on that market.
-    From our own records, so a tap never waits for Nado. (None, None): not known."""
+    From our own records, so a tap never waits for Nado. ``markets``: the open positions of a
+    fresh sync, or None. (None, None): not known."""
     strategy = normalize_strategy_id(state.get("strategy"))
-    if strategy == "dn":  # two legs, and the record shows one
+    if strategy in ("dn", "vol"):  # the record has one of the two sides, or none of the spot coins
         return None, None
     try:
         session = resolve_current_strategy_session(telegram_id, network, strategy, state=state)
@@ -253,25 +267,29 @@ def _holding(telegram_id: int, network: str, state: dict):
         return None, None
     if live.get("position_unknown") or live.get("position_known") is False:
         return None, None
-    own = bool(live.get("foreign_size"))
+    own, market = bool(live.get("foreign_size")), _market(state.get("product"))
     if not live.get("has_position"):
-        return [], own
-    return [pf.Holding(_market(state.get("product")), live["position_size"], live.get("position_value") or None)], own
+        # No stored position reads as flat too, so only a fresh sync can say "nothing".
+        return ([], own) if markets is not None and (own or market not in markets) else (None, None)
+    if _old(live.get("position_synced_ts")):
+        return None, None
+    return [pf.Holding(market, live["position_size"], live.get("position_value") or None)], own
 
 
 def _leaving(telegram_id: int, network: str) -> dict:
     """Everything the switch review lists. A failed read raises: it is never "nothing runs"."""
     state = get_user_bot_state(telegram_id, network)
+    snapshot = _fresh_account(telegram_id, network)
+    markets = [_market(p.get("symbol") or p.get("product_name"))
+               for p in snapshot.get("positions") or []] if snapshot else None
     bots, bot_market, own_there = [], "", False
     if state.get("running"):
-        holding, own_there = _holding(telegram_id, network, state)
+        holding, own_there = _holding(telegram_id, network, state, markets)
         bot_market = _market(state.get("product"))
-        bots.append(pf.Bot(_bot_name(state.get("strategy")), holding=holding))
-    snapshot = get_cached_snapshot(telegram_id, network) or {}
-    fresh = time.time() - float(snapshot.get("monotonic_ts") or 0) < POSITIONS_FRESH_SECONDS
+        bots.append(pf.Bot(_bot_name(state.get("strategy")), holding=holding,
+                           run=f"{state.get('strategy_session_id')} {state.get('product')}"))
     positions = None
-    if fresh and own_there is not None and not snapshot.get("positions_unknown") and not snapshot.get("stale"):
-        markets = [_market(p.get("symbol") or p.get("product_name")) for p in snapshot.get("positions") or []]
+    if markets is not None and own_there is not None:
         positions = list(dict.fromkeys(m for m in markets if m and (m != bot_market or own_there)))
     return {
         "bots": bots,
@@ -309,19 +327,25 @@ async def switch(t: Tap) -> None:
     if NETWORK.get(tag) != network:  # an old review: the user has left that network
         return await _home(t)
     now = await run_blocking_db(_leaving, t.telegram_id, network)
-    # A refused stop leaves nothing running, so what runs at a retry was started since.
-    agreed = (not now["bots"] if action == "switchretry"
+    # A refused stop leaves no bot running, so one that runs at a retry was started since.
+    # Plans stay when a bot fails to stop: the user agreed to as many as the review counted.
+    agreed = (not now["bots"] and now["plans"] <= t.context.user_data.get(PLANS_KEY, 0) if action == "switchretry"
               else listed[0] == pf.run_code(now["bots"], now["plans"]))
     if not agreed:
         await t.show(pf.network(network=network, **now))
         return
+    t.context.user_data[PLANS_KEY] = now["plans"]
     shown = await t.show(pf.network_working(network=network)) or t.message
     target = "testnet" if network == "mainnet" else "mainnet"
     try:
         result = await run_blocking(network_switch.switch_network, t.telegram_id, target)
     except Exception:  # policy: degrade-ok(the switch only changes the network as its last step)
         logger.exception("network switch failed user=%s", t.telegram_id)
-        if await t.network() != target:
+        network_now = await t.network()
+        if network_now is None:
+            await show.redraw(shown, pf.switch_unknown(network=network))
+            return
+        if network_now != target:
             await show.redraw(shown, pf.network_refused(network=network))
             return
         result = network_switch.NetworkSwitchResult(True, network, target)

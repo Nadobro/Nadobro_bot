@@ -10,6 +10,7 @@ import pytest
 from tests.handlers.account_rig import UID, WALLET, World
 
 from src.nadobro.handlers.taps import account
+from src.nadobro.screens import portfolio as pf
 from src.nadobro.strategy import network_switch as ns
 from src.nadobro.users import settings_service
 
@@ -124,6 +125,21 @@ def test_unknown_free_money_is_not_zero(w):
     assert "Free to use  <b>loading</b>" in w.last.text
 
 
+@pytest.mark.parametrize("old", [{"stale": True}, {"monotonic_ts": 1.0}])
+def test_old_free_money_is_not_shown_as_a_fact(w, old):
+    w.synced(free=812.5, **old)
+    w.tap("wallet:view")
+    assert "Free to use  <b>loading</b>" in w.last.text
+
+
+def test_a_key_nado_did_not_answer_about_can_be_checked_again(w):
+    w.on_nado = None
+    w.tap("wallet:view")
+    w.on_nado = True
+    w.press("Check again")
+    assert "accepted by Nado" in w.last.text
+
+
 def test_a_slow_nado_does_not_hold_the_tap(w, monkeypatch):
     drawn = []
     release = asyncio.Event()
@@ -188,10 +204,32 @@ def test_disconnecting(w):
     assert w.removed == ["mainnet"] and message.text == text, "the second tap leaves the warning in place"
 
 
-@pytest.mark.parametrize("data", ["x:pf:disconnect:t:0091c2", "x:pf:disconnect:m:ffffff"])
+NO_STOPS = pf.stops_code([])
+
+
+@pytest.mark.parametrize("data", [f"x:pf:disconnect:t:0091c2:{NO_STOPS}", f"x:pf:disconnect:m:ffffff:{NO_STOPS}",
+                                  "x:pf:disconnect:m:0091c2"])
 def test_an_old_disconnect_button_asks_again(w, data):
     w.tap(data)
     assert w.removed == [] and "Disconnect 0x7a3f…91c2?" in w.last.text
+
+
+@pytest.mark.parametrize("since", [["ETH", "SOL"], RuntimeError("db down")])
+def test_stop_losses_set_since_the_review_are_named_first(w, since):
+    w.stops = ["ETH-PERP"]
+    w.tap("wallet:revoke_steps")
+    w.stops = since
+    w.press("Disconnect now")
+    assert w.removed == [] and "Disconnect 0x7a3f…91c2?" in w.last.text
+    w.press("Disconnect now")
+    assert w.removed == ["mainnet"]
+
+
+def test_a_bot_started_since_the_disconnect_review_is_named(w):
+    w.tap("wallet:revoke_steps")
+    w.runs["mainnet"] = GRID
+    w.press("Disconnect now")
+    assert w.removed == [] and "Market Maker is still running" in w.last.text
 
 
 def test_the_same_wallet_can_be_disconnected_again_later(w):
@@ -219,7 +257,7 @@ def test_other_things_that_need_the_key_are_named(w):
 
 def test_a_refusal_at_the_last_moment_is_shown(w):
     w.removal = (False, "Could not check what is running on this wallet.")
-    w.tap("x:pf:disconnect:m:0091c2")
+    w.tap(f"x:pf:disconnect:m:0091c2:{NO_STOPS}")
     assert w.row["main_address"] and "Could not check" in w.last.text
 
 
@@ -256,13 +294,23 @@ def test_the_review_names_everything_that_stops_and_stays(w):
 
 
 @pytest.mark.parametrize("strategy, live", [
-    ("grid", {"position_known": False}), ("grid", {"position_unknown": True}), ("dn", {"has_position": True})])
+    ("grid", {"position_known": False}), ("grid", {"position_unknown": True}), ("dn", {"has_position": True}),
+    ("vol", {}), ("grid", {}), ("grid", {"has_position": True, "position_size": 1.0, "position_synced_ts": 1.0})])
 def test_a_position_that_is_not_known_is_never_nothing(w, strategy, live):
     w.runs["mainnet"] = {**GRID, "strategy": strategy}
     w.live.update(live)
     w.synced("BTC")
     w.tap("home:mode")
     assert "size <b>loading</b>" in w.last.text and "Your own positions" in w.last.text
+
+
+@pytest.mark.parametrize("markets, says", [((), "it holds no position"), (None, "size <b>loading</b>")])
+def test_a_bot_holds_nothing_only_when_a_fresh_sync_says_so(w, markets, says):
+    w.runs["mainnet"] = GRID
+    if markets is not None:
+        w.synced(*markets)
+    w.tap("home:mode")
+    assert says in w.last.text
 
 
 def test_the_users_own_part_on_the_bots_market_stays_open(w):
@@ -312,6 +360,16 @@ def test_what_started_after_the_review_is_reviewed_first(w):
     assert w.switches == [] and "Stops  <b>Market Maker</b>" in w.last.text
 
 
+def test_another_run_of_the_same_kind_is_reviewed_first(w):
+    w.runs["mainnet"] = {**GRID, "strategy_session_id": 1}
+    w.tap("home:mode")
+    w.runs["mainnet"] = {**GRID, "strategy_session_id": 2, "product": "SOL"}
+    w.press("Stop and switch")
+    assert w.switches == []
+    w.press("Stop and switch")
+    assert w.switches == ["testnet"]
+
+
 def test_a_review_of_the_network_already_left_shows_home(w):
     w.tap("home:mode")
     w.row["network_mode"] = "testnet"
@@ -349,12 +407,39 @@ def test_trying_again_never_stops_a_bot_started_since(w):
     assert w.switches == ["testnet"] and "Stops  <b>Market Maker</b>" in w.last.text
 
 
+@pytest.mark.parametrize("plans, tries", [(1, 2), (2, 1)])
+def test_trying_again_cancels_only_the_plans_that_were_reviewed(w, plans, tries):
+    w.runs["mainnet"], w.plans = GRID, [{}]
+    w.switch_result = _refused(ns.SwitchItem(ns.STRATEGY, ns.FAILED, "grid", "BTC"))
+    w.tap("home:mode")
+    w.press("Stop and switch")
+    w.runs.clear()
+    w.plans = [{}] * plans
+    w.press("Try again")
+    assert len(w.switches) == tries
+
+
+def test_a_broken_switch_never_claims_a_network_it_cannot_read(w, monkeypatch):
+    def breaks(_uid, _target):
+        w.row["network_mode"] = None
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ns, "switch_network", breaks)
+    w.tap("home:mode")
+    w.press("Switch to Testnet")
+    assert "Your network is not known" in w.last.text and "Still on" not in w.last.text
+    w.row["network_mode"] = "testnet"
+    w.press("Check again")
+    assert w.last.text == "HOME testnet"
+
+
 @pytest.mark.parametrize("data", ["home:mode", "x:pf:switch:m:unknown", "x:pf:switchretry:m", "wallet:view",
                                   "x:pf:disconnect:m:0091c2", "x:home:more"])
 def test_nothing_happens_on_an_unknown_network(w, data):
     w.row["network_mode"] = None
     w.tap(data)
     assert w.switches == [] and w.removed == [] and "Couldn't check which network" in w.last.text
+    assert w.button("Home")
 
 
 def test_a_failed_read_never_means_nothing_runs(w, monkeypatch):

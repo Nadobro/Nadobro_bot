@@ -231,10 +231,21 @@ def test_a_private_key_never_reaches_the_chat_and_is_deleted(w, asked, secret):
     assert "That may be a private key" in w.last.text and secret not in str(w.kv)
 
 
-def test_a_recovery_phrase_gets_the_warning(w):
+@pytest.mark.parametrize("waiting", [None, "x_wait", "pending_copy_wallet"])
+def test_a_recovery_phrase_never_reaches_the_chat(w, waiting):
+    phrase = " ".join(["abandon"] * 12)
+    if waiting:
+        w.tap("x:start:connect")
+        w.ctx.user_data[waiting] = w.ctx.user_data.pop("x_wait")
+    w.say(phrase)
+    assert "recovery phrase" in w.last.text and not w.to_chat and not w.shows(phrase)
+
+
+def test_a_long_question_is_not_taken_for_a_recovery_phrase(w):
+    text = "how do I open a Nado account with my phone wallet and add money"
     w.tap("x:start:connect")
-    w.say(" ".join(["abandon"] * 12))
-    assert "recovery phrase" in w.last.text and not w.to_chat
+    w.say(text)
+    assert w.to_chat == [text] and w.shows(text)
 
 
 def test_an_address_is_taken_after_a_restart(w):
@@ -287,7 +298,8 @@ def test_both_sides_hear_that_the_wallet_moved(w):
     w.detached = [{"telegram_id": 5, "language": "fr", "was_running": True}]
     w.press("I have saved it")
     assert w.notices[0][0] == 5 and w.notices[0][1].startswith("La clé de trading")
-    assert "Another Telegram account was running a bot" in w.last.text
+    assert w.notices[0][2] is not None
+    assert "Another Telegram account was running a bot" in w.last.text and w.button("Home")
 
 
 def test_the_service_failing_while_saving_keeps_the_key(w, monkeypatch):
@@ -381,6 +393,11 @@ def test_the_command_menu_has_seven_commands_in_every_language():
     for menu in menus.values():
         assert [name for name, _ in menu] == ["start", "status", "portfolio", "trade", "stop", "stop_all", "help"]
     assert len({tuple(m) for m in menus.values()}) == 6
+
+
+def test_portfolio_without_an_account_is_the_step_to_connect_one(w):
+    w.command("portfolio")
+    assert w.button("Connect my Nado account") and "$0" not in w.last.text
 
 
 @pytest.mark.parametrize("command, view", [("portfolio", "portfolio:view"), ("trade", "nav:trade")])

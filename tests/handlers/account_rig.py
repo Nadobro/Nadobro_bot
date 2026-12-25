@@ -95,7 +95,8 @@ class World:
         self.asked = 0                  # how often Nado was asked about a wallet
         self.refusal = None             # why the wallet cannot change now
         self.runs: dict = {}            # network -> bot state
-        self.live = dict(position_known=True, has_position=False, position_size=0.0, position_value=0.0)
+        self.live = dict(position_known=True, has_position=False, position_size=0.0, position_value=0.0,
+                         position_synced_ts=time.time())
         self.plans, self.stops, self.copies, self.alerts = [], [], [], []
         self.snapshot = None
         self.switches, self.switch_result = [], None
@@ -225,8 +226,8 @@ class World:
         self.chat[message_id].text = text
         self.chat[message_id].keyboard = None
 
-    async def send_message(self, chat_id, text, **_kw):
-        self.notices.append((chat_id, text))
+    async def send_message(self, chat_id, text, reply_markup=None, **_kw):
+        self.notices.append((chat_id, text, reply_markup))
 
     def shows(self, needle):
         return any(needle in m.text for m in self.chat.values())

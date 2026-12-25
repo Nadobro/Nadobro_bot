@@ -14,7 +14,8 @@ no list and said so: act on whatever is open or running.
                                then gets the review instead
   x:pf:cards                   the page "result cards"
   x:pf:cards:all, :ask         save the choice, draw the page again
-  x:pf:disconnect:<n>:<tail>   remove the key, only if the linked address still ends in tail
+  x:pf:disconnect:<n>:<tail>:<code>  remove the key, only if the linked address still ends in tail
+                               and ``stops_code`` of the stop losses that end is the same
 
 Shared, in kit.py: x:tr:pos:<n>:<market> (that position), x:mm (the Market Maker start card) and
 x:home:more (the More page).
@@ -75,10 +76,12 @@ class Holding:
 
 @dataclass(frozen=True)
 class Bot:
-    """A running bot, or copy trading. ``holding``: None is unknown, () is nothing."""
+    """A running bot, or copy trading. ``holding``: None is unknown, () is nothing.
+    ``run`` tells two runs with the same name apart."""
     name: str
     result: Optional[Number] = None
     holding: Optional[Sequence[Holding]] = None
+    run: str = ""
 
 
 @dataclass(frozen=True)
@@ -138,7 +141,12 @@ def open_code(positions: Optional[Sequence[Position]], bots: Optional[Sequence[B
 
 def run_code(bots: Optional[Sequence[Bot]], plans: int = 0) -> str:
     """What the switch review said will stop."""
-    return "unknown" if bots is None else _code([f"b {b.name}" for b in bots] + [f"plans {plans}"])
+    return "unknown" if bots is None else _code([f"b {b.name} {b.run}" for b in bots] + [f"plans {plans}"])
+
+
+def stops_code(markets: Optional[Sequence[str]]) -> str:
+    """The stop losses that the disconnect review said will end."""
+    return "unknown" if markets is None else _code(sorted(set(markets)))
 
 
 def order_code(orders: Sequence[Order]) -> str:
@@ -569,7 +577,7 @@ def wallet(*, network: str, address: str, free: Optional[Number], key_ok: Option
             say("With this key Nadobro can trade your account, not withdraw from it.") if key_ok else None,
         ),
         keyboard(
-            [button("Check again", WALLET, BLUE)] if refused else [],
+            [button("Check again", WALLET, BLUE if refused else None)] if not key_ok else [],
             [button("Copy address", copy=address), open_nado(network)],
             [button("Disconnect", "wallet:revoke_steps", RED)],
             [button("Back", MORE)],
@@ -600,7 +608,8 @@ def disconnect(*, network: str, address: str, stop_markets: Optional[Sequence[st
                   say("Stays open  every position and order on Nado")),
             stops,
         ),
-        keyboard([button("Disconnect now", f"x:pf:disconnect:{net(network)}:{address[-6:]}", RED)],
+        keyboard([button("Disconnect now",
+                         f"x:pf:disconnect:{net(network)}:{address[-6:]}:{stops_code(stop_markets)}", RED)],
                  [button("Stay connected", WALLET)]),
     )
 
@@ -780,6 +789,18 @@ def network_refused(*, network: str, bot: str = "", stopped: bool = False) -> Sc
         keyboard([button("Try again", f"x:pf:switchretry:{net(network)}", BLUE)],
                  [button("Open bot", OPEN_BOT) if bot and not stopped else button("Orders", ORDERS),
                   button("Home", HOME)]),
+    )
+
+
+def switch_unknown(*, network: str) -> Screen:
+    """The switch away from ``network`` broke off, and the network cannot be read now."""
+    return Screen(
+        text_page(
+            block(say("**Your network is not known right now**"), say("🔴 Needs you")),
+            say("The switch from {network} did not finish cleanly, so a bot may have stopped. Check your network "
+                "before you trade.", network=kit.network_name(network)),
+        ),
+        keyboard([button("Check again", HOME, BLUE)]),
     )
 
 
