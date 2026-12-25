@@ -98,7 +98,7 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
-def compute_overrides(strategy: str, signal: Signal) -> Dict[str, object]:
+def compute_overrides(strategy: str, signal: Signal, *, gap_fixed: bool = False) -> Dict[str, object]:
     """Bounded, controller-agnostic overrides derived from the signal.
 
     ``size_factor``  0.5..1.25 multiplier on per-order / ladder notional.
@@ -106,13 +106,15 @@ def compute_overrides(strategy: str, signal: Signal) -> Dict[str, object]:
     ``directional_bias``  only for Mid (it consumes a continuous bias).
     ``suppress_new_entries``  True -> choke NEW exposure (reduce-only posture).
         Mid instead arms the regime gate; R-Grid is exempt (see NEVER_SUPPRESSED).
+
+    ``gap_fixed``: the user chose the order gap, so neither the spread nor its lean moves.
     """
     strat = str(strategy or "").lower()
     # Size: add on the favoured side only on a confident trend; trim otherwise.
     # scale in [-1,1]; positive -> larger, negative -> smaller.
     size_factor = _clamp(1.0 + 0.25 * float(signal.scale) * float(signal.confidence),
                          _SIZE_LO, _SIZE_HI)
-    spread_factor = _clamp(float(signal.spread_mult), _SPREAD_LO, _SPREAD_HI)
+    spread_factor = 1.0 if gap_fixed else _clamp(float(signal.spread_mult), _SPREAD_LO, _SPREAD_HI)
     suppress = (not signal.entry_ok) or signal.regime == "chop"
     # When suppressing, do not also add size.
     if suppress:
@@ -131,7 +133,7 @@ def compute_overrides(strategy: str, signal: Signal) -> Dict[str, object]:
     # Grid a second-class citizen of the overlay for no reason. rgrid/dgrid are
     # excluded on purpose — rgrid is taker-momentum (it acts on breaks, not on
     # a resting spread) and dgrid drives its own regime phase.
-    if strat in ("mid", "grid"):
+    if strat in ("mid", "grid") and not gap_fixed:
         overrides["directional_bias"] = _clamp(float(signal.bias), -1.0, 1.0)
     return overrides
 

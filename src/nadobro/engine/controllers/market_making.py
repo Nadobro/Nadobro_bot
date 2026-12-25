@@ -582,7 +582,7 @@ class MarketMakingController(Controller):
         A no-op for every other profile (and for Grid / R-Grid, which resolve
         none). Also called by the live-config path, which rewrites the floor and
         the spreads from the mapped settings."""
-        if self.profile != _mp.SPREAD:
+        if self.profile != _mp.SPREAD or self.cfg("order_gap_fixed"):
             return
         floor_bp = _mp.half_spread_floor_bp(
             fee_round_trip_bp=float(self.fee_round_trip_bp) or None,
@@ -901,12 +901,11 @@ class MarketMakingController(Controller):
         # Phase 6: widen for measured adverse selection and for a degraded
         # signal feed. Widening only — the mark-out ledger can prove harm, it
         # can never prove that quoting tighter is safe.
-        defensive = self._defensive_spread_mult()
-        if defensive != 1:
-            eff_bid_pct *= defensive
-            eff_ask_pct *= defensive
-        eff_bid_pct *= bid_inventory_mult
-        eff_ask_pct *= ask_inventory_mult
+        # A gap the user chose is the gap that runs.
+        if not self.cfg("order_gap_fixed"):
+            defensive = self._defensive_spread_mult()
+            eff_bid_pct *= defensive * bid_inventory_mult
+            eff_ask_pct *= defensive * ask_inventory_mult
 
         # Phase 5: quote around the RESERVATION price, not the raw mid. Long
         # inventory shifts the anchor down so the ask works the position off;

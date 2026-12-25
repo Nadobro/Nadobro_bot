@@ -1765,6 +1765,7 @@ def map_strategy_config(
         )
         return {
             "trading_pair": product,
+            "order_gap_fixed": bool(settings.get("order_gap_fixed")),
             "spread_bid_pct": spread_frac,
             "spread_ask_pct": spread_frac,
             # Mid Mode directional bias in [-1, +1]: the controller skews the
@@ -3173,7 +3174,7 @@ async def _maybe_apply_overlay(
         signal, advisor_verdict = await _advise(
             signal, features, network=network, product=product
         )
-        overrides = compute_overrides(strategy, signal)
+        overrides = compute_overrides(strategy, signal, gap_fixed=bool(state.get("order_gap_fixed")))
         # USER-BIAS-WINS (2026-07-30): Mid's directional_bias is a user-facing
         # Long/Short/Neutral control, but the overlay stamped the AI signal's
         # bias over it every cycle (even at confidence 0.01), so the setting

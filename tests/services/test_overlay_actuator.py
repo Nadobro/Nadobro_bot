@@ -348,3 +348,11 @@ def test_mid_gets_the_regime_gate_under_suppression_and_rgrid_does_not():
     rg: dict = {}
     apply_overrides_to_configs("rgrid", rg, {"suppress_new_entries": True})
     assert not rg.get("suppress_new_entries"), "R-Grid must never be suppressed"
+
+
+@pytest.mark.parametrize("strategy", ["grid", "mid", "dgrid"])
+def test_a_gap_the_user_chose_is_neither_widened_nor_leaned(strategy):
+    sig = Signal(bias=0.7, regime="trend_up", entry_ok=False, scale=0.6, spread_mult=2.5, confidence=0.9)
+    ov = oa.compute_overrides(strategy, sig, gap_fixed=True)
+    assert ov["spread_factor"] == 1.0 and "directional_bias" not in ov
+    assert ov["suppress_new_entries"] is True       # holding back new orders is no change of the gap
