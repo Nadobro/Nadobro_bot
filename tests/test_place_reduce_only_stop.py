@@ -15,6 +15,7 @@ import pytest
 
 from src.nadobro.venue import nado_client as nc_mod
 from src.nadobro.venue.nado_client import NadoClient
+from tests._trigger_capture import trigger_call
 
 
 def _client(monkeypatch, capture: dict):
@@ -25,8 +26,8 @@ def _client(monkeypatch, capture: dict):
     client.subaccount_hex = "0x" + "12" * 32
 
     class _TriggerClient:
-        def place_price_trigger_order(self, **kw):
-            capture.update(kw)
+        def place_trigger_order(self, params):
+            capture.update(trigger_call(params))
             return SimpleNamespace(digest="0xstopdigest")
 
     client.client = SimpleNamespace(context=SimpleNamespace(trigger_client=_TriggerClient()))

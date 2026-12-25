@@ -1,9 +1,9 @@
 """A position the user opens on the Nado site, on the market a run trades, is the user's.
 
 The bot has no tag for such an order. What tells it from one of the run's whose tag was
-lost is the builder id: every order the bot sends carries it, except its price triggers.
-The database, the fill sync, the ledger, the result, the rail and the close are the real
-ones; only the venue is a fake."""
+lost is the builder id: every order the bot sends carries it, its price triggers only since
+2026-12-25 (a run that sends them so says it in its session). The database, the fill sync,
+the ledger, the result, the rail and the close are the real ones; only the venue is a fake."""
 from __future__ import annotations
 
 import os
@@ -30,18 +30,20 @@ def site(run, monkeypatch):  # noqa: F811
     monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: OURS)
     run.unseen = []
 
-    def order(name, base, price=ENTRY, *, fee=0.0, appendix=1, parts=None, minutes=200, seen=True):
+    def order(name, base, price=ENTRY, *, fee=0.0, appendix=1, parts=None, minutes=200, seen=True, signed=None):
         for i, part in enumerate(parts or [base]):
             run.venue.pos = round(run.venue.pos + part, 12)
             run.venue.balance -= part * price + fee
             run.seq += 1
-            signed = {} if appendix is None else {"appendix": str(appendix)}
+            flags = {} if appendix is None else {"appendix": str(appendix)}
+            if signed is not None:                  # minutes ago; good for 90 seconds, as the SDK signs it
+                flags["nonce"] = str((run_time(signed) + 90) * 1000 << 20)
             match = {
                 "submission_idx": str(990_881_000 + run.seq), "product_id": PID, "product_name": "BTC-PERP",
                 "digest": f"0xresult_{name}", "base_filled": str(round(part * 1e9) * 10 ** 9),
                 "quote_filled": str(round((-part * price - fee) * 1e9) * 10 ** 9), "fee": str(int(fee * X18)),
                 "timestamp": run_time(minutes) + i, "isolated": False,
-                "order": {"amount": str(round(base * 1e9) * 10 ** 9), **signed}}
+                "order": {"amount": str(round(base * 1e9) * 10 ** 9), **flags}}
             if seen:
                 nado_sync._write_matches(UID, NET, [match])
             else:
@@ -199,8 +201,8 @@ def test_an_order_of_the_runs_that_lost_its_tag_is_still_closed(run, site, monke
 
 @pytest.mark.parametrize("appendix", [None, 1 | PRICE_TRIGGER])
 def test_unknown_counts_in_the_result_but_is_never_sold(run, site, monkeypatch, appendix):  # noqa: F811
-    """No appendix, or a price trigger beside a run with a trigger ladder: the bot's own
-    triggers carry no builder id."""
+    """No appendix, or a price trigger beside a run with a trigger ladder of a version whose
+    own triggers carried no builder id."""
     run.execute("UPDATE strategy_sessions SET strategy = 'rgrid' WHERE id = %s", (run.sid,))
     run.fill(SIZE, ENTRY, FEE)
     site("what", 0.5, appendix=appendix)
@@ -209,6 +211,67 @@ def test_unknown_counts_in_the_result_but_is_never_sold(run, site, monkeypatch, 
     res = _stop(run, monkeypatch)
     assert run.venue.pos == pytest.approx(0.5)
     assert res["success"] and res["left_open"] == pytest.approx(0.5) and res["left_unsure"]
+
+
+def _ladder_run(run, *, marked=True, strategy="rgrid"):  # noqa: F811
+    """A run with a trigger ladder; ``marked``: of a version that signs its triggers with
+    the builder id."""
+    import json
+
+    run.execute("UPDATE strategy_sessions SET strategy = %s, config_snapshot = %s::jsonb WHERE id = %s",
+                (strategy, json.dumps({"triggers_carry_builder": True} if marked else {}), run.sid))
+    run.fill(SIZE, ENTRY, FEE)
+
+
+@pytest.mark.parametrize("flags", [0, REDUCE_ONLY])
+def test_a_trigger_with_our_builder_id_is_the_runs_without_its_tag(run, site, monkeypatch, flags):  # noqa: F811
+    _ladder_run(run)
+    site("rung", SIZE if not flags else -SIZE, appendix=ROUTED | PRICE_TRIGGER | flags)
+    assert _rows("rung")[0] == {"source": "strategy", "sid": run.sid, "via_nadobro": True}
+    assert ls._load_own_base(run.sid, UID, NET, PID) == pytest.approx(0.0 if flags else 2 * SIZE)
+    assert _stop(run, monkeypatch)["success"] and run.venue.pos == pytest.approx(0.0)
+
+
+def test_rungs_of_both_versions_in_one_run(run, site, monkeypatch):  # noqa: F811
+    """A run an update did not end: the rung with our id is closed with the run, the one
+    without it stays unknown, also when it was signed after the start."""
+    _ladder_run(run, marked=False)
+    site("new", SIZE, appendix=ROUTED | PRICE_TRIGGER, signed=250)
+    site("old", 0.05, appendix=1 | PRICE_TRIGGER, signed=290)
+    assert [_rows(n)[0]["sid"] for n in ("new", "old")] == [run.sid, run.sid]
+    _arrange(run, "live", ENTRY - 50)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-FEE - 50 * (2 * SIZE + 0.05))
+    res = _stop(run, monkeypatch)
+    assert run.venue.pos == pytest.approx(0.05) and res["left_unsure"]
+
+
+@pytest.mark.parametrize("strategy", ["rgrid", "dgrid"])
+def test_a_trigger_the_user_set_on_the_site_beside_a_ladder_is_theirs(run, site, monkeypatch, strategy):  # noqa: F811
+    """-$50 on the user's 0.5 is $25 and is not the run's: only its own $4 are."""
+    _ladder_run(run, strategy=strategy)
+    site("entry", 0.5, appendix=1 | PRICE_TRIGGER, signed=290)
+    assert _rows("entry")[0] == {"source": "manual", "sid": None, "via_nadobro": False}
+    _arrange(run, "live", ENTRY - 50)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-4.0 - FEE)
+    res = _stop(run, monkeypatch)
+    assert res["success"] and not res["left_unsure"] and run.venue.pos == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("case", ["older version", "signed before the run", "signing time unknown", "no builder id"])
+def test_a_trigger_that_may_be_an_old_rung_stays_unknown(run, site, monkeypatch, case):  # noqa: F811
+    """The run is five hours old. A rung an older version left can fill for up to 7 days."""
+    from src.nadobro.quant import user_analytics
+
+    _ladder_run(run, marked=case != "older version")
+    if case == "no builder id":
+        monkeypatch.setattr(user_analytics, "our_builder_id", lambda *_a: None)
+    signed = {"signed before the run": 301, "signing time unknown": None}.get(case, 290)
+    site("what", 0.5, appendix=1 | PRICE_TRIGGER, signed=signed)
+    assert _rows("what")[0]["sid"] == run.sid
+    _arrange(run, "live", ENTRY - 50)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-FEE - 29.0)      # counted, so no loss is hidden
+    res = _stop(run, monkeypatch)
+    assert run.venue.pos == pytest.approx(0.5) and res["left_unsure"]       # and never sold
 
 
 def test_a_twap_is_never_the_bots(run, site):  # noqa: F811

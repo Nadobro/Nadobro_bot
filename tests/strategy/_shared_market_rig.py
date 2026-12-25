@@ -28,11 +28,10 @@ class Venue(FakeClient):
         self.trigger_digests, self.site_digests = set(), set()
 
     def _appendix(self, digest):
-        """The flags the order was signed with: the bot's builder id is in its plain orders,
-        not in its price triggers, and not in an order placed on the Nado site."""
-        if digest in self.trigger_digests:
-            return 1 | 1 << 12
-        return 1 if digest in self.site_digests else OURS << 48 | 1
+        """The flags the order was signed with: the bot's builder id is in every order of
+        the bot, its price triggers included, and not in one placed on the Nado site."""
+        return ((digest in self.trigger_digests) << 12
+                | (0 if digest in self.site_digests else OURS << 48) | 1)
 
     def _fill(self, digest, buy, size, price):
         if size <= 0:

@@ -55,6 +55,12 @@ DN_SLTP_MIGRATION = "dn_sl_tp_off_2026_12"
 _OLD_DN_SLTP_DEFAULTS: dict[str, float] = {"sl_pct": 0.6, "tp_pct": 0.8}
 
 
+# Volume shipped a take profit of 1% until 2026-12, saved for anyone who changed any
+# setting. That value becomes 0 (= none) once; any other value is the user's own.
+VOL_TP_MIGRATION = "vol_take_profit_off_2026_12"
+_OLD_VOL_TP_DEFAULT: dict[str, float] = {"tp_pct": 1.0}
+
+
 def _migrate_mid_fixed_dollar_limits(strategies: dict) -> bool:
     return _zero_old_defaults(strategies, "mid", _OLD_MID_LIMIT_DEFAULTS)
 
@@ -121,7 +127,8 @@ def _default_settings() -> dict:
         "strategies": _default_strategy_settings(),
         # A brand-new blob already carries the new defaults, so it is born
         # migrated — otherwise a later explicit 0.5% would be "migrated" away.
-        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION, DN_SLTP_MIGRATION],
+        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION, DN_SLTP_MIGRATION,
+                       VOL_TP_MIGRATION],
     }
 
 
@@ -204,6 +211,9 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                 if DN_SLTP_MIGRATION not in loaded_migrations:
                     _zero_old_defaults(settings["strategies"], "dn", _OLD_DN_SLTP_DEFAULTS)
                     loaded_migrations.append(DN_SLTP_MIGRATION)
+                if VOL_TP_MIGRATION not in loaded_migrations:
+                    _zero_old_defaults(settings["strategies"], "vol", _OLD_VOL_TP_DEFAULT)
+                    loaded_migrations.append(VOL_TP_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
             logger.warning("saved settings of user %s are unreadable, using the defaults", telegram_id, exc_info=True)

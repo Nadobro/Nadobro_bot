@@ -1212,6 +1212,9 @@ def _create_session(telegram_id: int, strategy: str, product: str, network: str,
         # Baseline-adjust the run's PnL: record any pre-existing position so the
         # session SL/PnL counts only what THIS run does (see live_session).
         snapshot.update(baseline)
+        # This version signs its price triggers with the builder id, so one without it that
+        # fills beside this run is not its rung (nado_sync._no_trigger_of_the_runs).
+        snapshot["triggers_carry_builder"] = True
         session_id = insert_strategy_session({
             "user_id": telegram_id,
             "strategy": strategy,
