@@ -52,6 +52,12 @@ def test_a_position_that_the_trader_turned_around(drawn):
     assert drawn.endings == [("trader", drawn.rows[0]["id"])]
 
 
+def test_a_position_that_the_trader_turned_around_is_said_in_short_when_the_result_cannot_be_drawn(drawn):
+    drawn.draws_results = False
+    drawn.poll({1: -10.0})
+    assert sum("Copy Position Closed" in note for note in drawn.notes) == 1, "told once"
+
+
 def test_a_position_that_the_trader_almost_left(drawn):
     drawn.rows[0]["leader_size"] = 10.0
     drawn.poll({1: 0.1})

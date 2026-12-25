@@ -169,6 +169,7 @@ def test_swept_close_fee_lands_in_the_same_poll_rail_basis():
              patch.object(copy_service, "get_open_copy_positions", return_value=[]), \
              patch.object(copy_service, "get_user_nado_client", return_value=client), \
              patch.object(copy_service, "_sweep_external_closes", side_effect=_sweep), \
+             patch.object(copy_service, "get_copy_mirror", return_value=mirror), \
              patch.object(copy_service, "set_mirror_unrealized"), \
              patch.object(copy_service, "_rail_decision", side_effect=_spy_rail), \
              patch.object(copy_service, "_notify_user", new_callable=AsyncMock):

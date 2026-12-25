@@ -820,3 +820,11 @@ def test_a_sale_of_too_many_coins_always_has_a_way_on():
 def test_a_ticket_with_an_unknown_figure_can_be_refreshed():
     assert actions(trade.ticket(DRAFT, ticket_id=ID, free=None))["Refresh"] == f"x:tr:refresh:{ID}"
     assert "Refresh" not in actions(trade.ticket(DRAFT, ticket_id=ID, free=5))
+
+
+def test_a_waiting_order_says_nothing_about_the_stop_loss_of_a_position_that_is_there():
+    order = trade.Order(network="mainnet", coin="ETH", long=True, spot=False, at="3900", price="4000", leverage=5,
+                        margin="39", size="0.05", position="195", fee="0.05", nadobro_fee="0.02")
+    alone, added = (trade.review(order, ticket_id="1a2b3c4d", held=held).text for held in (None, "0.05"))
+    assert "no stop loss" not in added.lower()
+    assert "set it after the order fills" in alone and "set it after the order fills" in added

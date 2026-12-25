@@ -1540,6 +1540,18 @@ def _market(product) -> str:
     return str(product or "").upper().removesuffix("-PERP")
 
 
+async def _tell_trader_closed(mirror: dict, row: dict, product_name: str, res: dict) -> None:
+    """The copy ``row`` closed because the trader closed theirs, or went to the other side."""
+    if await _tell_ending(mirror, "trader", row["id"]):
+        return
+    await _notify_user(
+        mirror["user_id"],
+        f"📋 Copy Position Closed\n"
+        f"{product_name}: Leader closed → Your position closed\n"
+        f"P&L: ${res['pnl']:+,.2f}" + (f" (fees ${res['fee']:,.2f})" if res["fee"] else "")
+    )
+
+
 async def _strategy_blocks(mirror_id: int, user_id: int, network: str, pid: int, product: str) -> bool:
     """True when a copy may not open or grow on this market because a strategy trades it
     (the user is told once) or because that cannot be told."""
@@ -1844,14 +1856,7 @@ async def _sync_mirror_positions(
                         cp["id"], res["rest"],
                     )
                     continue
-                pnl, fee = res["pnl"], res["fee"]
-                if not await _tell_ending(mirror, "trader", cp["id"]):
-                    await _notify_user(
-                        user_id,
-                        f"📋 Copy Position Closed\n"
-                        f"{product_name}: Leader closed → Your position closed\n"
-                        f"P&L: ${pnl:+,.2f}" + (f" (fees ${fee:,.2f})" if fee else "")
-                    )
+                await _tell_trader_closed(mirror, cp, product_name, res)
             except Exception as e:
                 logger.error("Failed to close copy position %s: %s", cp["id"], e)
 
@@ -1882,7 +1887,8 @@ async def _sync_mirror_positions(
                 except Exception as e:
                     logger.error("Failed to flip copy position %s: %s", existing["id"], e)
                     continue
-                await _tell_ending(mirror, "trader", existing["id"])
+                await _tell_trader_closed(
+                    mirror, existing, existing.get("product_name") or get_product_name(pid, network=network), res)
                 copy_pos_by_product.pop(pid, None)
             else:
                 resized = await _mirror_partial_close_if_needed(

@@ -13,7 +13,7 @@ import pytest
 from tests.handlers import test_preview_network_binding as rig
 from tests.handlers.test_preview_network_binding import MAINNET, TESTNET, UID, h  # noqa: F401
 from tests.handlers.trade_rig import OFF, settle
-from src.nadobro.handlers import commands, desk_handler
+from src.nadobro.handlers import commands, desk_handler, intent_handlers
 from src.nadobro.handlers.taps import daily
 from src.nadobro.handlers.taps import trade as taps
 from src.nadobro.trading import trade_service, trading_readiness
@@ -743,6 +743,24 @@ def test_the_older_parser_ends_in_the_same_review(app):
 def test_a_typed_close_asks_with_the_close_screen(held):
     assert "Close your ETH long?" in _walk(held, "say close eth") and not held.venue.calls
     assert "Close your ETH long?" in _walk(held, "say market close eth")
+
+
+def test_a_typed_half_asks_with_the_close_screen(held):
+    for text in ("close half my eth", "close 50% eth"):
+        assert "Close half of your ETH long?" in _walk(held, f"say {text}")
+    assert not held.venue.calls
+
+
+@pytest.mark.parametrize("answer, shown", [
+    ({"success": True, "sl_requested": True, "sl_armed": True}, True),
+    ({"success": True, "sl_requested": True, "sl_armed": True, "warnings": ["An old order may remain"]}, False),
+    ({"success": True, "sl_requested": True, "sl_armed": False, "sl_error": "not armed"}, False),
+    ({"success": False, "error": "no"}, False)])
+def test_a_typed_stop_loss_ends_on_the_position(held, monkeypatch, answer, shown):
+    asked = []
+    monkeypatch.setattr(intent_handlers, "apply_tp_sl_to_open_position", lambda *a: asked.append(a) or answer)
+    assert ("you bought" in _walk(held, "say set sl on eth at 1900")) is shown
+    assert asked == [(UID, "ETH", None, 1900.0)]
 
 
 # ── buttons of older versions ───────────────────────────────────

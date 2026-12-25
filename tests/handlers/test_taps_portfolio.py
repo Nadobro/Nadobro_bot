@@ -261,6 +261,7 @@ def cards(app, monkeypatch):
     monkeypatch.setattr("src.nadobro.portfolio.pnl_card_type_b.generate_type_b_card", lambda d: drawn.append(d) or b"png")
     monkeypatch.setattr(ledger, "neighbours", lambda *_a: (8, None))
     monkeypatch.setattr(pnl_card_builder, "build_venue_position_card_data", lambda *_a: dict(CARD))
+    monkeypatch.setattr(ledger, "incomplete_runs", lambda *_a: [])
     monkeypatch.setattr(pnl_card_builder, "build_type_b_card_data", lambda *_a: dict(RUN))
     return app
 
@@ -291,6 +292,7 @@ def test_the_card_of_a_run_says_how_it_ended(cards, data):
 
 
 def test_the_result_of_delta_neutral_is_the_one_on_its_card(cards, monkeypatch):
+    monkeypatch.setattr(ledger, "incomplete_runs", lambda *_a: [])
     monkeypatch.setattr(pnl_card_builder, "build_type_b_card_data", lambda *_a: {**RUN, "strategy": "dn", "pnl": 7.5})
     asyncio.run(_steps(cards.tap("portfolio:share_pnl:61")))
     assert "+$7.50 after $1.20" in cards.cards[0][1]
@@ -306,6 +308,7 @@ def test_a_card_that_cannot_be_made_is_said(cards, monkeypatch, data, answer):
         return dict(answer)
 
     monkeypatch.setattr(pnl_card_builder, "build_venue_position_card_data", build)
+    monkeypatch.setattr(ledger, "incomplete_runs", lambda *_a: [])
     monkeypatch.setattr(pnl_card_builder, "build_type_b_card_data", build)
     asyncio.run(_steps(cards.tap(data)))
     assert not cards.cards and "not available" in _last(cards)

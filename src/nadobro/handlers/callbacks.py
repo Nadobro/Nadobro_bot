@@ -536,11 +536,6 @@ async def _handle_bro(query, data, telegram_id, context):
     return await _impl(query, data, telegram_id, context)
 
 
-def _get_user_settings(telegram_id: int, context: CallbackContext) -> dict:
-    from src.nadobro.handlers import shared_get_user_settings
-    return shared_get_user_settings(telegram_id, context)
-
-
 async def _handle_mm_dashboard(query, data: str, telegram_id: int):
     """``mm:fills``: the trades of the running bot. ``mm:status:refresh`` (old cards): the bot."""
     parts = data.split(":")
