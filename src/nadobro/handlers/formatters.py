@@ -1373,24 +1373,6 @@ def fmt_referral_dashboard(payload: dict) -> str:
     )
 
 
-def fmt_strategy_hub_intro() -> str:
-    return "\n\n".join(
-        [
-            _ui_header("Nadobro Strategy Lab", icon="🧠"),
-            md2_rule(),
-            _ui_section(
-                "How it works",
-                [
-                    "├ Pick a strategy and I'll open its cockpit",
-                    "├ Tune the parameters \\(safe defaults are already in\\)",
-                    "└ Launch with a pre\\-trade readout so nothing's a surprise",
-                ],
-            ),
-            _ui_footer_hint("Pick one below\\."),
-        ]
-    )
-
-
 def fmt_stop_all_result(ok: bool, backend_msg: str, hint: str) -> str:
     """Stop\\_all command reply (MarkdownV2)."""
     icon = "🛑" if ok else "⚠️"
@@ -2311,9 +2293,6 @@ def fmt_ops_overview(status: dict, ops: dict) -> str:
 _STRATEGY_SETTINGS = {
     "notional_usd": ("Margin", "usd"),
     "cycle_notional_usd": ("Margin", "usd"),
-    "session_margin_usd": ("Session margin", "usd"),
-    "fixed_margin_usd": ("Size (per leg)", "usd"),
-    "target_volume_usd": ("Target volume", "usd"),
     "session_notional_cap_usd": ("Session cap", "usd_off"),
     "inventory_soft_limit_usd": ("Inventory soft limit", "usd_auto"),
     "inventory_hard_limit_usd": ("Inventory hard limit", "usd_auto"),
@@ -2341,8 +2320,6 @@ _STRATEGY_SETTINGS = {
     "mm_leverage_override": ("Leverage", "x"),
     "mm_duration_minutes": ("Run duration", "minutes"),
     "twap_pause_move_bp": ("Fast-move pause", "move_off"),
-    "dn_hold_seconds": ("Minimum hold", "hold"),
-    "dn_cycles": ("Cycles", "count"),
 }
 
 
@@ -2350,7 +2327,7 @@ def _strategy_setting_line(sid: str, conf: dict, field: str) -> str:
     """``Leverage: 20x`` for one stored setting, escaped, in the user's language."""
     # Lazy: strategy_handler imports this module. The cards own these two texts.
     from src.nadobro.handlers.strategy_handler import (
-        _fmt_hold_duration, _fmt_run_duration, _interval_text, _ladder_spread_text,
+        _fmt_run_duration, _interval_text, _ladder_spread_text,
     )
 
     label, kind = _STRATEGY_SETTINGS.get(field, (field.replace("_", " "), "number"))
@@ -2369,7 +2346,6 @@ def _strategy_setting_line(sid: str, conf: dict, field: str) -> str:
             "usd": f"${value:,.2f}", "bp": f"{value:.1f} bp", "pct": f"{value:.2f}%",
             "move": f"{value / 100.0:.2f}%", "x": f"{value:g}x", "ratio": f"{value:.2f}",
             "count": f"{value:.0f}", "minutes": _fmt_run_duration(value),
-            "hold": _fmt_hold_duration(int(value)),
         }.get(kind, f"{value:g}")
     return f"{_loc_md(label)}: {escape_md(shown)}"
 
@@ -2377,29 +2353,20 @@ def _strategy_setting_line(sid: str, conf: dict, field: str) -> str:
 def fmt_strategy_update(strategy: str, network: str, conf: dict, field: str | None = None) -> str:
     """Reply to a typed setting: the setting that changed, then the others that matter.
 
-    ``field`` is the key the user just set. Each strategy lists the keys ITS engine
-    reads: the Volume bot sizes from session_margin_usd and Delta Neutral from
-    fixed_margin_usd, so printing notional_usd as their margin named a size that is
-    never traded (ui-update-confirmation-wrong-field). R-Grid and D-Grid likewise
-    keep their own spread and SL/TP keys.
+    ``field`` is the key the user just set. R-Grid and D-Grid keep their own spread
+    and SL/TP keys.
     """
     from src.nadobro.strategy.strategy_registry import SETTINGS_STRATEGY_DEFAULTS, effective_sl_tp_pct
 
     sid = str(strategy or "").lower()
     sl_pct, tp_pct = effective_sl_tp_pct(sid, {**SETTINGS_STRATEGY_DEFAULTS.get(sid, {}), **conf})
     values = {
-        "notional_usd": 100.0, "session_margin_usd": 100.0, "interval_seconds": 60,
-        "dn_hold_seconds": 3600, "dn_cycles": 1,
+        "notional_usd": 100.0, "interval_seconds": 60,
         **SETTINGS_STRATEGY_DEFAULTS.get(sid, {}), **conf,
         "tp_pct": tp_pct, "sl_pct": sl_pct,
     }
-    if sid == "dn" and not values.get("fixed_margin_usd"):
-        values["fixed_margin_usd"] = values["notional_usd"]
     spread_key = {"rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}.get(sid, "spread_bp")
-    shown = {
-        "vol": ["session_margin_usd", "target_volume_usd", "tp_pct", "sl_pct"],
-        "dn": ["fixed_margin_usd", "dn_hold_seconds", "dn_cycles", "tp_pct", "sl_pct"],
-    }.get(sid, ["notional_usd", spread_key, "interval_seconds", "tp_pct", "sl_pct"])
+    shown = ["notional_usd", spread_key, "interval_seconds", "tp_pct", "sl_pct"]
     lines = [_strategy_setting_line(sid, values, key) for key in shown]
     if field:
         changed = _strategy_setting_line(sid, values, field)

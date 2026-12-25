@@ -41,7 +41,7 @@ def test_the_market_maker_button_never_picks_a_mode():
 
 
 def test_every_callback_of_today_has_a_handler():
-    handlers = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "handlers").glob("*.py"))
+    handlers = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "handlers").rglob("*.py"))
     today = r"(nav|home|portfolio|strategy|settings|copy|wallet|mm|alert|vault|refer|card):([a-z_]+)"
     used = {m.groups() for module in AREAS for text in _strings(module) if (m := re.match(today, text))}
     assert len(used) > 25

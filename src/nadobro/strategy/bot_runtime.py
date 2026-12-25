@@ -1922,6 +1922,10 @@ def start_user_bot(
         user = None
         network = "mainnet"
 
+    if kwargs.get("network", network) != network:
+        # Checked again here: the network can change after the button was checked.
+        return False, _user_text("You are on another network now. Nothing was started - please open the setup again.")
+
     if strategy == "bro":
         return False, "Legacy Alpha Agent has been retired. Pick a strategy from the Strategy hub."
 
@@ -4853,7 +4857,7 @@ def _as_amount(value: object) -> float:
         return 0.0
 
 
-def _run_margin(state: dict) -> float | None:
+def run_margin(state: dict) -> float | None:
     """The margin a live run started with, or None when it is not recorded."""
     if (margin := _as_amount(state.get(RUN_MARGIN_KEY))) > 0:
         return margin
@@ -4869,7 +4873,7 @@ def _run_margin(state: dict) -> float | None:
 def _merge_saved_settings(telegram_id: int, state: dict) -> None:
     """Apply the latest saved strategy parameters (spreads, SL/TP, etc.) every
     cycle, so edits in the UI take effect without restarting the loop."""
-    run_margin = _run_margin(state)
+    margin = run_margin(state)
     try:
         strategy_key = str(state.get("strategy") or "").lower()
         if strategy_key:
@@ -4886,12 +4890,12 @@ def _merge_saved_settings(telegram_id: int, state: dict) -> None:
                     state[k] = v
     except Exception:
         logger.warning("Failed to merge strategy settings into runtime state for user %s", telegram_id, exc_info=True)
-    if run_margin is not None:
+    if margin is not None:
         # A run keeps the size it started with, so what its SL and TP are a percentage of
         # stays with it. An edited margin is for the next Start
         # (config-vol-rail-margin-100; owner rule 2026-12-24).
         keys = _MARGIN_KEYS.get(_normalize_strategy_id(str(state.get("strategy") or "")), ())
-        state.update({RUN_MARGIN_KEY: run_margin, **dict.fromkeys(keys, run_margin)})
+        state.update({RUN_MARGIN_KEY: margin, **dict.fromkeys(keys, margin)})
 
 
 async def _stop_run_of_other_wallet(telegram_id: int, network: str, state: dict) -> None:
@@ -5545,7 +5549,7 @@ async def _run_cycle(
         state["last_action"] = "engine_completed"
         market_label = _market_label_for_strategy(strategy, product, state)
         vol_usd = result.get("session_volume_usd")
-        margin = _run_margin(state) or 0.0
+        margin = run_margin(state) or 0.0
         pnl = float(result.get("vol_result_usd") or 0.0)
         pct = pnl / margin * 100.0 if margin > 0 else 0.0
         if reason == "sl_hit":

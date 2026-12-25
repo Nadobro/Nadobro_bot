@@ -23,13 +23,6 @@ class TelegramUiFormatterTests(unittest.TestCase):
         self.assertGreater(len(text.strip()), 0)
         self.assertIn("*Status*", text)
 
-    def test_strategy_hub_intro_uses_tree_sections(self):
-        text = formatters.fmt_strategy_hub_intro()
-        self.assertIn("🧠 *Nadobro Strategy Lab*", text)
-        self.assertIn("*How it works*", text)
-        self.assertIn("├ Pick a strategy and I'll open its cockpit", text)
-        self.assertIn("pre\\-trade readout", text)
-
     def test_wallet_connect_card_renders_the_key_verbatim_and_copyable(self):
         """Renamed from ..._escapes_private_key, which pinned the OPPOSITE of
         the correct behaviour: it asserted the key came out as `0xabc\\_def`,

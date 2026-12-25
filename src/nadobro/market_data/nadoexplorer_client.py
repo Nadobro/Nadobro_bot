@@ -44,8 +44,6 @@ _RL_WINDOW_SECONDS = 60.0
 
 # TTLs mirror the API's own cache windows — refreshing faster buys nothing.
 _LEADERBOARD_TTL = 60.0
-_DAILY_TTL = 60.0
-_LIVE_TTL = 5.0
 _SEARCH_TTL = 20.0
 _CACHE_MAX_ENTRIES = 256
 
@@ -250,27 +248,6 @@ def get_leaderboard_result(
         "rows": out,
         "has_more": bool(data.get("hasMore")),
     }
-
-
-def get_trader_daily_summary(wallet: str, *, range_: str = "30d") -> Optional[dict]:
-    """Per-trader performance summary (pnlUsd, realizedPnlUsd, volumeUsd,
-    feesUsd, fundingUsd, closedTrades, bestDayPnlUsd, worstDayPnlUsd, ...)."""
-    if range_ not in ("7d", "30d", "90d", "180d", "1y"):
-        range_ = "30d"
-    data = _get(f"/api/traders/{wallet}/daily", {"range": range_}, ttl=_DAILY_TTL)
-    if not data:
-        return None
-    return data.get("summary") or None
-
-
-def get_trader_live_positions(wallet: str) -> list[dict]:
-    """Live open positions from the explorer (display only — NOT the
-    mirroring source; no entry price/leverage/TP/SL here). Fields per row:
-    productId, symbol, side ('L'/'S'), amount, markPriceUsd, valueUsd,
-    pnlUsd, accountLabel."""
-    data = _get(f"/api/traders/{wallet}/live", {"section": "positions"}, ttl=_LIVE_TTL)
-    tables = (data or {}).get("liveTables") or {}
-    return list(tables.get("positions") or [])
 
 
 def search_traders(query: str, *, limit: int = 8) -> list[dict]:

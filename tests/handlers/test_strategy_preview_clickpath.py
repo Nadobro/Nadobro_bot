@@ -55,7 +55,7 @@ def test_preview_skips_on_chain_signer_check(monkeypatch):
     ro.verify_linked_signer.assert_not_called()
 
 
-def test_strategy_preview_price_and_funding_are_cache_only(monkeypatch):
+def test_strategy_preview_price_is_cache_only(monkeypatch):
     strategy_handler._balance_cache.clear()
     client = MagicMock()
     client.get_balance.return_value = {"exists": True, "balances": {0: 50.0}}
@@ -94,7 +94,7 @@ def test_strategy_preview_price_and_funding_are_cache_only(monkeypatch):
     assert "GRID" in text
     client.get_balance.assert_called_with(cache_only=True)
     client.get_market_price.assert_called_with(2, cache_only=True)
-    client.get_funding_rate.assert_called_with(2, cache_only=True)
+    client.get_funding_rate.assert_not_called()
 
 
 def test_mm_breakdown_volume_is_cache_only(monkeypatch):

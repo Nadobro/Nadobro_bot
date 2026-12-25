@@ -44,23 +44,6 @@ LEADERBOARD_PAYLOAD = {
     ],
 }
 
-LIVE_POSITIONS_PAYLOAD = {
-    "liveTables": {
-        "positions": [
-            {
-                "productId": 2,
-                "symbol": "BTC-PERP",
-                "side": "S",
-                "amount": 4.31455,
-                "markPriceUsd": 62732.95,
-                "valueUsd": 270664.4494225,
-                "pnlUsd": -166.49933419789886,
-                "accountLabel": "default",
-            }
-        ]
-    }
-}
-
 
 class _FakeResponse:
     def __init__(self, payload, status=200, remaining="100"):
@@ -153,20 +136,10 @@ def test_leaderboard_caches_within_ttl(monkeypatch):
     assert fake.calls == 1
 
 
-def test_live_positions_parse(monkeypatch):
-    fake = _FakeSession(LIVE_POSITIONS_PAYLOAD)
-    monkeypatch.setattr(explorer, "SESSION", fake)
-    positions = explorer.get_trader_live_positions(WALLET)
-    assert len(positions) == 1
-    assert positions[0]["symbol"] == "BTC-PERP"
-    assert positions[0]["side"] == "S"
-
-
 def test_http_error_degrades_to_none_not_raise(monkeypatch):
     fake = _FakeSession({}, status=503)
     monkeypatch.setattr(explorer, "SESSION", fake)
     assert explorer.get_leaderboard() == []
-    assert explorer.get_trader_daily_summary(WALLET) is None
 
 
 def test_rate_floor_serves_stale_instead_of_refreshing(monkeypatch):

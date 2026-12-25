@@ -58,3 +58,12 @@ def test_an_active_desk_plan_on_the_same_market_refuses_the_start(rig, start, pr
 def test_a_clear_book_starts(rig, start):  # noqa: F811
     ok, msg = start()
     assert ok, msg
+
+
+def test_a_start_that_was_confirmed_for_another_network_starts_nothing(rig):  # noqa: F811
+    """The network can change between the check of the button and the start behind it."""
+    now = rig.br.get_user(UID).network_mode.value
+    other = "testnet" if now == "mainnet" else "mainnet"
+    ok, said = rig.br.start_user_bot(UID, "grid", "BTC", leverage=3, network=other)
+    assert not ok and "Nothing was started" in said
+    assert not (rig.br.get_user_bot_state(UID, now) or {}).get("running")

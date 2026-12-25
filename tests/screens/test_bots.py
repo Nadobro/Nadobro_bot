@@ -21,15 +21,15 @@ VOL = VolumeSetup(market="BTC", product="KBTC", per_order=120, target=10000, sto
                   cost_waiting=1.8, cost_at_once=7.2)
 DN = DnSetup(market="ETH", per_side=500, hold_seconds=86400, funding=1.5, costs=1.15)
 COPY = CopySetup(trader=TRADER, total=500, per_trade=50, leverage=10, stop_loss=100)
-VOL_RUN = dict(market="BTC", traded=4600, target=10000, result=-3.12, stop_loss=10, held=0.0012, held_value=120,
+VOL_RUN = dict(market="BTC", traded=4600, target=10000, result=-3.12, stop_loss=10, take_profit=0, held=0.0012, held_value=120,
                open_orders=1, seconds=3900, run_id=77, network="mainnet", updated_at=AT_1120)
-DN_RUN = dict(market="ETH", result=0.42, funding=0.31, bought=0.125, bought_value=500, shorted=0.125,
+DN_RUN = dict(market="ETH", result=0.42, stop_loss=0, take_profit=0, funding=0.31, bought=0.125, bought_value=500, shorted=0.125,
               shorted_value=500.5, closes_in=74880, seconds=11520, run_id=78, network="mainnet", updated_at=AT_1120)
-COPY_RUN = dict(trader=TRADER, result=12.8, stop_loss=100, open_positions=1, seconds=187200, copy_id=9,
+COPY_RUN = dict(trader=TRADER, result=12.8, stop_loss=100, take_profit=0, open_positions=1, seconds=187200, copy_id=9,
                 network="mainnet", updated_at=AT_0830)
 WAIT_RUN = {k: v for k, v in VOL_RUN.items() if k != "open_orders"}
-DN_STOP = {k: v for k, v in DN_RUN.items() if k not in ("closes_in", "seconds")}
-VOL_STOP = {k: v for k, v in VOL_RUN.items() if k not in ("stop_loss", "open_orders", "seconds")}
+DN_STOP = {k: v for k, v in DN_RUN.items() if k not in ("closes_in", "seconds", "stop_loss", "take_profit")}
+VOL_STOP = {k: v for k, v in VOL_RUN.items() if k not in ("stop_loss", "take_profit", "open_orders", "seconds")}
 TRADERS = [TopTrader(TRADER, 42.14, 24), TopTrader(OTHER, 18.0, 11)]
 
 
@@ -39,6 +39,14 @@ def actions(screen) -> dict[str, str]:
 
 def green(screen) -> list[str]:
     return [label for row in buttons_of(screen) for label in row.split("|") if "{green}" in label]
+
+
+# The owner's stop rule came after the design: every one of these bots has a stop loss and a take profit.
+LIMIT_ROWS = {
+    "volume": lambda rows: [r.replace("Stop loss: $10", "Stop loss: $10|Take profit: Off") for r in rows],
+    "dn": lambda rows: rows[:2] + ["Stop loss: Off|Take profit: Off"] + rows[2:],
+    "copy": lambda rows: rows[:2] + ["Take profit: Off"] + rows[2:],
+}
 
 
 @pytest.mark.parametrize("sid, screen", [
@@ -53,7 +61,7 @@ def green(screen) -> list[str]:
 def test_the_approved_screens(sid, screen):
     text, buttons = APPROVED[sid]
     assert text_of(screen()) == text
-    assert buttons_of(screen()) == buttons
+    assert buttons_of(screen()) == LIMIT_ROWS.get(sid, lambda rows: rows)(buttons)
 
 
 # ── Volume ──────────────────────────────────────────────────────
@@ -101,7 +109,7 @@ def test_volume_says_when_the_costs_reach_the_stop_loss_before_the_target():
 
 def test_volume_without_a_stop_loss_never_shows_a_zero_limit():
     page = bots.volume(replace(VOL, stop_loss=0), free=1, network="mainnet")
-    assert "|Stop loss  **not set**" in text_of(page) and "Stop loss: Off" in buttons_of(page)
+    assert "|Stop loss  **not set**" in text_of(page) and "Stop loss: Off|Take profit: Off" in buttons_of(page)
     assert not green(bots.volume_consent(replace(VOL, stop_loss=None), nadobro_part=1, network="mainnet",
                                          updated_at=None))
 
@@ -126,7 +134,7 @@ Stop loss −$10.00, about **$6.88** away.
 |Orders waiting  **1**
 
 _Updated 11:20_"""
-    assert buttons_of(screen) == ["Trades", "Stop bot {red}", "Refresh|Home"]
+    assert buttons_of(screen) == ["Stop loss: $10|Take profit: Off", "Trades", "Stop bot {red}", "Refresh|Home"]
 
 
 @pytest.mark.parametrize("result, head", [
@@ -183,7 +191,7 @@ Real money
 
 |Buys  **$500** of ETH
 |Shorts  **$500** of ETH, at 1x
-|Stop loss  **none**, this bot does not have one
+|Stop loss  **not set**
 |Funding in 24h  about **+$1.50** at today's rate
 |Fees and price gap  about **−$1.15**
 |Expected  about **+$0.35** after 24h
@@ -295,11 +303,11 @@ def test_copy_paused_after_a_restart():
 
 |Trader  0x4b1d…77e0
 |Open positions  **2**
-|Stop loss  **off** until you resume
+|Stop loss  **not checked** until you resume
 
 Nadobro restarted, and a restart never resumes copying for you.
 If the trader closes a position now, your copy of it stays open."""
-    assert buttons_of(screen) == ["Resume copying {green}|Stop copying {red}", "Portfolio|Home"]
+    assert buttons_of(screen) == ["Resume copying {green}|Stop copying {red}", "Settings", "Portfolio|Home"]
 
 
 def test_copy_paused_only_claims_what_is_known():
@@ -316,7 +324,7 @@ def test_stop_copying_review():
     screen = bots.copy_stop(open_positions=2, network="mainnet", **args)
     assert "**Stop copying 0x4b1d…77e0?** · Mainnet" in text_of(screen)
     assert "|Open copies to close  **2**\n|Ends at  about **−$4.20** after fees" in text_of(screen)
-    assert actions(screen)["Stop copying"] == "x:copy:stopok:m:9:2"
+    assert actions(screen)["Stop copying"] == "x:copy:stopok:m:9"
     nothing = text_of(bots.copy_stop(open_positions=0, network="testnet", **args))
     assert "|Closes  **nothing**" in nothing and "Testnet" in nothing and "market price" not in nothing
 
@@ -367,7 +375,8 @@ def test_value_pages_send_what_they_show():
         "strategy:set:dn:fixed_margin_usd:500"
     assert actions(bots.dn_time_limit(DN, network="mainnet"))["8h"] == "strategy:set:dn:dn_hold_seconds:28800"
     assert actions(bots.copy_total(COPY, free=1, low=50, high=5000, network="mainnet"))["✓ $500"] == "x:copy:total:500"
-    assert actions(bots.copy_per_trade(COPY, low=50, high=500, network="mainnet"))["✓ $50"] == "x:copy:trade:50"
+    assert actions(bots.copy_per_trade(replace(COPY, per_trade=100), low=100, high=500,
+                                       network="mainnet"))["✓ $100"] == "x:copy:trade:100"
     assert actions(bots.copy_leverage(COPY, highest=20, network="mainnet"))["✓ 10x"] == "x:copy:lev:10"
 
 
@@ -385,22 +394,22 @@ def test_value_page_facts():
 def test_a_start_button_changes_with_everything_the_card_showed():
     seen = {bots.volume_start_action(s, n) for n in ("mainnet", "testnet") for s in (
         VOL, replace(VOL, product="WETH"), replace(VOL, per_order=121), replace(VOL, target=1), replace(VOL, fast=True),
-        replace(VOL, stop_loss=11), replace(VOL, cost_at_once=8))}
-    assert len(seen) == 14
+        replace(VOL, stop_loss=11), replace(VOL, cost_at_once=8), replace(VOL, take_profit=5))}
+    assert len(seen) == 16
     assert len({bots.dn_start_action(s, n) for n in ("mainnet", "testnet") for s in (
         DN, replace(DN, market="BTC"), replace(DN, per_side=501), replace(DN, hold_seconds=3600), replace(DN, rounds=2),
-        replace(DN, funding=1))}) == 12
+        replace(DN, funding=1), replace(DN, stop_loss=25), replace(DN, take_profit=25))}) == 16
     assert len({bots.copy_start_action(s, n) for n in ("mainnet", "testnet") for s in (
         COPY, replace(COPY, trader=OTHER), replace(COPY, total=501), replace(COPY, per_trade=51),
-        replace(COPY, leverage=9), replace(COPY, stop_loss=0))}) == 12
+        replace(COPY, leverage=9), replace(COPY, stop_loss=0), replace(COPY, take_profit=50))}) == 14
 
 
 def test_the_longest_start_buttons_fit():
-    longest = VolumeSetup("FARTCOIN", "FARTCOINUSDT0", 500, 100_000_000, 499.99, False, 1, 143000.55)
+    longest = VolumeSetup("FARTCOIN", "FARTCOINUSDT0", 499.99, 100_000_000, 499.99, False, 1, 143000.55, 999.99)
     bots.volume_consent(longest, nadobro_part=1, network="mainnet", updated_at=None)
-    bots.dn_review(DnSetup("FARTCOINFARTCOIN", 1_000_000, 86400, -12345.67, 99999.99, 100), free=1,
+    bots.dn_review(DnSetup("FARTCOINFARTCOIN", 1_000_000, 86400, -12345.67, 99999.99, 100, 33_333, 1_999_900), free=1,
                    network="mainnet", updated_at=None)
-    bots.copy_setup(CopySetup(TRADER, 1_000_000, 5000, 50, 1_000_000), network="mainnet")
+    bots.copy_setup(CopySetup(TRADER, 1_000_000, 4999.99, 50, 999_999.99, 1_999_999.99), network="mainnet")
 
 
 @pytest.mark.parametrize("network", ["", None, "devnet"])
@@ -429,6 +438,19 @@ def _all(net: str) -> dict[str, tuple]:
         "volume_per_order": (bots.volume_per_order(VOL, **value), ["$120", "42", "$115", "$5,000"]),
         "volume_target": (bots.volume_target(VOL, **value), ["$10,000", "$7.20"]),
         "volume_stop_loss": (bots.volume_stop_loss(VOL, low=60, high=5, network=net), ["−$10.00", "$60", "$5"]),
+        "volume_take_profit": (bots.volume_take_profit(replace(VOL, take_profit=20), **value), ["+$20.00", "$7.20"]),
+        "volume_take_profit_off": (bots.volume_take_profit(VOL, **value), []),
+        "volume_stop_loss_live": (bots.volume_stop_loss(VOL, live=True, **value), ["−$10.00"]),
+        "volume_take_profit_live": (bots.volume_take_profit(replace(VOL, take_profit=20), live=True, **value), ["+$20.00"]),
+        "dn_stop_loss_live": (bots.dn_stop_loss(DN, live=True, **value), ["$500"]),
+        "dn_take_profit_live": (bots.dn_take_profit(DN, live=True, **value), ["$500"]),
+        "volume_market": (bots.volume_market(VOL, [("BTC", "KBTC"), ("ETH", "WETH")], network=net), []),
+        "volume_market_none": (bots.volume_market(VOL, [], network=net), []),
+        "volume_raised": (bots.volume(replace(VOL, per_order=100, smallest=115), free=1, network=net),
+                          ["$115", "$100"]),
+        "volume_changed": (bots.volume_consent(replace(VOL, take_profit=20), nadobro_part=1, network=net,
+                                               updated_at=None, changed=True), ["+$20.00"]),
+        "volume_with_target": (bots.volume_running(**{**run(VOL_RUN), "take_profit": 20}), ["+$20.00"]),
         "volume_running": (bots.volume_running(**run(VOL_RUN)), ["$4,600", "$3.12", "$6.88", "0.0012 BTC", "1h 5m"]),
         "volume_won": (bots.volume_running(**{**run(VOL_RUN), "result": 2, "held": None}), ["+$2.00"]),
         "volume_over": (bots.volume_running(**{**run(VOL_RUN), "result": -11, "held": 0}), ["$11.00"]),
@@ -442,6 +464,20 @@ def _all(net: str) -> dict[str, tuple]:
         "dn_per_side": (bots.dn_per_side(DN, free=1240.5, **value), ["$1,000", "$500", "$1,240.50"]),
         "dn_time_limit": (bots.dn_time_limit(DN, network=net), ["+$1.50"]),
         "dn_repeat": (bots.dn_repeat(replace(DN, rounds=2), network=net), ["+$0.70"]),
+        "not_read": (bots.not_read("strategy:preview:vol"), []),
+        "volume_short": (bots.volume(VOL, free=20, network=net), ["$120", "$20.00"]),
+        "dn_too_small": (bots.dn(replace(DN, per_side=50, minimum=100, smallest=115), network=net), ["$100", "$50"]),
+        "dn_exits": (bots.dn(replace(DN, stop_loss=25, take_profit=50), network=net), ["−$25.00", "+$50.00"]),
+        "dn_raised": (bots.dn_review(replace(DN, per_side=100, smallest=115, stop_loss=5), free=1, network=net,
+                                     updated_at=None, changed=True), ["$115", "$100", "−$5.00"]),
+        "dn_stop_loss": (bots.dn_stop_loss(replace(DN, stop_loss=25), **value), ["−$25.00", "$500"]),
+        "dn_stop_loss_off": (bots.dn_stop_loss(DN, **value), ["$500"]),
+        "dn_take_profit": (bots.dn_take_profit(replace(DN, take_profit=25), **value), ["+$25.00", "$500"]),
+        "dn_market": (bots.dn_market(DN, [bots.DnMarket("ETH", 0.03), bots.DnMarket("BTC", -0.01),
+                                          bots.DnMarket("SOL", None)], network=net), ["+0.03%", "−0.01%", "SOL"]),
+        "dn_market_none": (bots.dn_market(DN, [], network=net), []),
+        "dn_running_exits": (bots.dn_running(**{**run(DN_RUN), "stop_loss": 25, "take_profit": 50}),
+                             ["−$25.00", "$25.42", "+$50.00"]),
         "dn_running": (bots.dn_running(**run(DN_RUN)), ["+$0.42", "0.125 ETH", "$500.50", "+$0.31", "20h 48m"]),
         "dn_small_coin": (bots.dn_running(**{**run(DN_RUN), **pepe}), ["1,234,567.5 kPEPE", "$0.50"]),
         "dn_flat": (bots.dn_running(**{**run(DN_RUN), "bought": 0, "shorted": 0}), []),
@@ -468,6 +504,21 @@ def _all(net: str) -> dict[str, tuple]:
         "copy_unknown": (bots.copy_running(**{**run(COPY_RUN), "result": None, "open_positions": None}), ["−$100.00"]),
         "copy_no_limit": (bots.copy_running(**{**run(COPY_RUN), "stop_loss": 0}), ["+$12.80"]),
         "copy_limit_unknown": (bots.copy_running(**{**run(COPY_RUN), "stop_loss": None}), ["+$12.80"]),
+        "copy_list": (bots.copy_list([
+            bots.CopyLine(TRADER, 9, 12.8, 1), bots.CopyLine(OTHER, 10, -2.3, 2, "paused"),
+            bots.CopyLine("0x7a11" + "c" * 32 + "9f03", 11, 0, 0, "paused"),
+            bots.CopyLine("0x8b22" + "d" * 32 + "1c04", 12, 1, 3, "stopping")], most=5, network=net),
+            ["+$11.50", "+$12.80", "−$2.30", "0x4b1d…77e0"]),
+        "copy_list_full": (bots.copy_list([bots.CopyLine(TRADER, 9, None, None)], most=1, network=net), ["1"]),
+        "copy_take_profit": (bots.copy_take_profit(replace(COPY, take_profit=250), **value), ["+$250.00", "$500"]),
+        "copy_exit_running": (bots.copy_stop_loss(COPY, copy_id=9, **value), ["−$100.00"]),
+        "copy_settings_paused": (bots.copy_settings(replace(COPY, take_profit=50), copy_id=9, network=net, paused=True),
+                                 ["$500", "+$50.00"]),
+        "copy_stopping": (bots.copy_stopping(trader=TRADER, open_positions=2, copy_id=9, network=net), ["2"]),
+        "copy_stopping_flat": (bots.copy_stopping(trader=TRADER, open_positions=0, copy_id=9, network=net), []),
+        "copy_stopped": (bots.copy_stopped(trader=TRADER, result=-4.2, network=net), ["−$4.20", "0x4b1d…77e0"]),
+        "copy_who_admin": (bots.copy_who(network=net, admin=True), []),
+        "copy_changed": (bots.copy_setup(COPY, network=net, changed=True), ["$500"]),
         "copy_settings": (bots.copy_settings(COPY, copy_id=9, network=net), ["$500", "$50", "10x"]),
         "copy_paused": (bots.copy_paused(trader=TRADER, open_positions=2, copy_id=9, network=net), ["2"]),
         "copy_paused_flat": (bots.copy_paused(trader=TRADER, open_positions=0, copy_id=9, network=net), []),
@@ -491,7 +542,8 @@ def test_every_screen_in_every_language(lang, network, monkeypatch):
     for name, (screen, values) in screens.items():
         text = text_of(screen)
         assert all(v in text for v in values), (name, text)
-        assert kit.network_name(network) in text, name
+        # The network itself can be what was not read.
+        assert name == "not_read" or kit.network_name(network) in text, name
         assert "{" not in text and "None" not in text, (name, text)
         assert text.count("**") % 2 == 0 and len(screen.text) < 4096
         labels = [b.text for row in screen.keyboard.inline_keyboard for b in row]
@@ -531,3 +583,60 @@ def test_a_recovery_phrase_sent_as_an_address_is_a_warning():
 def test_the_close_review_gets_the_whole_market_name():
     screen = bots.dn_one_side(market="VERYLONGMARKETNAME", side="short", size=1.5, value=1, network="mainnet")
     assert actions(screen)["Close the other side"] == "x:dn:close:m:VERYLONGMARKETNAME:short:1.5"
+
+
+# ── limits that can be changed ──────────────────────────────────
+
+def test_the_exits_of_a_running_copy_can_be_changed_from_its_settings():
+    screen = bots.copy_settings(replace(COPY, take_profit=50), copy_id=9, network="mainnet")
+    assert buttons_of(screen) == ["Stop loss: $100|Take profit: $50", "Pause copying", "Back"]
+    assert actions(screen)["Stop loss: $100"] == "x:copy:exit:m:9:sl"
+    assert "at any time" in text_of(screen)
+    page = bots.copy_stop_loss(COPY, copy_id=9, low=0.25, high=500, network="mainnet")
+    assert actions(page)["Without stop loss"] == "x:copy:exit:m:9:sl:0"
+    assert actions(page)["✓ $100"] == "x:copy:exit:m:9:sl:100" and actions(page)["Back"] == "x:copy:set:9"
+    off = bots.copy_take_profit(COPY, copy_id=9, low=0.25, high=1000, network="testnet")
+    assert actions(off)["✓ Without take profit"] == "x:copy:exit:t:9:tp:0"
+
+
+def test_an_order_below_the_minimum_says_what_will_be_traded():
+    small = replace(VOL, per_order=100, smallest=115)
+    line = "The smallest order here is $115, so every order will be $115, not $100."
+    assert line in text_of(bots.volume(small, free=1, network="mainnet"))
+    assert line in text_of(bots.volume_consent(small, nadobro_part=1, network="mainnet", updated_at=None))
+    assert "The smallest order here" not in text_of(bots.volume(replace(VOL, smallest=115), free=1, network="mainnet"))
+    review = text_of(bots.dn_review(replace(DN, per_side=100, smallest=115), free=1, network="mainnet", updated_at=None))
+    assert "|Buys  **$115** of ETH" in review and "each side will be $115, not $100." in review
+
+
+def test_delta_neutral_says_no_stop_loss_only_while_there_is_none():
+    with_stop = replace(DN, stop_loss=25)
+    for screen in (bots.dn(with_stop, network="mainnet"), bots.dn_review(with_stop, free=1, network="mainnet", updated_at=None),
+                   bots.dn_running(**{**DN_RUN, "stop_loss": 25})):
+        assert "No stop loss" not in text_of(screen) and "−$25.00" in text_of(screen)
+    assert "No stop loss." in text_of(bots.dn_running(**DN_RUN))
+    page = bots.dn_stop_loss(with_stop, low=0.25, high=500, network="mainnet")
+    assert buttons_of(page) == ["$10|✓ $25", "$50|$100", "Without stop loss", "Back"]
+
+
+def test_copies_start_at_one_hundred_dollars_a_trade():
+    assert min(bots.COPY_TRADES) == 100
+
+
+def test_the_list_of_copies_opens_each_and_starts_another():
+    lines = [bots.CopyLine(TRADER, 9, 12.8, 1), bots.CopyLine(OTHER, 10, None, 2, "paused")]
+    screen = bots.copy_list(lines, most=5, network="mainnet")
+    assert actions(screen)["0x9c2e…41aa"] == "x:copy:run:10" and actions(screen)["Copy another trader"] == "x:copy:who"
+    text = text_of(screen)
+    assert text.startswith("**loading after fees**, all copies together")
+    assert "|🟢 0x4b1d…77e0  **+$12.80**, open positions 1" in text and "|🔴 0x9c2e…41aa" in text
+    full = bots.copy_list(lines, most=2, network="mainnet")
+    assert "Copy another trader" not in actions(full) and "Stop one to start another." in text_of(full)
+
+
+def test_a_side_below_the_minimum_of_nado_has_no_start():
+    small = replace(DN, per_side=50, minimum=100, smallest=115)
+    screen = bots.dn(small, network="mainnet")
+    assert actions(screen)["Choose a larger size"] == bots.DN_PER_SIDE and "Review" not in actions(screen)
+    review = bots.dn_review(small, free=1, network="mainnet", updated_at=None)
+    assert not green(review) and "|Buys  **$50** of ETH" in text_of(review)

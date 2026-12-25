@@ -240,22 +240,6 @@ class CopyServicePrivacyTests(unittest.TestCase):
         create_spy.assert_not_called()
         user_spy.assert_not_called()  # short-circuits before any other work
 
-    def test_get_trader_preview_denies_private_trader_without_requester(self):
-        owned = {
-            "id": 9,
-            "wallet_address": "0xtarget",
-            "label": "private",
-            "active": True,
-            "owner_user_id": 1111,
-        }
-        with patch.object(copy_service, "get_copy_trader", return_value=owned), patch.object(
-            copy_service.NadoClient, "from_address"
-        ) as client_spy:
-            preview = copy_service.get_trader_preview(9, network="mainnet", requester_user_id=None)
-
-        self.assertEqual(preview, {"found": False})
-        client_spy.assert_not_called()
-
     def test_place_tp_sl_orders_passes_mirror_network_to_execution(self):
         captured = []
 

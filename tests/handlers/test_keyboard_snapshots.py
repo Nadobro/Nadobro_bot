@@ -53,7 +53,6 @@ PARAMETERISED: list[tuple[str, str, tuple, dict]] = [
     ("confirm_close_all_kb__mainnet", "confirm_close_all_kb", (), {"network": "mainnet"}),
     # Single-slot confirms: the button carries the network of the preview it showed.
     ("trade_confirm_kb__mainnet", "trade_confirm_kb", (), {"network": "mainnet"}),
-    ("copy_confirm_kb__mainnet", "copy_confirm_kb", (), {"network": "mainnet", "setup_id": "0a1b2c3d"}),
     ("trade_card_direction_kb", "trade_card_direction_kb", ("sess-1",), {}),
     ("trade_card_order_type_kb", "trade_card_order_type_kb", ("sess-1",), {}),
     ("trade_card_leverage_kb", "trade_card_leverage_kb", ("sess-1",), {}),

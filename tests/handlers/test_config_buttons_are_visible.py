@@ -15,7 +15,7 @@ from src.nadobro import i18n  # after the rig, which installs the test stubs
 def _groups():
     from src.nadobro.handlers import strategy_handler as sh
 
-    for sid in MM + ("dn", "vol"):
+    for sid in MM:
         for section, _label in sh._strategy_config_sections(sid):
             groups: dict[str, list[str]] = {}
             for row in sh._strategy_config_section_kb(sid, section).inline_keyboard:
@@ -60,10 +60,9 @@ def test_the_new_lines_are_translated(cards, lang):
         text = "\n".join(cards.tap(d).replace("Interval: *45s*", "") for d in (
             "strategy:set:grid:twap_pause_move_bp:100", "strategy:set_text:grid:size_curve:linear",
             "strategy:set:grid:twap_pause_move_bp:0", "strategy:set:dgrid:dgrid_spread_bp:15",
-            "strategy:set:vol:target_volume_usd:25000",
         ))
         cards.save("mid", interval_seconds=60)
         text += cards.tap("strategy:config_section:mid:setup")
     assert not find_problems(text)
-    for english in ("Fast-move pause", "Starting spread", "Target volume", "runs every", "mode only", "Interval:"):
+    for english in ("Fast-move pause", "Starting spread", "runs every", "mode only", "Interval:"):
         assert english not in plain(text), english
