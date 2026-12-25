@@ -642,14 +642,6 @@ def test_a_read_that_hangs_does_not_block_the_next_close(app, monkeypatch):
     assert not pages._closing and not app.venue.calls and app.button(CLOSE).endswith("unknown")
 
 
-def test_without_an_account_nothing_is_loading(app, monkeypatch):
-    monkeypatch.setattr(rig.user_service, "_get_cached_user", lambda _tid: rig.UserRow({
-        "telegram_id": UID, "network_mode": TESTNET, "main_address": None, "language": "en"}))
-    for data in ("portfolio:view", "portfolio:orders", f"portfolio:close_all_confirm:{TESTNET}"):
-        asyncio.run(_steps(app.tap(data)))
-        assert "No Nado account is connected" in _last(app) and "wallet:view" in _codes(app)
-
-
 def test_a_list_that_nado_did_not_confirm_is_asked_again_and_can_then_be_closed(app, monkeypatch):
     """A failed read keeps the last known list. It is not a fresh one."""
     _closes(app, _closed_all(app))

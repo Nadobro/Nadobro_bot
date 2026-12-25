@@ -136,12 +136,16 @@ def open_code(positions: Optional[Sequence[Position]], bots: Optional[Sequence[B
     if positions is None or bots is None:
         return "unknown"
     return _code([f"p {p.market} {p.side} {kit.plain(p.size)}" for p in positions]
-                 + [f"b {b.name}" for b in bots] + [f"plans {plans}"])
+                 + _runs(bots, plans))
+
+
+def _runs(bots: Sequence[Bot], plans: int) -> list[str]:
+    return [f"b {b.name} {b.run}" for b in bots] + [f"plans {plans}"]
 
 
 def run_code(bots: Optional[Sequence[Bot]], plans: int = 0) -> str:
     """What the switch review said will stop."""
-    return "unknown" if bots is None else _code([f"b {b.name} {b.run}" for b in bots] + [f"plans {plans}"])
+    return "unknown" if bots is None else _code(_runs(bots, plans))
 
 
 def stops_code(markets: Optional[Sequence[str]]) -> str:
@@ -283,11 +287,6 @@ def portfolio(*, network: str, total: Optional[Number], free: Optional[Number],
              button("Home", HOME)],
         ),
     )
-
-
-def no_account(*, network: str) -> Screen:
-    return Screen(say("**No Nado account is connected** · {network}", network=kit.network_name(network)),
-                  keyboard([button("Connect my Nado account", WALLET, BLUE)], [button("Home", HOME)]))
 
 
 # ── open orders ─────────────────────────────────────────────────

@@ -227,6 +227,7 @@ EVERY = [
     (lambda: start.connect1(network="testnet"), ["Testnet", "0x", "USDT0"]),
     (lambda: start.address_not_valid(network="mainnet"), ["Mainnet", "0x", "42"]),
     (lambda: start.address_not_valid(network="testnet", maybe_secret=True), ["Testnet", "0x", "42"]),
+    (lambda: start.maybe_key_sent(network="mainnet"), ["Mainnet"]),
     (lambda: start.no_account(network="mainnet", address=WALLET), ["Mainnet", "0x7a3f…91c2", "USDT0"]),
     (lambda: start.no_account(network="testnet", address=WALLET), ["Testnet", "0x7a3f…91c2", "USDT0"]),
     (lambda: start.connect2(network="mainnet", address=WALLET, key=REAL_KEY),

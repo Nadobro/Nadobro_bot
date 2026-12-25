@@ -16,7 +16,7 @@ from typing import Awaitable, Callable, Optional
 
 from src.nadobro.core.async_utils import fire_and_forget, run_blocking_db
 from src.nadobro.handlers.network_guard import network_unknown_message, network_unknown_query, refuse_query
-from src.nadobro.handlers.taps import show
+from src.nadobro.handlers.taps import show, start
 from src.nadobro.handlers.taps.router import NETWORK, Tap
 from src.nadobro.screens import kit
 from src.nadobro.screens import portfolio as screens
@@ -59,7 +59,7 @@ def _positions(now):
 
 
 def _bots(now):
-    return None if now.runners is None else [screens.Bot(r.name, r.result) for r in now.runners]
+    return None if now.runners is None else [screens.Bot(r.name, r.result, run=r.run) for r in now.runners]
 
 
 def _order_list(orders) -> list:
@@ -170,8 +170,8 @@ def _has_account(telegram_id: int) -> bool:
 async def _page(tap: Tap, network: str, page: str, draw: Draw, force: bool = False) -> None:
     from src.nadobro.venue.nado_sync import get_cached_snapshot, mark_user_active
 
-    if not await run_blocking_db(_has_account, tap.telegram_id):
-        await tap.show(screens.no_account(network=network))  # nothing would ever finish loading
+    # Without an account nothing would ever finish loading: the way to connect one.
+    if not await run_blocking_db(_has_account, tap.telegram_id) and await start.not_connected(replace(tap, area="start")):
         return
     mark_user_active(tap.telegram_id)
     snap = get_cached_snapshot(tap.telegram_id, network) or {}

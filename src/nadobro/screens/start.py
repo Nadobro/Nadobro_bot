@@ -121,10 +121,7 @@ def address_not_valid(*, network: str, maybe_secret: bool = False) -> Screen:
     recovery phrase (12 to 24 words): ``kit.maybe_secret``."""
     if maybe_secret:
         text = page(
-            say("**That may be a private key or a recovery phrase**\n🔴 Needs you · {network}",
-                network=network_name(network)),
-            say("Delete your message from this chat now. If it was one of these, move your money to a new wallet: "
-                "whoever has it can take everything."),
+            *_maybe_secret(network),
             say("Then send only the wallet address. It starts with 0x and has 42 characters."),
         )
     else:
@@ -133,6 +130,20 @@ def address_not_valid(*, network: str, maybe_secret: bool = False) -> Screen:
             say("An address starts with 0x and has 42 characters. Copy it from your wallet and send it again."),
         )
     return Screen(text, _address_buttons(network))
+
+
+def maybe_key_sent(*, network: str) -> Screen:
+    """The same warning for a user who is connected, so no address is asked for."""
+    return Screen(page(*_maybe_secret(network)), keyboard([button("Home", HOME)]))
+
+
+def _maybe_secret(network: str) -> tuple:
+    return (
+        say("**That may be a private key or a recovery phrase**\n🔴 Needs you · {network}",
+            network=network_name(network)),
+        say("Delete your message from this chat now. If it was one of these, move your money to a new wallet: "
+            "whoever has it can take everything."),
+    )
 
 
 def no_account(*, network: str, address: str) -> Screen:

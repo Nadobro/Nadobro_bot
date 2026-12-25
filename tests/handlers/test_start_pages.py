@@ -241,6 +241,26 @@ def test_a_recovery_phrase_never_reaches_the_chat(w, waiting):
     assert "recovery phrase" in w.last.text and not w.to_chat and not w.shows(phrase)
 
 
+@pytest.mark.parametrize("waiting", [None, "pending_referral_claim", "pending_copy_wallet", "pending_question"])
+@pytest.mark.parametrize("secret", ["9c2e47b1" * 8, "0X" + "9C2E47B1" * 8, " 0x" + "9c2e47b1" * 8 + "\n"])
+def test_a_private_key_of_a_connected_user_never_reaches_the_chat(w, secret, waiting):
+    w.link()
+    if waiting:
+        w.ctx.user_data[waiting] = {} if waiting == "pending_question" else True
+    w.say(secret)
+    assert not w.to_chat and not w.shows(secret.strip())
+    assert "That may be a private key" in w.last.text and "send only the wallet address" not in w.last.text
+
+
+@pytest.mark.parametrize("text", [
+    " ".join(["market"] * 12), " ".join(["could", "bitcoin", "rally"] * 8), "9c2e47b1" * 7, "9c2e47b1" * 9,
+    "is 0x" + "9c2e47b1" * 8 + " a transaction you know"])
+def test_what_a_connected_user_asks_reaches_the_chat(w, text):
+    w.link()
+    w.say(text)
+    assert w.to_chat == [text] and w.shows(text)
+
+
 def test_a_long_question_is_not_taken_for_a_recovery_phrase(w):
     text = "how do I open a Nado account with my phone wallet and add money"
     w.tap("x:start:connect")
@@ -398,6 +418,13 @@ def test_the_command_menu_has_seven_commands_in_every_language():
 def test_portfolio_without_an_account_is_the_step_to_connect_one(w):
     w.command("portfolio")
     assert w.button("Connect my Nado account") and "$0" not in w.last.text
+
+
+@pytest.mark.parametrize("button", ["portfolio:view", "portfolio:refresh:7d", "portfolio:orders", "pos:view",
+                                    "portfolio:close_all_confirm:mainnet"])
+def test_the_portfolio_button_without_an_account_too(w, button):
+    w.tap(button)
+    assert w.button("Connect my Nado account") == "x:start:connect" and "$0" not in w.last.text
 
 
 @pytest.mark.parametrize("command, view", [("portfolio", "portfolio:view"), ("trade", "nav:trade")])

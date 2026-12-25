@@ -25,7 +25,7 @@ from src.nadobro.handlers.taps.router import NETWORK, Tap
 from src.nadobro.i18n import _ACTIVE_LANG, LANGUAGE_LABELS, language_context
 from src.nadobro.screens import portfolio as pf
 from src.nadobro.screens import start as screens
-from src.nadobro.screens.kit import Screen, maybe_secret
+from src.nadobro.screens.kit import Screen, maybe_key, maybe_secret
 from src.nadobro.strategy import network_switch
 from src.nadobro.strategy.bot_runtime import get_user_bot_state
 from src.nadobro.users.onboarding_service import (
@@ -205,12 +205,20 @@ async def typed(t: Tap, what: str, text: str) -> bool:
 
 async def unasked(t: Tap, text: str) -> bool:
     """A wallet address, a private key or a recovery phrase sent while no page asks for one: the
-    page was left, or the bot restarted. A secret must never go on to the chat."""
+    page was left, or the bot restarted. A secret must never go on to the chat. Of a connected user
+    only a private key is taken: a dozen words are far more often a question."""
     waiting, secret = t.context.user_data, maybe_secret(text)
     if not secret and (not _address(text) or waiting.get("pending_copy_wallet")
                        or waiting.get("pending_admin_copy_wallet")):
         return False
     user = await run_blocking_db(_read, t.telegram_id)
+    if user.linked and maybe_key(text):
+        await _delete(t)
+        if user.network is None:
+            await account.no_network(t)
+        else:
+            await _draw(t, screens.maybe_key_sent(network=user.network))
+        return True
     if user.linked or not (secret or user.accepted):
         return False
     return await _sent(t, text)
@@ -218,6 +226,13 @@ async def unasked(t: Tap, text: str) -> bool:
 
 def _address(text: str) -> str:
     return text.lower() if re.fullmatch(r"0[xX][0-9a-fA-F]{40}", text) else ""
+
+
+async def _delete(t: Tap) -> None:
+    try:
+        await t.message.delete()
+    except TelegramError:  # policy: degrade-ok(the page tells the user to delete it)
+        logger.info("could not delete a message uid=%s", t.telegram_id)
 
 
 async def _sent(t: Tap, text: str) -> bool:
@@ -232,10 +247,7 @@ async def _sent(t: Tap, text: str) -> bool:
         await account.no_network(t)
         return True
     if secret:
-        try:
-            await t.message.delete()
-        except TelegramError:  # policy: degrade-ok(the page tells the user to delete it)
-            logger.info("could not delete a message uid=%s", t.telegram_id)
+        await _delete(t)
     if not address:
         await _ask_address(t, user.network, screens.address_not_valid(network=user.network, maybe_secret=secret))
         return True

@@ -17,6 +17,7 @@ from src.nadobro.handlers import desk_handler, messages
 from src.nadobro.handlers.taps import daily
 from src.nadobro.handlers.taps import trade as taps
 from src.nadobro.trading import trade_service, trading_readiness
+from src.nadobro.users import settings_service
 
 FILLED = {"success": True, "size": 0.15, "filled_size": 0.15, "price": 2001.0, "trade_id": 9, "digest": "0xabc",
           "sl_requested": True, "sl_armed": True, "tp_set": False}
@@ -186,6 +187,17 @@ def test_the_order_goes_out_as_the_review_showed_it(app):
     assert "🟡 ETH long opening" in app.screen.texts()[-2]
     assert "0.15 ETH" in text and "$1,866.70" in text
     assert taps.DRAFT not in app.ctx.user_data
+
+
+def test_the_price_limit_chosen_on_more_is_the_one_of_the_next_trade(app, monkeypatch):
+    kept = app.settings()[1]
+    rig._swap(monkeypatch, settings_service, "get_user_settings", lambda *_a: (TESTNET, kept))
+    rig._swap(monkeypatch, settings_service, "update_user_settings", lambda _uid, change: (change(kept), (TESTNET, kept))[1])
+    for limit, most in ((0.5, 2010.0), (2, 2040.0)):
+        app.venue.calls.clear()
+        assert f"You pay at most  ${most:,.2f} per ETH" in _walk(app, f"settings:slippage:{limit}", START, "Review")
+        _walk(app, "Open ETH long")
+        assert _sent(app)[0][2]["limit_price"] == most
 
 
 def test_a_short_never_sells_below_the_shown_price(app):
@@ -580,6 +592,19 @@ def test_the_result_is_the_pnl_card_with_nados_figures(held, monkeypatch):
     held.market.positions[TESTNET] = {"ETH": 0.5}
     assert "$11.50" in _walk(held, "x:tr:shut:t:ETH:all:any"), "the figures come without the picture"
     assert photo.await_count == 1
+
+
+def test_the_picture_waits_for_a_tap_when_the_user_chose_so(held, monkeypatch):
+    from src.nadobro.portfolio import pnl_card_type_a
+
+    monkeypatch.setattr("src.nadobro.handlers.taps.endings.every_result_card", lambda _u: False)
+    monkeypatch.setattr(taps, "RECORD_WAITS", (0,))
+    monkeypatch.setattr(rig._Message, "reply_photo", photo := AsyncMock(), raising=False)
+    monkeypatch.setattr(pnl_card_type_a, "generate_type_a_card", _boom)
+    held.market.window = {"id": 77, "realized_pnl": 12.5, "open_fee": 0.5, "close_fee": 0.5}
+    held.answers["close_position"] = lambda *_a, **_k: held.market.exits.clear() or {"success": True, "cancelled": 0.5}
+    assert "$11.50" in _walk(held, "x:tr:shut:t:ETH:all:any") and not photo.await_count
+    assert _buttons(held)["See the card"] == "portfolio:share_pnl:vp:77"
 
 
 def test_close_half_keeps_the_other_orders_and_the_stop(held):

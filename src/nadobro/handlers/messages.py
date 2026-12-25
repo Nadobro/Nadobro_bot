@@ -36,6 +36,7 @@ from src.nadobro.handlers.state_reset import (
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message
 from src.nadobro.handlers.taps import account, daily, start
 from src.nadobro.handlers.taps import trade as trade_tap
+from src.nadobro.screens.kit import maybe_key
 from src.nadobro.handlers.taps.router import Tap, typed
 from src.nadobro.handlers.formatters import fmt_points_dashboard
 from src.nadobro.users.points_service import (
@@ -237,6 +238,10 @@ async def handle_message(update: Update, context: CallbackContext):
 
 
 async def _handle_message_inner(update, context, telegram_id, username, text, started):
+    # Before anything else can keep it, answer it or send it on.
+    if maybe_key(text) and await start.unasked(Tap(telegram_id, context, "start", message=update.message), text):
+        return
+
     if context.user_data.get("pending_referral_claim"):
         if await _handle_pending_referral_claim(update, context, telegram_id, text):
             return

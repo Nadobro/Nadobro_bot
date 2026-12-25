@@ -40,6 +40,7 @@ class Runner:
     """The running bot, or all copies together."""
     name: str
     result: Optional[Decimal] = None
+    run: str = ""        # tells two runs of the same bot apart
 
 
 @dataclass(frozen=True)
@@ -299,7 +300,8 @@ def read(user_id: int, network: str, snapshot: Optional[dict]) -> OpenNow:
         runners = []
         if state:
             sid = _strategy(state)
-            runners.append(Runner(bot_name(sid), _try("bot result", user_id, _run_result, user_id, network, sid, state)))
+            runners.append(Runner(bot_name(sid), _try("bot result", user_id, _run_result, user_id, network, sid, state),
+                                  f"{state.get('strategy_session_id')} {state.get('product')}"))
         if copies:
             runners.append(Runner(COPY, sum((Decimal(str(c["net_pnl"])) for c in copies), Decimal(0))))
     known = snapshot.get("positions") is not None and not (
