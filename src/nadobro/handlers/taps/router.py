@@ -29,6 +29,7 @@ AREAS = {
     "vol": "bots", "dn": "bots", "copy": "copying",
     "pf": "portfolio",
     "res": "results",
+    "alerts": "alerts",
 }
 # Pages behind More belong to one module, whatever area their button is in.
 ACCOUNT = {

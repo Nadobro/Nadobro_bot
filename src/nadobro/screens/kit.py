@@ -26,6 +26,7 @@ CALLBACK_LIMIT = 64  # bytes, Telegram's own limit
 # Where a button leads when more than one area has it. One callback always means one thing.
 HOME, OPEN_BOT, OTHER_BOTS, MORE = "nav:main", "strategy:status", "nav:strategy_hub", "x:home:more"
 PORTFOLIO, HISTORY, ORDERS = "portfolio:view", "portfolio:history", "portfolio:orders"
+ALERTS = "x:alerts:list"  # the user's alerts on the network they are on now
 MARKET_MAKER = "x:mm"  # its start card, with the mode the user chose last
 NADO = {"mainnet": "https://app.nado.xyz", "testnet": "https://testnet.nado.xyz"}
 

@@ -12,9 +12,9 @@ from _daily_rig import UID, daily  # noqa: F401
 
 from src.nadobro import db
 from src.nadobro.handlers.taps import router
-from src.nadobro.screens import bots, daily as day, kit, market_maker, portfolio, results, start, trade
+from src.nadobro.screens import alerts, bots, daily as day, kit, market_maker, portfolio, results, start, trade
 
-SCREENS = (bots, day, kit, market_maker, portfolio, results, start, trade)
+SCREENS = (alerts, bots, day, kit, market_maker, portfolio, results, start, trade)
 ANY = "\0"
 
 
@@ -86,7 +86,8 @@ BUTTONS = sorted({_tappable(d) for found in produced() for d in _of_both_bots(fo
 def test_the_search_finds_the_buttons():
     assert len(BUTTONS) > 110
     assert {"nav:main", "portfolio:view", "x:res:hide", "x:tr:review:1:1", "x:home:more", "x:run:stop:m"} <= set(BUTTONS)
-    assert {"mm", "copy", "vol", "dn"} <= {d.split(":")[1] for d in BUTTONS}
+    assert {"mm", "copy", "vol", "dn", "alerts"} <= {d.split(":")[1] for d in BUTTONS}
+    assert {"x:alerts:list", "x:alerts:new:m", "x:alerts:coin:m:1", "x:alerts:kind:m:1:1", "x:alerts:del:m:1"} <= set(BUTTONS)
 
 
 @pytest.mark.parametrize("data", [d for d in BUTTONS if d.startswith("x:")])
@@ -124,6 +125,8 @@ OLD = [
     "mm:status:refresh", "status:refresh", "status:stop", "strategy:status", "strategy:stop",
     "portfolio:positions", "portfolio:hours", "portfolio:close_all_confirm:mainnet", "portfolio:close_all_yes:mainnet",
     "portfolio:cancel_all_yes:mainnet",
+    "alert:menu", "alert:set", "alert:view", "alert:product:BTC", "alert:cond:BTC:above", "alert:cond:BTC:pnl_below",
+    "alert:del:7", "nav:alert:menu",
 ]
 
 

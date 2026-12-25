@@ -18,11 +18,6 @@ from decimal import Decimal
 # building blocks
 # --------------------------------------------------------------------------
 
-ALERTS = [
-    {"id": 11, "product": "BTC", "kind": "price", "condition": "above", "target": 95000.0, "network": "mainnet"},
-    {"id": 12, "product": "ETH", "kind": "price", "condition": "below", "target": 2900.0, "network": "mainnet"},
-]
-
 STATUS_RUNNING = {
     "running": True,
     "strategy": "grid",
@@ -171,17 +166,9 @@ LIMIT_CLOSE_FAIL = {
 
 CASES: list[tuple[str, str, tuple, dict]] = [
     # --- static cards (no inputs) ---
-    ("alert_menu_intro", "fmt_alert_menu_intro", (), {}),
-    ("alert_product_prompt", "fmt_alert_product_prompt", (), {}),
     ("managed_agent_disabled", "fmt_managed_agent_disabled", (), {}),
     ("managed_agent_enabled", "fmt_managed_agent_enabled", (), {}),
     ("managed_agent_globally_disabled", "fmt_managed_agent_globally_disabled", (), {}),
-
-    # --- alerts ---
-    ("alerts__populated", "fmt_alerts", (ALERTS,), {}),
-    ("alerts__empty", "fmt_alerts", ([],), {}),
-    ("alert_condition_prompt", "fmt_alert_condition_prompt", ("BTC",), {}),
-    ("alert_target_prompt", "fmt_alert_target_prompt", ("BTC", "above", "95000"), {}),
 
     # --- balance ---
     ("ink_airdrop_card", "fmt_ink_airdrop_card", ("0x1111111111111111111111111111111111111111", Decimal("1234.5678")), {}),

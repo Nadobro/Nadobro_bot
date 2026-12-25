@@ -28,9 +28,11 @@ KEY = f"strategy_pending_input:{UID}"
 @pytest.fixture
 def chat(cards, monkeypatch):
     """Real button router and real message dispatcher; the far ends are recorded."""
-    from src.nadobro.handlers import alerts_handler, callbacks, messages, vault_handler
+    from src.nadobro.handlers import callbacks, messages, vault_handler
+    from src.nadobro.handlers.taps import alerts as alert_taps
+    from src.nadobro.notify.alert_service import Now
 
-    chat = SimpleNamespace(cards=cards, commands=[], relayed=[], ctx=cards.ctx)
+    chat = SimpleNamespace(cards=cards, commands=[], relayed=[], ctx=cards.ctx, pages=[])
     p = monkeypatch.setattr
 
     async def _no(*_a, **_k):
@@ -56,8 +58,20 @@ def chat(cards, monkeypatch):
     p(messages, "relay_user_reply_to_lowiqpts", _relay)
     p(vault_handler, "handle_vault_text", _no)
     p(callbacks, "_edit_loc", _drawn)
-    p(alerts_handler, "_edit_loc", _drawn)
-    p(alerts_handler, "get_user", lambda *_a: cards.user)
+
+    async def _page(_tap, screen):
+        chat.pages.append(screen.plain)
+
+    async def _markets(_network):
+        return ["BTC", "ETH"]
+
+    async def _now(*_a):
+        return Now(price=60_000.0)
+
+    p(alert_taps.Tap, "show", _page)
+    p(alert_taps, "_markets", _markets)
+    p(alert_taps, "_read", _now)
+    p("src.nadobro.handlers.network_guard.get_user", lambda *_a: cards.user)
     p(callbacks, "get_user", lambda *_a: cards.user)
     p(callbacks, "_handle_portfolio", _drawn)
     p(callbacks, "_handle_points", _drawn)
@@ -156,7 +170,7 @@ def test_a_command_typed_at_the_prompt_is_obeyed(chat, monkeypatch, text):
 def test_an_alert_price_must_be_a_number(chat, text="nan"):
     chat.tap("alert:cond:BTC:above")
     chat.say(text)
-    assert not chat.cards.alerts and "Invalid value" in chat.cards.replies[-1]
+    assert not chat.cards.alerts and "That is not a number." in chat.pages[-1]
 
 
 DESK_ORDERS = [
@@ -190,7 +204,7 @@ def test_a_desk_order_typed_at_a_prompt_reaches_the_desk(chat, desk, text):
         prompt()
         chat.say(text)
         assert desk.pop() == text, prompt
-        assert "pending_strategy_input" not in chat.ctx.user_data and "pending_alert" not in chat.ctx.user_data
+        assert "pending_strategy_input" not in chat.ctx.user_data
     assert not chat.cards.replies and not chat.cards.alerts and _margin(chat) == margin
 
 
@@ -198,8 +212,8 @@ def test_a_desk_order_typed_at_a_prompt_reaches_the_desk(chat, desk, text):
 def test_a_text_that_is_not_a_whole_order_is_asked_for_again(chat, desk, text):
     chat.tap("alert:cond:BTC:above")
     chat.say(text)
-    assert not desk and "Invalid value" in chat.cards.replies[-1]
-    assert "pending_alert" in chat.ctx.user_data
+    assert not desk and "That is not a number." in chat.pages[-1]
+    assert chat.ctx.user_data["x_wait"]["what"] == "value:BTC:above"
 
 
 def test_a_slash_command_ends_the_typed_prompts(chat, desk):
@@ -209,13 +223,13 @@ def test_a_slash_command_ends_the_typed_prompts(chat, desk):
     seen = []
 
     async def _cmd_desk(_update, context):
-        seen.append((KEY in chat.cards.kv, "pending_alert" in context.user_data, "x_wait" in context.user_data))
+        seen.append((KEY in chat.cards.kv, "x_wait" in context.user_data))
 
     chat.arm()
-    chat.ctx.user_data.update(pending_alert={"product": "BTC"}, x_wait={"area": "tr", "what": "margin:1", "network": "testnet"})
+    chat.ctx.user_data.update(x_wait={"area": "alerts", "what": "value:BTC:above", "network": "mainnet"})
     update = SimpleNamespace(message=SimpleNamespace(text="/desk"), effective_user=SimpleNamespace(id=UID))
     asyncio.run(with_user_serialized(_cmd_desk)(update, chat.ctx))
-    assert seen == [(False, False, False)] and "pending_strategy_input" not in chat.ctx.user_data
+    assert seen == [(False, False)] and "pending_strategy_input" not in chat.ctx.user_data
     margin = _margin(chat)
     chat.say("95000")
     assert _margin(chat) == margin and not chat.cards.alerts

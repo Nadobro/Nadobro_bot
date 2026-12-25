@@ -93,7 +93,7 @@ async def more(t: Tap) -> None:
         if network is None:
             return None
         try:
-            alerts = len(get_user_alerts(t.telegram_id))
+            alerts = len(get_user_alerts(t.telegram_id, network))
         except Exception:  # policy: degrade-ok(the page says the count is loading)
             logger.warning("alerts unreadable user=%s", t.telegram_id, exc_info=True)
             alerts = None

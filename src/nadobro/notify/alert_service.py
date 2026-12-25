@@ -1,77 +1,181 @@
+"""Alerts: what may be set, what is active, what has been reached, and the outbox that sends it.
+
+Everything here blocks (database, Nado). Call it off the event loop.
+"""
 import functools
 import itertools
 import logging
 import time
-from datetime import datetime
-from src.nadobro.models.database import AlertCondition, insert_alert, get_alerts_by_user, get_alert_by_id_and_user, update_alert, get_all_active_alerts, update_alert_triggered
+from dataclasses import dataclass
+from typing import Iterable, Optional
+
 from src.nadobro.config import get_product_id, get_product_name
 from src.nadobro.core.async_utils import run_blocking_db
+from src.nadobro.models.database import (
+    AlertCondition, get_alert_by_id_and_user, get_alerts_by_user, get_all_active_alerts, insert_alert, update_alert,
+    update_alert_triggered,
+)
+from src.nadobro.notify.alert_text import FUNDING, KINDS, PNL, PRICE, metric_of, side_of
 from src.nadobro.users.user_service import get_user
-from src.nadobro.i18n import get_active_language, localize_text
 
 logger = logging.getLogger(__name__)
 
+MOST = 20  # active alerts of one user on one network
+# Why an alert was not set (``refused`` of the answer).
+PASSED, DUPLICATE, LIMIT, NO_POSITION, UNKNOWN_COIN, UNKNOWN_KIND, NOT_SAVED = (
+    "passed", "duplicate", "limit", "no_position", "unknown_coin", "unknown_kind", "not_saved")
 
-def _loc(text):
-    return localize_text(text, get_active_language())
+
+@dataclass(frozen=True)
+class Now:
+    """What an alert on one coin is judged on, as read a moment ago. None: not known."""
+
+    price: Optional[float] = None
+    funding: Optional[float] = None     # percent per 24 hours
+    pnl: Optional[float] = None         # of every open position in the coin together
+    position: Optional[bool] = None     # whether the user holds the coin
+
+    def of(self, kind: str) -> Optional[float]:
+        return {PRICE: self.price, FUNDING: self.funding, PNL: self.pnl}[metric_of(kind)]
 
 
-def create_alert(telegram_id: int, product: str, condition: str, target_value: float) -> dict:
+def _coin(name) -> str:
+    return str(name or "").upper().removesuffix("-PERP")
+
+
+def _network_of(telegram_id: int) -> str:
     user = get_user(telegram_id)
-    if not user:
-        return {"success": False, "error": _loc("User not found.")}
-    network = user.network_mode.value
+    return user.network_mode.value if user else "mainnet"
 
+
+def position_pnl(positions: Optional[Iterable[dict]], coin: str) -> tuple[Optional[bool], Optional[float]]:
+    """``(held, unrealized PnL)`` of every position in ``coin`` together: a coin can be held on
+    the main account and on an isolated one. ``positions`` None: not read, so both unknown."""
+    if positions is None:
+        return None, None
+    held = [p for p in positions if _coin(p.get("product_name")) == _coin(coin)
+            and float(p.get("signed_amount", p.get("amount", 1)) or 0) != 0]
+    known = [float(p["unrealized_pnl"]) for p in held if p.get("unrealized_pnl") is not None]
+    # One part without a figure makes the sum unknown. It is never counted as zero.
+    return bool(held), (sum(known) if held and len(known) == len(held) else None)
+
+
+def read_now(telegram_id: int, network: str, coin: str, what: Iterable[str] = (PRICE,)) -> Now:
+    """Blocking reads from Nado. Never raises: what cannot be read stays unknown."""
+    from src.nadobro.users.user_service import get_user_readonly_client
+
+    what = set(what)
+    product_id = get_product_id(coin, network=network)
+    if product_id is None:
+        return Now()
+    try:
+        own = get_user_readonly_client(telegram_id, network=network)
+    except Exception:  # noqa: BLE001 - unknown, the alert is judged later by the scan
+        logger.warning("alerts: no client for user=%s on %s", telegram_id, network, exc_info=True)
+        return Now()
+    price = funding = pnl = held = None
+    try:
+        market = own or _public_client(network)
+        if PRICE in what:
+            mid = float((market.get_market_price(int(product_id)) or {}).get("mid") or 0)
+            price = mid if mid > 0 else None
+        if FUNDING in what:
+            rate = market.get_funding_rate(int(product_id))
+            if isinstance(rate, dict) and rate.get("funding_rate") is not None:
+                funding = float(rate["funding_rate"]) * 100.0   # a fraction per day; levels are in percent
+    except Exception:  # noqa: BLE001
+        logger.warning("alerts: %s market read failed on %s", coin, network, exc_info=True)
+    if PNL in what:
+        if own is None:
+            held = False                # no account is connected: nothing can be held
+        else:
+            try:
+                held, pnl = position_pnl(own.get_all_positions(), coin)
+            except Exception:  # noqa: BLE001 - not read is not "no position"
+                logger.warning("alerts: positions of user=%s unread on %s", telegram_id, network, exc_info=True)
+    return Now(price, funding, pnl, held)
+
+
+def _public_client(network: str):
+    from src.nadobro.venue.nado_client import get_or_create_readonly_client
+
+    return get_or_create_readonly_client("0x" + "0" * 40, network)
+
+
+def _refused(reason: str, error: str, **more) -> dict:
+    return {"success": False, "refused": reason, "error": error, **more}
+
+
+def create_alert(telegram_id: int, product: str, condition: str, target_value: float, *,
+                 network: Optional[str] = None, now: Optional[Now] = None) -> dict:
+    """Set one alert, on ``network`` (default: the one the user is on).
+
+    ``now``: what was read for it; left out, it is read here. Refused, with ``refused`` naming
+    why: a level the market has already passed, an alert the user already has, more than
+    ``MOST`` alerts, a PnL alert without a position. What is not known refuses nothing."""
+    network = network or _network_of(telegram_id)
     product_id = get_product_id(product, network=network)
     if product_id is None:
-        return {"success": False, "error": _loc("Unknown product '{product}'.").format(product=product)}
-
-    cond_map = {
-        "above": AlertCondition.ABOVE.value,
-        "below": AlertCondition.BELOW.value,
-        "funding_above": AlertCondition.FUNDING_ABOVE.value,
-        "funding_below": AlertCondition.FUNDING_BELOW.value,
-        "pnl_above": AlertCondition.PNL_ABOVE.value,
-        "pnl_below": AlertCondition.PNL_BELOW.value,
-    }
-    alert_cond = cond_map.get(condition)
-    if not alert_cond:
-        return {"success": False, "error": _loc("Unknown condition '{condition}'.").format(condition=condition)}
-
-    # Wrap insert_alert to surface DB / validation errors as a structured
-    # response instead of crashing the upstream Telegram handler. Without
-    # this, any exception (pool exhausted, table missing, ValueError from
-    # the column whitelist) propagates uncaught and the user sees nothing
-    # — they tap "Set price" → type a number → silence. (Audit 2026-05.)
+        return _refused(UNKNOWN_COIN, f"Unknown product '{product}'.")
+    if condition not in KINDS:
+        return _refused(UNKNOWN_KIND, f"Unknown condition '{condition}'.")
+    name = get_product_name(product_id, network=network)
+    target = float(target_value)
+    try:
+        active = get_alerts_by_user(telegram_id, active_only=True, network=network)
+    except Exception:  # noqa: BLE001 - the user is told, and nothing is set
+        logger.exception("create_alert: alerts of user=%s unread", telegram_id)
+        return _refused(NOT_SAVED, "Database error. Please try again.")
+    same = next((a for a in active if int(a.get("product_id") or -1) == int(product_id)
+                 and a.get("condition") == condition and _same_level(a.get("target_value"), target)), None)
+    if same:
+        return _refused(DUPLICATE, "You already have this alert.", alert_id=same.get("id"))
+    if len(active) >= MOST:
+        return _refused(LIMIT, f"You already have {MOST} alerts.")
+    if now is None:
+        now = read_now(telegram_id, network, product, (metric_of(condition),))
+    if metric_of(condition) == PNL and now.position is False:
+        return _refused(NO_POSITION, f"You have no open {_coin(name)} position.")
+    current = now.of(condition)
+    if current is not None and (current >= target if side_of(condition) == "above" else current <= target):
+        return _refused(PASSED, f"{_coin(name)} is already {side_of(condition)} this level.", current=current)
+    # An insert that fails is answered, not raised: the user typed a number and must
+    # hear what became of it. (Audit 2026-05.)
     try:
         alert_id = insert_alert({
             "user_id": telegram_id,
             "product_id": product_id,
-            "product_name": get_product_name(product_id, network=network),
-            "condition": alert_cond,
-            "target_value": target_value,
+            "product_name": name,
+            "condition": AlertCondition(condition).value,
+            "target_value": target,
         }, network=network)
-    except Exception as e:
-        logger.exception(
-            "create_alert insert failed user=%s product=%s condition=%s",
-            telegram_id, product, condition,
-        )
-        return {"success": False, "error": _loc("Database error. Please try again.")}
+    except Exception:  # noqa: BLE001
+        logger.exception("create_alert insert failed user=%s product=%s condition=%s", telegram_id, product, condition)
+        return _refused(NOT_SAVED, "Database error. Please try again.")
     if not alert_id:
-        return {"success": False, "error": _loc("Failed to create alert.")}
-
+        return _refused(NOT_SAVED, "Failed to create alert.")
     return {
         "success": True,
         "alert_id": alert_id,
-        "product": get_product_name(product_id, network=network),
+        "product": name,
         "condition": condition,
-        "target": target_value,
+        "target": target,
+        "network": network,
+        "current": current,
     }
 
 
-def get_user_alerts(telegram_id: int) -> list:
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
+def _same_level(saved, asked: float) -> bool:
+    try:
+        saved = float(saved)
+    except (TypeError, ValueError):
+        return False
+    return abs(saved - asked) <= 1e-9 * max(1.0, abs(saved), abs(asked))
+
+
+def get_user_alerts(telegram_id: int, network: Optional[str] = None) -> list:
+    """The active alerts on ``network`` (default: the one the user is on), newest first."""
+    network = network or _network_of(telegram_id)
     alerts = get_alerts_by_user(telegram_id, active_only=True, network=network)
     rows = [
         {
@@ -81,15 +185,13 @@ def get_user_alerts(telegram_id: int) -> list:
             "condition": a.get("condition"),
             "target": a.get("target_value"),
             "network": network,
-            "created_at": (a.get("created_at") or "")[:19] if a.get("created_at") else "",
+            # A timestamp from the table, not text: slicing it raised for every saved alert.
+            "created_at": str(a["created_at"])[:19] if a.get("created_at") else "",
         }
         for a in alerts
     ]
-    # Bug #2 fix: the NLP vault deposit watch lives in a *separate* table and
-    # was never surfaced here — so an enabled deposit alert showed "Stop
-    # deposit alerts" in the vault screen yet "No active alerts" in the Alert
-    # Engine. Merge an active watch in as a read-only display row (toggled off
-    # via the vault screen, not the numeric alert:del path).
+    # The NLP Vault deposit watch is kept in its own table. It is listed here as a row
+    # without a number: its own button (vault:watch:off) switches it off.
     rows.extend(_vault_deposit_watch_rows(telegram_id, network))
     return rows
 
@@ -115,14 +217,18 @@ def _vault_deposit_watch_rows(telegram_id: int, network: str) -> list:
     }]
 
 
-def delete_alert(telegram_id: int, alert_id: int) -> dict:
-    user = get_user(telegram_id)
-    network = user.network_mode.value if user else "mainnet"
+def delete_alert(telegram_id: int, alert_id: int, network: Optional[str] = None) -> dict:
+    """Remove one alert of ``network`` (default: the one the user is on). The numbers of the
+    two networks are counted apart: a caller that drew a button passes the network it drew."""
+    network = network or _network_of(telegram_id)
     alert = get_alert_by_id_and_user(alert_id, telegram_id, network=network)
     if not alert:
-        return {"success": False, "error": _loc("Alert not found.")}
+        return {"success": False, "error": "Alert not found."}
     update_alert(alert_id, is_active=False, network=network)
-    return {"success": True, "message": _loc("Alert #{alert_id} deleted.").format(alert_id=alert_id)}
+    waiting = _outbox.get((network, alert_id))
+    if waiting is not None and not waiting["sent"]:
+        _outbox.pop((network, alert_id), None)      # reached, not yet told: it is not told any more
+    return {"success": True, "message": f"Alert #{alert_id} deleted.", "network": network}
 
 
 def get_triggered_alerts(
@@ -178,18 +284,12 @@ def get_triggered_alerts(
             if not positions_by_user:
                 continue
             user_id = alert.get("user_id")
-            user_positions = positions_by_user.get(user_id, [])
-            position_pnl = None
-            for pos in user_positions:
-                pos_product = (pos.get("product_name") or "").replace("-PERP", "")
-                if pos_product == product_name:
-                    pnl = pos.get("unrealized_pnl")
-                    if pnl is not None:
-                        position_pnl = float(pnl)
-                    break
-            if position_pnl is None:
+            if user_id not in positions_by_user:
                 continue
-            current_value = position_pnl
+            pnl = position_pnl(positions_by_user[user_id], product_name)[1]
+            if pnl is None:
+                continue
+            current_value = pnl
             if cond == AlertCondition.PNL_ABOVE.value and current_value >= target:
                 should_trigger = True
             elif cond == AlertCondition.PNL_BELOW.value and current_value <= target:
@@ -232,27 +332,49 @@ _MAX_ATTEMPTS = 10
 _MAX_TIMEOUTS = 3            # a timed-out message may have arrived: do not repeat it for long
 
 
-def queue_notice(user_id: int, text: str, *, alert: tuple[str, int] | None = None) -> None:
-    """Hand over a message for ``deliver_notices``. ``alert`` = (network, alert id)."""
+def queue_notice(user_id: int, text: str, *, alert: tuple[str, int] | None = None,
+                 parse_mode: str | None = None, plain: str | None = None) -> None:
+    """Hand over a message for ``deliver_notices``. ``alert`` = (network, alert id).
+
+    ``parse_mode``: how Telegram reads ``text``; left out, it is sent as it is. ``plain``: the
+    same words without formatting, sent when Telegram cannot read the formatted ones."""
     _outbox.setdefault(alert or ("notice", next(_notice_ids)), {
         "user_id": user_id, "text": text, "alert": alert, "sent": False, "due": 0.0, "attempts": 0, "timeouts": 0,
+        "parse_mode": parse_mode, "plain": plain,
     })
 
 
+async def _send_notice(send, item: dict) -> None:
+    """A notice without a parse mode is sent exactly as before: ``send(chat_id=, text=)``."""
+    from telegram.error import BadRequest
+
+    if not item.get("parse_mode"):
+        await send(chat_id=item["user_id"], text=item["text"])
+        return
+    try:
+        await send(chat_id=item["user_id"], text=item["text"], parse_mode=item["parse_mode"])
+    except BadRequest as exc:
+        if "can't parse entities" not in str(exc).lower() or not item.get("plain"):
+            raise
+        logger.error("Telegram could not read a notice: %s", exc)
+        await send(chat_id=item["user_id"], text=item["plain"])
+
+
 async def deliver_notices(send) -> None:
-    """Send what is due with ``send(chat_id=, text=)``. Never waits out a flood limit and
-    works for a few seconds at most: the next stop-loss scan runs after it."""
+    """Send what is due with ``send(chat_id=, text=)``, and ``parse_mode=`` for a notice that
+    has one. Never waits out a flood limit and works for a few seconds at most: the next
+    stop-loss scan runs after it."""
     from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TimedOut
 
     started = time.monotonic()
     for key, item in list(_outbox.items()):
         if time.monotonic() - started > _DELIVERY_PASS_SECONDS:
             return
-        if item["due"] > _now():
+        if item["due"] > _now() or key not in _outbox:      # removed meanwhile: its alert was deleted
             continue
         if not item["sent"]:
             try:
-                await send(chat_id=item["user_id"], text=item["text"])
+                await _send_notice(send, item)
                 item["sent"] = True
             except RetryAfter as exc:
                 wait = exc.retry_after

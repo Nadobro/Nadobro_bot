@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from src.nadobro.screens import bots, daily, kit, market_maker, portfolio, results, start, trade
+from src.nadobro.screens import alerts, bots, daily, kit, market_maker, portfolio, results, start, trade
 
 ROOT = Path(__file__).resolve().parents[2] / "src/nadobro"
-AREAS = (bots, daily, kit, market_maker, portfolio, results, start, trade)
+AREAS = (alerts, bots, daily, kit, market_maker, portfolio, results, start, trade)
 
 
 def _strings(module) -> set[str]:

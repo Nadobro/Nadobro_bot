@@ -31,7 +31,7 @@ HANDLER_MODULES = [
     "src/nadobro/handlers/portfolio_handler.py",
     "src/nadobro/handlers/taps/account.py",
     "src/nadobro/handlers/taps/start.py",
-    "src/nadobro/handlers/alerts_handler.py",
+    "src/nadobro/handlers/taps/alerts.py",
     "src/nadobro/handlers/desk_handler.py",
 ]
 

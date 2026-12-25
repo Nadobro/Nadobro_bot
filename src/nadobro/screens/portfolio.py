@@ -543,7 +543,7 @@ def more(*, network: str, address: Optional[str], price_limit: Optional[Number],
         keyboard(
             [] if address else [button("Connect my Nado account", WALLET, BLUE)],
             [button("Wallet", WALLET) if address else None,
-             button("Alerts: {count}", "alert:menu", count=kit.loading() if alerts is None else alerts)],
+             button("Alerts: {count}", kit.ALERTS, count=kit.loading() if alerts is None else alerts)],
             [button("Vault", "vault:home"), button("Invite friends", "refer:view")],
             [button("Network: {network}", "home:mode", network=kit.network_name(network)),
              button("Language: {language}", "settings:language_menu",

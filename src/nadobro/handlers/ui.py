@@ -263,7 +263,7 @@ def toast_for(data: str) -> str | None:
         return "Switching network…"
     if data in ("refer:claim", "refer:autogen"):
         return "Claiming your code…"
-    if pre("alert:del:"):
+    if pre("x:alerts:del:"):
         return "Deleting alert…"
 
     # --- refreshes ---
@@ -283,7 +283,7 @@ def toast_for(data: str) -> str | None:
         return "Loading points…"
     if data == "refer:view":
         return "Loading referrals…"
-    if data == "alert:menu":
+    if data in ("alert:menu", "x:alerts:list"):
         return "Loading alerts…"
     if data == "settings:view":
         return "Loading settings…"
