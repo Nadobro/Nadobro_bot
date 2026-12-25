@@ -108,12 +108,13 @@ def plan(mode: str, conf: Mapping, market: Market) -> Plan:
 
 
 def most_orders(record: MarketMaker, market: Market) -> int:
-    """The largest number of orders this setup really places, each large enough for Nado."""
-    for count in range(int(LIMITS["orders"][1]), 1, -1):
+    """The largest number of orders this setup really places, each large enough for Nado.
+    0 when not even one is."""
+    for count in range(int(LIMITS["orders"][1]), 0, -1):
         what = plan(record.mode, engine_settings(replace(record, orders=count)), market)
         if what.count == count and what.order_size >= market.min_order * (1 - 1e-9):
             return count
-    return 1
+    return 0
 
 
 def deployed_margin(conf: Mapping) -> float:

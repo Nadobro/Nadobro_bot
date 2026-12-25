@@ -335,6 +335,28 @@ def test_reverse_grid_shows_that_it_runs_twelve_of_twenty(app):
         assert "each way, the most here. You set 20" in app.text, data
 
 
+def test_a_number_of_orders_that_makes_each_too_small_is_said_and_leads_to_a_start(app):
+    app.save(mode="rgrid", margin=100, orders=20)       # twelve of $41.67, and Nado takes none below $100
+    for data in ("x:mm:orders", "x:mm:adv"):
+        app.tap(data)
+        assert "each way, too small. Nado takes $100 or more" in app.text and "the most here" not in app.text
+    assert app.review() is None and "is too little for BTC" in app.text
+    app.tap(app.buttons["Orders: 20"])
+    app.tap(app.buttons["4"])
+    assert app.review() and app.record.orders == 4
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_margin_for_no_order_and_for_one(app, mode):
+    app.save(mode=mode, margin=19)
+    app.tap("x:mm:orders:1")
+    assert "Your margin is too small for one order." in app.text and app.record.orders == 0
+    app.save(margin=25)
+    assert "enough for one order only" in app.tap("x:mm:orders")
+    app.tap(app.buttons["1"])
+    assert app.record.orders == 1 and app.review()
+
+
 @pytest.mark.parametrize("page", ["stop", "profit"])
 def test_a_running_market_maker_follows_the_change_and_the_page_says_so(app, page):
     note = "applies to your running Market Maker at once"

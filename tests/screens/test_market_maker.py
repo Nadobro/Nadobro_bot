@@ -256,7 +256,29 @@ def test_the_number_of_orders():
     assert buttons_of(chosen) == ["Auto", "2|✓ 4|6|8", "10|12", "Back"]
     assert text_of(mm.order_count(SETUP, most=None)).endswith("Tap one, or type a number.")
     one = mm.order_count(SETUP, most=1)
-    assert text_of(one).endswith("Your margin is enough for one order only.") and buttons_of(one) == ["✓ Auto", "Back"]
+    assert text_of(one).endswith("Your margin is enough for one order only.") and buttons_of(one) == ["✓ Auto", "1", "Back"]
+    assert actions(one)["1"] == "x:mm:orders:1"
+
+
+@pytest.mark.parametrize("s, line", [
+    (replace(REVERSE, count=12, order_size=41.67, count_chosen=20), "|Orders  **12** of $41.67 each way, too small. Nado takes $100 or more"),
+    (replace(REVERSE, count=4, order_size=31.25), "|Orders  **4** of $31.25 each way, too small. Nado takes $100 or more"),
+    (replace(SETUP, count=1, order_size=50), "|Orders  **1** of $50, too small. Nado takes $100 or more"),
+])
+def test_orders_that_nado_refuses_are_never_shown_as_running(s, line):
+    s = replace(s, smallest_order=100)
+    for screen in (mm.order_count(s, most=0), advanced(s)):
+        assert line in text_of(screen)
+    page = mm.order_count(s, most=0)
+    assert text_of(page).endswith("Your margin is too small for one order. Raise the margin or the leverage first.")
+    assert buttons_of(page) in (["✓ Auto", "Back"], ["Auto", "Back"])
+    assert "too small" not in text_of(advanced(replace(s, order_size=100)))
+
+
+def test_a_refused_margin_leads_to_the_number_of_orders_that_was_chosen():
+    assert buttons_of(mm.refuse_small_margin(SETUP, smallest=120))[1] == "Leverage: 5x|Back"
+    chosen = mm.refuse_small_margin(replace(SETUP, count_chosen=20), smallest=120)
+    assert buttons_of(chosen)[1:] == ["Leverage: 5x|Orders: 20", "Back"] and actions(chosen)["Orders: 20"] == "x:mm:orders"
 
 
 def test_more_orders_than_the_mode_runs_are_never_shown_as_running():
@@ -455,6 +477,9 @@ EVERY = {
                            ["12", "$40.25", "20"]),
     "order_count dynamic": (lambda: mm.order_count(replace(DYNAMIC, trend_waits=True), most=None), ["4", "$125"]),
     "order_count one": (lambda: mm.order_count(SETUP, most=1), ["$250"]),
+    "order_count too small": (lambda: mm.order_count(replace(SETUP, order_size=50, smallest_order=100), most=0), ["$50", "$100"]),
+    "order_count too small each way": (lambda: mm.order_count(replace(REVERSE, order_size=50, smallest_order=100), most=0),
+                                       ["$50", "$100"]),
     "stop_loss running": (lambda: mm.stop_loss(FULL, running=True), ["4%"]),
     "take_profit running": (lambda: mm.take_profit(FULL, running=True), ["100%"]),
     "order_gap": (lambda: mm.order_gap(FULL, smallest=0.15), ["0.3%", "0.15%", "2%"]),

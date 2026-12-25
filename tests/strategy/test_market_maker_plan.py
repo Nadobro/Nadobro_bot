@@ -169,5 +169,6 @@ def test_every_number_of_orders_that_is_offered_runs_as_chosen(mode, margin, sto
 def test_the_money_and_not_a_fixed_number_limits_the_orders():
     assert most_orders(SETUP, BTC) == 5         # $500 in orders of $100 or more
     assert most_orders(replace(SETUP, margin=20), BTC) == 1
+    assert most_orders(replace(SETUP, margin=19), BTC) == 0      # $95: not even one
     assert most_orders(replace(SETUP, margin=5000), BTC) == 20
     assert most_orders(replace(SETUP, margin=5000, stop_pct=80, mode="rgrid"), BTC) == 12
