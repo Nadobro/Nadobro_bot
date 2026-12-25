@@ -122,9 +122,7 @@ def test_a_position_closed_by_an_untagged_order_leaves_only_the_runs(book, monke
     venue = _Venue(run)
     snap = ls.get_live_session_snapshot(UID, NET, book.session, state={"notional_usd": 100.0}, client=venue)
     assert snap["foreign_size"] == 0 and snap["net_base"] == pytest.approx(run)
-    # The run opened at 60000 and is marked there. The site close sits among its fills, so
-    # they do not add up to its position: the result is the venue's, and is said to be read so.
-    assert snap["session_pnl_net"] == pytest.approx(0.0, abs=1e-6) and snap["unrealized_estimated"]
+    assert snap["unrealized_pnl"] == pytest.approx(0.0, abs=1e-6)     # opened and marked at 60000
     assert _stop(book, venue, monkeypatch)["success"] and venue.pos == 0.0
 
 

@@ -29,7 +29,9 @@ used only when the fills do not add up (a fill not recorded yet):
   balance on the market: entry cost, fees, settled funding, and PnL already realized
   that the venue has not moved out of it yet, also from before the run. What part is
   which cannot be read from the venue. So the lower of it and of what the recorded
-  fills say is used, and ``unrealized_estimated`` says so.
+  fills say is used, and ``unrealized_estimated`` says so;
+* a position smaller than the recorded fills (or none) has a close that is not recorded
+  yet, and what that booked is unknown: also the lower of the two, and said.
 
 * ``unrealized_pnl`` — the run's part of the position, price-only (see above).
 * ``realized_pnl`` — replayed from this run's fills at the real match price
@@ -750,6 +752,14 @@ def get_live_session_snapshot(
         unrealized_estimated = True
         logger.warning(
             "unrealized PnL estimated session=%s: venue size %s, own fills %s", session_id, run_size, own_base)
+    elif (
+        own_base * (own_base - run_size) > 0 and not _same_base(run_size, own_base)
+        and _session_strategy(session, state) in SINGLE_PERP_STRATEGIES
+    ):
+        # The venue holds less than the run's fills say: a close is not recorded yet, and
+        # what it booked is in neither figure. At the mark the fills still show it.
+        unrealized = unrealized if by_fills is None else min(unrealized, by_fills)
+        unrealized_estimated = True
 
     session_pnl = realized + unrealized - funding_paid
     margin = _resolve_margin(state, session)

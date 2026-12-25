@@ -43,7 +43,8 @@ class Run:
 
     def ends_at(self, result: float, *, fees=0.0, realized=0.0) -> str | None:
         """Why one pass ends the run whose result, closing fee included, is ``result``."""
-        self.metrics.update(fees=fees, realized_pnl=realized)
+        lots = {2: (self.base, self.base * ENTRY)} if self.rig.venue.pos else {}
+        self.metrics.update(fees=fees, realized_pnl=realized, own_lots=lots)
         # result = realized + base * (mid - entry) - fees - base * mid * fee rate
         if self.rig.venue.pos:
             self.rig.venue.mid = (result - realized + fees + self.base * ENTRY) / (self.base * (1 - FEE_RATE))

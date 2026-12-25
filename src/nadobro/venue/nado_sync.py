@@ -1529,7 +1529,7 @@ def _write_matches(
             session_id = _resolve_session_by_window(
                 user_id, network, product_id, _timestamp_or_now(match.get("timestamp")), subaccount=subaccount,
             )
-            if session_id is not None and _closes_what_others_hold(
+            if session_id is not None and not _routed_by_the_bot(match, network) and _closes_what_others_hold(
                 session_id, user_id, network, product_id, base_amount, _timestamp_or_now(match.get("timestamp")),
             ):
                 session_id = None
@@ -1873,6 +1873,14 @@ def _store_fill(sql: str, params: tuple) -> bool:
             raise
         logger.warning("fill not stored, a unique index already holds it: %s", exc)
         return False
+
+
+def _routed_by_the_bot(match: dict[str, Any], network: str) -> bool:
+    """Whether the order itself carries our builder id: the bot placed it, tag or no tag."""
+    from src.nadobro.quant.user_analytics import our_builder_id
+
+    ours = our_builder_id(network)
+    return ours is not None and _builder_id_of(match) == ours
 
 
 def _closes_what_others_hold(

@@ -64,8 +64,9 @@ class Run:
         monkeypatch.setattr(bot_runtime, "_runtime_loop", None)
         monkeypatch.setattr(engine_runtime, "note_run_venue_position", lambda *_a: None)
 
-    def fill(self, base, price, fee, *, minutes=270, owner="run", known=True):
-        """A fill on the venue; ``known=False``: the bot has not recorded it yet."""
+    def fill(self, base, price, fee, *, minutes=270, owner="run", known=True, builder=None):
+        """A fill on the venue; ``known=False``: the bot has not recorded it yet;
+        ``owner=None``: of an order the bot has no tag for."""
         from src.nadobro.venue import nado_sync
 
         self.venue.pos += base
@@ -75,14 +76,15 @@ class Run:
         self.seq += 1
         digest = f"0xresult{self.seq}"
         tag = {"source": "strategy", "strategy_session_id": self.sid} if owner == "run" else {"source": "manual"}
-        self.execute("INSERT INTO order_intents (intent_id, status, value, order_digest) VALUES (%s, 'filled', %s::jsonb, %s)",
-                     (f"t:{digest}", json.dumps({**tag, "product_id": PID}), digest))
+        if owner:
+            self.execute("INSERT INTO order_intents (intent_id, status, value, order_digest) VALUES (%s, 'filled', %s::jsonb, %s)",
+                         (f"t:{digest}", json.dumps({**tag, "product_id": PID}), digest))
         x18 = 10 ** 18
         nado_sync._write_matches(UID, NET, [{
             "submission_idx": str(990_881_000 + self.seq), "product_id": PID, "product_name": "BTC-PERP",
             "digest": digest, "base_filled": str(round(base * 1e9) * 10 ** 9),
             "quote_filled": str(round((-base * price - fee) * 1e9) * 10 ** 9), "fee": str(int(fee * x18)),
-            "timestamp": int((NOW - timedelta(minutes=minutes)).timestamp()), "isolated": False}])
+            "timestamp": int((NOW - timedelta(minutes=minutes)).timestamp()), "isolated": False, "builder_id": builder}])
 
     def funding(self, amount, *, minutes=60, charged=None):
         from src.nadobro.venue import nado_sync
@@ -272,6 +274,55 @@ def test_no_profit_is_taken_on_an_estimate(run):
     assert run.rail() is None
 
 
+@pytest.mark.parametrize("left", [SIZE, 0.0])
+@pytest.mark.parametrize("source", ("cross", "live"))
+def test_no_profit_is_taken_while_a_close_is_not_recorded(run, source, left):
+    """+$150 booked, then a lot closed at a loss that the bot has not seen yet: the size
+    left (or none) says nothing of that loss, and the run is not at +$100."""
+    run.fill(-0.2, ENTRY, 0.0, minutes=280)
+    run.fill(0.2, ENTRY - 750, 0.0, minutes=275)
+    run.fill(2 * SIZE, ENTRY, FEE)
+    run.fill(left - 2 * SIZE, ENTRY - 370, 0.0, known=False)
+    _arrange(run, source if left else "live", ENTRY - 370)      # -$59.20 on both lots
+    snap = run.snap()
+    assert snap["unrealized_estimated"] is True
+    assert snap["session_pnl_net"] == pytest.approx(150.0 - 59.2 - FEE)
+    assert run.rail() is None
+
+
+def test_a_loss_closed_but_not_recorded_yet_is_not_hidden(run):
+    run.fill(SIZE, ENTRY, FEE)
+    run.fill(-SIZE, ENTRY - 1000, FEE, known=False)
+    _arrange(run, "live", ENTRY - 1000)
+    assert run.snap()["session_pnl_net"] == pytest.approx(-83.44)
+    assert run.rail() == "sl_hit"
+
+
+# -- the user's own position on the same market ---------------------------------------
+@pytest.mark.parametrize("source", ("cross", "live"))
+@pytest.mark.parametrize("move", (1000, -1000))
+def test_closing_your_own_position_on_the_nado_site_is_not_the_runs_profit(run, source, move):
+    run.fill(SIZE, ENTRY, FEE)
+    run.fill(0.5, ENTRY, 0.0, owner="user", minutes=200)
+    run.fill(-0.3, ENTRY + 1000, 0.0, owner=None, minutes=100, builder=0)
+    run.fill(-0.2, ENTRY + 1000, 0.0, owner=None, minutes=99, builder=0)
+    _arrange(run, source, ENTRY + move)
+    snap = run.snap()
+    assert snap["net_base"] == pytest.approx(SIZE) and not snap["unrealized_estimated"]
+    assert snap["session_pnl_net"] == pytest.approx(SIZE * move - FEE)
+
+
+def test_a_close_routed_by_the_bot_stays_the_runs_when_its_tag_is_lost(run, monkeypatch):
+    """The user holds the same side, so the size alone could be a close of theirs."""
+    monkeypatch.setattr("src.nadobro.quant.user_analytics.our_builder_id", lambda *_a: 77)
+    run.fill(SIZE, ENTRY, FEE)
+    run.fill(0.5, ENTRY, 0.0, owner="user", minutes=200)
+    run.fill(-SIZE, ENTRY - 1000, FEE, owner=None, minutes=100, builder=77)
+    _arrange(run, "live", ENTRY - 1000)
+    assert run.snap()["realized_pnl"] == pytest.approx(-80.0)
+    assert run.rail() == "sl_hit"
+
+
 # -- MARGIN-10 ------------------------------------------------------------------------
 def test_a_payment_is_in_the_result_as_soon_as_it_is_stored(run):
     run.fill(SIZE, ENTRY, FEE)
@@ -307,6 +358,16 @@ def test_a_payment_whose_share_is_unknown_is_kept_and_logged(run, caplog):
     assert run.session()["total_funding_paid"] == pytest.approx(3.0)
     assert "funding share unknown" in caplog.text
     run.funding(-3.0, charged=-5.0, minutes=30)         # money received is not credited
+    assert run.session()["total_funding_paid"] == pytest.approx(3.0)
+
+
+def test_a_payment_on_more_than_the_run_holds_is_not_taken_for_its_own(run, caplog):
+    """Nobody else's fill is known, but the venue charged a far larger position."""
+    run.fill(SIZE, ENTRY, 0.0)
+    run.funding(3.0, charged=5.0)
+    assert run.session()["total_funding_paid"] == pytest.approx(3.0)
+    assert "funding share unknown" in caplog.text
+    run.funding(-30.0, charged=5.0, minutes=30)
     assert run.session()["total_funding_paid"] == pytest.approx(3.0)
 
 
