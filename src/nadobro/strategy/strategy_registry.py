@@ -355,9 +355,11 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         # v3 ping-pong is timer-driven (requote/cross deadlines) — 5s ticks
         # via the fast-cadence set; the old 10s doubled every reaction lag.
         "interval_seconds": 5,
-        "tp_pct": 1.0,
-        # Session stop: cumulative realized PnL NET OF FEES reaching -5% of
-        # margin (-$5 on $100) stops the bot and flattens. Every taker round
+        # No take profit unless the user sets one: a Volume run works toward its
+        # volume target.
+        "tp_pct": 0.0,
+        # Session stop: a net result of -5% of margin (-$5 on $100, held coins
+        # and fees included) stops the bot and flattens. Every taker round
         # trip costs spread + both legs' fees by construction, so this is the
         # binding limit on how much volume a run completes.
         "sl_pct": 5.0,
@@ -510,7 +512,7 @@ RUNTIME_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "vol_rsi_short_min": 50.0,
         "vol_max_spread_bp": 12.0,
         "vol_min_edge_bp": 4.0,
-        "tp_pct": 1.0,
+        "tp_pct": 0.0,
         "sl_pct": 1.0,
     },
     "bro": {

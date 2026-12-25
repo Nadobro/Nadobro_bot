@@ -13,7 +13,7 @@ WAITS = "next start"
 
 @pytest.fixture
 def live(cards, monkeypatch):  # noqa: F811
-    state = {"running": True, "strategy": "vol", "vol_run_target_usd": 10000.0, "vol_run_sl_pct": 5.0}
+    state = {"running": True, "strategy": "vol", "vol_run_target_usd": 10000.0}
     monkeypatch.setattr(br, "_load_state", lambda *_a: dict(state))
     cards.save("vol", session_margin_usd=100.0, target_volume_usd=10000.0, sl_pct=5.0)
     cards.live = state
@@ -21,7 +21,8 @@ def live(cards, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("field,value,waits", [
-    ("sl_pct", "10", True), ("sl_pct", "2", False), ("target_volume_usd", "50000", True),
+    # The stop loss is followed live, raised or lowered (owner rule 2026-12-24).
+    ("sl_pct", "10", False), ("sl_pct", "2", False), ("tp_pct", "2", False), ("target_volume_usd", "50000", True),
     ("target_volume_usd", "5000", False), ("session_margin_usd", "500", True),
 ])
 def test_an_edit_the_volume_run_ignores_says_so(live, field, value, waits):
@@ -45,9 +46,12 @@ def test_a_delta_neutral_size_edit_during_a_run_says_so(live):
     assert WAITS in plain(live.tap("strategy:set:dn:fixed_margin_usd:500")).lower()
 
 
-@pytest.mark.parametrize("held,new,waits", [(5.0, 0, True), (0.0, 3.0, False), (None, 9.0, False), (5.0, 5.0, False)])
-def test_no_stop_is_the_loosest_stop(held, new, waits):
-    assert er.edit_waits_for_next_start("sl_pct", new, {"strategy": "vol", "sl_pct": held}) is waits
+@pytest.mark.parametrize("held,new,waits", [
+    (5000.0, 9000, True), (5000.0, 5000, False), (5000.0, 100, False), (None, 9000, False)])
+def test_only_a_larger_volume_target_waits(held, new, waits):
+    run = {"strategy": "vol", "target_volume_usd": held}
+    assert er.edit_waits_for_next_start("target_volume_usd", new, run) is waits
+    assert er.edit_waits_for_next_start("sl_pct", new, run) is False
 
 
 @pytest.mark.parametrize("strategy", ["grid", "dgrid"])

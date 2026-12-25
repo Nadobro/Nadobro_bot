@@ -31,7 +31,7 @@ def test_mid_takes_the_zero_its_prompt_offers(cards, field, label):
 
 
 @pytest.mark.parametrize("sid,field,text", [
-    ("mid", "sl_pct", "0.01"), ("mid", "tp_pct", "-1"), ("grid", "sl_pct", "0"), ("vol", "tp_pct", "0"),
+    ("mid", "sl_pct", "0.01"), ("mid", "tp_pct", "-1"), ("grid", "sl_pct", "0"), ("vol", "sl_pct", "0"),
     ("rgrid", "rgrid_stop_loss_pct", "0"),
 ])
 def test_nothing_else_opened_up(cards, sid, field, text):

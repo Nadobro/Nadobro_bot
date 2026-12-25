@@ -564,6 +564,33 @@ def _session_strategy(session: dict, state: Optional[dict]) -> str:
     return str(session.get("strategy") or (state or {}).get("strategy") or "").lower()
 
 
+def _spot_run_position(session: dict, state: Optional[dict], network: str, metrics: dict, client) -> dict:
+    """What a Volume run holds, in the shape of ``_venue_position``. Its coins are spot, so
+    no position on the venue shows them and the wallet also holds the user's own: the size
+    and the cost come from the run's own fills, the value from the best bid."""
+    base = _f(metrics.get("net_base"))
+    flat = {"size_signed": 0.0, "upnl": 0.0, "mark": 0.0}
+    if base <= 1e-9:
+        return flat
+    if client is None:
+        return {**flat, "unknown": True}
+    from src.nadobro.config import get_spot_product_id, normalize_volume_spot_symbol
+
+    product = str(session.get("product_name") or (state or {}).get("product") or "")
+    try:
+        pid = get_spot_product_id(normalize_volume_spot_symbol(product), network=network)
+        price = client.get_market_price(int(pid)) or {}
+    except Exception:  # noqa: BLE001 - no price is unknown, not a run without a loss
+        logger.warning("spot bid unreadable session=%s", session.get("id"), exc_info=True)
+        price = {}
+    bid = _f(price.get("bid"))
+    if not 0 < bid <= _f(price.get("ask")):     # no live book, or a crossed one: not a price
+        return {**flat, "unknown": True}
+    cost = _f(metrics.get("open_cost"))
+    return {"size_signed": base, "entry": cost / base, "upnl": base * bid - cost, "mark": bid,
+            "estimated": bool(price.get("stale"))}
+
+
 def _session_product_ids_for_turnover(session: dict, state: Optional[dict], network: str) -> list[int]:
     """Product ids whose venue turnover belongs to this session.
 
@@ -638,6 +665,11 @@ def get_live_session_snapshot(
     )
 
     session = session or {}
+    spot_run = _session_strategy(session, state) == "vol"
+    if spot_run:
+        # Coins pay no funding and are measured on the run's own fills alone. A perp on
+        # the row is the user's: neither what was held there before nor its funding counts.
+        session = {**session, "product_id": None, "config_snapshot": None, "total_funding_paid": 0.0}
     product_id = session.get("product_id")
     session_id = int(session.get("id") or 0)
 
@@ -651,9 +683,13 @@ def get_live_session_snapshot(
     funding_paid = _f(session.get("total_funding_paid"))
 
     # Live venue position (authoritative uPnL) + the run's starting baseline.
-    pos = _venue_position(
-        telegram_id, network, product_id, client, started_ts=_epoch(session.get("started_at")),
-    )
+    if spot_run:
+        pos = _spot_run_position(session, state, network, metrics, client)
+        mark = pos["mark"]
+    else:
+        pos = _venue_position(
+            telegram_id, network, product_id, client, started_ts=_epoch(session.get("started_at")),
+        )
     total_size = _f(pos.get("size_signed"))
     total_upnl = _f(pos.get("upnl"))
     position_known = bool(pos.get("known", True))
@@ -772,7 +808,7 @@ def get_live_session_snapshot(
     # a net basis for the rail without changing the displayed gross PnL.
     # EXACTLY ONCE (GRIDFAM-2026-09-27-RAIL-FEE-2X): ``realized`` is replayed at
     # the real match price (the venue quote_filled is net of fee, so the replay
-    # strips fee_x18 back out — database._derive_session_realized_pnl) and
+    # strips fee_x18 back out — database._gross_realized) and
     # ``unrealized`` is price-only on every path, so ``fees`` is subtracted
     # here and nowhere else. Before the fix the replay was fee-inclusive and a
     # zero-move round trip read -2 x fees on the rail.

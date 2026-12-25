@@ -1616,21 +1616,6 @@ def _session_realized_pnl(
     return float(metrics.get("realized_pnl") or 0.0)
 
 
-def _derive_session_realized_pnl(
-    table: str,
-    where: str,
-    params: list,
-    session_id: int,
-) -> tuple[float, dict[int, tuple[float, float]]]:
-    """Replay this session's fills to realize closed legs while residual inventory
-    remains (gross of fees, see ``_gross_realized``): ``(realized, own lots)``, see
-    ``_own_lots``."""
-    rows = _session_fill_rows(table, where, params, session_id)
-    realized = _gross_realized(rows)
-    _log_session_replay_diagnostics(session_id, rows, realized)
-    return realized, _own_lots(rows, realized)
-
-
 def _own_lots(rows: list[dict], realized: float) -> dict[int, tuple[float, float]]:
     """What a run's own fills leave open: ``{product_id: (signed base, entry cost)}`` at
     their match prices, so its PnL is ``base * mark - cost`` with no fee and no funding
@@ -1701,6 +1686,14 @@ def _gross_realized(rows: list[dict]) -> float:
     from src.nadobro.quant.portfolio_calculator import realized_pnl_windows_from_rows
 
     return float(realized_pnl_windows_from_rows(rows, gross_of_fees=True).get("total_pnl") or 0)
+
+
+def _gross_cash_spent(rows: list[dict]) -> float:
+    """Bought minus sold, at the match prices (see ``_gross_realized``)."""
+    from src.nadobro.quant.portfolio_calculator import _fill_signed_base_price_ts
+
+    fills = (_fill_signed_base_price_ts(r, gross_of_fees=True) for r in rows)
+    return float(sum(f[1] * f[2] for f in fills if f))
 
 
 # How far a fill's recorded time may sit from the venue read that first showed it:
@@ -1815,7 +1808,10 @@ def get_session_live_metrics(
     account-wide query.
 
     A row that holds figures nobody could work out carries ``unreadable: True``, and a
-    failed read is ``{}``: neither is a run without a loss."""
+    failed read is ``{}``: neither is a run without a loss.
+
+    ``net_base`` is what the run still holds and ``open_cost`` what that cost it, before
+    fees: valued at a price p the open part is worth ``net_base * p - open_cost``."""
     table = "trades_testnet" if str(network).lower() == "testnet" else "trades_mainnet"
     if user_id is None:
         user_id = _resolve_session_user_id(session_id)
@@ -1880,9 +1876,13 @@ def get_session_live_metrics(
     # residual inventory; open-only buys/sells still realize 0. If the replay read
     # fails, keep the previous safe flat-only fallback rather than surfacing raw
     # cash spent as realized PnL; with a position open the figure is then unknown.
-    unreadable, own_lots = False, {}
+    unreadable, open_cost, own_lots = False, 0.0, {}
     try:
-        realized, own_lots = _derive_session_realized_pnl(table, where, params, int(session_id))
+        rows = _session_fill_rows(table, where, params, int(session_id))
+        realized = _gross_realized(rows)
+        _log_session_replay_diagnostics(session_id, rows, realized)
+        own_lots = _own_lots(rows, realized)
+        open_cost = 0.0 if is_flat else _gross_cash_spent(rows) + realized
     except Exception:
         realized, unreadable = (float(row.get("signed_cash") or 0) if is_flat else 0.0), not is_flat
     return {
@@ -1891,6 +1891,7 @@ def get_session_live_metrics(
         "volume": float(row.get("volume") or 0),
         "fees": float(row.get("fees") or 0),
         "net_base": net_base,
+        "open_cost": open_cost,
         "signed_cash": float(row.get("signed_cash") or 0),
         "realized_pnl": realized,
         "last_fill_ts": float(row.get("last_fill_ts") or 0),

@@ -329,6 +329,7 @@ def _merge_vol_order_counters(state: dict, result: dict) -> None:
         # cycle_gap fell through to the legacy sizer and could market-sell the
         # user's OWN pre-existing spot. Merge it so the guard actually engages.
         "vol_open_base",
+        "vol_exit_since",
         "vol_last_order_digest",
         "vol_last_order_kind",
     ):
@@ -1172,7 +1173,8 @@ def _capture_position_baseline(telegram_id: int, network: str, product_id) -> di
 def _create_session(telegram_id: int, strategy: str, product: str, network: str, state: dict) -> int | None:
     """Create a strategy_sessions row and return the session_id."""
     try:
-        product_id = get_product_id(product, network=network) if product != "MULTI" else None
+        # A Volume run trades coins: a perp of the same name is the user's, not the run's.
+        product_id = get_product_id(product, network=network) if product != "MULTI" and strategy != "vol" else None
         # The maker strategies start only when the start guard has just read the
         # VENUE flat, so they have no baseline. The synced positions table can
         # still show the position the user closed a moment ago; frozen in as a
@@ -4406,6 +4408,50 @@ def _liq_proximity_tripped(strategy: str, snap: dict) -> bool:
         return False
 
 
+async def _report_session_stop(
+    telegram_id: int, network: str, strategy: str, market: str, reason: str,
+    pnl: float, pct: float, close_res: dict,
+) -> None:
+    """Tell the user that a run ended on its stop loss, take profit or a protective stop."""
+    if close_res.get("success"):
+        if reason == "tp_hit":
+            _msg = ("✅ {strategy} target reached on {market} ({network}) — session TP hit "
+                    "(PnL ${pnl} / {pct}% of margin).")
+        elif reason == "overlay_drawdown":
+            _msg = ("🛑 {strategy} stopped on {market} ({network}) — overlay drawdown "
+                    "kill-switch (PnL ${pnl} / {pct}% of margin).")
+        elif reason == "liq_guard":
+            _msg = ("🛡 {strategy} protectively flattened on {market} ({network}) — approaching "
+                    "venue liquidation; closed to avoid the liquidation penalty "
+                    "(PnL ${pnl} / {pct}% of margin).")
+        else:
+            _msg = ("🛑 {strategy} stopped on {market} ({network}) — session SL hit "
+                    "(PnL ${pnl} / {pct}% of margin).")
+        await _notify(
+            telegram_id,
+            _msg,
+            strategy=_strategy_display_name(strategy), market=market, network=network,
+            pnl=f"{pnl:,.2f}", pct=f"{pct:.2f}",
+        )
+        return
+    await _notify(
+        telegram_id,
+        "⚠️ {strategy} session {kind} triggered on {market} ({network}), but cleanup "
+        "failed. Please close remaining exposure on Nado. Error: {error}",
+        strategy=_strategy_display_name(strategy),
+        kind=(
+            "TP" if reason == "tp_hit"
+            else "liquidation-protection" if reason == "liq_guard"
+            else "SL"
+        ),
+        market=market, network=network, error=close_res.get("error", "unknown"),
+    )
+
+
+def _session_sl_error(pnl: float, pct: float, margin: float) -> str:
+    return f"Stopped by session SL: PnL ${pnl:,.2f} ({pct:.2f}% of ${margin:,.2f} margin)."
+
+
 async def _evaluate_session_pnl_rail(
     telegram_id: int,
     network: str,
@@ -4502,9 +4548,8 @@ async def _evaluate_session_pnl_rail(
         return None
     # POSITION-UNKNOWN (unknownoutcomesiblings-01, -03): the position could not be read
     # or priced. That is not "flat" and not a loss, so nothing may fire on it, and the
-    # resting venue stop must stay where it is; the next pass re-reads. Vol trades spot,
-    # which never appears in the perp position read, so it is unaffected.
-    if strategy != "vol" and (snap.get("position_unknown") or snap.get("position_known") is False):
+    # resting venue stop must stay where it is; the next pass re-reads.
+    if snap.get("position_unknown") or snap.get("position_known") is False:
         logger.warning(
             "session SL/TP skipped this poll: live position unreadable user=%s network=%s strategy=%s session=%s",
             telegram_id, network, strategy, sess.get("id"),
@@ -4579,7 +4624,8 @@ async def _evaluate_session_pnl_rail(
         try:
             from src.nadobro.strategy.venue_stop import sync_session_venue_stop
             # Not off an estimate: the stop already resting was priced from a real read.
-            if not position_estimated:
+            # Not for Volume: its coins are spot, and the stop would sit on a perp.
+            if not position_estimated and strategy != "vol":
                 venue_stop_changed = await sync_session_venue_stop(client, snap, sl_pct, state)
         except Exception:  # noqa: BLE001 - backstop must never break the rail
             logger.debug("venue stop sync failed", exc_info=True)
@@ -4618,53 +4664,35 @@ async def _evaluate_session_pnl_rail(
             f"${float(snap.get('margin') or 0.0):,.2f} margin)."
         )
     else:
-        state["last_error"] = (
-            f"Stopped by session SL: PnL ${pnl:,.2f} ({pct:.2f}% of "
-            f"${float(snap.get('margin') or 0.0):,.2f} margin)."
-        )
+        state["last_error"] = _session_sl_error(pnl, pct, float(snap.get("margin") or 0.0))
     label = market_label or f"{product}-PERP"
-    strategy_label = _strategy_display_name(strategy)
 
     async def _report(close_res: dict) -> None:
-        if close_res.get("success"):
-            if reason == "tp_hit":
-                _msg = ("✅ {strategy} target reached on {market} ({network}) — session TP hit "
-                        "(PnL ${pnl} / {pct}% of margin).")
-            elif reason == "overlay_drawdown":
-                _msg = ("🛑 {strategy} stopped on {market} ({network}) — overlay drawdown "
-                        "kill-switch (PnL ${pnl} / {pct}% of margin).")
-            elif reason == "liq_guard":
-                _msg = ("🛡 {strategy} protectively flattened on {market} ({network}) — approaching "
-                        "venue liquidation; closed to avoid the liquidation penalty "
-                        "(PnL ${pnl} / {pct}% of margin).")
-            else:
-                _msg = ("🛑 {strategy} stopped on {market} ({network}) — session SL hit "
-                        "(PnL ${pnl} / {pct}% of margin).")
-            await _notify(
-                telegram_id,
-                _msg,
-                strategy=strategy_label, market=label, network=network,
-                pnl=f"{pnl:,.2f}", pct=f"{pct:.2f}",
-            )
-            return
-        await _notify(
-            telegram_id,
-            "⚠️ {strategy} session {kind} triggered on {market} ({network}), but cleanup "
-            "failed. Please close remaining exposure on Nado. Error: {error}",
-            strategy=strategy_label,
-            kind=(
-                "TP" if reason == "tp_hit"
-                else "liquidation-protection" if reason == "liq_guard"
-                else "SL"
-            ),
-            market=label, network=network, error=close_res.get("error", "unknown"),
-        )
+        await _report_session_stop(telegram_id, network, strategy, label, reason, pnl, pct, close_res)
 
     await _stop_session(
         telegram_id, network, state, strategy, reason=reason, client=client,
         close=close_coro, report=_report,
     )
     return True, None
+
+
+# How long the Volume controller may take to sell on a stop loss or take profit before the
+# session rail does it.
+_VOL_EXIT_SECONDS = 60.0
+
+
+async def _evaluate_vol_rail(telegram_id: int, network: str, state: dict, product: str, client):
+    """The session SL/TP of a Volume run. What it sells is sized from the recorded fills
+    the result was judged on: ``state`` misses a buy that filled since the last cycle."""
+    return await _evaluate_session_pnl_rail(
+        telegram_id, network, state, "vol", product,
+        client=client,
+        close_coro=lambda: run_blocking(
+            cleanup_strategy_positions, telegram_id, network,
+            {**state, "vol_size_from_fills": bool(state.get("strategy_session_id"))}),
+        market_label=_market_label_for_strategy("vol", product, state),
+    )
 
 
 async def _run_sltp_safety_rails(
@@ -4686,12 +4714,7 @@ async def _run_sltp_safety_rails(
         # misread it (see the DN note in _run_cycle). Nothing to enforce here.
         return True, _SAFETY_NOOP
     if strategy == "vol":
-        rail = await _evaluate_session_pnl_rail(
-            telegram_id, network, state, strategy, product,
-            client=client,
-            close_coro=lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state),
-            market_label=_market_label_for_strategy(strategy, product, state),
-        )
+        rail = await _evaluate_vol_rail(telegram_id, network, state, product, client)
         return rail if rail is not None else (True, _SAFETY_NOOP)
     if strategy in ("grid", "rgrid", "dgrid", "mid"):
         dur_rail = await _evaluate_mm_duration_rail(
@@ -5389,15 +5412,13 @@ async def _run_cycle(
         # base sitting in the user's wallet. Merging is idempotent, and the
         # merge below still runs for the non-rail path.
         _merge_vol_order_counters(state, result)
-        # Volume strategy session SL/TP on live Nado PnL (% of margin). Replaces
-        # the dead ``result.get("done") + stop_reason`` branch — run_engine_cycle
-        # never sets those, so the vol session stop never fired either.
-        rail = await _evaluate_session_pnl_rail(
-            telegram_id, network, state, strategy, product,
-            client=client,
-            close_coro=lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state),
-            market_label=_market_label_for_strategy(strategy, product, state),
-        )
+        # The controller judges the same SL and TP and sells what it holds itself: let it
+        # finish. The rail takes over an exit that does not get done, and judges every
+        # cycle in which the controller found nothing or did not tick.
+        exiting = time.time() - float(state.get("vol_exit_since") or 0.0) < _VOL_EXIT_SECONDS
+        done = isinstance(result, dict) and result.get("done")
+        rail = None if exiting or done else await _evaluate_vol_rail(
+            telegram_id, network, state, product, client)
         if rail is not None:
             return rail
     # DN deliberately has NO price-move session SL/TP rail. The shared
@@ -5420,6 +5441,9 @@ async def _run_cycle(
     # would sit "running" forever (the old idle-in-'done'-phase bug).
     if isinstance(result, dict) and result.get("done"):
         reason = str(result.get("stop_reason") or "completed")
+        # The controller's names for the user's two numbers; everything stored and shown
+        # uses the names of the shared rail.
+        reason = {"session_loss_limit": "sl_hit", "take_profit": "tp_hit"}.get(reason, reason)
         # VOL-DONE-NO-SWEEP (self-review 2026-07-31): the controller can
         # self-complete while STILL HOLDING base — _complete("unsold_inventory")
         # means exactly that. This branch finalized the session and tore the
@@ -5433,8 +5457,17 @@ async def _run_cycle(
         state["last_action"] = "engine_completed"
         market_label = _market_label_for_strategy(strategy, product, state)
         vol_usd = result.get("session_volume_usd")
+        margin = _run_margin(state) or 0.0
+        pnl = float(result.get("vol_result_usd") or 0.0)
+        pct = pnl / margin * 100.0 if margin > 0 else 0.0
+        if reason == "sl_hit":
+            state["last_error"] = _session_sl_error(pnl, pct, margin)
 
         async def _report_done(close_res: dict) -> None:
+            if reason in ("sl_hit", "tp_hit"):
+                await _report_session_stop(
+                    telegram_id, network, strategy, market_label, reason, pnl, pct, close_res)
+                return
             fmt = dict(
                 strategy=_strategy_display_name(strategy), market=market_label,
                 network=network, reason=reason.replace("_", " "),

@@ -2873,16 +2873,18 @@ def test_a_ladder_card_names_the_spread_key_its_engine_reads():
         assert _ladder_spread_text(strategy, conf) == "60.0 bp", strategy
 
 
-def test_only_mid_turns_a_stop_off_with_a_typed_or_tapped_zero():
+def test_only_mid_and_a_volume_take_profit_turn_off_with_a_typed_or_tapped_zero():
     """config-mid-typed-zero-sltp-rejected: the prompt offered 0, the typed path
-    refused it. Exactly 0 on Mid is "off"; everything else keeps its minimum."""
+    refused it. Exactly 0 on Mid is "off", and on Volume's take profit, where none is the
+    default; everything else keeps its minimum. A Volume run always has a stop loss."""
     _needs_the_handlers()
     from src.nadobro.handlers.strategy_handler import _zero_turns_it_off
 
     for field in ("sl_pct", "tp_pct"):
         assert _zero_turns_it_off("mid", field, 0.0)
         assert not _zero_turns_it_off("mid", field, 0.01)
-        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn", "vol"))
+        assert not any(_zero_turns_it_off(s, field, 0.0) for s in ("grid", "rgrid", "dgrid", "dn"))
+    assert _zero_turns_it_off("vol", "tp_pct", 0.0) and not _zero_turns_it_off("vol", "sl_pct", 0.0)
     assert not _zero_turns_it_off("mid", "notional_usd", 0.0)
     assert effective_sl_tp_pct("mid", {"sl_pct": 0.0, "tp_pct": 0.0}) == (0.0, 0.0)
 
@@ -3116,14 +3118,15 @@ def test_a_hedge_never_opens_over_an_account_it_could_not_read():
 
 
 def test_an_edit_never_loosens_a_running_volume_stop():
-    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to a target and a
-    stop. An edit during the run may tighten them, never loosen them, and what the run
-    uses is what /status reads. Behaviour: tests/strategy/test_mm_run_continuity.py."""
+    """config-vol-dn-midrun-edits-ignored: the fee card is a consent to the fees of a
+    volume target, so an edit during the run may lower it, never raise it. The stop loss
+    is the user's own number at any time, higher or lower (owner rule 2026-12-24), and
+    no edit but the user's moves it. Behaviour: tests/strategy/test_mm_run_continuity.py."""
     from src.nadobro.strategy import engine_runtime as er
 
     state = {"target_volume_usd": 10_000.0, "sl_pct": 5.0}
     er._hold_vol_run_terms(state)
-    for sl, target, want in ((10.0, 100_000.0, (5.0, 10_000.0)), (0.0, 0.0, (5.0, 0.0)),
+    for sl, target, want in ((10.0, 100_000.0, (10.0, 10_000.0)), (10.0, 0.0, (10.0, 0.0)),
                              (2.0, 2_000.0, (2.0, 2_000.0)), (5.0, 10_000.0, (5.0, 10_000.0))):
         state.update(sl_pct=sl, target_volume_usd=target)      # the per-cycle settings merge
         er._hold_vol_run_terms(state)

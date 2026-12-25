@@ -158,8 +158,8 @@ def test_a_volume_run_takes_a_tighter_target_and_stop_at_once(engine):
         await engine.cycle(state)
         assert engine.controller("vol") is c
         assert (c.target_volume_usd, c.session_loss_limit_usd) == (2_000, 2)
-        # Back up again, but never past what the run was started with.
-        state.update(target_volume_usd=10_000.0, sl_pct=5.0)
+        # Back up again: the target no further than what the run was started with.
+        state.update(target_volume_usd=20_000.0, sl_pct=5.0)
         await engine.cycle(state)
         assert (c.target_volume_usd, c.session_loss_limit_usd) == (10_000, 5)
     asyncio.run(go())
@@ -167,8 +167,9 @@ def test_a_volume_run_takes_a_tighter_target_and_stop_at_once(engine):
 
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_a_volume_run_never_exceeds_the_terms_the_user_agreed_to(engine, rebuild):
-    """The start card quotes fees for a margin, a target and a stop. A looser edit
-    waits for the next run, a rebuild included, and /status shows what runs."""
+    """The start card quotes fees for a margin and a volume target. A larger target waits
+    for the next run, a rebuild included, and /status shows what runs. The stop loss is
+    the user's at any time: raised or lowered, the live run follows (owner rule)."""
     async def go():
         state = _vol()
         await engine.cycle(state)
@@ -177,11 +178,33 @@ def test_a_volume_run_never_exceeds_the_terms_the_user_agreed_to(engine, rebuild
             await engine.er.RUNTIME.stop(UID, NET, "vol")
         await engine.cycle(state)
         c = engine.controller("vol")
-        assert (c.target_volume_usd, c.session_loss_limit_usd) == (10_000, 5)
-        assert (state["target_volume_usd"], state["sl_pct"]) == (10_000, 5)
-        state["sl_pct"] = 0.0                                    # "off" is looser still
+        assert (c.target_volume_usd, c.session_loss_limit_usd) == (10_000, 10)
+        assert (state["target_volume_usd"], state["sl_pct"]) == (10_000, 10)
+        state["sl_pct"] = 3.0
         await engine.cycle(state)
-        assert c.session_loss_limit_usd == 5
+        assert c.session_loss_limit_usd == 3
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("result, reason", [("-8", "session_loss_limit"), ("40", "take_profit")])
+def test_a_volume_run_follows_a_raise_and_a_cut_of_stop_and_target(engine, result, reason):
+    """$200 run: the live controller is held to the user's latest two numbers, in dollars
+    of the margin it started with, and ends on them."""
+    async def go():
+        state = _vol(session_margin_usd=200.0, tp_pct=50.0)
+        await engine.cycle(state)
+        c = engine.controller("vol")
+        assert (c.session_loss_limit_usd, c.profit_target_usd) == (10, 100)
+        for sl, tp, pnl in ((10.0, 80.0, -15), (10.0, 80.0, 120), (20.0, 200.0, 399), (5.0, 0.0, 5_000)):
+            state.update(sl_pct=sl, tp_pct=tp)
+            c.session_realized_pnl_usd = Decimal(pnl)
+            await engine.cycle(state)
+            assert (c.session_loss_limit_usd, c.profit_target_usd) == (2 * sl, 2 * tp)
+            assert engine.controller("vol") is c and not c._emergency_exit_reason
+        state.update(sl_pct=4.0, tp_pct=20.0)
+        c.session_realized_pnl_usd = Decimal(result)
+        await engine.cycle(state)
+        assert c.completed and c.stop_reason == reason
     asyncio.run(go())
 
 
