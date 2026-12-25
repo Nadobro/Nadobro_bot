@@ -1,11 +1,6 @@
-"""Guard against the bug where typing `confirm` for a text trade silently
-fell through to the AI chat because in-process `context.user_data` was lost
-between the preview and the confirmation (worker restart / multi-machine).
+"""A typed close-all still knows its question after a restart: `confirm` used to fall
+through to the AI chat when `context.user_data` was lost in between.
 """
-import asyncio
-import sys
-import time
-import types
 import unittest
 from unittest.mock import patch
 
