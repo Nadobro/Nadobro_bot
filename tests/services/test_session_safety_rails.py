@@ -589,8 +589,9 @@ class LiqProximityRailTests(unittest.IsolatedAsyncioTestCase):
 
     def _near_liq_snap(self):
         # long: entry 100, liq 98 (runway 2), mark 98.4 -> 0.8 consumed (>= 0.75).
+        # The run itself is down less than the built-in 10% stop, so only the guard can fire.
         return {
-            "session_pnl": -80.0, "session_pnl_pct": -80.0, "session_pnl_pct_net": -80.0,
+            "session_pnl": -8.0, "session_pnl_pct": -8.0, "session_pnl_pct_net": -8.0,
             "margin": 100.0, "entry_price": 100.0, "mark": 98.4, "liq_price": 98.0,
             "net_base": 1.0, "leverage": 50.0,
         }

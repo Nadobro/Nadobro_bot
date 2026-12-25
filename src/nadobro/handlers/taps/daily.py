@@ -179,14 +179,14 @@ async def trades(t: Tap) -> None:
 
 def _stop_loss_page(a: Account, action: str) -> Screen:
     facts, strategy = a.facts, a.facts.strategy
-    percent, profit = effective_sl_tp_pct(strategy, facts.state)
+    percent, _profit = effective_sl_tp_pct(strategy, facts.state)
     margin = facts.state.get(account.bot_runtime.RUN_MARGIN_KEY)
     # The bot's own limit counts only while the user has no stop loss (account.stop_percent).
-    safety = OVERLAY_DRAWDOWN_CAP_PCT if not percent and profit > 0 and overlay_applies(strategy) else 0
+    safety = OVERLAY_DRAWDOWN_CAP_PCT if not percent and overlay_applies(strategy) else 0
     page = market_maker.stop_loss(market_maker.Setup(
         network=a.network, coin=facts.coin, mode=strategy, margin=margin, leverage=None, stop_pct=percent,
         safety_pct=safety, orders=None, stop_limits_orders=False, gap_pct=None, profit_pct=None, minutes=None,
-        trigger_orders=True), lowest=SL_LIMITS[0])
+        trigger_orders=True), lowest=SL_LIMITS[0], highest=SL_LIMITS[1])
     return Screen(page.text, kit.keyboard(
         [kit.pick(kit.percent(c), f"{action}:{c}", chosen=percent == c) for c in (2, 5, 10)],
         [kit.button("Turn stop loss off", f"{action}:0", chosen=not percent)] if can_be_off(strategy) else [],

@@ -371,9 +371,8 @@ def leverage(s: Setup, *, highest, choices: Sequence[int] = (1, 2, 3, 5, 10, 20,
     )
 
 
-def stop_loss(s: Setup, *, lowest=0.1, choices: Sequence[float] = (2, 5, 10)) -> Screen:
+def stop_loss(s: Setup, *, lowest=0.1, highest=100, choices: Sequence[float] = (2, 5, 10)) -> Screen:
     by, amount = _stops_by(s), kit.dollars(s.margin)
-    highest = s.safety_pct or 100
     if by == "stop":
         facts = [say("At {percent} of your {margin} margin  **{loss}** after fees", percent=kit.percent(s.stop_pct),
                      margin=amount, loss=_minus(_loss(s)))]
@@ -394,7 +393,7 @@ def stop_loss(s: Setup, *, lowest=0.1, choices: Sequence[float] = (2, 5, 10)) ->
             quote(*facts), then, _percent_range(lowest, highest),
         ),
         keyboard(
-            [pick(kit.percent(c), f"{STOP}:{plain(c)}", chosen=_same(c, s.stop_pct)) for c in choices if c <= highest],
+            [pick(kit.percent(c), f"{STOP}:{plain(c)}", chosen=_same(c, s.stop_pct)) for c in choices],
             [button("Turn stop loss off", f"{STOP}:0", chosen=_same(s.stop_pct, 0))],
             [button("Back", CARD)],
         ),

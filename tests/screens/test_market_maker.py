@@ -185,7 +185,7 @@ def test_leverage():
 def test_stop_loss():
     screen = mm.stop_loss(SETUP)
     assert "|At 5% of your $100 margin  **−$5.00** after fees" in text_of(screen)
-    assert "from 0.1% to 10%." in text_of(screen)
+    assert "from 0.1% to 100%." in text_of(screen)
     assert buttons_of(screen) == ["2%|✓ 5%|10%", "Turn stop loss off", "Back"]
 
 

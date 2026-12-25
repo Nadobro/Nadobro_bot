@@ -4487,11 +4487,8 @@ async def _evaluate_session_pnl_rail(
     sl_pct, tp_pct = effective_sl_tp_pct(strategy, state)
     # Nothing but the user moves these two numbers (owner rule 2026-12-24). A market
     # overlay may steer how a run quotes, never when it stops.
-    # NOTE: the "both barriers disarmed -> return None" short-circuit used to sit
-    # HERE, before the session/snapshot fetch — which made the live liquidation-
-    # proximity guard below unreachable for exactly the disarmed high-leverage
-    # session that needs it most. It now runs AFTER the snapshot, gated on there
-    # being no liq_guard trip (see LIQ-GUARD-PROXIMITY-ALWAYS-ON).
+    # Never return early because both are off: the liquidation guard and the built-in stop
+    # below protect exactly that run (LIQ-GUARD-PROXIMITY-ALWAYS-ON).
     from src.nadobro.trading.session_resolver import resolve_current_strategy_session
 
     sess = await run_blocking(
@@ -4596,9 +4593,6 @@ async def _evaluate_session_pnl_rail(
             telegram_id, network, strategy, sess.get("id"),
         )
         return None
-    # Both barriers disarmed AND not near liquidation -> nothing to enforce.
-    if not reason and sl_pct <= 0 and tp_pct <= 0:
-        return None
     if not reason and sl_pct > 0 and pct_net <= -sl_trigger:
         reason = "sl_hit"
     elif not reason and tp_pct > 0 and not position_estimated and pct_net - close_cost >= tp_pct:
@@ -4606,8 +4600,8 @@ async def _evaluate_session_pnl_rail(
         # Symmetric: the TP also clears NET (profit is what the user actually nets)
         # — including the flatten's own fee (GRIDFAM-2026-09-27-SL-CLOSE-FEE).
         reason = "tp_hit"
-    # The built-in 10% stop protects a run whose user set no stop loss. It never cuts
-    # short a stop loss the user chose (owner rule 2026-12-24).
+    # The built-in 10% stop protects a run whose user set no stop loss, with or without a
+    # take profit. It never cuts short a stop loss the user chose (owner rule 2026-12-24).
     if not reason and sl_pct <= 0:
         from src.nadobro.strategy.overlay_actuator import (
             OVERLAY_DRAWDOWN_CAP_PCT,
