@@ -71,6 +71,24 @@ def test_a_stop_loss_arrives_as_the_card_with_the_approved_text(daily, bot):  # 
     assert keys["Set up again"] == "strategy:preview:grid" and not daily.notes
 
 
+@pytest.mark.parametrize("strategy, pnl, fees", [
+    ("grid", 0.125, 0.125), ("grid", -2.675, 0.005), ("mid", 1.005, 0.334), ("dn", 1.004, 0.334), ("dn", -0.125, 0.335)])
+def test_the_words_agree_to_the_cent_with_what_the_card_prints(daily, bot, monkeypatch, strategy, pnl, fees):  # noqa: F811
+    from src.nadobro.portfolio import pnl_card_type_b as card
+
+    monkeypatch.setattr("src.nadobro.portfolio.pnl_card_builder.build_type_b_card_data", lambda *_a: {
+        "strategy": strategy, "pnl": pnl, "net_fees": fees, "volume": 2560.0})
+    state = daily.bot(strategy)
+    daily.kv[f"strategy_bot:{UID}:{NET}"] = json.dumps({**state, "running": False})
+    daily.sessions[1].update(status="stopped", stop_reason="time_limit")
+    screen, _png = asyncio.run(endings.conclude(UID, NET, 1))
+    head = screen.text.replace("<b>", "").split("</b>")[0].replace("\u2212", "-").replace("$", "")
+    after, _word, paid, *_rest = head.replace("+", "").split()
+    shown, printed_fees = (float(f(v).replace("$", "")) for f, v in ((card._fmt_pnl, pnl), (card._fmt_fees, fees)))
+    assert float(paid) == printed_fees
+    assert float(after) == pytest.approx(shown if strategy == "dn" else shown - printed_fees)
+
+
 def test_the_message_waits_for_the_trigger_sweep(daily, bot, monkeypatch):  # noqa: F811
     _loses(daily, -6.0)
     order = []

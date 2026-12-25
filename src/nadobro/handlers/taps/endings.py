@@ -18,6 +18,7 @@ from telegram.error import BadRequest, TelegramError
 
 from src.nadobro.core.async_utils import run_blocking, run_blocking_db, run_blocking_sdk
 from src.nadobro.handlers import account
+from src.nadobro.handlers.pnl_cards import run_figures
 from src.nadobro.handlers.taps import show
 from src.nadobro.i18n import get_user_language, language_context
 from src.nadobro.screens import results as screens
@@ -248,9 +249,7 @@ async def _result(user_id: int, network: str, end: End, held: bool, since: float
     before = fees = png = None
     wanted = await picture_wanted(user_id, end.ended)
     if card:
-        fees = card["net_fees"]
-        # The card of Delta Neutral prints the result after fees, the others before them.
-        before = card["pnl"] + fees if end.strategy == "dn" else card["pnl"]
+        before, fees = run_figures(card)
     if card and wanted:
         try:
             png = await run_blocking(generate_type_b_card, card)

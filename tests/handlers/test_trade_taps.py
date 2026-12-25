@@ -607,6 +607,18 @@ def test_the_picture_waits_for_a_tap_when_the_user_chose_so(held, monkeypatch):
     assert _buttons(held)["See the card"] == "portfolio:share_pnl:vp:77"
 
 
+def test_the_words_of_a_result_agree_with_the_card_and_with_history(held, monkeypatch):
+    from decimal import Decimal
+
+    monkeypatch.setattr("src.nadobro.handlers.taps.endings.every_result_card", lambda _u: False)
+    monkeypatch.setattr(taps, "RECORD_WAITS", (0,))
+    held.market.window = {"id": 77, "realized_pnl": Decimal("0.125"), "open_fee": Decimal("0.424"),
+                          "close_fee": Decimal("0.424")}
+    held.answers["close_position"] = lambda *_a, **_k: held.market.exits.clear() or {"success": True, "cancelled": 0.5}
+    text = _walk(held, "x:tr:shut:t:ETH:all:any")
+    assert "\u2212$0.72 after $0.84 in fees" in text, "the card prints $0.12, History lists $0.42 twice"
+
+
 def test_close_half_keeps_the_other_orders_and_the_stop(held):
     held.answers["close_position"] = {"success": True, "cancelled": 0.25}
     text = _walk(held, "x:tr:close:t:ETH:half")

@@ -19,6 +19,7 @@ from src.nadobro.core.async_utils import (
     fire_and_forget, run_blocking, run_blocking_db, run_blocking_exec, run_blocking_sdk_capped,
 )
 from src.nadobro.handlers import network_guard
+from src.nadobro.handlers.pnl_cards import printed
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.taps import show as _show
 from src.nadobro.handlers.taps.endings import picture_wanted
@@ -854,7 +855,7 @@ async def _close(t: Tap, p: Held, network: str, part: str, size, key: str, seq: 
 
 async def _result_card(t: Tap, p: Held, network: str, since: datetime) -> bool:
     """The PnL card, with Nado's own figures of the closed position. False when they do not come."""
-    from src.nadobro.portfolio.pnl_card_builder import build_venue_position_card_data
+    from src.nadobro.portfolio.pnl_card_builder import build_venue_position_card_data, position_fees
     from src.nadobro.portfolio.pnl_card_type_a import generate_type_a_card
 
     uid, row = t.telegram_id, None
@@ -868,8 +869,8 @@ async def _result_card(t: Tap, p: Held, network: str, since: datetime) -> bool:
             return False
         stop, profit = await _ask(manual_trade.exits, uid, network, p.rules, p.now.long, default=(None, None))
         words = results.trade_result(
-            coin=p.rules.coin, side="long" if p.now.long else "short", network=network, before_fees=row["realized_pnl"],
-            fees=row["open_fee"] + row["close_fee"], stop_loss_cancelled=isinstance(p.stop, Exit) and stop == OFF,
+            coin=p.rules.coin, side="long" if p.now.long else "short", network=network,
+            before_fees=printed(float(row["realized_pnl"])), fees=position_fees(row), stop_loss_cancelled=isinstance(p.stop, Exit) and stop == OFF,
             take_profit_cancelled=isinstance(p.profit, Exit) and profit == OFF)
     except Exception:  # noqa: BLE001 - the close itself is done and said
         logger.warning("trade: result of user %s on %s not read", uid, p.rules.coin, exc_info=True)

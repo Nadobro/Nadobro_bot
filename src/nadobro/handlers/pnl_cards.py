@@ -34,27 +34,33 @@ def _epoch(value) -> Optional[float]:
     return None if value is None else value.timestamp()
 
 
-def _printed(value: float) -> str:
+def printed(value: float) -> str:
     """The amount as the picture prints it."""
     return f"{value:.2f}"
 
 
+def run_figures(data: dict) -> tuple[Decimal, str]:
+    """(result before fees, fees) of a run, so that the words agree to the cent with its card."""
+    before, fees = Decimal(printed(data["pnl"])), printed(data["net_fees"])
+    if normalize_strategy_id(data["strategy"]) == "dn":  # its card prints the result after fees
+        before += Decimal(fees)
+    return before, fees
+
+
 def _trade_text(data: dict, network: str, newer, older) -> Screen:
     return results.history_card(
-        coin=data["base_symbol"], side=data["side"], network=network, before_fees=_printed(data["pnl"]),
+        coin=data["base_symbol"], side=data["side"], network=network, before_fees=printed(data["pnl"]),
         fees=data["fees"], opened_at=_epoch(data["opened_at"]), closed_at=_epoch(data["closed_at"]),
         now=time.time(), newer=newer, older=older)
 
 
 def _run_text(data: dict, network: str) -> Screen:
-    strategy, fees = normalize_strategy_id(data["strategy"]), data["fees"]
-    before = Decimal(_printed(data["pnl"]))
-    if strategy == "dn":  # its card prints the result after fees
-        before += Decimal(_printed(data["net_fees"]))
+    strategy = normalize_strategy_id(data["strategy"])
+    before, fees = run_figures(data)
     ended = ending_of(data["stop_reason"]) if data["closed_at"] is not None else None
     return results.run_card(
         strategy=strategy, coin=data["base_symbol"] or "MULTI", network=network, run=data["run"],
-        before_fees=before, fees=None if fees is None else _printed(fees), started_at=_epoch(data["opened_at"]),
+        before_fees=before, fees=None if data["fees"] is None else fees, started_at=_epoch(data["opened_at"]),
         stopped_at=_epoch(data["closed_at"]), now=time.time(),
         ended=ended if strategy in ("grid", "mid", "rgrid", "dgrid", "dn", "vol") else None)
 
