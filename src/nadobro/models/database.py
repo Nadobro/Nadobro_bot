@@ -3158,6 +3158,8 @@ def reserve_order_intent_row(intent_id: str, payload: dict, stale_after_seconds:
 
 
 def update_order_intent_row(intent_id: str, payload: dict) -> Optional[dict]:
+    # A payload that was read from the row carries its two time columns, which are not JSON.
+    value = {k: v for k, v in payload.items() if k not in ("created_at", "updated_at")}
     return execute_returning(
         """
         UPDATE order_intents
@@ -3171,7 +3173,7 @@ def update_order_intent_row(intent_id: str, payload: dict) -> Optional[dict]:
         """,
         (
             str(payload.get("status") or "pending"),
-            json.dumps(payload),
+            json.dumps(value),
             payload.get("trade_id"),
             payload.get("order_digest"),
             str(intent_id),

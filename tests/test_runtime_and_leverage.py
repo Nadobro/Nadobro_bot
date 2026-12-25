@@ -12,7 +12,6 @@ install_test_stubs()
 
 from src.nadobro.config import get_product_max_leverage
 from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
-from src.nadobro.handlers import formatters
 from src.nadobro.i18n import get_active_language, language_context
 from src.nadobro.strategy import bot_runtime
 from src.nadobro.trading import execution_queue

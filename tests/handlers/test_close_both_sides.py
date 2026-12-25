@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from _daily_rig import NET, UID, buttons, daily  # noqa: F401
@@ -96,3 +97,11 @@ def test_the_close_itself_refuses_what_it_cannot_prove(left, change):
                       "unknown wallet": {"strategy_session_id": 9}}[change])
         left.kv[key] = json.dumps(state)
     assert left.br.close_ended_dn_run(UID, NET, 1)["success"] is False and not left.closed
+
+
+def test_an_end_that_cannot_be_read_calls_nothing_done(left, monkeypatch):
+    from src.nadobro.handlers.taps import results
+
+    monkeypatch.setattr(results, "conclude", AsyncMock(side_effect=RuntimeError("no database")))
+    text = words(left.tap(OK)[-1])
+    assert "Both sides closed  not confirmed" in text and "Orders cancelled  not confirmed" in text

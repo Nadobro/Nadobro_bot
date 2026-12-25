@@ -10,7 +10,6 @@ import pytest
 from tests.handlers.strategy_card_rig import cards  # noqa: F401 - installs the test stubs
 from tests.handlers.md2 import find_problems
 from src.nadobro import i18n
-from src.nadobro.handlers import formatters
 
 LANGS = ("zh", "fr", "ar", "ru", "ko")
 

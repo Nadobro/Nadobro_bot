@@ -495,6 +495,17 @@ def proven_part(net: float, ledger: tuple[float, float, float]) -> float:
     return ledger[2] if _beyond(part, ledger[2]) else part
 
 
+def holds_unexplained(telegram_id: int, network: str, session: Optional[dict], net: float) -> bool:
+    """Whether the product's ``net`` venue position holds something that neither this run's
+    fills nor the user's tagged ones explain, so nobody can say whose it is. RAISES when
+    unreadable."""
+    ledger = run_ledger(telegram_id, network, session)
+    if ledger is None:
+        return False
+    ledger = (ledger[0] + _session_baseline(session)[0], *ledger[1:])
+    return _beyond(net - foreign_part(net, ledger), ledger[2])
+
+
 def foreign_base_before(
     session_id: int, telegram_id: int, network: str, product_id: int, digest: str, *, at: datetime,
 ) -> float:

@@ -59,6 +59,7 @@ STATES = {
     "bot_one_other": (lambda: r.bot_result(**BOT, others=("ETH",)), ["ETH"]),
     "bot_many_others": (lambda: r.bot_result(**BOT, others=tuple("ABCDE")), ["+$1.37"]),
     "bot_yours": (lambda: r.bot_result(**BOT, yours=0.01), ["0.01 BTC"]),
+    "bot_unsure": (lambda: r.bot_result(**BOT, yours=0.01, unsure=True), ["0.01 BTC", "Nadobro"]),
     "bot_sl_better": (lambda: r.bot_result(**{**SL, "before_fees": -4.4}), ["−$4.91", "−$5.00"]),
     "bot_no_fees": (lambda: r.bot_result(**{**SL, "fees": None}), ["−$4.57", "−$5.00"]),
     "bot_loading": (lambda: r.bot_result(**{**BOT, "before_fees": None}), ["BTC Grid"]),
@@ -257,6 +258,15 @@ def test_a_position_that_was_never_held_is_not_called_closed():
 def test_the_users_own_part_stays_open_and_its_orders_are_mentioned():
     text = text_of(r.bot_result(**BOT, yours=0.01))
     assert "Your own 0.01 BTC position is still open. All BTC orders were cancelled, yours too." in text
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_position_nobody_can_place_is_not_called_the_users(held):
+    screen = r.bot_result(**BOT, yours=0.01, unsure=True, held=held)
+    text = text_of(screen)
+    assert "**0.01 BTC is still open.** Nadobro could not confirm that the bot opened it" in text
+    assert "Your own" not in text and "held no position" not in text
+    assert screen.keyboard.inline_keyboard[0][0].callback_data == "portfolio:view"
 
 
 def test_a_short_is_called_a_short():

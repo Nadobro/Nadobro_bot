@@ -61,7 +61,7 @@ class RunEnding:
     stop_loss: Optional[float] = None     # the user's limits, as amounts of this run's margin
     take_profit: Optional[float] = None
     held: Optional[bool] = None           # it had a position when it stopped
-    left_open: float = 0.0                # the user's own position on this market, left as it is
+    left_open: float = 0.0                # what is open on this market and not the run's, left as it is
     orders_left: int = 0                  # the user's own orders there, left as they are
     stop_kept: Optional[bool] = None      # its stop order is still on Nado (after a restart)
 
@@ -72,7 +72,7 @@ class StopAnswer(tuple):
     closed: Optional[bool]
     cancelled: Optional[bool]
     size_left: Optional[float]            # what the run still holds: 0 once the close is confirmed, else unknown
-    left_open: float                      # the user's own position on this market, left as it is
+    left_open: float                      # as in RunEnding
     orders_left: int                      # the user's own orders there, left as they are
     run: int                              # the run that was stopped; 0: none
     other_run: bool                       # another run than the one asked for is on: nothing was done

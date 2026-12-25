@@ -98,7 +98,7 @@ async def _close_now(t: Tap, key: tuple, coin: str, seq: int | None, *, both: bo
     except Exception:  # noqa: BLE001 - the user must hear something, and nothing is known
         logger.exception("the end of run %s could not be read user=%s", run, user_id)
         screen, png = screens.stop_unconfirmed(strategy="dn", coin=coin, network=network, run=run, closed=None,
-                                               cancelled=True), None
+                                               cancelled=None), None
     await deliver(message, screen, png, seq=seq)
 
 

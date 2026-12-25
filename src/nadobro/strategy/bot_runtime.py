@@ -2901,7 +2901,7 @@ def _ending_facts(telegram_id: int, network: str, state: dict, reason: str, clos
 
 
 def _left_to_user(close_res: dict) -> dict:
-    """The user's own position and orders that a confirmed close left as they were."""
+    """The position and orders that are not the run's, which a confirmed close left as they were."""
     if not close_res.get("success"):
         return {"left_open": 0.0, "orders_left": 0}
     return {"left_open": float(close_res.get("left_open") or 0.0), "orders_left": int(close_res.get("orders_left") or 0)}

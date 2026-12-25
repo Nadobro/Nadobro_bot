@@ -709,3 +709,33 @@ def test_open_legs_keep_the_average_entry_of_what_is_left(monkeypatch):
     monkeypatch.setattr("src.nadobro.quant.portfolio_calculator._fill_signed_base_price_ts",
                         lambda row, gross_of_fees: row and (*row, 0))
     assert database.get_session_open_legs(1, NET, UID) == {2: (D(3), D(105)), 4: (D(-2), D(6))}
+
+
+@pytest.mark.parametrize("known, fills", [(True, 3), (False, 3), (None, 3), (False, 0)])
+def test_a_position_left_open_is_only_called_the_users_when_it_is(daily, monkeypatch, known, fills):  # noqa: F811
+    """The stop leaves what the run's fills do not explain. Only a tagged fill makes it the user's."""
+    from src.nadobro.trading import live_session
+
+    daily.bot()
+    daily.holds(0.0012)
+    daily.closes()
+    stop = daily.br.cleanup_strategy_positions
+
+    def close(*a, **k):
+        result = stop(*a, **k)
+        daily.venue.pos = {2: 0.5}
+        daily.legs = {}
+        return result
+
+    def unreadable(*_a, **_k):
+        raise RuntimeError("db down")
+
+    daily.fills = fills
+    monkeypatch.setattr(daily.br, "cleanup_strategy_positions", close)
+    monkeypatch.setattr(live_session, "run_ledger", lambda *_a, **_k: (0.5 if known else 0.0, 100.0, 0.0))
+    if known is None:
+        monkeypatch.setattr(live_session, "holds_unexplained", unreadable)
+    text = words([s for s in daily.tap(STOP) if s[1]][-1])
+    assert "Nothing was traded" not in text
+    assert ("Your own 0.5 BTC position is still open" in text) is bool(known)
+    assert ("could not confirm that the bot opened it" in text) is not bool(known)

@@ -27,7 +27,7 @@ not read: ``fees`` (None when unknown), ``opened_at`` and ``closed_at``.
 from __future__ import annotations
 
 import logging
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
 from src.nadobro.db import query_one
@@ -296,6 +296,12 @@ def build_round_trip_card_data(
     }
 
 
+def position_fees(row: dict) -> float:
+    """What opening and closing it cost, from cents rounded as Postgres does it for History."""
+    return float(sum(_to_decimal(row.get(name)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+                     for name in ("open_fee", "close_fee")))
+
+
 def build_venue_position_card_data(
     telegram_id: int,
     network: str,
@@ -328,7 +334,7 @@ def build_venue_position_card_data(
         "exit_price": float(_to_decimal(row.get("avg_exit_price"))),
         "size": size,
         "referral_code": _fetch_active_referral_code(telegram_id, network) or "",
-        "fees": float(round(_to_decimal(row.get("open_fee")), 2) + round(_to_decimal(row.get("close_fee")), 2)),
+        "fees": position_fees(row),
         "opened_at": row.get("open_ts"),
         "closed_at": row.get("update_ts"),
     }

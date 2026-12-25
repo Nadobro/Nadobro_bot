@@ -13,7 +13,7 @@ import pytest
 from tests.handlers import test_preview_network_binding as rig
 from tests.handlers.test_preview_network_binding import MAINNET, TESTNET, UID, h  # noqa: F401
 from tests.handlers.trade_rig import OFF, settle
-from src.nadobro.handlers import desk_handler, messages
+from src.nadobro.handlers import commands, desk_handler
 from src.nadobro.handlers.taps import daily
 from src.nadobro.handlers.taps import trade as taps
 from src.nadobro.trading import trade_service, trading_readiness
@@ -103,7 +103,7 @@ def test_every_way_in_opens_the_ticket(app, way_in):
 def test_the_trade_command_opens_the_ticket(app):
     message = rig._Message(app.screen, text="/trade")
     update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=UID), effective_chat=rig._Chat(UID))
-    asyncio.run(taps.cmd_trade(update, app.ctx))
+    asyncio.run(commands.cmd_trade(update, app.ctx))
     assert "ETH $2,000.00 · Testnet" in _last(app)
 
 
@@ -605,6 +605,21 @@ def test_the_picture_waits_for_a_tap_when_the_user_chose_so(held, monkeypatch):
     held.answers["close_position"] = lambda *_a, **_k: held.market.exits.clear() or {"success": True, "cancelled": 0.5}
     assert "$11.50" in _walk(held, "x:tr:shut:t:ETH:all:any") and not photo.await_count
     assert _buttons(held)["See the card"] == "portfolio:share_pnl:vp:77"
+
+
+def test_the_words_of_a_result_agree_with_the_card_and_with_history(held, monkeypatch):
+    from decimal import Decimal
+
+    monkeypatch.setattr("src.nadobro.handlers.taps.endings.every_result_card", lambda _u: False)
+    monkeypatch.setattr(taps, "RECORD_WAITS", (0,))
+    held.market.window = {"id": 77, "realized_pnl": Decimal("0.125"), "open_fee": Decimal("0.424"),
+                          "close_fee": Decimal("0.424")}
+    held.answers["close_position"] = lambda *_a, **_k: held.market.exits.clear() or {"success": True, "cancelled": 0.5}
+    text = _walk(held, "x:tr:shut:t:ETH:all:any")
+    assert "\u2212$0.72 after $0.84 in fees" in text, "the card prints $0.12, History lists $0.42 twice"
+    from src.nadobro.portfolio.pnl_card_builder import position_fees
+
+    assert position_fees({"open_fee": Decimal("0.105"), "close_fee": Decimal("0.105")}) == pytest.approx(0.22)
 
 
 def test_close_half_keeps_the_other_orders_and_the_stop(held):
