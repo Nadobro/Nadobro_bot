@@ -355,6 +355,8 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         ), patch.object(
             bot_runtime, "_finalize_session"
         ) as finalize_mock, patch.object(
+            bot_runtime, "close_own_part_only", return_value=None      # nobody else is on the market
+        ), patch.object(
             bot_runtime, "close_all_positions", return_value={"success": True}
         ) as close_mock, patch.object(
             bot_runtime, "_dispatch_strategy"
