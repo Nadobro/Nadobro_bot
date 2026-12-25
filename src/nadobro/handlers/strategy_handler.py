@@ -168,10 +168,12 @@ def _loc_fmt(template: str, **values: object) -> str:
 
 
 def _zero_turns_it_off(strategy_id: str, field: str, value: float) -> bool:
-    """Mid's TP and SL and Volume's TP take exactly 0 as "off", below their normal minimum.
-    Shared by the tapped and the typed path (config-mid-typed-zero-sltp-rejected). A run
-    whose leverage makes a missing stop unsafe is still refused by the start guard."""
-    return value == 0 and (strategy_id, field) in (("mid", "tp_pct"), ("mid", "sl_pct"), ("vol", "tp_pct"))
+    """The TP and SL of Mid and Delta Neutral, and Volume's TP, take exactly 0 as "off", below
+    their normal minimum. Shared by the tapped and the typed path
+    (config-mid-typed-zero-sltp-rejected). A Mid run whose leverage makes a missing stop
+    unsafe is still refused by the start guard."""
+    return value == 0 and (strategy_id in ("mid", "dn") and field in ("tp_pct", "sl_pct")
+                           or (strategy_id, field) == ("vol", "tp_pct"))
 
 
 def _align_session_size(strategies: dict, strategy_id: str, field: str) -> None:
@@ -218,6 +220,20 @@ def _stop_money_line(strategy_id: str, conf: dict) -> str:
         "Stops at a net loss of *{loss}* \\({pct} of {margin} margin\\)",
         loss=f"${margin * sl / 100.0:,.2f}", pct=f"{sl:.2f}%", margin=f"${margin:,.0f}",
     ) + "\n" + _size_mismatch_note(conf)
+
+
+def dn_limits_line(conf: dict) -> str:
+    """Delta Neutral's stop loss and take profit, in percent and in dollars of its Size."""
+    from src.nadobro.i18n import localize_text
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct, session_margin_usd
+
+    size = session_margin_usd(conf, "dn")
+    sl, tp = effective_sl_tp_pct("dn", conf)
+    return _loc_fmt(
+        "Stop loss: *{sl}* · Take profit: *{tp}*",
+        sl=f"{sl:g}% (-${size * sl / 100.0:,.2f})" if sl > 0 else localize_text("off"),
+        tp=f"{tp:g}% (+${size * tp / 100.0:,.2f})" if tp > 0 else localize_text("off"),
+    )
 
 
 def _turbo_exits_note(strategy_id: str, conf: dict) -> str:
@@ -1422,9 +1438,9 @@ async def _handle_strategy(query, data, context, telegram_id):
                 f"Enter leverage for {escape_md(_lev_product)} "
                 f"\\(1 – {_hi}; position size \\= margin × leverage, example: `5`\\)"
             )
-        if strategy_id in ("mid", "vol") and field == "tp_pct":
+        if strategy_id in ("mid", "dn", "vol") and field == "tp_pct":
             help_text[field] = "Enter take profit % \\(example: `1\\.2`, or `0` to disable\\)"
-        if strategy_id == "mid" and field == "sl_pct":
+        if strategy_id in ("mid", "dn") and field == "sl_pct":
             help_text[field] = "Enter stop loss % \\(example: `0\\.7`, or `0` to disable\\)"
         await _edit_loc(query,
             f"✏️ *Custom {escape_md(field)}*\n\n"
@@ -1922,7 +1938,7 @@ def _strategy_section_for_field(strategy: str, field: str) -> str:
             return "risk"
         return "setup"
     if strategy == "dn":
-        return "safety" if field in {"auto_close_on_maintenance", "dn_max_drift_pct"} else "setup"
+        return "safety" if field in {"auto_close_on_maintenance", "dn_max_drift_pct", "sl_pct", "tp_pct"} else "setup"
     return "setup"
 
 
@@ -2821,9 +2837,15 @@ def _strategy_config_section_text(strategy: str, conf: dict, network: str, secti
             auto_close = "ON" if float(conf.get("auto_close_on_maintenance", 1) or 0) >= 0.5 else "OFF"
             return (
                 "⚙️ *Delta Neutral · Safety*\n\n"
+                f"{dn_limits_line(conf)}\n"
                 f"Hedge drift gate: *{escape_md(f'{drift_pct:.1f}%')}*\n"
                 f"Auto\\-close on maintenance: *{escape_md(auto_close)}*\n\n"
-                "If the two legs drift apart by more than the gate, both are closed immediately\\."
+                "If the two legs drift apart by more than the gate, both are closed immediately\\.\n\n"
+                + _loc_fmt(
+                    "Stop loss and take profit are a percentage of the size of one leg\\. They count the "
+                    "result of both legs with funding and all fees, over every cycle\\. When one is "
+                    "reached, both legs are closed\\."
+                )
             )
         return (
             "⚙️ *Delta Neutral · Core*\n\n"
@@ -3447,6 +3469,22 @@ def _strategy_config_section_kb(strategy: str, section: str, product_max_leverag
             ]
         else:
             rows = [
+                [
+                    InlineKeyboardButton("SL 2%", callback_data="strategy:set:dn:sl_pct:2"),
+                    InlineKeyboardButton("SL 5%", callback_data="strategy:set:dn:sl_pct:5"),
+                    InlineKeyboardButton("SL 10%", callback_data="strategy:set:dn:sl_pct:10"),
+                    InlineKeyboardButton("SL Off", callback_data="strategy:set:dn:sl_pct:0"),
+                ],
+                [
+                    InlineKeyboardButton("TP 2%", callback_data="strategy:set:dn:tp_pct:2"),
+                    InlineKeyboardButton("TP 5%", callback_data="strategy:set:dn:tp_pct:5"),
+                    InlineKeyboardButton("TP 10%", callback_data="strategy:set:dn:tp_pct:10"),
+                    InlineKeyboardButton("TP Off", callback_data="strategy:set:dn:tp_pct:0"),
+                ],
+                [
+                    InlineKeyboardButton("Custom TP", callback_data="strategy:input:dn:tp_pct"),
+                    InlineKeyboardButton("Custom SL", callback_data="strategy:input:dn:sl_pct"),
+                ],
                 [
                     InlineKeyboardButton("Drift 3%", callback_data="strategy:set:dn:dn_max_drift_pct:3"),
                     InlineKeyboardButton("Drift 5%", callback_data="strategy:set:dn:dn_max_drift_pct:5"),
@@ -4133,6 +4171,7 @@ def _build_strategy_preview_text(
         f"• Short Leverage: *1x* \\(fixed\\)\n"
         f"• Min hold: *{escape_md(dn_hold_label)}*\n"
         f"• Cycles: *{escape_md(dn_cycles_label)}*\n"
+        f"• {dn_limits_line(conf)}\n"
         f"• Auto\\-close on maintenance: *{escape_md(auto_close)}*\n\n"
         "ℹ️ *How it works*\n"
         "Buys spot \\+ 1x\\-shorts the same perp, holds for *at least* the min hold, then keeps the "

@@ -3502,6 +3502,7 @@ def get_user_bot_status(telegram_id: int) -> dict:
         "dn_cycles": state.get("dn_cycles"),
         "dn_cycles_completed": dn_progress.get("cycles_completed"),
         "dn_funding_earned_usd": dn_progress.get("funding_earned_usd"),
+        "dn_result": state.get("dn_result"),
         # Reverse GRID telemetry surface for runtime status.
         "rgrid_anchor_price": state.get("grid_anchor_price"),
         "rgrid_buy_exposure_price": state.get("grid_buy_exposure_price"),
@@ -4695,6 +4696,57 @@ async def _evaluate_vol_rail(telegram_id: int, network: str, state: dict, produc
     )
 
 
+async def _evaluate_dn_result_rail(
+    telegram_id: int, network: str, state: dict, product: str, *, client,
+) -> tuple[bool, str | None] | None:
+    """Session SL/TP of a Delta Neutral run, judged on both legs together, over all its
+    cycles, net of funding and every fee, the closing one included. Same contract, reasons
+    and messages as ``_evaluate_session_pnl_rail``, which can only value one market: a
+    hedge that is flat after a 5% move read -$10 there. Both limits are off unless the
+    user set them."""
+    from src.nadobro.quant.sltp_overshoot import close_cost_pct, sl_trigger_pct
+    from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+    from src.nadobro.trading.live_session import get_dn_run_result
+    from src.nadobro.trading.session_resolver import resolve_current_strategy_session
+
+    sess = await run_blocking(resolve_current_strategy_session, telegram_id, network, "dn", state=state)
+    if not sess:
+        return None
+    result = await run_blocking_sdk(get_dn_run_result, telegram_id, network, sess, state=state, client=client)
+    if result is None:
+        return None         # unknown, not zero: the next pass reads again
+    # The status card shows these, so it never disagrees with the stop.
+    state["dn_result"] = {k: result[k] for k in ("session_pnl", "fees", "volume")}
+    margin = result["margin"]
+    if margin <= 0:
+        return None
+    sl_pct, tp_pct = effective_sl_tp_pct("dn", state)
+    close_cost = close_cost_pct(result["position_value"], margin)
+    pct_net = result["session_pnl_pct_net"]
+    pct = pct_net - close_cost              # what the user is left with after the close
+    if sl_pct > 0 and pct_net - 1e-9 <= -sl_trigger_pct(sl_pct, close_cost):
+        reason = "sl_hit"
+    elif tp_pct > 0 and pct + 1e-9 >= tp_pct:
+        reason = "tp_hit"
+    else:
+        return None
+    pnl = margin * pct / 100.0
+    logger.info(
+        "session rail fired reason=%s strategy=dn user=%s: result $%.2f (%.2f%% of $%.2f margin) | "
+        "realized $%.2f open $%.2f fees $%.2f close-fee reserve %.2f%%",
+        reason, telegram_id, pnl, pct, margin, result["realized_pnl"], result["unrealized_pnl"],
+        result["fees"], close_cost,
+    )
+    state["last_error"] = None if reason == "tp_hit" else _session_sl_error(pnl, pct, margin)
+    label = _market_label_for_strategy("dn", product, state)
+    await _stop_session(
+        telegram_id, network, state, "dn", reason=reason, client=client,
+        report=functools.partial(_report_session_stop, telegram_id, network, "dn", label, reason, pnl, pct),
+        close=lambda: run_blocking(cleanup_strategy_positions, telegram_id, network, state),
+    )
+    return True, None
+
+
 async def _run_sltp_safety_rails(
     telegram_id: int, network: str, state: dict, strategy: str, product: str, client,
 ) -> tuple[bool, str | None]:
@@ -4706,13 +4758,16 @@ async def _run_sltp_safety_rails(
 
     The per-strategy close_coro / rail set mirrors ``_run_cycle`` exactly
     (grid/rgrid/dgrid/mid + legacy → ``close_all_positions``; vol →
-    ``cleanup_strategy_positions``; DN has no single-product price-move rail).
+    ``cleanup_strategy_positions``; DN → its own two-leg rail).
     Returns the rail's ``(True, ...)`` when a stop fired, else
     ``(True, _SAFETY_NOOP)`` — a clean, no-op safety pass."""
     if strategy == "dn":
-        # DN is a two-leg hedge on two products; the single-product rail would
-        # misread it (see the DN note in _run_cycle). Nothing to enforce here.
-        return True, _SAFETY_NOOP
+        from src.nadobro.strategy.strategy_registry import effective_sl_tp_pct
+
+        rail = None
+        if any(limit > 0 for limit in effective_sl_tp_pct(strategy, state)):
+            rail = await _evaluate_dn_result_rail(telegram_id, network, state, product, client=client)
+        return rail if rail is not None else (True, _SAFETY_NOOP)
     if strategy == "vol":
         rail = await _evaluate_vol_rail(telegram_id, network, state, product, client)
         return rail if rail is not None else (True, _SAFETY_NOOP)
@@ -5421,19 +5476,12 @@ async def _run_cycle(
             telegram_id, network, state, product, client)
         if rail is not None:
             return rail
-    # DN deliberately has NO price-move session SL/TP rail. The shared
-    # _evaluate_session_pnl_rail reads get_live_session_snapshot, which measures a
-    # SINGLE product_id — but a Delta-Neutral run is a TWO-leg hedge (spot long +
-    # perp short) on two products. Measuring one leg makes a normal ~sl_pct price
-    # move look like a full session loss, so the rail fired within minutes of
-    # opening, flattened the hedge, and finalized the run — which is exactly the
-    # "doesn't hold for the configured time / cycles don't auto-restart" bug.
-    # A delta-neutral position has no directional price risk to stop out of; its
-    # real risks are covered by the controller itself: the drift gate (hedge
-    # breakage), the dead-leg gate (one leg dies), the funding-flip exit, the
-    # min/max hold, and manual close. So DN is intentionally excluded here.
-    # (A correctly NET-of-both-legs session rail could be reinstated later, but it
-    # needs a two-product snapshot — see get_live_session_snapshot.)
+    if strategy == "dn" and not result.get("done"):
+        # Never _evaluate_session_pnl_rail: it values one market, so an ordinary price
+        # move looked like a full loss and closed a hedge that had lost nothing.
+        rail = await _evaluate_dn_result_rail(telegram_id, network, state, product, client=client)
+        if rail is not None:
+            return rail
 
     # VOL-LOOP completion: the engine controller finished its work (e.g. Volume
     # reached its target volume / cycle cap) and signalled result["done"].

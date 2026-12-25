@@ -1860,6 +1860,10 @@ def fmt_status_overview(status: dict, onboarding: dict):
             _live_volume = float(status.get("session_live_volume_usd") or 0.0)
             if _live_volume > 0:
                 session_volume = _live_volume
+    elif strategy == "DN" and status.get("dn_result"):
+        # Both legs, as the stop loss and take profit judge them (gross of fees too).
+        both = status["dn_result"]
+        session_pnl, session_fees, session_volume = (float(both[k]) for k in ("session_pnl", "fees", "volume"))
     elif strategy == "BRO":
         session_pnl = float((status.get("bro_state") or {}).get("total_pnl") or session_pnl)
 
@@ -2059,6 +2063,9 @@ def fmt_status_overview(status: dict, onboarding: dict):
             f"{_loc('Hold')}: *{escape_md(hold_lbl)}* \\| "
             f"{_loc('Cycles')}: *{escape_md(cycles_lbl)}*"
         )
+        from src.nadobro.handlers.strategy_handler import dn_limits_line    # it imports this module
+
+        lines.append(dn_limits_line({**status, "fixed_margin_usd": status.get("dn_size_usd")}))
         if funding_earned is not None:
             lines.append(
                 f"{_loc('Funding earned')}: *{escape_md(_fmt_signed_usd(float(funding_earned)))}* \\| "
@@ -2391,7 +2398,7 @@ def fmt_strategy_update(strategy: str, network: str, conf: dict, field: str | No
     spread_key = {"rgrid": "rgrid_spread_bp", "dgrid": "dgrid_spread_bp"}.get(sid, "spread_bp")
     shown = {
         "vol": ["session_margin_usd", "target_volume_usd", "tp_pct", "sl_pct"],
-        "dn": ["fixed_margin_usd", "dn_hold_seconds", "dn_cycles"],
+        "dn": ["fixed_margin_usd", "dn_hold_seconds", "dn_cycles", "tp_pct", "sl_pct"],
     }.get(sid, ["notional_usd", spread_key, "interval_seconds", "tp_pct", "sl_pct"])
     lines = [_strategy_setting_line(sid, values, key) for key in shown]
     if field:

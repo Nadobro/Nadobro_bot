@@ -48,12 +48,23 @@ _OLD_MID_LIMIT_DEFAULTS: dict[str, float] = {
 }
 
 
+# Delta Neutral saved a stop loss of 0.6% and a take profit of 0.8% that nobody chose and
+# nothing read. Now that both work, a stored value that equals the old default becomes
+# 0 (= off); any other value is the user's own and is kept.
+DN_SLTP_MIGRATION = "dn_sl_tp_off_2026_12"
+_OLD_DN_SLTP_DEFAULTS: dict[str, float] = {"sl_pct": 0.6, "tp_pct": 0.8}
+
+
 def _migrate_mid_fixed_dollar_limits(strategies: dict) -> bool:
-    cfg = strategies.get("mid") if isinstance(strategies, dict) else None
+    return _zero_old_defaults(strategies, "mid", _OLD_MID_LIMIT_DEFAULTS)
+
+
+def _zero_old_defaults(strategies: dict, sid: str, table: dict[str, float]) -> bool:
+    cfg = strategies.get(sid) if isinstance(strategies, dict) else None
     if not isinstance(cfg, dict):
         return False
     changed = False
-    for key, old_val in _OLD_MID_LIMIT_DEFAULTS.items():
+    for key, old_val in table.items():
         try:
             current = float(cfg.get(key))
         except (TypeError, ValueError):
@@ -110,7 +121,7 @@ def _default_settings() -> dict:
         "strategies": _default_strategy_settings(),
         # A brand-new blob already carries the new defaults, so it is born
         # migrated — otherwise a later explicit 0.5% would be "migrated" away.
-        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION],
+        "migrations": [GRID_FAMILY_SL_MIGRATION, MID_SL_MIGRATION, MID_LIMITS_MIGRATION, DN_SLTP_MIGRATION],
     }
 
 
@@ -190,6 +201,9 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                 if MID_LIMITS_MIGRATION not in loaded_migrations:
                     _migrate_mid_fixed_dollar_limits(settings.get("strategies"))
                     loaded_migrations.append(MID_LIMITS_MIGRATION)
+                if DN_SLTP_MIGRATION not in loaded_migrations:
+                    _zero_old_defaults(settings["strategies"], "dn", _OLD_DN_SLTP_DEFAULTS)
+                    loaded_migrations.append(DN_SLTP_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
             logger.warning("saved settings of user %s are unreadable, using the defaults", telegram_id, exc_info=True)

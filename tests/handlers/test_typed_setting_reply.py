@@ -68,7 +68,7 @@ def test_the_volume_and_neutral_replies_name_only_what_those_bots_use(cards):
     assert "Session margin: $100.00" in vol and "Size (per leg): $500.00" in dn
     for reply in (vol, dn):
         assert not re.search(r"^Margin|Spread|Interval", reply, re.M)
-    assert "SL" not in dn
+    assert "SL: off" in dn and "TP: off" in dn          # both work now, and are off until set
 
 
 def test_a_spread_the_engine_raises_says_so(cards):
