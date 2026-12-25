@@ -56,6 +56,7 @@ from src.nadobro.handlers.state_reset import (
     pause_trade_card_input,
 )
 from src.nadobro.handlers.network_guard import active_network, normalize_network, refuse_message, same_network
+from src.nadobro.handlers.taps.router import typed
 from src.nadobro.handlers.wallet_view import (
     build_wallet_view_payload,
     hydrate_wallet_flow_context,
@@ -520,6 +521,10 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     # Wallet linking must win over Bro/Strategy/AI handlers. Hydrate from bot_state
     # when user_data was lost (multi-worker webhooks).
     if await _handle_wallet_flow(update, context, telegram_id, text):
+        return
+
+    # A page that says "or type an amount" takes it; anything else goes on below.
+    if await typed(update, context, telegram_id, text):
         return
 
     # Strategy Lab / Bro FAQ / support-question text beats trade-card numerics, LOWIQPTS relay,
@@ -1885,7 +1890,7 @@ async def _handle_pending_strategy_input(update, context, telegram_id, text):
         return False
 
     try:
-        value = float(text.strip().removesuffix("%"))      # "5%" is 5
+        value = float(text.strip().removesuffix("%" if field.endswith("_pct") else ""))   # "5%" is 5
         if not math.isfinite(value):     # "nan" passes every range check below
             raise ValueError(text)
     except (TypeError, ValueError):

@@ -96,11 +96,11 @@ def registry(monkeypatch):
 
 
 def _snap(side="long", size=1.0, entry=100.0, lev=10.0, pid=2, has_pos=True,
-          margin=0.0, pos_value=0.0):
+          margin=None, **extra):
     return {
         "product_id": pid, "has_position": has_pos, "position_size": size,
         "position_side": side, "entry_price": entry, "leverage": lev,
-        "margin": margin, "position_value": pos_value,
+        "margin": entry * size / lev if margin is None else margin, "position_value": entry * size, **extra,
     }
 
 
@@ -123,22 +123,52 @@ def test_places_reduce_only_stop_below_entry_for_a_long(monkeypatch):
     assert changed is True and len(c.placed) == 1
     kw = c.placed[0]
     assert kw["position_is_long"] is True
-    assert kw["stop_price"] == pytest.approx(99.0)     # 10% / 10x = 1% below entry
+    assert kw["stop_price"] == pytest.approx(99.043)   # 10% / 10x = 1% below entry, less the closing fee
     assert kw["close_size"] == pytest.approx(1.0)
     assert state["_venue_stop"]["digests"] == ["0xdead"]
     assert state["_venue_stop"]["placed_ts"] == 1000.0
 
 
-def test_prices_off_effective_leverage_when_venue_leverage_is_zero(monkeypatch):
-    # VENUE-STOP-REENTRY fix: price off notional/margin (1000/100 = 10x) so the
-    # stop fires at sl_pct of the SAME margin the software rail measures — even
-    # when the venue-reported leverage is 0.
+def test_prices_off_the_runs_margin_when_venue_leverage_is_zero(monkeypatch):
+    # VENUE-STOP-REENTRY: priced against the SAME margin the software rail measures,
+    # even when the venue-reported leverage is 0.
     monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
     c = _MockClient()
-    state: dict = {}
-    _run(sync_session_venue_stop(
-        c, _snap("long", 1.0, 100.0, lev=0.0, margin=100.0, pos_value=1000.0), 10.0, state, now=1.0))
-    assert c.placed[0]["stop_price"] == pytest.approx(99.0)   # 10% / 10x -> 1% below
+    snap = dict(_snap("long", 1.0, 100.0, margin=10.0), leverage=0.0)
+    _run(sync_session_venue_stop(c, snap, 10.0, {}, now=1.0))
+    assert c.placed[0]["stop_price"] == pytest.approx(99.043)
+
+
+@pytest.mark.parametrize("settled, stop", [
+    # $200 at 10x, long from 100000, SL 5%. The run may lose $10, the closing fee is $0.86.
+    (0.0, 99543.0),        # nothing banked: $9.14 to lose
+    (28.0, 98143.0),       # +$30 realized, $2 fees: $37.14 to lose, not the same $9.14
+    (-6.0, 99843.0),       # $6 already lost: only $3.14 left
+])
+def test_the_stop_order_ends_the_run_at_its_own_result(monkeypatch, settled, stop):
+    """GM-8: priced on the bare percentage it closed a run that was up $18."""
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    c = _MockClient()
+    snap = _snap("long", 0.02, 100000.0, margin=200.0, session_pnl_net=settled + 1.5, unrealized_pnl=1.5)
+    _run(sync_session_venue_stop(c, snap, 5.0, {}, now=1.0))
+    assert c.placed[0]["stop_price"] == pytest.approx(stop)
+
+
+def test_no_stop_order_when_the_run_has_nothing_left_to_lose(monkeypatch):
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    c = _MockClient()
+    _run(sync_session_venue_stop(c, _snap(size=0.02, entry=100000.0, margin=200.0, session_pnl_net=-10.0), 5.0, {}))
+    assert c.placed == []
+
+
+def test_a_high_leverage_stop_follows_a_small_change(monkeypatch):
+    """0.1% of the price is 5% of the margin at 50x: that is not 'the same stop'."""
+    monkeypatch.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    c, state = _MockClient(), {}
+    for now, settled in ((1.0, 0.0), (100.0, 2.0)):
+        snap = _snap("long", 0.1, 100000.0, margin=200.0, session_pnl_net=settled, unrealized_pnl=0.0)
+        _run(sync_session_venue_stop(c, snap, 5.0, state, now=now))
+    assert [round(p["stop_price"]) for p in c.placed] == [99943, 99923]
 
 
 def test_places_above_entry_for_a_short(monkeypatch):
@@ -147,7 +177,7 @@ def test_places_above_entry_for_a_short(monkeypatch):
     _run(sync_session_venue_stop(c, _snap("short", 2.0, 100.0, 10.0), 10.0, {}, now=1.0))
     kw = c.placed[0]
     assert kw["position_is_long"] is False
-    assert kw["stop_price"] == pytest.approx(101.0)    # 1% above entry
+    assert kw["stop_price"] == pytest.approx(100.957)  # 1% above entry, less the closing fee
 
 
 def test_idempotent_when_position_unchanged(monkeypatch):
