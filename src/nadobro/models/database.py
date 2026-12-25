@@ -1164,6 +1164,42 @@ def set_mirror_unrealized(mirror_id: int, upnl_usd: float) -> None:
     )
 
 
+def get_mirror_funding_paid(mirror_id: int, network: str) -> float:
+    """Funding the copied positions of this run have paid so far, in USD (received is
+    negative). RAISES when it cannot be read: unknown is not zero.
+
+    The venue charges the account's whole position, so a copy bears its share of it, which
+    leaves out what the user holds of the same coin. The share is taken on everything the
+    copy opened: a later partial close does not change what was already paid. A payment
+    without a position size counts in full, because dropping it would hide a cost."""
+    table = "funding_payments_testnet" if str(network).lower() == "testnet" else "funding_payments_mainnet"
+    row = query_one(
+        f"""SELECT COALESCE(SUM(f.amount_x18 / 1e18 * COALESCE(LEAST(1, c.held * 1e18
+                       / NULLIF(ABS(f.balance_amount_x18), 0)), 1)), 0) AS paid
+            FROM (SELECT p.user_id, p.product_id, p.opened_at, p.closed_at,
+                         (CASE WHEN p.status = 'open' THEN COALESCE(p.size, 0) ELSE 0 END
+                          + COALESCE(p.closed_size, 0))::numeric AS held
+                  FROM copy_positions p JOIN copy_mirrors m ON m.id = p.mirror_id
+                  WHERE p.mirror_id = %s AND p.opened_at >= m.created_at) c
+            JOIN {table} f ON f.user_id = c.user_id AND f.product_id = c.product_id
+                 AND f.paid_at >= c.opened_at AND (c.closed_at IS NULL OR f.paid_at <= c.closed_at)""",
+        (int(mirror_id),),
+    )
+    return float((row or {}).get("paid") or 0.0)
+
+
+def set_mirror_exit(mirror_id: int, user_id: int, field: str, pct: float) -> bool:
+    """Save the stop loss ("sl") or take profit ("tp") of a copy, in % of its budget, and
+    nothing else. False when it is not this user's, has stopped or is stopping."""
+    column = {"sl": "cumulative_stop_loss_pct", "tp": "cumulative_take_profit_pct"}[field]
+    return bool(execute_returning(
+        f"""UPDATE copy_mirrors SET {column} = %s
+            WHERE id = %s AND user_id = %s AND active = true AND NOT stop_requested
+            RETURNING id""",
+        (float(pct), int(mirror_id), int(user_id)),
+    ))
+
+
 def set_mirror_session(mirror_id: int, session_id: int) -> None:
     execute(
         "UPDATE copy_mirrors SET strategy_session_id = %s WHERE id = %s",

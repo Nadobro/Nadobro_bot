@@ -320,6 +320,7 @@ def test_stop_landing_during_the_open_unwinds_the_just_opened_position():
             return fn(*args, **kwargs)
 
         live_then_stopped = [
+            dict(mirror, active=True, stop_requested=False, paused=False),  # its SL and TP
             dict(mirror, active=True, stop_requested=False, paused=False),  # pre-open
             dict(mirror, active=False, stop_requested=False, paused=False),  # post-open
         ]

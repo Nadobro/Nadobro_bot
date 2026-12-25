@@ -1343,6 +1343,9 @@ def copy_dashboard_kb(mirrors: list, lang: str = "en"):
                 InlineKeyboardButton(f"{localize_label('⏸ Pause', lang)} {label}", callback_data=f"copy:pause:{m['mirror_id']}"),
                 InlineKeyboardButton(f"{localize_label('🛑 Stop', lang)} {label}", callback_data=f"copy:stop:{m['mirror_id']}"),
             ])
+        rows.append([
+            InlineKeyboardButton(f"{localize_label('🛡 SL / TP', lang)} {label}", callback_data=f"copy:exits:{m['mirror_id']}"),
+        ])
     if not mirrors:
         rows.append([InlineKeyboardButton(localize_label("ℹ️ No active copies", lang), callback_data="copy:hub")])
     rows.append([
@@ -1350,6 +1353,30 @@ def copy_dashboard_kb(mirrors: list, lang: str = "en"):
         InlineKeyboardButton(localize_label("◀ Back", lang), callback_data="copy:hub"),
     ])
     return InlineKeyboardMarkup(rows)
+
+
+def copy_exits_kb(copy: dict):
+    """Set SL or TP of one copy. Each choice shows what it is in dollars of its budget."""
+    from src.nadobro.trading.copy_service import exit_value
+
+    def choices(field: str, percents: tuple) -> list:
+        return [InlineKeyboardButton(
+            f"{field.upper()} {exit_value(field, pct, float(copy['budget_usd']))}",
+            callback_data=f"copy:exits:{copy['mirror_id']}:{field}:{pct}",
+        ) for pct in percents]
+
+    ask = f"copy:exits:{copy['mirror_id']}"
+    return InlineKeyboardMarkup([
+        choices("sl", (5, 10)),
+        choices("sl", (20, 50)),
+        [InlineKeyboardButton("✏️ Type SL %", callback_data=f"{ask}:sl"),
+         InlineKeyboardButton("SL off", callback_data=f"{ask}:sl:0")],
+        choices("tp", (10, 25)),
+        choices("tp", (50, 100)),
+        [InlineKeyboardButton("✏️ Type TP %", callback_data=f"{ask}:tp"),
+         InlineKeyboardButton("TP off", callback_data=f"{ask}:tp:0")],
+        [InlineKeyboardButton("◀ Back", callback_data="copy:dashboard")],
+    ])
 
 
 def copy_admin_menu_kb(traders: list, lang: str = "en"):

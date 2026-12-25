@@ -7,6 +7,7 @@ with user-defined parameters (margin, leverage, TP/SL, cumulative limits).
 import asyncio
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -43,6 +44,8 @@ from src.nadobro.models.database import (
     grow_copy_position,
     update_mirror_accounting,
     set_mirror_unrealized,
+    set_mirror_exit,
+    get_mirror_funding_paid,
     set_mirror_session,
     set_mirror_follower,
     get_reentry_blocks,
@@ -64,6 +67,7 @@ from src.nadobro.venue.nado_client import NadoClient
 from src.nadobro.venue.nado_archive import query_order_by_digest, query_orders_by_digests
 from src.nadobro.venue.product_catalog import get_product_min_quote_notional_usd
 from src.nadobro.core.async_utils import run_blocking
+from src.nadobro.quant.sltp_overshoot import close_cost_pct, close_fee_rate, sl_trigger_pct
 from src.nadobro.utils.env import env_bool, env_float
 
 logger = logging.getLogger(__name__)
@@ -145,10 +149,16 @@ MASS_VANISH_CONFIRM_SECONDS = max(
     env_float("NADO_COPY_MASS_VANISH_CONFIRM_SECONDS", POLL_INTERVAL_SECONDS * 3.0),
 )
 
+# The user is told when a copied position could not be priced for this many polls in a row.
+UNREAD_PRICE_POLLS = 5
+
 # (mirror_id, product_id) -> first-seen ts of an unverified external close.
 _EXTERNAL_CLOSE_SUSPECTS: dict[tuple[int, int], float] = {}
 # mirror_id -> first ts the TP target was breached (cleared on any non-breach).
 _TP_BREACH_FIRST_SEEN: dict[int, float] = {}
+# copy_positions.id -> the last price it was valued at (None: never) and how many polls in
+# a row it could not be.
+_OPEN_PNL: dict[int, dict] = {}
 # (mirror_id, product_id) -> maker open whose fate is unresolved. While a
 # product has an entry here the open loop must never place another order on
 # it (a live resting order + a fresh order = double exposure).
@@ -280,6 +290,8 @@ def _clear_mirror_runtime_state(mirror_id: int) -> None:
         _EXTERNAL_CLOSE_SUSPECTS.pop(key, None)
     for notice in [k for k in _NOTICES if k[0] == int(mirror_id)]:
         _NOTICES.discard(notice)
+    for row_id in [k for k, seen in list(_OPEN_PNL.items()) if seen["mirror_id"] == int(mirror_id)]:
+        _OPEN_PNL.pop(row_id, None)
     with _ORDERS_LOCK:
         opens = [k for k in _PENDING_MAKER_OPENS if k[0] == int(mirror_id)]
         for key in opens:
@@ -323,6 +335,10 @@ def _user_text(telegram_id: int, template: str, **fmt) -> str:
 # ─── The wallet a mirror belongs to ────────────────────────────
 # Every venue client is resolved by USER, so after a re-link a mirror started on
 # wallet A would sell wallet B's own positions and open the leader's trades there.
+
+def _usd(value: float) -> str:
+    return f"{'-' if value < 0 else '+'}${abs(value):,.2f}"
+
 
 def _short_wallet(address) -> str:
     text = str(address or "")
@@ -625,13 +641,14 @@ def _already_copying(telegram_id: int, trader_id: int, mirrors) -> Optional[str]
     if mirror.get("paused"):
         return _user_text(
             telegram_id,
-            "You already copy this trader and the copy is paused. Tap Resume in My Copies to go on, "
-            "or stop it first to start again with new settings. Nothing was changed.",
+            "You already copy this trader and the copy is paused. Tap Resume in My Copies to go on, or SL / TP "
+            "to change its stop loss or take profit. For other settings, stop it first and start again. "
+            "Nothing was changed.",
         )
     return _user_text(
         telegram_id,
-        "You already copy this trader. Stop that copy first to start again with new settings. "
-        "Nothing was changed.",
+        "You already copy this trader. Tap SL / TP in My Copies to change its stop loss or take profit. "
+        "For other settings, stop it first and start again. Nothing was changed.",
     )
 
 
@@ -648,6 +665,8 @@ def _finalize_mirror_session(mirror: dict, stop_reason: str) -> None:
         rollup_session_from_trades(int(session_id), network)
         rollup_engine_session_pnl_funding(int(session_id), network)
         update_strategy_session(int(session_id), {
+            # The roll-up finds none: a copy session trades many products.
+            "total_funding_paid": get_mirror_funding_paid(int(mirror["id"]), network),
             "status": "stopped",
             "stopped_at": datetime.utcnow().isoformat(),
             "stop_reason": stop_reason,
@@ -690,6 +709,34 @@ def stop_copy(telegram_id: int, mirror_id: int) -> tuple[bool, str]:
     _finalize_mirror_session(mirror, "user_stop")
     suffix = f" Flattened {closed_count} copied position(s)." if closed_count > 0 else ""
     return True, f"Copy trading stopped for this trader.{suffix}"
+
+
+def exit_value(field: str, pct: float, budget: float) -> str:
+    """A copy's stop loss or take profit as "5% (-$10.00)"; "" when it is off."""
+    return f"{pct:g}% ({_usd((-1 if field == 'sl' else 1) * budget * pct / 100.0)})" if pct > 0 else ""
+
+
+def set_copy_exit(telegram_id: int, mirror_id: int, field: str, pct: float) -> tuple[bool, str]:
+    """Raise, lower or switch off (0) the stop loss ("sl") or take profit ("tp") of a copy.
+    The next poll judges the copy on it. Its budget and accounts are not touched."""
+    from src.nadobro.strategy.strategy_registry import SL_LIMITS, TP_LIMITS
+
+    low, high = SL_LIMITS if field == "sl" else TP_LIMITS
+    if not (pct == 0 or low <= pct <= high):
+        return False, _user_text(
+            telegram_id, "Enter a percentage from {low} to {high}, or 0 to switch it off. Nothing was changed.",
+            low=low, high=high,
+        )
+    if not set_mirror_exit(mirror_id, telegram_id, field, pct):
+        return False, _user_text(
+            telegram_id, "This copy has stopped or is closing its positions. Nothing was changed.")
+    _TP_BREACH_FIRST_SEEN.pop(int(mirror_id), None)      # a new target is confirmed from the start
+    budget = float((get_copy_mirror(mirror_id) or {}).get("total_allocated_usd") or 0.0)
+    return True, _user_text(
+        telegram_id,
+        "The stop loss of this copy is now {value}." if field == "sl" else "The take profit of this copy is now {value}.",
+        value=exit_value(field, pct, budget) or _user_text(telegram_id, "off"),
+    )
 
 
 def pause_copy(telegram_id: int, mirror_id: int) -> tuple[bool, str]:
@@ -800,6 +847,7 @@ def get_user_copies(telegram_id: int, network: str = None) -> list[dict]:
     result = []
     for m in mirrors:
         open_positions = get_open_copy_positions(m["id"])
+        funding = get_mirror_funding_paid(m["id"], str(m.get("network", "mainnet")))
         wallet = m.get("wallet_address", "")
         wallet_snip = f"{wallet[:6]}...{wallet[-4:]}" if len(wallet) >= 10 else wallet
         result.append({
@@ -817,12 +865,13 @@ def get_user_copies(telegram_id: int, network: str = None) -> list[dict]:
             "cumulative_volume_usd": float(m.get("cumulative_volume_usd") or 0.0),
             "unrealized_pnl": float(m.get("last_unrealized_pnl_usd") or 0.0),
             # Rail-consistent net: realized (gross, derived) + last unrealized
-            # snapshot - fees. This is exactly the number the SL rail judges
-            # (TP judges a conservative uPnL variant and needs two polls).
+            # snapshot - fees - funding. The SL rail judges this number less the fee of
+            # closing (TP a conservative uPnL variant of it, on two polls).
             "net_pnl": (
                 float(m.get("cumulative_pnl", 0))
                 + float(m.get("last_unrealized_pnl_usd") or 0.0)
                 - float(m.get("cumulative_fees_usd") or 0.0)
+                - funding
             ),
             "strategy_session_id": m.get("strategy_session_id"),
             "open_positions": len(open_positions),
@@ -1219,23 +1268,24 @@ async def _poll_all_mirrors():
             leader_trusted = await run_blocking(
                 _leader_read_is_trustworthy, trader_id, network, leader_pos_map,
             )
-
-            # Process each mirror
-            for mirror in copying_mirrors:
-                synced_ids.add(int(mirror["id"]))
-                try:
-                    await _sync_mirror_positions(
-                        mirror, leader_pos_map, opens_blocked=opens_blocked,
-                        leader_trusted=leader_trusted,
-                    )
-                except Exception as e:
-                    logger.error(
-                        "Copy sync failed for mirror %s user %s: %s",
-                        mirror["id"], mirror["user_id"], e, exc_info=True,
-                    )
-
         except Exception as e:
+            # Nothing is mirrored, but the user's own SL and TP do not depend on the
+            # trader's account and are judged all the same.
             logger.error("Failed to poll trader %s on %s: %s", wallet[:10], network, e)
+            leader_pos_map, leader_trusted = {}, False
+
+        for mirror in copying_mirrors:
+            synced_ids.add(int(mirror["id"]))
+            try:
+                await _sync_mirror_positions(
+                    mirror, leader_pos_map, opens_blocked=opens_blocked,
+                    leader_trusted=leader_trusted,
+                )
+            except Exception as e:
+                logger.error(
+                    "Copy sync failed for mirror %s user %s: %s",
+                    mirror["id"], mirror["user_id"], e, exc_info=True,
+                )
 
     # AUDIT F3-1 / F2-PAUSE-PENDING-ORPHAN: resolve pending maker opens for any
     # mirror that carries one but was NOT synced above — a PAUSED mirror (the
@@ -1712,38 +1762,49 @@ async def _sync_mirror_positions(
     # Unrealized PnL of the surviving open copy rows — venue uPnL scaled to
     # the copy's share of the venue position, mid-price fallback. The
     # conservative estimate is only computed when a TP rail can consume it.
-    upnl, upnl_conservative = await _compute_open_upnl(
+    upnl, upnl_conservative, open_value, unread = await _compute_open_upnl(
         copy_pos_by_product, venue_pos_by_product, follower_client,
         conservative=cumulative_take_profit_pct > 0,
     )
-    try:
-        await run_blocking(set_mirror_unrealized, mirror_id, upnl)
-    except Exception:  # noqa: BLE001 - display cache only
-        logger.debug("copy set_mirror_unrealized failed", exc_info=True)
+    if unread:
+        await _tell_price_unread(mirror_id, user_id, unread)
+    else:
+        try:
+            await run_blocking(set_mirror_unrealized, mirror_id, upnl)
+        except Exception:  # noqa: BLE001 - display cache only
+            logger.debug("copy set_mirror_unrealized failed", exc_info=True)
 
-    # COPY-RAIL: judged like every session rail in this product — live PnL
-    # INCLUDING unrealized, NET of fees, as % of the allocated amount.
+    # COPY-RAIL: judged like every session rail in this product: live PnL INCLUDING
+    # unrealized, NET of fees and funding, as % of the budget of this copy. The fee of
+    # the orders that close it is part of that result.
     # AUDIT F3: swept closes booked THIS poll already added their pnl to
     # cumulative_pnl above; their fees must land in the same poll's basis too,
     # or net is overstated by exactly one close's fee until the next poll.
     cumulative_fees = float(mirror.get("cumulative_fees_usd") or 0.0) + swept_fees
-    net_pnl = cumulative_pnl + upnl - cumulative_fees
+    funding = await run_blocking(get_mirror_funding_paid, mirror_id, str(network))
+    net_pnl = cumulative_pnl + upnl - cumulative_fees - funding
+    # The user may have moved SL or TP since this poll began: the reads above take seconds.
+    live = await run_blocking(get_copy_mirror, mirror_id) or mirror
+    cumulative_stop_loss_pct = float(live.get("cumulative_stop_loss_pct", cumulative_stop_loss_pct))
+    cumulative_take_profit_pct = float(live.get("cumulative_take_profit_pct", cumulative_take_profit_pct))
     if total_allocated > 0:
-        # SL: unchanged — immediate, on the primary estimator. Firing a stop
-        # early costs opportunity; firing it late costs money.
-        reason = _rail_decision(net_pnl, total_allocated, cumulative_stop_loss_pct, 0.0)
+        close_cost = close_cost_pct(open_value, total_allocated)
+        # SL: immediate, on the primary estimator. Firing a stop early costs
+        # opportunity; firing it late costs money.
+        reason = _rail_decision(net_pnl, total_allocated, cumulative_stop_loss_pct, 0.0, close_cost)
         rail_net = net_pnl
         rail_upnl = upnl
-        if reason is None and cumulative_take_profit_pct > 0:
+        # Never take profit while an open position could not be priced.
+        if reason is None and cumulative_take_profit_pct > 0 and not unread:
             # COPY-TP-CONFIRM: taking profit is IRREVERSIBLE and the numerator
             # rests on venue reads that can spike or misparse for one poll
             # (x18 heuristics, alias probing, mark blips). Judge TP on the
             # conservative numerator (per-position min of venue-scaled and
             # mid-derived uPnL) and require the breach to survive two polls.
             # A real +50% doesn't vanish in 30 seconds; a phantom one does.
-            net_conservative = cumulative_pnl + upnl_conservative - cumulative_fees
+            net_conservative = cumulative_pnl + upnl_conservative - cumulative_fees - funding
             tp_hit = _rail_decision(
-                net_conservative, total_allocated, 0.0, cumulative_take_profit_pct
+                net_conservative, total_allocated, 0.0, cumulative_take_profit_pct, close_cost
             ) == "auto_take_profit"
             if _tp_breach_confirmed(mirror_id, tp_hit):
                 reason = "auto_take_profit"
@@ -1758,14 +1819,15 @@ async def _sync_mirror_positions(
                 )
         else:
             _tp_breach_confirmed(mirror_id, False)
-        pnl_pct = (rail_net / total_allocated) * 100
         if reason is not None:
+            pnl_pct = rail_net / total_allocated * 100 - close_cost
             if reason == "auto_stop_loss":
                 title = "🛑 Copy Trading Auto-Stopped"
-                detail = f"Cumulative loss hit {abs(pnl_pct):.1f}% (limit: {cumulative_stop_loss_pct}%)"
+                hit, limit = "Cumulative loss hit {pct}% (limit: {limit}%)", cumulative_stop_loss_pct
             else:
                 title = "🎯 Copy Trading Auto-Stopped — Target Hit!"
-                detail = f"Cumulative profit hit {pnl_pct:.1f}% (target: {cumulative_take_profit_pct}%)"
+                hit, limit = "Cumulative profit hit {pct}% (target: {limit}%)", cumulative_take_profit_pct
+            shown = {"pct": f"{abs(pnl_pct):.1f}", "limit": limit}
             closed_count, total_pnl, _, errors = await run_blocking(
                 _flatten_mirror_positions, mirror_id, user_id, str(network), reason, venue=venue,
             )
@@ -1780,20 +1842,24 @@ async def _sync_mirror_positions(
                 )
                 await run_blocking(request_copy_mirror_stop, mirror_id)
             else:
-                await run_blocking(auto_stop_mirror, mirror_id, detail)
+                await run_blocking(auto_stop_mirror, mirror_id, hit.format(**shown))
                 await run_blocking(_clear_mirror_runtime_state, mirror_id)
                 await run_blocking(_finalize_mirror_session, mirror, reason)
-            await _notify_user(
-                user_id,
-                (
-                    f"{title}\n{detail}\n"
-                    f"Net P&L: ${rail_net:+,.2f} (realized ${cumulative_pnl:+,.2f}, "
-                    f"unrealized ${rail_upnl:+,.2f}, fees ${cumulative_fees:,.2f}) "
-                    f"/ ${total_allocated:,.0f} allocated\n"
-                    + (f"Closed {closed_count} copied position(s) for ${total_pnl:+,.2f}.\n" if closed_count > 0 else "")
-                    + (f"⚠️ Some closes failed and will be retried: {'; '.join(errors[:2])}" if errors else "")
-                )
-            )
+            closing_fee = close_cost * total_allocated / 100.0
+            lines: list[tuple[str, dict]] = [(title, {}), (hit, shown), (
+                "Net P&L: {net} (realized {realized}, unrealized {unrealized}, fees {fees}, funding {funding}) "
+                "/ {budget} allocated",
+                {"net": _usd(rail_net - closing_fee), "realized": _usd(cumulative_pnl), "unrealized": _usd(rail_upnl),
+                 "fees": f"${cumulative_fees + closing_fee:,.2f}", "funding": f"${funding:,.2f}".replace("$-", "-$"),
+                 "budget": f"${total_allocated:,.0f}"},
+            )]
+            if closed_count > 0:
+                lines.append(("Closed {count} copied position(s) for {pnl}.",
+                              {"count": closed_count, "pnl": _usd(total_pnl)}))
+            if errors:
+                lines.append(("⚠️ Some closes failed and will be retried: {errors}", {"errors": "; ".join(errors[:2])}))
+            await _notify_user(user_id, "\n".join(
+                [await run_blocking(_user_text, user_id, text, **values) for text, values in lines]))
             return
 
     def _budget_left(rows: dict) -> float:
@@ -2572,10 +2638,8 @@ def _find_lost_open(client, pid: int, pending: dict) -> tuple[str, Optional[dict
         return ("unknown" if waiting else "gone"), None
     amount = abs(float(held[0].get("amount") or 0.0))
     if len(held) == 1 and str(held[0].get("side") or "").upper() == side and abs(amount - size) <= size * LOST_SIZE_TOLERANCE:
-        return "filled", {
-            "price": float(held[0].get("entry_price") or held[0].get("price") or price),
-            "fee": 0.0, "filled_size": amount,
-        }
+        price = float(held[0].get("entry_price") or held[0].get("price") or price)
+        return "filled", {"price": price, "fee": _known_fee(0.0, price, amount), "filled_size": amount}
     return "unknown", None
 
 
@@ -2819,20 +2883,35 @@ async def _unwind_stop_raced_open(
 
 
 def _rail_decision(
-    net_pnl: float, total_allocated: float, stop_loss_pct: float, take_profit_pct: float
+    net_pnl: float, total_allocated: float, stop_loss_pct: float, take_profit_pct: float,
+    close_cost: float = 0.0,
 ) -> Optional[str]:
     """The cumulative rail, as a pure decision: "auto_stop_loss",
     "auto_take_profit", or None. ``net_pnl`` is realized (derived gross)
-    + unrealized - fees — the same net-of-fees, uPnL-inclusive basis every
-    session rail in this product uses."""
+    + unrealized - fees - funding, the same basis every session rail in this product
+    uses. ``close_cost``: the fee of closing what is open, in % of the budget."""
     if total_allocated <= 0:
         return None
     pnl_pct = (net_pnl / total_allocated) * 100.0
-    if stop_loss_pct > 0 and net_pnl < 0 and abs(pnl_pct) >= stop_loss_pct:
+    # Rounded: a sum of floats that is exactly the limit must not miss it.
+    if stop_loss_pct > 0 and round(pnl_pct + sl_trigger_pct(stop_loss_pct, close_cost), 9) <= 0:
         return "auto_stop_loss"
-    if take_profit_pct > 0 and net_pnl > 0 and pnl_pct >= take_profit_pct:
+    if take_profit_pct > 0 and round(pnl_pct - close_cost - take_profit_pct, 9) >= 0:
         return "auto_take_profit"
     return None
+
+
+async def _tell_price_unread(mirror_id: int, user_id: int, unread: list[tuple[str, int]]) -> None:
+    """Say once per outage that a copied position cannot be priced: SL and TP depend on it."""
+    names = [name for name, missed in unread if missed == UNREAD_PRICE_POLLS]
+    logger.warning("copy: %d position(s) of mirror %s could not be priced", len(unread), mirror_id)
+    if names:
+        await _notify_user(user_id, await run_blocking(
+            _user_text, user_id,
+            "⚠️ The price of {products} cannot be read. Until it can, your copy does not take profit and its stop "
+            "loss may not work. You can stop the copy in My Copies or close the position on Nado.",
+            products=", ".join(names),
+        ))
 
 
 def _tp_breach_confirmed(mirror_id: int, breached: bool, now: Optional[float] = None) -> bool:
@@ -2995,14 +3074,13 @@ async def _sweep_external_closes(
                 continue
             if (now - first_seen) < confirm_window:
                 continue
+        if close_price <= 0:
+            close_price = await _mid_price(follower_client, pid)
+        if close_price <= 0:
+            continue                     # booked at $0 it would hide the loss; asked again
         _EXTERNAL_CLOSE_SUSPECTS.pop(suspect_key, None)
-        if close_price <= 0 and follower_client is not None:
-            try:
-                mp = await run_blocking(follower_client.get_market_price, pid)
-                close_price = float((mp or {}).get("mid") or 0.0)
-            except Exception:  # noqa: BLE001 - price best-effort
-                close_price = 0.0
         pnl = _close_pnl_gross(cp.get("entry_price"), close_price, closed_qty, cp.get("side", ""))
+        fee = _known_fee(fee, close_price, closed_qty)
         await run_blocking(
             update_mirror_accounting, mirror_id,
             pnl_delta=pnl, fees_delta=fee, volume_delta=close_price * closed_qty,
@@ -3062,24 +3140,33 @@ async def _compute_open_upnl(
     follower_client,
     *,
     conservative: bool = False,
-) -> tuple[float, float]:
-    """Unrealized PnL of the open copy rows, as ``(primary, conservative)``.
+) -> tuple[float, float, float, list[tuple[str, int]]]:
+    """Unrealized PnL of the open copy rows, as ``(primary, conservative, value, unread)``.
 
-    ``primary`` — the venue's own uPnL scaled to the copy's share of the venue
-    position (exact when only the copy holds the product), mid-price pairing
-    fallback. This is the dashboard number and the SL rail basis. A venue position
-    on the other side, or smaller than the copy, is not the copy's (a strategy's fills
-    are netted into it), so its uPnL is not either: mid against entry then.
+    ``primary`` — the venue's own uPnL, mid-price pairing fallback. This is the
+    dashboard number and the SL rail basis. A venue position on the other side, or of
+    another size than the copy, is not the copy's alone (a strategy's fills are netted
+    into it, or the user holds more at an entry of their own), so its uPnL is not
+    either: mid against entry then.
 
-    ``conservative`` — per-position ``min(venue-scaled, mid-derived)`` when
+    ``conservative`` — per-position ``min(venue, mid-derived)`` when
     both exist (COPY-TP-CONFIRM: never take profit off a number that a plain
     mid-vs-entry pairing can't reproduce; the venue field goes through x18
     heuristics and alias probing and can misparse for a poll). Equal to
     ``primary`` when ``conservative=False`` — the extra mid reads are skipped
     entirely so a mirror with no TP keeps today's IO profile.
+
+    ``value`` is what the open copies are worth now, the base of the fee of closing them.
+
+    ``unread`` names the rows nobody could price and for how many polls. They are not
+    flat: for the stop loss such a row counts at its last price, and one that was never
+    read makes the total infinite, so no stop fires on it. Nothing else may use the totals
+    while a row is unread.
     """
     primary = 0.0
     conservative_total = 0.0
+    open_value = 0.0
+    unread: list[tuple[str, int]] = []
     for pid, cp in copy_pos_by_product.items():
         copy_size = float(cp.get("size") or 0.0)
         if copy_size <= 0:
@@ -3092,27 +3179,33 @@ async def _compute_open_upnl(
         ):
             try:
                 venue_size = abs(float(vp.get("signed_amount") or vp.get("amount") or 0.0))
-                if venue_size > 0:
-                    share = min(1.0, copy_size / venue_size)
-                    venue_est = float(vp["unrealized_pnl"]) * share
+                if 0 < venue_size <= copy_size * 1.02:
+                    venue_est = float(vp["unrealized_pnl"])
             except (TypeError, ValueError):
                 venue_est = None
         mid_est: Optional[float] = None
-        if follower_client is not None and (venue_est is None or conservative):
-            try:
-                mp = await run_blocking(follower_client.get_market_price, pid)
-                mid = float((mp or {}).get("mid") or 0.0)
-            except Exception:  # noqa: BLE001 - price best-effort
-                mid = 0.0
-            if mid > 0:
-                mid_est = _close_pnl_gross(cp.get("entry_price"), mid, copy_size, cp.get("side", ""))
-        p = venue_est if venue_est is not None else (mid_est or 0.0)
+        entry = float(cp.get("entry_price") or 0.0)
+        if venue_est is None or conservative:
+            mid = await _mid_price(follower_client, pid)
+            if mid > 0 and entry > 0:
+                mid_est = _close_pnl_gross(entry, mid, copy_size, cp.get("side", ""))
+        seen = _OPEN_PNL.setdefault(cp.get("id"), {"mirror_id": cp.get("mirror_id"), "mark": None, "missed": 0})
+        p = venue_est if venue_est is not None else mid_est
+        if p is None:
+            seen["missed"] += 1
+            unread.append((str(cp.get("product_name") or pid), seen["missed"]))
+            mark = seen["mark"]
+            p = math.inf if mark is None else _close_pnl_gross(entry, mark, copy_size, cp.get("side", ""))
+        else:
+            mark = entry + (p if str(cp.get("side", "")).upper() == "LONG" else -p) / copy_size
+            seen.update(mark=mark, missed=0)
+        open_value += abs(mark or entry) * copy_size
         primary += p
         if venue_est is not None and mid_est is not None:
             conservative_total += min(venue_est, mid_est)
         else:
             conservative_total += p
-    return primary, conservative_total
+    return primary, conservative_total, open_value, unread
 
 
 def _close_pnl_gross(entry_price: float, close_price: float, size: float, side: str) -> float:
@@ -3156,6 +3249,12 @@ def _resolve_close_fill(result: Optional[dict], network: str) -> tuple[float, fl
     return close_price, fee
 
 
+def _known_fee(fee: float, price: float, size: float) -> float:
+    """The fee of a filled order, estimated at the taker rate while the exchange has not
+    told it: a cost that is not known yet is not zero."""
+    return fee if fee > 0 else price * size * close_fee_rate()
+
+
 def _settle_copy_close(
     mirror_id: int, cp: dict, result: Optional[dict], network: str, closed_size: float
 ) -> tuple[float, float, float]:
@@ -3163,10 +3262,13 @@ def _settle_copy_close(
 
     Returns (pnl_gross, fee, close_price). Books derived gross PnL + fee +
     close-side volume additively onto copy_mirrors. When the close price is
-    unresolvable (archive miss AND no payload price) books fee/volume=0 and
-    pnl=0 with a loud log — never a silently wrong pairing.
+    unresolvable (archive miss AND no payload price) the last price the poll valued this
+    row at stands in, so its loss still counts for the stop. Without one either it books
+    fee/volume=0 and pnl=0 with a loud log.
     """
     close_price, fee = _resolve_close_fill(result, network)
+    if close_price <= 0:
+        close_price = (_OPEN_PNL.get(cp.get("id")) or {}).get("mark") or 0.0
     if close_price <= 0:
         logger.warning(
             "copy close for position %s has no resolvable fill price — "
@@ -3175,6 +3277,7 @@ def _settle_copy_close(
         )
         return 0.0, 0.0, 0.0
     pnl = _close_pnl_gross(cp.get("entry_price"), close_price, closed_size, cp.get("side", ""))
+    fee = _known_fee(fee, close_price, closed_size)
     update_mirror_accounting(
         mirror_id,
         pnl_delta=pnl,
@@ -3389,7 +3492,9 @@ def _book_row_order(mirror_id: int, cp: dict, order: dict, result: dict, network
         entry = (float(cp.get("entry_price") or price) * before + price * done) / size
         grow_copy_position(cp["id"], size, entry, leader_size)
         cp.update(size=size, entry_price=entry, leader_size=leader_size)
-        return {"ok": True, "pnl": 0.0, "fee": 0.0, "price": price, "done": done, "rest": size}
+        fee = _known_fee(_resolve_close_fill(result, network)[1], price, done)
+        update_mirror_accounting(mirror_id, fees_delta=fee, volume_delta=price * done)
+        return {"ok": True, "pnl": 0.0, "fee": fee, "price": price, "done": done, "rest": size}
     if order["kind"] == "trim":
         done = min(before, float(result["fill_size"]))
         rest = before - done

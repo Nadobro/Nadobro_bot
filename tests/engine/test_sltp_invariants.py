@@ -2529,7 +2529,7 @@ def test_the_copy_stop_is_not_judged_on_another_positions_pnl():
     client = SimpleNamespace(get_market_price=lambda _p: {"mid": 80.0})
     for net in ({"side": "SHORT", "amount": 10.0, "unrealized_pnl": 200.0},
                 {"side": "LONG", "amount": 4.0, "unrealized_pnl": -20.0}):
-        primary, _ = asyncio.run(cs._compute_open_upnl({2: row}, {2: net}, client))
+        primary, *_ = asyncio.run(cs._compute_open_upnl({2: row}, {2: net}, client))
         assert primary == pytest.approx(-200.0)
     own = {"side": "LONG", "amount": 10.0, "unrealized_pnl": -201.0}
     assert asyncio.run(cs._compute_open_upnl({2: row}, {2: own}, client))[0] == pytest.approx(-201.0)
