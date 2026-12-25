@@ -98,6 +98,7 @@ class Alert:
     size: Optional[float] = None        # 0 = the position is closed, orders may be left
     value: Optional[float] = None
     copies: Optional[int] = None
+    has_stop: Optional[bool] = None     # of the paused copies; None = not known
 
 
 # ── callbacks ───────────────────────────────────────────────────
@@ -507,10 +508,11 @@ def _home_copy(copy: CopyRun) -> Html:
 
 def _home_alert(alert: Alert) -> Html:
     if alert.kind == COPY_PAUSED:
+        copies = kit.loading() if alert.copies is None else alert.copies
         return kit.block(
             say("🔴 **Needs you** · Copy trading is paused"),
-            kit.quote(say("Open copies  **{copies}**, no stop loss",
-                          copies=kit.loading() if alert.copies is None else alert.copies)))
+            kit.quote(say("Open copies  **{copies}**, no stop loss", copies=copies) if alert.has_stop is False else
+                      say("Open copies  **{copies}**, the trader's closes are not followed", copies=copies)))
     if alert.kind == UNWATCHED:
         head = say("🔴 **Needs you** · No bot is watching your {coin}", coin=alert.coin)
     else:

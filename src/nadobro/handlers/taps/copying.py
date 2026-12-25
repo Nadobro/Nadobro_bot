@@ -302,10 +302,12 @@ async def run(t: Tap, copy_id) -> None:
         return
     shown = {"trader": copy["wallet"], "open_positions": copy["open_positions"], "copy_id": copy["mirror_id"],
              "network": copy["network"]}
-    if copy["paused"]:
-        await t.show(screens.copy_paused(restarted=copy["mirror_id"] not in _paused_here, **shown))
-        return
     limits, since = _limits_of(copy), epoch(copy["created_at"])
+    if copy["paused"]:
+        stop, profit = (limits.stop_loss, limits.take_profit) if copy["exits_work_paused"] else (0, 0)
+        await t.show(screens.copy_paused(stop_loss=stop, take_profit=profit,
+                                         restarted=copy["mirror_id"] not in _paused_here, **shown))
+        return
     await t.show(screens.copy_running(
         result=copy["net_pnl"], stop_loss=limits.stop_loss, take_profit=limits.take_profit,
         seconds=None if since is None else max(0.0, time.time() - since), updated_at=epoch(copy["checked_at"]),

@@ -1059,8 +1059,8 @@ def copy_setup(setup: CopySetup, *, network: str, changed: bool = False) -> Scre
         kit.quote(*_copy_limits(s)),
         say("It opens and closes trades without asking you."),
         _no_copy_stop(s),
-        say("If Nadobro restarts, copying pauses. Open copies stay open with no stop loss until you resume. "
-            "You get a message."),
+        say("If Nadobro restarts, copying pauses. Open copies stay open, and only your stop loss or take profit "
+            "closes them until you resume. You get a message."),
     ), keyboard(
         [button("Total: {amount}", "x:copy:total", amount=kit.dollars(s.total)),
          button("Per trade: {amount}", "x:copy:trade", amount=kit.dollars(s.per_trade))],
@@ -1184,7 +1184,6 @@ def copy_settings(setup: CopySetup, *, copy_id: int, network: str, paused: bool 
                 net=network_name(network)),
         ),
         kit.quote(*_copy_limits(setup)),
-        say("The stop loss is not checked while copying is paused.") if paused and setup.stop_loss != 0 else None,
         say("You can change the stop loss and the take profit at any time. The rest stays the same while it runs. "
             "To change that, stop copying and start again. Stopping closes the open copies."),
     ), keyboard(
@@ -1194,28 +1193,35 @@ def copy_settings(setup: CopySetup, *, copy_id: int, network: str, paused: bool 
     ))
 
 
-def copy_paused(*, trader: str, open_positions, copy_id: int, network: str, restarted: bool = True) -> Screen:
-    """``restarted`` False = the user paused it."""
+def copy_paused(*, trader: str, open_positions, stop_loss, take_profit, copy_id: int, network: str,
+                restarted: bool = True) -> Screen:
+    """The stop loss and take profit still work, 0 = there is none. ``restarted`` False = the user paused it."""
     nothing_open = open_positions is not None and not open_positions
     if nothing_open:
         head = say("**Copying is paused, nothing is open** · {net}", net=network_name(network))
         state = say("{dot} Stopped until you resume · Copy trading", dot=kit.STOPPED)
         facts = [say("Trader  {trader}", trader=kit.address(trader))]
     else:
-        head = (say("**Copies may be open without a stop loss** · {net}", net=network_name(network))
-                if open_positions is None else
-                say("**Your open copies have no stop loss now** · {net}", net=network_name(network)))
+        net_name = network_name(network)
+        if open_positions is None:
+            head = (say("**Copies may be open without a stop loss** · {net}", net=net_name) if stop_loss == 0 else
+                    say("**Copying is paused, copies may be open** · {net}", net=net_name))
+        else:
+            head = (say("**Your open copies have no stop loss now** · {net}", net=net_name) if stop_loss == 0 else
+                    say("**Copying is paused, your copies stay open** · {net}", net=net_name))
         state = say("{dot} Needs you · Copy trading is paused", dot=kit.NEEDS_YOU)
         facts = [say("Trader  {trader}", trader=kit.address(trader)),
                  say("Open positions  **{count}**", count=_count(open_positions)),
-                 say("Stop loss  **not checked** until you resume")]
+                 _stop_fact(stop_loss), _profit_fact(take_profit)]
     why = (say("Nadobro restarted, and a restart never resumes copying for you.") if restarted
            else say("You paused copying."))
     return Screen(kit.page(
         kit.block(head, state),
         kit.quote(*facts),
-        kit.block(why, None if nothing_open else
-                  say("If the trader closes a position now, your copy of it stays open.")),
+        kit.block(why, *(() if nothing_open else (
+            say("If the trader closes a position now, your copy of it stays open."),
+            say("Nothing closes these copies for you while copying is paused.") if stop_loss == 0 == take_profit else
+            say("What you set here still closes your copies while copying is paused.")))),
     ), keyboard(
         [button("Resume copying", f"x:copy:resume:{net(network)}:{copy_id}", GREEN),
          button("Stop copying", f"x:copy:stop:{net(network)}:{copy_id}", RED)],

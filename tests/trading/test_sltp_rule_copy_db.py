@@ -175,3 +175,49 @@ def test_a_copy_against_the_users_bigger_position_pays_its_own_side(mirror, side
     execute("UPDATE funding_payments_mainnet SET rate_x18 = %s WHERE user_id = %s",
             (int(1e15) if paid * account > 0 else int(-1e15), USER))
     assert _paid(mirror) == pytest.approx(copys)
+
+
+def test_which_paused_copies_the_poller_judges(mirror):
+    """Only one with an open position, an SL or TP, and a known wallet."""
+    from src.nadobro.db import execute
+    from src.nadobro.models import database as db
+
+    def polled():
+        return mirror in [m["id"] for m in db.get_all_active_mirrors_v2()]
+
+    assert polled()
+    db.set_mirror_follower(mirror, "0xAAAA")
+    db.pause_copy_mirror(mirror)
+    assert not polled(), "nothing is open"
+    row = _row(mirror, 2, 1.0)
+    assert polled()
+    db.set_mirror_exit(mirror, USER, "sl", 0.0)
+    assert polled(), "it has a take profit"
+    db.set_mirror_exit(mirror, USER, "tp", 0.0)
+    assert not polled()
+    db.set_mirror_exit(mirror, USER, "sl", 5.0)
+    execute("UPDATE copy_mirrors SET follower_address = NULL WHERE id = %s", (mirror,))
+    assert not polled(), "the account linked now may be another one"
+    db.set_mirror_follower(mirror, "0xAAAA")
+    db.close_copy_position(row)
+    assert not polled()
+    db.request_copy_mirror_stop(mirror)
+    assert polled()
+
+
+def test_the_boot_pause_records_the_wallet_a_copy_was_trading_on(mirror):
+    from src.nadobro.db import execute
+    from src.nadobro.models import database as db
+
+    execute("DELETE FROM users WHERE telegram_id = %s", (USER,))
+    assert db.pause_copy_mirrors([mirror]) == [mirror]
+    assert db.get_copy_mirror(mirror)["follower_address"] is None, "no wallet is known"
+    execute("INSERT INTO users (telegram_id, main_address) VALUES (%s, %s)", (USER, "0xAAAA"))
+    try:
+        db.pause_copy_mirrors([mirror])
+        execute("UPDATE users SET main_address = '0xBBBB' WHERE telegram_id = %s", (USER,))
+        db.pause_copy_mirrors([mirror])
+        found = db.get_copy_mirror(mirror)
+        assert found["paused"] and found["follower_address"] == "0xaaaa"
+    finally:
+        execute("DELETE FROM users WHERE telegram_id = %s", (USER,))

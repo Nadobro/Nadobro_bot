@@ -297,25 +297,43 @@ def test_copy_running_at_a_loss_and_without_a_stop_loss():
 
 
 def test_copy_paused_after_a_restart():
-    screen = bots.copy_paused(trader=TRADER, open_positions=2, copy_id=9, network="mainnet")
-    assert text_of(screen) == """**Your open copies have no stop loss now** · Mainnet
+    screen = bots.copy_paused(trader=TRADER, open_positions=2, stop_loss=100, take_profit=50, copy_id=9,
+                              network="mainnet")
+    assert text_of(screen) == """**Copying is paused, your copies stay open** · Mainnet
 🔴 Needs you · Copy trading is paused
 
 |Trader  0x4b1d…77e0
 |Open positions  **2**
-|Stop loss  **not checked** until you resume
+|Stop loss  **−$100.00**
+|Take profit  **+$50.00**
 
 Nadobro restarted, and a restart never resumes copying for you.
-If the trader closes a position now, your copy of it stays open."""
+If the trader closes a position now, your copy of it stays open.
+What you set here still closes your copies while copying is paused."""
     assert buttons_of(screen) == ["Resume copying {green}|Stop copying {red}", "Settings", "Portfolio|Home"]
 
 
+def test_copy_paused_without_a_stop_loss():
+    def page(stop_loss, take_profit, open_positions=2):
+        return text_of(bots.copy_paused(trader=TRADER, open_positions=open_positions, stop_loss=stop_loss,
+                                        take_profit=take_profit, copy_id=9, network="mainnet"))
+
+    bare = page(0, 0)
+    assert "**Your open copies have no stop loss now**" in bare and "|Stop loss  **not set**" in bare
+    assert "Nothing closes these copies for you" in bare and "still closes" not in bare
+    only_profit = page(0, 50)
+    assert "have no stop loss now" in only_profit and "What you set here still closes" in only_profit
+    assert "**Copies may be open without a stop loss**" in page(0, 0, None)
+
+
 def test_copy_paused_only_claims_what_is_known():
-    empty = text_of(bots.copy_paused(trader=TRADER, open_positions=0, copy_id=9, network="mainnet"))
+    limits = dict(stop_loss=100, take_profit=0)
+    empty = text_of(bots.copy_paused(trader=TRADER, open_positions=0, copy_id=9, network="mainnet", **limits))
     assert "nothing is open" in empty and "⚪ Stopped" in empty and "🔴" not in empty
-    unknown = text_of(bots.copy_paused(trader=TRADER, open_positions=None, copy_id=9, network="mainnet"))
-    assert "Copies may be open" in unknown and "|Open positions  **loading**" in unknown
-    mine = text_of(bots.copy_paused(trader=TRADER, open_positions=1, copy_id=9, network="mainnet", restarted=False))
+    unknown = text_of(bots.copy_paused(trader=TRADER, open_positions=None, copy_id=9, network="mainnet", **limits))
+    assert "copies may be open" in unknown and "|Open positions  **loading**" in unknown
+    mine = text_of(bots.copy_paused(trader=TRADER, open_positions=1, copy_id=9, network="mainnet", restarted=False,
+                                    **limits))
     assert "You paused copying." in mine and "restarted" not in mine
 
 
@@ -520,10 +538,14 @@ def _all(net: str) -> dict[str, tuple]:
         "copy_who_admin": (bots.copy_who(network=net, admin=True), []),
         "copy_changed": (bots.copy_setup(COPY, network=net, changed=True), ["$500"]),
         "copy_settings": (bots.copy_settings(COPY, copy_id=9, network=net), ["$500", "$50", "10x"]),
-        "copy_paused": (bots.copy_paused(trader=TRADER, open_positions=2, copy_id=9, network=net), ["2"]),
-        "copy_paused_flat": (bots.copy_paused(trader=TRADER, open_positions=0, copy_id=9, network=net), []),
-        "copy_paused_unknown": (bots.copy_paused(trader=TRADER, open_positions=None, copy_id=9, network=net,
-                                                 restarted=False), []),
+        "copy_paused": (bots.copy_paused(trader=TRADER, open_positions=2, stop_loss=100, take_profit=50, copy_id=9,
+                                         network=net), ["2", "−$100.00", "+$50.00"]),
+        "copy_paused_bare": (bots.copy_paused(trader=TRADER, open_positions=2, stop_loss=0, take_profit=0, copy_id=9,
+                                              network=net), ["2"]),
+        "copy_paused_flat": (bots.copy_paused(trader=TRADER, open_positions=0, stop_loss=100, take_profit=0, copy_id=9,
+                                              network=net), []),
+        "copy_paused_unknown": (bots.copy_paused(trader=TRADER, open_positions=None, stop_loss=100, take_profit=0,
+                                                 copy_id=9, network=net, restarted=False), ["−$100.00"]),
         "copy_stop": (bots.copy_stop(trader=TRADER, open_positions=2, result=-4.2, copy_id=9, network=net,
                                      updated_at=AT_1120), ["2", "−$4.20"]),
         "copy_stop_flat": (bots.copy_stop(trader=TRADER, open_positions=0, result=1, copy_id=9, network=net,

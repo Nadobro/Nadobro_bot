@@ -564,7 +564,7 @@ def stop_copy_mirror(mirror_id: int):
 def request_copy_mirror_stop(mirror_id: int):
     """Keep a mirror monitored while its requested flatten is retried.
 
-    A paused mirror is normally excluded from the poller. Clearing that flag,
+    Of a paused mirror the poller only judges SL and TP. Clearing that flag,
     and reactivating a legacy inactive mirror with tracked exposure, is safe
     because ``stop_requested`` makes the sync path flatten-only; it cannot
     resume copying new leader positions.
@@ -586,10 +586,14 @@ def pause_copy_mirror(mirror_id: int):
 
 def pause_copy_mirrors(mirror_ids: list[int]) -> list[int]:
     """Pause these mirrors in one statement and return the ones that are paused now. Safe
-    to repeat after a lost connection."""
+    to repeat after a lost connection.
+
+    One that predates ``follower_address`` was trading on the wallet linked now: that is
+    recorded, or its stop loss and take profit could not be judged while it is paused."""
     def _pause(cur):
         cur.execute(
-            """UPDATE copy_mirrors SET paused = true
+            """UPDATE copy_mirrors SET paused = true, follower_address = COALESCE(follower_address, (
+                   SELECT NULLIF(lower(u.main_address), '') FROM users u WHERE u.telegram_id = user_id))
                WHERE id = ANY(%s) AND active = true AND NOT stop_requested
                RETURNING id""",
             ([int(i) for i in mirror_ids],),
@@ -812,25 +816,23 @@ def get_user_active_mirrors_v2(user_id: int, network: str = None) -> list:
     )
 
 
-def get_all_active_mirrors_v2(network: str = None) -> list:
+def get_all_active_mirrors_v2() -> list:
+    """What the poller works on: running and stopping mirrors, and paused ones with an open
+    position and an SL or TP to close it. A paused one on an unrecorded wallet is left out:
+    the position on the wallet linked now may be the user's own."""
     # A stop_requested mirror is flatten-only and MUST stay pollable even when
     # its trader was deactivated (remove_trader): a failed stop-race unwind
     # re-arms stop_requested on a mirror whose trader is now inactive, and the
     # old `t.active = true` filter hid it forever with the position still open.
     # Copying mirrors still require an active trader (no new opens off a
     # removed trader).
-    if network:
-        return query_all(
-            """SELECT m.*, t.wallet_address, t.label
-               FROM copy_mirrors m JOIN copy_traders t ON m.trader_id = t.id
-               WHERE m.active = true AND (NOT m.paused OR m.stop_requested = true)
-                 AND (t.active = true OR m.stop_requested = true) AND m.network = %s""",
-            (network,),
-        )
     return query_all(
         """SELECT m.*, t.wallet_address, t.label
            FROM copy_mirrors m JOIN copy_traders t ON m.trader_id = t.id
-           WHERE m.active = true AND (NOT m.paused OR m.stop_requested = true)
+           WHERE m.active = true AND (NOT m.paused OR m.stop_requested = true OR (
+               m.follower_address IS NOT NULL
+               AND (m.cumulative_stop_loss_pct > 0 OR m.cumulative_take_profit_pct > 0)
+               AND EXISTS (SELECT 1 FROM copy_positions p WHERE p.mirror_id = m.id AND p.status = 'open')))
              AND (t.active = true OR m.stop_requested = true)"""
     )
 

@@ -764,6 +764,13 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Открытые копии  **{copies}**, без стоп-лосса",
         "ko": "열린 카피 포지션  **{copies}**, 손절 없음",
     },
+    "Open copies  **{copies}**, the trader's closes are not followed": {
+        "zh": "未平仓跟单  **{copies}**，不会跟随交易者平仓",
+        "fr": "Copies ouvertes  **{copies}**, les fermetures du trader ne sont pas suivies",
+        "ar": "النسخ المفتوحة  **{copies}**، لا تُتبع إغلاقات المتداول",
+        "ru": "Открытые копии  **{copies}**, закрытия трейдера не повторяются",
+        "ko": "열린 카피 포지션  **{copies}**, 트레이더의 청산을 따라가지 않음",
+    },
     "🔴 **Needs you** · No bot is watching your {coin}": {
         "zh": "🔴 **需要你处理** · 没有机器人在看管你的 {coin}",
         "fr": "🔴 **Action requise** · Aucun bot ne surveille votre {coin}",

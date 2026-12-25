@@ -741,20 +741,37 @@ def pause_copy(telegram_id: int, mirror_id: int) -> tuple[bool, str]:
     if mirror.get("paused"):
         return False, "Mirror is already paused."
     pause_copy_mirror(mirror_id)
-    # AUDIT F1 disclosure: a paused mirror is excluded from polling entirely —
-    # no leader-close mirroring and NO SL/TP rail. The redeploy stand-down
-    # message already says so; the user-initiated pause must too.
+    text = "Copy trading paused. New trades will not be mirrored until resumed."
     try:
-        open_rows = get_open_copy_positions(mirror_id) or []
+        still_open = _paused_with_open(mirror)
     except Exception:  # noqa: BLE001 - disclosure is best-effort
-        open_rows = []
-    if open_rows:
-        return True, (
-            f"Copy trading paused. ⚠️ {len(open_rows)} open copied position(s) are NOT "
-            "monitored while paused — no stop-loss/take-profit and no leader-close "
-            "mirroring until you resume or stop."
+        still_open = ""
+    return True, f"{text} {still_open}".strip()
+
+
+def _paused_with_open(mirror: dict) -> str:
+    """What still closes the open positions of a paused copy, and what does not; "" with
+    none open."""
+    user_id, count = mirror["user_id"], len(get_open_copy_positions(int(mirror["id"])) or [])
+    if not count:
+        return ""
+    budget = float(mirror.get("total_allocated_usd") or 0.0)
+    sl, tp = (exit_value(field, float(mirror.get(column) or 0.0), budget)
+              for field, column in (("sl", "cumulative_stop_loss_pct"), ("tp", "cumulative_take_profit_pct")))
+    if not (sl or tp):
+        return _user_text(
+            user_id,
+            "{count} open position(s) without a stop loss or take profit. Nothing closes them while copying is "
+            "paused, and the trader's own closes are not followed.",
+            count=count,
         )
-    return True, "Copy trading paused. New trades will not be mirrored until resumed."
+    off = _user_text(user_id, "off")
+    return _user_text(
+        user_id,
+        "{count} open position(s). Your stop loss and take profit still close them, the trader's own closes are "
+        "not followed. Stop loss: {sl}. Take profit: {tp}.",
+        count=count, sl=sl or off, tp=tp or off,
+    )
 
 
 def resume_copy(telegram_id: int, mirror_id: int) -> tuple[bool, str]:
@@ -865,6 +882,8 @@ def get_user_copies(telegram_id: int, network: str = None) -> list[dict]:
             "strategy_session_id": m.get("strategy_session_id"),
             "open_positions": len(open_positions),
             "paused": bool(m.get("paused")),
+            # See get_all_active_mirrors_v2: not on an unrecorded wallet, until it is resumed.
+            "exits_work_paused": bool(m.get("follower_address")),
             "stop_requested": bool(m.get("stop_requested")),
             "network": m.get("network", "mainnet"),
             "created_at": m.get("created_at"),
@@ -996,11 +1015,10 @@ async def boot_stand_down_mirrors() -> int:
     """Redeploy rule: boot NEVER auto-resumes trading — pause every active,
     unpaused mirror so nothing mirrors until its owner taps Resume.
 
-    Paused mirrors are excluded from polling entirely, which also means any
-    still-open copied positions are unmonitored (no leader-close mirroring,
-    no rail) until resumed — the notification says so explicitly and carries
-    the same Resume/Stop controls as the copy dashboard. Returns the number
-    of mirrors paused.
+    Of a paused mirror with open positions only the user's SL and TP go on being
+    judged (:func:`_poll_all_mirrors`); the leader's closes are not followed until it
+    is resumed. The notification says so and carries Resume/Stop controls. Returns the
+    number of mirrors paused.
 
     When the pause cannot be confirmed the poller goes on trying
     (:func:`_poll_all_mirrors`) and copies nothing until it is.
@@ -1032,7 +1050,8 @@ async def _finish_boot_stand_down() -> Optional[int]:
         # flatten-only retry path is the remaining safety mechanism.
         if _stand_down_mirrors is None:
             _stand_down_mirrors = [
-                m for m in await run_blocking(get_all_active_mirrors_v2) or [] if not m.get("stop_requested")
+                m for m in await run_blocking(get_all_active_mirrors_v2) or []
+                if not (m.get("stop_requested") or m.get("paused"))
             ]
         # Kept while the pause is unconfirmed: one that landed without its reply no longer
         # shows up as active, and its owner must be told.
@@ -1054,19 +1073,17 @@ async def _finish_boot_stand_down() -> Optional[int]:
         try:
             from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-            lines = [
+            lines = [await run_blocking(_user_text, user_id, text) for text in (
                 "⏸ Copy trading paused (bot redeploy)",
-                "Redeploys never auto-resume trading. Your copy mirror(s) are "
-                "paused until you resume them:",
-            ]
+                "Redeploys never auto-resume trading. Your copy mirror(s) are paused until you resume them:",
+            )]
             rows = []
             for m in user_mirrors:
                 wallet = str(m.get("wallet_address") or "")
                 label = m.get("label") or (f"{wallet[:6]}...{wallet[-4:]}" if len(wallet) >= 10 else wallet)
-                open_rows = await run_blocking(get_open_copy_positions, int(m["id"])) or []
+                still_open = await run_blocking(_paused_with_open, m)
                 lines.append(
-                    f"• {label} ({str(m.get('network', 'mainnet')).upper()})"
-                    + (f" — ⚠️ {len(open_rows)} open position(s) NOT monitored while paused" if open_rows else "")
+                    f"• {label} ({str(m.get('network', 'mainnet')).upper()})" + (still_open and f": {still_open}")
                 )
                 rows.append([
                     InlineKeyboardButton(f"▶ Resume {label}"[:60], callback_data=f"copy:resume:{m['id']}"),
@@ -1117,7 +1134,20 @@ async def _poll_all_mirrors():
     mirrors = await run_blocking(get_all_active_mirrors_v2)
     if standing_down:
         # Redeploys never resume trading. A stop the user asked for goes on.
-        mirrors = [m for m in mirrors or [] if m.get("stop_requested")]
+        mirrors = [m for m in mirrors or [] if m.get("stop_requested") or m.get("paused")]
+
+    # A paused copy with open positions is only judged on the user's own SL and TP. The
+    # leader is not read: an empty, untrusted book opens, follows and closes nothing. First,
+    # because an open below can wait up to 20s for its fill.
+    for mirror in mirrors or []:
+        if mirror.get("paused") and not mirror.get("stop_requested"):
+            synced_ids.add(int(mirror["id"]))
+            try:
+                await _sync_mirror_positions(mirror, {}, opens_blocked=True, leader_trusted=False)
+            except Exception as e:
+                logger.error("Copy exits of paused mirror %s not judged: %s", mirror["id"], e, exc_info=True)
+    mirrors = [m for m in mirrors or [] if int(m["id"]) not in synced_ids]
+
     # One read per cycle, applied to every mirror below. Blocks opens/scale-ups
     # only; the stop-retry pass above and leader-close mirroring stay alive.
     opens_blocked = await _global_pause_blocks_opens()
@@ -1178,8 +1208,8 @@ async def _poll_all_mirrors():
                 )
 
     # AUDIT F3-1 / F2-PAUSE-PENDING-ORPHAN: resolve pending maker opens for any
-    # mirror that carries one but was NOT synced above — a PAUSED mirror (the
-    # active-mirror query excludes it) or one whose trader was removed. A
+    # mirror that carries one but was NOT synced above — a PAUSED mirror with
+    # nothing to judge or one whose trader was removed. A
     # pending is a possibly-resting live order; leaving it unresolved because
     # the mirror is paused is the exact naked-fill risk the persistence exists
     # to prevent. Resolution cancels the order or books its fill; it never
@@ -1677,6 +1707,10 @@ async def _sync_mirror_positions(
     live = await run_blocking(get_copy_mirror, mirror_id) or mirror
     cumulative_stop_loss_pct = float(live.get("cumulative_stop_loss_pct", cumulative_stop_loss_pct))
     cumulative_take_profit_pct = float(live.get("cumulative_take_profit_pct", cumulative_take_profit_pct))
+    if live.get("stop_requested") or not live.get("active", True):
+        return                           # stopped since this poll began: the stop closes it
+    if live.get("paused") and not copy_pos_by_product:
+        return                           # nothing is open: it stays paused
     if total_allocated > 0:
         close_cost = close_cost_pct(open_value, total_allocated)
         # SL: immediate, on the primary estimator. Firing a stop early costs
@@ -1751,6 +1785,9 @@ async def _sync_mirror_positions(
             await _notify_user(user_id, "\n".join(
                 [await run_blocking(_user_text, user_id, text, **values) for text, values in lines]))
             return
+
+    if live.get("paused"):
+        return                           # only SL and TP go on
 
     def _budget_left(rows: dict) -> float:
         if total_allocated <= 0:

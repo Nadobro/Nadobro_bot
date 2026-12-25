@@ -313,8 +313,10 @@ def test_a_position_says_what_is_known_about_its_stop_loss():
      "🔴 **Needs you** · Stop of Market Maker not confirmed\n|Some BTC orders may still be open"),
     (Alert("restart", "Market Maker", "BTC", -0.0012, 120),
      "🔴 **Needs you** · No bot is watching your BTC\n|Still open  **0.0012 BTC** short, $120.00"),
-    (Alert("copy", copies=2), "🔴 **Needs you** · Copy trading is paused\n|Open copies  **2**, no stop loss"),
-    (Alert("copy"), "🔴 **Needs you** · Copy trading is paused\n|Open copies  **loading**, no stop loss"),
+    (Alert("copy", copies=2, has_stop=False),
+     "🔴 **Needs you** · Copy trading is paused\n|Open copies  **2**, no stop loss"),
+    (Alert("copy"),
+     "🔴 **Needs you** · Copy trading is paused\n|Open copies  **loading**, the trader's closes are not followed"),
 ])
 def test_what_needs_the_user_comes_first_on_home(alert, said):
     s = home(bot=None, alerts=(alert,))
@@ -387,8 +389,8 @@ ALL = {
     "home alerts": (lambda: home(bot=None, alerts=(
         Alert("stop", "Market Maker", "BTC", 0.0012, 120), Alert("stop", "Volume", "SOL"), Alert("stop", "Volume", "XRP", 0),
         Alert("restart", "Market Maker", "ETH", 0.25, 1010), Alert("restart", "Market Maker", "LINK", -7, 90),
-        Alert("copy", copies=2))),
-        ("0.0012 BTC", "Volume", "SOL", "XRP", "0.25 ETH", "$1,010.00", "7 LINK", "2")),
+        Alert("copy", copies=2), Alert("copy", copies=3, has_stop=False))),
+        ("0.0012 BTC", "Volume", "SOL", "XRP", "0.25 ETH", "$1,010.00", "7 LINK", "2", "3")),
     **{f"wait {r}": (lambda r=r: waiting(reason=r), ("$0.00", "−$5.00", "BTC Reverse Grid", "24m", "Mainnet")) for r in REASONS},
     "wait dynamic": (lambda: waiting(replace(REVERSE, mode="Dynamic Grid", stop_loss=0, seconds=None)), ("Dynamic Grid", "BTC")),
     "wait holding": (lambda: waiting(replace(SHORT, stop_loss=None, seconds=None), "venue_min_notional"), ("−$2.50", "0.0012 BTC")),

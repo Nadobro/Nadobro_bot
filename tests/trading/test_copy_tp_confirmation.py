@@ -179,9 +179,9 @@ def test_swept_close_fee_lands_in_the_same_poll_rail_basis():
     asyncio.run(_case())
 
 
-def test_pause_reply_discloses_unmonitored_open_positions():
-    """AUDIT F1 disclosure: pausing with open copied positions must say the
-    rail and leader-close mirroring are off while paused."""
+def test_pause_reply_says_what_still_closes_the_open_positions():
+    """Pausing with open copied positions must say that the leader's closes are not
+    followed, and that nothing closes them when no SL or TP is set."""
     mirror = {"id": 5, "user_id": 4242, "active": True, "paused": False,
               "stop_requested": False}
     with patch.object(copy_service, "get_copy_mirror", return_value=mirror), \
@@ -191,5 +191,5 @@ def test_pause_reply_discloses_unmonitored_open_positions():
         ok, message = copy_service.pause_copy(4242, 5)
 
     assert ok
-    assert "2 open copied position(s)" in message
-    assert "NOT" in message and "stop-loss" in message
+    assert "2 open position(s) without a stop loss" in message
+    assert "Nothing closes them" in message and "not followed" in message

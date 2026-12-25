@@ -25,6 +25,7 @@ def copies(rig, monkeypatch):  # noqa: F811
             "mirror_id": mirror, "wallet": wallet, "network": "mainnet", "margin_per_trade": 100.0, "max_leverage": 10.0,
             "cumulative_stop_loss_pct": 20.0, "cumulative_take_profit_pct": 0.0, "total_allocated_usd": 500.0,
             "net_pnl": -12.5, "open_positions": 2, "paused": False, "stop_requested": False,
+            "exits_work_paused": True,
             "created_at": 1_700_000_000, "checked_at": 1_700_000_100, **more})
 
     def does(name, change=lambda *a, **k: None):
@@ -214,16 +215,16 @@ def test_a_value_that_does_not_fit_or_is_for_the_other_network_changes_nothing(c
         assert not copies.calls
 
 
-def test_a_paused_copy_says_that_its_stop_loss_is_not_checked(copies):
+def test_a_paused_copy_says_what_still_closes_it(copies):
     copies.add()
     copies.tap("x:copy:set:9")
     copies.tap(copies.button("x:copy:pause:"))
-    assert "not checked" in copies.text
-    copies.tap("x:copy:set:9")
-    assert "not checked" in copies.text or "resume" in copies.text.lower()
+    assert "Stop loss  −$100.00" in copies.text and "still closes your copies" in copies.text
+    copies.copies[0]["exits_work_paused"] = False
     copies.tap("x:copy:run:9")
+    assert "Nothing closes these copies" in copies.text and "−$100.00" not in copies.text
     copies.tap(copies.button("x:copy:resume:"))
-    assert _names(copies) == ["pause_copy", "resume_copy"] and "not checked" not in copies.text
+    assert _names(copies) == ["pause_copy", "resume_copy"] and "paused" not in copies.text
 
 
 def test_a_resume_that_is_refused_is_said(copies):

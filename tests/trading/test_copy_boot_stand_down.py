@@ -2,8 +2,8 @@
 
 ``boot_stand_down_mirrors`` pauses every active, unpaused mirror at boot and
 notifies each owner with Resume/Stop controls (main.py gates the call on
-NADO_COPY_AUTO_RESUME, default false). Paused mirrors are excluded from the
-polling query, so nothing mirrors again until the user taps Resume. Until the pause is
+NADO_COPY_AUTO_RESUME, default false). Paused mirrors copy
+nothing, only their SL and TP go on (test_copy_paused_exits.py). Until the pause is
 confirmed the poller copies nothing either (bootshutdownwindow-03).
 """
 
@@ -63,8 +63,8 @@ def test_stand_down_pauses_all_and_notifies_each_owner(monkeypatch):
     msg_1001 = next(t for u, t, _ in notified if u == 1001)
     assert "paused" in msg_1001.lower()
     assert "Alpha" in msg_1001 and "Beta" in msg_1001
-    # Open exposure is called out explicitly (mirror 11 had an open row).
-    assert "NOT monitored" in msg_1001
+    # Open exposure is called out explicitly (mirror 11 had an open row and no SL or TP).
+    assert msg_1001.count("Nothing closes them") == 1
 
     # The prompt carries the dashboard's Resume/Stop controls.
     markup_1001 = next(m for u, _, m in notified if u == 1001)

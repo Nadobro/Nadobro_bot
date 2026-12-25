@@ -303,7 +303,7 @@ Real money
 
 It opens and closes trades without asking you.
 
-If Nadobro restarts, copying pauses. Open copies stay open with no stop loss until you resume. You get a message.""",
+If Nadobro restarts, copying pauses. Open copies stay open, and only your stop loss or take profit closes them until you resume. You get a message.""",
   ["Total: $500|Per trade: $50", "Leverage: 10x|Stop loss: $100", "Start with real money {green}", "Back"]),
  ("copy_running", "Copying", """**+$12.80 after fees** · Copy trading
 🟢 Running for 2d 4h · Mainnet
