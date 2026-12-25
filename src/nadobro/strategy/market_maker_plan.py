@@ -39,6 +39,8 @@ class Plan:
     stops_adding_at: float        # above this the bot only reduces; 0 = no such limit
     smallest_margin: float
     stop_too_tight: bool          # Reverse Grid would hold: its fees alone reach the stop loss
+    trend_gap_pct: float = 0.0    # Dynamic Grid while the price runs one way; 0 = it has no such phase
+    trend_waits: bool = False     # its orders would be too small then, so it places none
 
 
 def read_market(coin: str, network: str) -> Market:
@@ -65,6 +67,7 @@ def plan(mode: str, conf: Mapping, market: Market) -> Plan:
     price = Decimal(1)            # no figure below depends on it
     cfg = map_strategy_config(mode, conf, price, product=market.coin, leverage=int(leverage))
     margin = deployed_margin(conf)
+    trend: dict = cfg["trend_rgrid"] if cfg.get("trend_uses_trigger") else {}  # type: ignore[assignment]
     adding = float(_dec(cfg.get("margin_quote") or 0) * _dec(cfg.get("max_net_exposure_pct") or 0) / 100)
 
     if mode in ("grid", "dgrid") and "total_amount_quote" in cfg:
@@ -94,6 +97,9 @@ def plan(mode: str, conf: Mapping, market: Market) -> Plan:
         stop_limits_orders=limited, gap_pct=float(gap * 100), smallest_gap_pct=float(smallest * 100),
         holds_at_most=holds, stops_adding_at=adding, stop_too_tight=tight,
         smallest_margin=_cents_up(at_least / leverage),
+        trend_gap_pct=float(_dec(trend.get("step_pct") or 0) * 100),
+        trend_waits=bool(trend) and (bool(trend.get("stop_budget_unfundable"))
+                                     or float(_dec(trend["order_amount_quote"])) < market.min_order),
     )
 
 

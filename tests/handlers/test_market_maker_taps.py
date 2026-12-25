@@ -271,6 +271,12 @@ def test_a_typed_number_outside_the_range_is_named_and_not_saved(app, page, text
     assert app.record != before, "the page stays open for the next answer"
 
 
+def test_a_margin_is_saved_as_it_is_shown(app):
+    app.tap("x:mm:margin")
+    app.say("100.129")
+    assert app.record.margin == 100.12 and "$100.12" in app.text
+
+
 def test_other_text_is_not_taken_by_an_open_page(app):
     app.tap("x:mm", "x:mm:margin")
     before = app.record
@@ -377,6 +383,23 @@ def test_the_review_of_every_mode_shows_the_plan_of_the_engine(app, mode):
     assert taps.kit.dollars(orders) in app.text and mm.MODES[mode] in app.text
 
 
+def test_dynamic_grid_says_what_its_trend_phase_really_runs(app):
+    app.save(mode="dgrid", gap_pct=0.1)
+    for data in ("x:mm:gap", "x:mm:adv", "x:mm:review"):
+        app.tap(data)
+        assert "<b>0.1%</b>, set by you. 0.15% while the price runs one way" in app.text
+    app.tap("x:mm:gap:0.2")
+    assert "<b>0.2%</b>, set by you" in app.text and "one way" not in app.text
+
+
+def test_dynamic_grid_says_when_the_margin_is_too_small_for_its_trend_phase(app):
+    app.save(mode="dgrid", margin=50)       # four orders of $62.50, and Nado takes none below $100
+    assert app.review() and "too small for Reverse Grid" in app.text
+    app.save(margin=100)
+    app.tap("x:mm")
+    assert "too small" not in app.text
+
+
 @pytest.mark.parametrize("lang", ["zh", "fr", "ar", "ru", "ko"])
 def test_the_late_figures_keep_the_users_language(app, lang):
     app.mp.setattr("src.nadobro.handlers.callbacks.get_user_language", lambda _u: lang)
@@ -406,6 +429,17 @@ def test_a_double_tap_starts_once_and_keeps_the_result(app):
     assert len(app.starts) == 1 and app.text == "THE BOT CARD"
     app.tap(go)
     assert len(app.starts) == 1
+
+
+def test_after_a_refused_start_the_green_button_works_again(app):
+    """The account is not read again within ten seconds, so the button is the very same one."""
+    go = app.review()
+    app.answer = (False, "The bot is restarting.")
+    app.tap(go)
+    app.answer = (True, "started")
+    assert app.review() == go
+    app.tap(go)
+    assert len(app.starts) == 2 and app.text == "THE BOT CARD"
 
 
 def _other_network(app):
@@ -539,3 +573,32 @@ def test_the_card_offered_in_the_chat_opens_with_its_mode_and_coin(app):
     app.tap(app.buttons["▶ Open start card"])
     assert (app.record.mode, app.record.coin) == ("dgrid", "ETH") and "Market Maker" in app.text
     assert app.starts == []
+
+
+@pytest.mark.parametrize("lang", ["zh", "fr", "ar", "ru", "ko"])
+@pytest.mark.parametrize("why", [
+    "A strategy start is already in progress. Give it a few seconds.",
+    "Could not check whether a strategy is already running. Nothing was started - please try again.",
+    "Could not create the strategy session record (database hiccup). Not starting without the SL/TP safety rail — please "
+    "try again.",
+    "Complete onboarding and accept Terms of Service first.",
+    "Mainnet requires a linked signer hot key. Re-link wallet with a separate signer key.",
+    "Your wallet key uses an old format. Please unlink and re-link your wallet.",
+    "Linked signer on Nado does not match the bot key. Open Wallet and re-link your 1CT signer.",
+    "Wallet signing client unavailable for active mode. Re-link signer in Wallet settings.",
+    "Order routing is temporarily misconfigured. Please try again shortly.",
+])
+def test_the_reason_of_a_refused_start_is_in_the_users_language(app, lang, why):
+    go = app.review()
+    app.mp.setattr("src.nadobro.handlers.callbacks.get_user_language", lambda _u: lang)
+    app.answer = (False, why)
+    app.tap(go)
+    assert app.starts and why[:25] not in app.text
+
+
+@pytest.mark.parametrize("lang", ["zh", "fr", "ar", "ru", "ko"])
+def test_a_desk_plan_in_the_way_is_said_in_the_users_language(app, lang):
+    app.desk.append({"plan": SimpleNamespace(market="perp", product="BTC")})
+    app.mp.setattr("src.nadobro.handlers.callbacks.get_user_language", lambda _u: lang)
+    app.tap("x:mm:review")
+    assert "/desk" in app.text and "A desk plan is active" not in app.text

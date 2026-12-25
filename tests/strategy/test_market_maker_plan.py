@@ -144,3 +144,10 @@ def test_what_the_account_holds_refuses_the_start():
     no = account(replace(CLEAR, free=131.99))
     assert no.reason == "balance" and no.values["needs"] == pytest.approx(132)
     assert account(replace(CLEAR, free=132)) is None
+
+
+@pytest.mark.parametrize("margin,gap,trend_gap,waits", [(100, 0.1, 0.15, False), (100, 1, 1, False), (50, 0, 0.15, True)])
+def test_dynamic_grid_tells_what_its_trend_phase_runs(margin, gap, trend_gap, waits):
+    setup = replace(SETUP, mode="dgrid", margin=margin, gap_pct=gap)
+    shown = plan("dgrid", engine_settings(setup), BTC)
+    assert (shown.trend_gap_pct, shown.trend_waits) == (pytest.approx(trend_gap), waits)

@@ -71,6 +71,8 @@ class Setup:
     profit_pct: Optional[float]  # of margin, 0 = off
     minutes: Optional[float]  # 0 = no time limit
     trigger_orders: bool  # False: Nado takes no trigger orders on this market
+    trend_gap_pct: float = 0  # Dynamic Grid while the price runs one way, 0 = the same gap
+    trend_waits: bool = False  # Dynamic Grid: this margin is too small for its Reverse Grid orders
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,9 @@ def _gap_line(s: Setup, smallest) -> Html:
     if s.gap_pct < smallest:
         return say("Order gap  **{gap}**, the smallest here. You set {chosen}",
                    gap=kit.percent(smallest), chosen=kit.percent(s.gap_pct))
+    if s.trend_gap_pct > s.gap_pct and not s.trend_waits:
+        return say("Order gap  **{gap}**, set by you. {wider} while the price runs one way",
+                   gap=kit.percent(s.gap_pct), wider=kit.percent(s.trend_gap_pct))
     return say("Order gap  **{gap}**, set by you", gap=kit.percent(s.gap_pct))
 
 
@@ -170,6 +175,10 @@ def _about(s: Setup) -> Html:
     if s.mode == DYNAMIC and not s.trigger_orders:
         return say("On {coin} Dynamic Grid runs only as Grid, because Nado takes no trigger orders there. "
                    "It loses when the price runs one way.", coin=s.coin)
+    if s.mode == DYNAMIC and s.trend_waits:
+        return say("Runs Grid while the price moves sideways. When the price runs one way, Dynamic Grid closes the "
+                   "position and waits, because this margin is too small for Reverse Grid. It loses when the price "
+                   "keeps changing.")
     if s.mode == DYNAMIC:
         return say("Runs Grid while the price moves sideways and Reverse Grid while it runs one way. Dynamic Grid "
                    "earns when it switches in time. It loses when the price keeps changing, because each switch "

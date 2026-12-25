@@ -11,6 +11,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, replace
+from decimal import ROUND_DOWN
 from types import SimpleNamespace
 from typing import Callable, Optional
 
@@ -81,6 +82,7 @@ class View:
             orders=p.orders if p else None, stop_limits_orders=bool(p and p.stop_limits_orders),
             gap_pct=r.gap_pct, profit_pct=r.profit_pct, minutes=r.minutes,
             trigger_orders=self.market.trigger_orders if self.market else True,
+            trend_gap_pct=p.trend_gap_pct if p else 0, trend_waits=bool(p and p.trend_waits),
         )
 
     @property
@@ -205,6 +207,8 @@ def _checked(v: View, what: str, value, may_be_off: bool):
     if what == "mode":
         return value        # the record knows its modes
     number = float(value)
+    if what == "margin" and math.isfinite(number):
+        number = float(kit.cents(number, ROUND_DOWN))       # what the screens show is what runs
     low, high = v.range(what)
     if number == 0 and may_be_off and what in ("stop", "gap", "profit", "time"):
         return number
@@ -425,6 +429,8 @@ async def _start(t: Tap, v: View, left: Callable[[], bool]) -> None:
             ok = await run_blocking_db(bot_runtime.run_in_the_way, t.telegram_id, v.network) is not None
         except Exception:  # noqa: BLE001
             ok = True       # the bot card reads the state itself and says what it finds
+    if not ok:
+        t.context.user_data.pop(STARTED, None)  # type: ignore[attr-defined]  # nothing runs: it may be tapped again
     if left():
         if ok:
             return

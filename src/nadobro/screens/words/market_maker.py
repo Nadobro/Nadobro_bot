@@ -292,6 +292,18 @@ WORDS: dict[str, dict[str, str]] = {
     "Order gap  **{gap}**, set by you": {
         "zh": "订单间距  **{gap}**，由你设置", "fr": "Écart des ordres  **{gap}**, choisi par vous", "ar": "المسافة بين الأوامر  **{gap}**، من اختيارك",
         "ru": "Шаг ордеров  **{gap}**, задан вами", "ko": "주문 간격  **{gap}**, 직접 설정함"},
+    "Order gap  **{gap}**, set by you. {wider} while the price runs one way": {
+        "zh": "订单间距  **{gap}**，由你设置。单边行情时为 {wider}",
+        "fr": "Écart des ordres  **{gap}**, choisi par vous. {wider} quand le prix part dans un seul sens",
+        "ar": "المسافة بين الأوامر  **{gap}**، من اختيارك. {wider} عندما يندفع السعر في اتجاه واحد",
+        "ru": "Шаг ордеров  **{gap}**, задан вами. {wider}, пока цена идёт в одну сторону",
+        "ko": "주문 간격  **{gap}**, 직접 설정함. 가격이 한 방향으로 달리는 동안에는 {wider}"},
+    "Runs Grid while the price moves sideways. When the price runs one way, Dynamic Grid closes the position and waits, because this margin is too small for Reverse Grid. It loses when the price keeps changing.": {
+        "zh": "价格横盘时运行 Grid。价格单边运行时，Dynamic Grid 会平仓并等待，因为这笔保证金不够运行 Reverse Grid。价格反复变化时会亏损。",
+        "fr": "Utilise Grid quand le prix évolue sans direction. Quand le prix part dans un seul sens, Dynamic Grid ferme la position et attend, car cette marge est trop petite pour Reverse Grid. Il perd quand le prix change sans cesse.",
+        "ar": "يشغّل \u2068Grid\u2069 عندما يتحرك السعر عرضيًا. وعندما يندفع السعر في اتجاه واحد، يغلق \u2068Dynamic Grid\u2069 المركز وينتظر، لأن هذا الهامش أصغر من أن يكفي \u2068Reverse Grid\u2069. يخسر عندما يستمر السعر في التغيّر.",
+        "ru": "Работает как Grid, пока цена стоит в боковике. Когда цена идёт в одну сторону, Dynamic Grid закрывает позицию и ждёт, потому что эта маржа мала для Reverse Grid. Теряет, когда цена постоянно меняется.",
+        "ko": "가격이 횡보하는 동안 Grid를 실행합니다. 가격이 한 방향으로 달리면 Dynamic Grid는 포지션을 닫고 기다립니다. 이 증거금은 Reverse Grid를 실행하기에 너무 작기 때문입니다. 가격이 계속 바뀌면 손실이 납니다."},
     "Order gap  **{gap}**, the smallest here. You set {chosen}": {
         "zh": "订单间距  **{gap}**，这里的最小值。你设置的是 {chosen}", "fr": "Écart des ordres  **{gap}**, le minimum ici. Vous avez choisi {chosen}",
         "ar": "المسافة بين الأوامر  **{gap}**، وهي الأصغر هنا. اخترت {chosen}", "ru": "Шаг ордеров  **{gap}**, минимум здесь. Вы задали {chosen}",
