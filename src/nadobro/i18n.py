@@ -4186,12 +4186,12 @@ _TEXTS = {
         "ru": "После обновления торговля никогда не возобновляется сама. Ваши копии на паузе, пока вы их не возобновите:",
         "ko": "재배포 후에는 거래가 자동으로 재개되지 않습니다. 직접 재개할 때까지 카피가 일시중지됩니다:",
     },
-    "{count} open position(s). Your stop loss and take profit still close them, the trader's own closes are not followed. Stop loss: {sl}. Take profit: {tp}.": {
-        "zh": "{count} 个未平仓位。您的止损和止盈仍会将其平仓，但不会跟随交易员的平仓。止损：{sl}。止盈：{tp}。",
-        "fr": "{count} position(s) ouverte(s). Votre stop loss et votre take profit les ferment toujours, mais les fermetures du trader ne sont pas suivies. Stop loss : {sl}. Take profit : {tp}.",
-        "ar": "{count} من المراكز المفتوحة. ما زال وقف الخسارة وجني الأرباح يغلقانها، لكن إغلاقات المتداول لا تُتبع. وقف الخسارة: {sl}. جني الأرباح: {tp}.",
-        "ru": "Открытых позиций: {count}. Ваши стоп-лосс и тейк-профит по-прежнему закрывают их, но закрытия трейдера не повторяются. Стоп-лосс: {sl}. Тейк-профит: {tp}.",
-        "ko": "열린 포지션 {count}개. 손절과 익절은 계속 작동해 포지션을 닫지만, 트레이더의 청산은 따라가지 않습니다. 손절: {sl}. 익절: {tp}.",
+    "{count} open position(s). Only your own limits still close them: stop loss {sl}, take profit {tp}. The trader's own closes are not followed.": {
+        "zh": "{count} 个未平仓位。只有您自己设置的限额仍会将其平仓：止损 {sl}，止盈 {tp}。不会跟随交易员的平仓。",
+        "fr": "{count} position(s) ouverte(s). Seules vos propres limites les ferment encore : stop loss {sl}, take profit {tp}. Les fermetures du trader ne sont pas suivies.",
+        "ar": "{count} من المراكز المفتوحة. حدودك أنت فقط ما زالت تغلقها: وقف الخسارة {sl}، جني الأرباح {tp}. إغلاقات المتداول لا تُتبع.",
+        "ru": "Открытых позиций: {count}. Их закроют только ваши собственные лимиты: стоп-лосс {sl}, тейк-профит {tp}. Закрытия трейдера не повторяются.",
+        "ko": "열린 포지션 {count}개. 직접 설정한 한도만 계속 포지션을 닫습니다: 손절 {sl}, 익절 {tp}. 트레이더의 청산은 따라가지 않습니다.",
     },
     "{count} open position(s) without a stop loss or take profit. Nothing closes them while copying is paused, and the trader's own closes are not followed.": {
         "zh": "{count} 个未平仓位没有止损或止盈。跟单暂停期间不会有任何机制将其平仓，也不会跟随交易员的平仓。",

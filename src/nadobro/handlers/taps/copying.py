@@ -304,8 +304,8 @@ async def run(t: Tap, copy_id) -> None:
              "network": copy["network"]}
     limits, since = _limits_of(copy), epoch(copy["created_at"])
     if copy["paused"]:
-        stop, profit = (limits.stop_loss, limits.take_profit) if copy["exits_work_paused"] else (0, 0)
-        await t.show(screens.copy_paused(stop_loss=stop, take_profit=profit,
+        await t.show(screens.copy_paused(stop_loss=limits.stop_loss, take_profit=limits.take_profit,
+                                         exits_work=copy["exits_work_paused"],
                                          restarted=copy["mirror_id"] not in _paused_here, **shown))
         return
     await t.show(screens.copy_running(
@@ -318,7 +318,8 @@ async def settings(t: Tap, copy_id) -> None:
     copy = await _one(t, copy_id)
     if copy is not None:
         await t.show(screens.copy_settings(_limits_of(copy), copy_id=copy["mirror_id"], network=copy["network"],
-                                           paused=copy["paused"]))
+                                           paused=copy["paused"],
+                                           exits_work=not copy["paused"] or copy["exits_work_paused"]))
 
 
 async def exit_of(t: Tap, tag: str, copy_id, what: str, value: Optional[float] = None, *,

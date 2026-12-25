@@ -122,12 +122,13 @@ def test_pending_stop_cannot_be_paused_or_resumed_by_a_stale_callback():
 
 
 def test_database_pause_and_poller_queries_keep_stop_retries_visible():
-    with patch.object(database_model, "execute") as execute, \
+    cursor = MagicMock()
+    with patch.object(database_model, "run_transaction", side_effect=lambda work: work(cursor)), \
          patch.object(database_model, "query_all", return_value=[]) as query_all:
         database_model.pause_copy_mirror(7)
         database_model.get_all_active_mirrors_v2()
 
-    assert "AND NOT stop_requested" in execute.call_args.args[0]
+    assert "AND NOT stop_requested" in cursor.execute.call_args.args[0]
     assert "NOT m.paused OR m.stop_requested = true" in query_all.call_args.args[0]
 
 

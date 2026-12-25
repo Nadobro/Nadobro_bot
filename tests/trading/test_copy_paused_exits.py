@@ -116,6 +116,30 @@ def test_a_position_the_user_closed_ends_no_copy_that_is_paused(paused):
     assert paused.mirror["active"] and paused.mirror["paused"]
 
 
+def test_a_profit_seen_before_the_position_was_gone_confirms_nothing_later(paused):
+    _polls(paused, 120.0)
+    assert cs._TP_BREACH_FIRST_SEEN
+    paused.venue.pos.clear()            # its take profit order on Nado filled
+    paused.fill("0xtp", SIZE, SIZE)
+    paused.rows[0]["tp_order_digest"] = "0xtp"
+    _polls(paused)
+    assert not paused.open_rows and not paused.market and not cs._TP_BREACH_FIRST_SEEN and paused.mirror["paused"]
+
+
+def test_an_order_that_fills_after_the_pause_gets_the_stop_loss(paused):
+    paused.rows.clear()
+    paused.venue.pos[1] = SIZE
+    paused.fill("0xlate", SIZE, SIZE)
+    cs._register_pending_maker_open(paused.mirror["id"], 1, {
+        "digest": "0xlate", "user_id": USER, "product_name": "P1-PERP", "is_long": True, "leverage": 1.0,
+        "leader_entry": 100.0, "leader_size": 10.0, "size": SIZE, "price": 100.0, "accepts_until": 0.0,
+        "created_ts": 0.0, "cancel_confirmed": False, "follower_address": paused.linked})
+    _polls(paused, 0.0)
+    assert len(paused.open_rows) == 1 and not paused.market and paused.mirror["paused"]
+    _polls(paused, -10.0)
+    assert paused.sent == [(SIZE, True)] and not paused.maker and not paused.mirror["active"]
+
+
 def test_a_paused_copy_without_open_trades_is_not_read(paused):
     paused.rows.clear()
     paused.venue.pos[1] = 7.0           # the user's own
@@ -156,6 +180,27 @@ def test_a_pause_that_lands_in_a_poll_does_not_hold_back_the_stop_loss(paused, m
     _while_reading(paused, monkeypatch, lambda: paused.mirror.update(paused=True))
     _polls(paused, -10.0)
     assert paused.sent == [(SIZE, True)] and not paused.mirror["active"]
+
+
+@pytest.mark.parametrize("trader", [{2: -10.0}, {2: 5.0}, {}])
+def test_a_pause_during_an_order_of_the_poll_follows_no_close_after_it(paused, monkeypatch, trader):
+    """The trader turned, halved or closed coin 2 while the bot was busy on coin 1, for up
+    to 20 seconds. The pause that landed then has said that his closes are not followed."""
+    paused.mirror.update(paused=False, margin_per_trade=1000.0, total_allocated_usd=5000.0)
+    paused.row(2, SIZE)
+    side = {True: "LONG", False: "SHORT"}
+    book = {1: 5.0, **trader} if not trader else {3: 10.0, 1: 10.0, **trader}
+    monkeypatch.setattr(cs, "_load_leader_position_map", lambda *_a: {
+        pid: {"product_id": pid, "side": side[size > 0], "size": abs(size), "entry_price": 100.0, "leverage": 1.0,
+              "tp_price": None, "sl_price": None} for pid, size in (book if trader else {}).items()})
+    for name in ("execute_market_order", "execute_limit_order"):
+        def order(send=getattr(cs, name), **k):
+            paused.mirror["paused"] = True
+            return send(**k)
+        monkeypatch.setattr(cs, name, order)
+    _polls(paused)
+    assert len(paused.market) + len(paused.maker) == 1
+    assert 2 in {r["product_id"] for r in paused.open_rows} and paused.venue.pos[2] == SIZE
 
 
 def test_a_resume_that_lands_in_the_pass_starts_nothing_in_it(paused, monkeypatch):
@@ -199,6 +244,9 @@ def test_a_copy_without_limits_is_said_to_have_no_protection(paused, monkeypatch
     monkeypatch.setattr(cs, "pause_copy_mirror", lambda _m: None)
     paused.mirror["paused"] = False
     _ok, with_limits = cs.pause_copy(USER, 5)
+    paused.mirror["cumulative_stop_loss_pct"] = 0.0
+    if lang == "en":
+        assert "stop loss off, take profit 50% (+$100.00)" in cs.pause_copy(USER, 5)[1]
     paused.mirror.update(cumulative_stop_loss_pct=0.0, cumulative_take_profit_pct=0.0)
     ok, without = cs.pause_copy(USER, 5)
     assert ok and "-$10.00" in with_limits and "$" not in without

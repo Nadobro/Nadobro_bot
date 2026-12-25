@@ -578,10 +578,7 @@ def request_copy_mirror_stop(mirror_id: int):
 
 
 def pause_copy_mirror(mirror_id: int):
-    execute(
-        "UPDATE copy_mirrors SET paused = true WHERE id = %s AND active = true AND NOT stop_requested",
-        (mirror_id,),
-    )
+    pause_copy_mirrors([mirror_id])
 
 
 def pause_copy_mirrors(mirror_ids: list[int]) -> list[int]:

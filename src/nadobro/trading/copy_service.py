@@ -768,8 +768,8 @@ def _paused_with_open(mirror: dict) -> str:
     off = _user_text(user_id, "off")
     return _user_text(
         user_id,
-        "{count} open position(s). Your stop loss and take profit still close them, the trader's own closes are "
-        "not followed. Stop loss: {sl}. Take profit: {tp}.",
+        "{count} open position(s). Only your own limits still close them: stop loss {sl}, take profit {tp}. "
+        "The trader's own closes are not followed.",
         count=count, sl=sl or off, tp=tp or off,
     )
 
@@ -1552,6 +1552,12 @@ async def _strategy_blocks(mirror_id: int, user_id: int, network: str, pid: int,
     return running is not False
 
 
+async def _paused_meanwhile(mirror_id: int) -> bool:
+    """Asked right before following a close of the trader: the orders before it take
+    seconds each, and a pause that landed in between has told the user it is not followed."""
+    return bool((await run_blocking(get_copy_mirror, mirror_id) or {}).get("paused"))
+
+
 async def _sync_mirror_positions(
     mirror: dict, leader_pos_map: dict, *, opens_blocked: bool = False,
     leader_trusted: bool = True,
@@ -1710,6 +1716,7 @@ async def _sync_mirror_positions(
     if live.get("stop_requested") or not live.get("active", True):
         return                           # stopped since this poll began: the stop closes it
     if live.get("paused") and not copy_pos_by_product:
+        _tp_breach_confirmed(mirror_id, False)
         return                           # nothing is open: it stays paused
     if total_allocated > 0:
         close_cost = close_cost_pct(open_value, total_allocated)
@@ -1811,6 +1818,8 @@ async def _sync_mirror_positions(
             # Leader closed this position — close ours too
             product_name = cp.get("product_name") or get_product_name(pid, network=network)
             try:
+                if await _paused_meanwhile(mirror_id):
+                    return
                 res = await run_blocking(
                     _trade_row, mirror_id, cp, user_id=user_id, network=network, session_id=session_id,
                     kind="close", reason="leader_closed", size=float(cp.get("size", 0)),
@@ -1851,6 +1860,8 @@ async def _sync_mirror_positions(
             existing = copy_pos_by_product[pid]
             if existing["side"].upper() != leader_pos["side"].upper():
                 try:
+                    if await _paused_meanwhile(mirror_id):
+                        return
                     res = await run_blocking(
                         _trade_row, mirror_id, existing, user_id=user_id, network=network, session_id=session_id,
                         kind="close", reason="leader_flipped_side", size=float(existing.get("size", 0)),
@@ -3727,6 +3738,8 @@ async def _mirror_partial_close_if_needed(
         return ""                        # only an exit goes ahead of an unconfirmed order
 
     try:
+        if await _paused_meanwhile(mirror_id):
+            return ""
         res = await run_blocking(
             _trade_row, mirror_id, existing_cp, user_id=user_id, network=network, session_id=session_id,
             kind="close" if whole else "trim", reason=_LEFT_WITH_LEADER if whole else "leader_trimmed",

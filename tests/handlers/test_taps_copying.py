@@ -222,7 +222,10 @@ def test_a_paused_copy_says_what_still_closes_it(copies):
     assert "Stop loss  −$100.00" in copies.text and "still closes your copies" in copies.text
     copies.copies[0]["exits_work_paused"] = False
     copies.tap("x:copy:run:9")
-    assert "Nothing closes these copies" in copies.text and "−$100.00" not in copies.text
+    assert "Nothing closes these copies" in copies.text and "have no stop loss now" in copies.text
+    assert "only after you resume" in copies.text and "still closes your copies" not in copies.text
+    copies.tap("x:copy:set:9")
+    assert "only after you resume" in copies.text
     copies.tap(copies.button("x:copy:resume:"))
     assert _names(copies) == ["pause_copy", "resume_copy"] and "paused" not in copies.text
 
