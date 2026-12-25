@@ -1114,14 +1114,28 @@ async def review_typed(update, context, telegram_id: int, order: dict) -> None:
                       leverage=order.get("leverage"), at=order.get("at"), review=bool(amount), **exits)
 
 
-async def review_close(update, context, telegram_id: int, coin: str) -> None:
-    """"close eth": the same check as the Close button."""
+async def review_close(update, context, telegram_id: int, coin: str, *, half: bool = False) -> None:
+    """"close eth", "close half my eth": the same check as the Close button."""
     t = _below(update, context, telegram_id)
     network = await t.network()
     if network is None:
         await _no_network(t)
     else:
-        await _close_review(t, network, coin, ALL)
+        await _close_review(t, network, coin, HALF if half else ALL)
+
+
+async def show_position(update, context, telegram_id: int, coin: str) -> bool:
+    """The position after "set stop loss on eth at 3900", with the levels it has now. False: not shown."""
+    t = _below(update, context, telegram_id)
+    try:
+        network = await t.network()
+        if network is None:
+            return False
+        await _show_position(t, network, coin)
+    except Exception:  # noqa: BLE001 - the caller says in words what was saved
+        logger.warning("position after typed exits not shown user=%s", telegram_id, exc_info=True)
+        return False
+    return True
 
 
 async def old_button(context, query, data: str, telegram_id: int) -> None:

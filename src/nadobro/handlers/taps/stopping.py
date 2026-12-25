@@ -197,7 +197,7 @@ def _to_stop(user_id: int) -> list[Stop]:
         for _row, entry in pending_cleanup.list_entries(user_id, network):
             strategy, run = str(entry.get("strategy") or ""), run_number(entry)
             if run not in known and strategy in (*account.MODES, "vol", "dn"):
-                closed = entry.get("status") == pending_cleanup.FAILED and not entry.get("flatten_unconfirmed")
+                closed = pending_cleanup.position_seen_closed(entry)
                 found.append(Stop(network, End(run, strategy, account.coin_of(entry.get("product"), strategy), "user",
                                                closed or None, None)))
     return found

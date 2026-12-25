@@ -385,6 +385,13 @@ def _parse_limit_close_nl(text_lower: str, network: str, client) -> Optional[dic
     }
 
 
+def _is_half(text_lower: str) -> bool:
+    """"close half of my ETH", "close 50% ETH", and nothing else that could be an amount."""
+    rest = re.sub(r"\bhalf\b|\b50(?:\.0+)?\s*(?:%|percent\b)", "", text_lower, count=1)
+    return rest != text_lower and not re.search(
+        r"\d|%|\b(?:half|quarter|third|part|partial|partially|some|and|but|except)\b", rest)
+
+
 def _parse_market_close_nl(text_lower: str, network: str, client) -> Optional[dict]:
     has_close = bool(
         re.search(r"\b(close|exit|flatten|square|reduce|liquidate)\b", text_lower)
@@ -397,7 +404,7 @@ def _parse_market_close_nl(text_lower: str, network: str, client) -> Optional[di
         return None
     size, unclear = _close_size(text_lower, product)
     if unclear:
-        return _unclear_close(product)
+        return {**_unclear_close(product), "half": _is_half(text_lower)}
     return {
         "kind": "position",
         "action": "close_market",

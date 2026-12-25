@@ -70,6 +70,16 @@ def test_an_unclear_amount_never_closes_everything(text):
     assert got["action"] == "close_unclear" and got["product"] == "BTC"
 
 
+@pytest.mark.parametrize("text, half", [
+    ("close half my BTC", True), ("close 50% of BTC", True), ("close half of my BTC position", True),
+    ("close half my BTC at 70000", False), ("close half my 5x BTC", False), ("close a third of BTC", False),
+    ("close 25% of BTC", False), ("close BTC in 50 minutes", False), ("close 50% of half my BTC", False),
+])
+def test_only_a_plain_half_is_offered_as_a_half(text, half):
+    got = manage(text)
+    assert got["action"] == "close_unclear" and bool(got.get("half")) is half
+
+
 @pytest.mark.parametrize("text, action, size, price", [
     ("close ETH", "close_market", None, None),
     ("close my ETH position", "close_market", None, None),
@@ -161,7 +171,7 @@ def _reply_to(monkeypatch, text):
 
 
 @pytest.mark.parametrize("text, says", [
-    ("close half my BTC", "how much to close"),
+    ("close a third of my BTC", "how much to close"),
     ("set sl at 3410", "Which market"),
     ("set sl on ETH at 20%", "TP and/or SL price"),
 ])

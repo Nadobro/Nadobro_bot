@@ -927,8 +927,3 @@ async def _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
         reply_markup=persistent_menu_kb(),
     )
     return True
-
-
-def _get_user_settings(telegram_id: int, context: CallbackContext) -> dict:
-    from src.nadobro.handlers import shared_get_user_settings
-    return shared_get_user_settings(telegram_id, context)

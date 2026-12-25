@@ -232,6 +232,15 @@ def test_a_bot_whose_cycles_do_not_come_is_not_called_running(daily, state):  # 
     assert "🟡 Market Maker waiting" in words(daily.tap("nav:main")[-1])
 
 
+@pytest.mark.parametrize("first_cycle_done", [True, False])
+def test_volume_without_a_price_waits_since_its_last_cycle_or_its_start(daily, monkeypatch, first_cycle_done):  # noqa: F811
+    monkeypatch.setattr("src.nadobro.config.get_spot_product_id", lambda *_a, **_k: 1)
+    ago = datetime.fromtimestamp(time.time() - 600, timezone.utc).isoformat()
+    daily.bot("vol", "KBTC", last_error="Could not fetch market price", started_at=ago,
+              last_run_ts=time.time() - 240 if first_cycle_done else 0.0)
+    assert f"Waiting for {'4m' if first_cycle_done else '10m'}" in words(daily.tap("strategy:status")[-1])
+
+
 def test_without_a_bot_its_card_is_home(daily):  # noqa: F811
     assert "No bot running" in words(daily.tap("strategy:status")[-1])
 
@@ -341,6 +350,41 @@ def test_stop_says_stopping_at_once_and_then_brings_the_result_with_its_card(dai
     assert "+$1.42 after $0.64 in fees" in text and "Market Maker stopped by you" in text
     assert "position is closed" in text
     assert not daily.running and [(p, s) for p, s, _r in daily.venue.closes] == [(2, 0.0012)]
+
+
+def _nothing_stored(daily):
+    """An order has just filled: Nado has the position, the saved records do not."""
+    daily.holds(0.02)
+    daily.snap.update(net_base=0.0, position_value=0.0, session_pnl_net=-0.07, position_synced_ts=0.0, open_orders=0)
+    daily.snapshot["positions"] = []
+    daily.read_at(20)
+
+
+def test_a_position_that_only_the_fills_show_yet_is_not_called_nothing(daily):  # noqa: F811
+    """"Holding nothing" and "Closes nothing, it holds no BTC" were said about a bot with a position."""
+    daily.bot()
+    _nothing_stored(daily)
+    daily.sync_error = TimeoutError()
+    for button in ("strategy:status", "x:run:stop:m"):
+        for shown in daily.tap(button):
+            text = words(shown)
+            assert ("loading" in text or "not known" in text) and "nothing" not in text and "holds no" not in text and "0.07" not in text
+
+
+def test_a_bot_that_has_not_filled_yet_holds_nothing(daily):  # noqa: F811
+    daily.bot()
+    _nothing_stored(daily)
+    daily.legs = {}
+    assert "Holding nothing" in " ".join(words(daily.tap("strategy:status")[0]).split())
+
+
+def test_the_result_says_what_the_stop_closed_and_not_what_the_check_knew(daily):  # noqa: F811
+    daily.bot()
+    daily.holds(0.0012)
+    daily.closes()
+    daily.snap.update(net_base=0.0, position_value=0.0)      # the check is from before the fill
+    text = words(daily.tap(STOP)[-2])
+    assert "position is closed" in text and "held no position" not in text
 
 
 def test_a_stop_is_not_refused_because_the_size_moved(daily):  # noqa: F811
@@ -520,6 +564,24 @@ def test_home_leads_to_a_stop_that_is_not_confirmed(daily):  # noqa: F811
     first, last = daily.tap("x:home:issue:m")
     assert "may still be open" in words(first) and "0.5 BTC is still open" in words(last)
     assert "BTC" in buttons(last[2])["Close position"]
+
+
+@pytest.mark.parametrize("way", ["x:home:issue:m", "x:res:check:m:1", "/stop_all"])
+def test_a_restart_that_left_orders_open_never_says_that_the_position_is_closed(daily, way):  # noqa: F811
+    """A restart only cancels orders. Its record said nothing of the position, and that was read as closed."""
+    _unconfirmed(daily)
+    for row, _entry in pending_cleanup.list_entries(UID, NET):
+        pending_cleanup.delete(row)
+    pending_cleanup.end(pending_cleanup.begin(
+        UID, NET, {"strategy": "grid", "product": "BTC", "strategy_session_id": 1}, "redeploy_stand_down"),
+        ok=False, error="resting orders not confirmed cancelled")
+    daily.sessions[1].update(stop_reason="redeploy_stand_down")
+    daily.holds(0.5)
+    shown = daily.type(way) if way[0] == "/" else daily.tap(way)
+    for step in shown:
+        text = " ".join(words(step).split())
+        assert "Position closed yes" not in text and "position closed" not in text and "it opens a position" not in text
+    assert "0.5 BTC" in words(shown[-1]) or "BTC still open" in words(shown[-1])
 
 
 def test_stop_without_a_bot_opens_the_stop_that_is_not_confirmed(daily):  # noqa: F811
