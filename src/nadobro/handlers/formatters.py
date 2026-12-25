@@ -42,7 +42,7 @@ def format_ai_response(text: str) -> str:
 # ── Telegram MarkdownV2 converter ────────────────────────────────────
 
 # Characters that Telegram requires escaped outside of formatting spans.
-_TG_SPECIAL = set(r'_[]()~`>#+-=|{}.!')
+_TG_SPECIAL = set(r'_*[]()~`>#+-=|{}.!')
 
 def _escape_tg(s: str) -> str:
     """Escape for MarkdownV2 but leave already-escaped chars alone."""
@@ -133,7 +133,7 @@ def _md_to_tg_md2(text: str) -> str:
             continue
 
         # Bullet point: - text  or • text
-        bullet_match = re.match(r'^(\s*)([-•])\s+(.+)$', line)
+        bullet_match = re.match(r'^(\s*)([-•*])\s+(.+)$', line)
         if bullet_match:
             indent = bullet_match.group(1)
             body = _escape_and_convert_inline(bullet_match.group(3))
@@ -160,6 +160,41 @@ def _md_to_tg_md2(text: str) -> str:
         out.append(_escape_and_convert_inline(line))
 
     return '\n'.join(out)
+
+
+CHAT_PART_CHARS = 3000     # of the model's own text; escaping makes it longer, Telegram takes 4096
+_STAT_TAG = re.compile(r"^\[MARKET STATS?\][ \t]*\n?", re.M)
+
+
+def _chat_text(answer: str) -> str:
+    """The model's answer without the tags that only the prompts use."""
+    return _STAT_TAG.sub("", answer or "").strip()
+
+
+def chat_reply_parts(answer: str, limit: int = CHAT_PART_CHARS) -> list[str]:
+    """A chat answer as the Telegram messages it is sent as: the answer itself, with no
+    title above it. One that is too long for a message is cut between paragraphs, then
+    between lines, and only then inside a line."""
+    parts: list[str] = []
+    rest = _chat_text(answer)
+    while len(rest) > limit:
+        cut = rest.rfind("\n\n", 0, limit)
+        if cut < limit // 3:
+            cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 3:
+            cut = rest.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        parts.append(rest)
+    return [format_ai_response(part) for part in parts if part]
+
+
+def chat_draft_text(answer: str) -> str:
+    """The answer while it is still being written: plain text, without the marks."""
+    return _chat_text(answer).replace("**", "").replace("`", "")[:4000]
 
 
 def fmt_bro_answer_card(

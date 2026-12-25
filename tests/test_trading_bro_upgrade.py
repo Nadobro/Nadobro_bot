@@ -173,13 +173,12 @@ class TradingBroUpgradeTests(unittest.TestCase):
         self.assertIn("*Claim your code*", card)
         self.assertNotIn("`", card.split("*Direct Referrals*")[0])
 
-    def test_trading_bro_prompt_uses_cool_buddy_tone(self):
+    def test_the_frame_carries_no_voice_of_its_own(self):
         from src.nadobro.llm.trading_bro_service import build_trading_bro_question
 
         framed = build_trading_bro_question("Explain D-GRID", mode="educational_guide")
 
-        self.assertIn("cool buddy", framed)
-        self.assertIn("relaxed, helpful, confident", framed)
+        self.assertEqual(framed, "Mode: educational_guide\n\nUser message:\nExplain D-GRID")
 
     def test_streaming_draft_updates_at_word_like_boundaries(self):
         from src.nadobro.handlers.messages import _should_update_streaming_draft

@@ -15,11 +15,11 @@ from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_tra
 from src.nadobro.users.settings_service import update_user_settings
 from src.nadobro.config import DUAL_MODE_CARD_FLOW
 from src.nadobro.handlers.formatters import (
-    alert_target_text, escape_md, format_ai_response, fmt_alert_menu_intro, fmt_bro_answer_card,
+    alert_target_text, escape_md, format_ai_response, fmt_alert_menu_intro, chat_draft_text, chat_reply_parts,
     fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
-    persistent_menu_kb, REPLY_BUTTON_MAP, alerts_kb, bro_answer_kb, referral_kb,
+    persistent_menu_kb, REPLY_BUTTON_MAP, alerts_kb, referral_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.taps.portfolio import open_close_all, open_portfolio
@@ -94,6 +94,7 @@ logger = logging.getLogger(__name__)
 
 STREAM_DRAFT_MIN_CHARS = 24
 STREAM_DRAFT_MIN_SECONDS = 0.35
+_CHAT_ACCOUNT_SECONDS = 2.5
 
 
 def is_trade_card_mode_enabled() -> bool:
@@ -255,10 +256,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if not allowed:
         wait = max(1, int(retry_after + 0.5))
         await _reply_loc(
-            update.message,
-            "⏳ Easy bro, you're firing faster than I can think. "
-            f"Give me ~{wait}s and hit me again.",
-        )
+            update.message, "Too many messages at once. Send that again in {wait}s.", wait=wait)
         return
 
     if await _handle_managed_agent_message(update, context, telegram_id, username, text):
@@ -715,6 +713,23 @@ async def _handle_pending_question(update, context, telegram_id, text):
     return True
 
 
+async def _account_for_chat(telegram_id: int) -> str:
+    """What the chat is told about this trader. It never holds an answer up for long."""
+    from src.nadobro.handlers.chat_context import account_for_chat
+
+    try:
+        return await asyncio.wait_for(account_for_chat(telegram_id), _CHAT_ACCOUNT_SECONDS)
+    except Exception:  # policy: degrade-ok(the chat says it cannot see the account)
+        logger.info("chat: no account summary for user %s in time", telegram_id)
+        return ""
+
+
+async def _send_chat_answer(message, answer: str) -> None:
+    """The answer as it is: no title, no buttons. A long one goes out in several messages."""
+    for part in chat_reply_parts(answer):
+        await _reply_loc(message, part, parse_mode=ParseMode.MARKDOWN_V2)
+
+
 async def _handle_nado_question(update, context, question):
     import random
     chat_id = update.effective_chat.id
@@ -722,7 +737,6 @@ async def _handle_nado_question(update, context, question):
     telegram_id = update.effective_user.id
     user = update.effective_user
     user_name = user.first_name or user.username or "trader"
-    answer_mode = answer_mode_for_text(question)
 
     try:
         await update.message.chat.send_action(ChatAction.TYPING)
@@ -739,18 +753,10 @@ async def _handle_nado_question(update, context, question):
 
     try:
         typing_task = asyncio.create_task(_typing_heartbeat(update.message.chat, stop_typing))
-        try:
-            # Show immediate visual feedback while retrieval/LLM warm-up happens.
-            await context.bot.send_message_draft(
-                chat_id=chat_id,
-                draft_id=draft_id,
-                text=localize_text("🧠 Trading Bro\n\nThinking..."),
-            )
-            last_draft_ts = time.time()
-        except Exception:
-            draft_ok = False
+        account = await _account_for_chat(telegram_id)
 
-        async for chunk in stream_trading_bro_answer(question, telegram_id=telegram_id, user_name=user_name):
+        async for chunk in stream_trading_bro_answer(
+                question, telegram_id=telegram_id, user_name=user_name, account=account):
             full_text += chunk
             now_ts = time.time()
             if draft_ok and _should_update_streaming_draft(full_text, last_draft_len, last_draft_ts, now_ts):
@@ -758,7 +764,7 @@ async def _handle_nado_question(update, context, question):
                     await context.bot.send_message_draft(
                         chat_id=chat_id,
                         draft_id=draft_id,
-                        text=f"🧠 Trading Bro\n\n{full_text}",
+                        text=chat_draft_text(full_text),
                     )
                     last_draft_len = len(full_text)
                     last_draft_ts = now_ts
@@ -766,38 +772,18 @@ async def _handle_nado_question(update, context, question):
                     draft_ok = False
 
         if full_text.strip():
-            await _reply_loc(update.message,
-                fmt_bro_answer_card(full_text, mode=answer_mode),
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=bro_answer_kb(answer_mode),
-            )
+            await _send_chat_answer(update.message, full_text)
         else:
-            await _reply_loc(update.message,
-                "⚠️ I couldn't generate an answer\\. Please try again\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
-                ]),
-            )
+            await _reply_loc(update.message, "No answer came back. Send it again.")
     except Exception as e:
         logger.error(f"Nado Q&A error: {e}", exc_info=True)
         if full_text.strip():
             try:
-                await _reply_loc(update.message,
-                    fmt_bro_answer_card(full_text, mode=answer_mode),
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                    reply_markup=bro_answer_kb(answer_mode),
-                )
+                await _send_chat_answer(update.message, full_text)
                 return
             except Exception:
                 pass
-        await _reply_loc(update.message, 
-            "⚠️ Something went wrong answering your question\\. Please try again\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
-            ]),
-        )
+        await _reply_loc(update.message, "That did not go through. Send it again.")
     finally:
         stop_typing.set()
         if typing_task:
@@ -816,11 +802,13 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
     typing_task = None
     try:
         typing_task = asyncio.create_task(_typing_heartbeat(update.message.chat, stop_typing))
+        account = await _account_for_chat(telegram_id)
         with timed_metric("managed_agent.turn"):
             result = await handle_managed_agent_turn(
                 telegram_id=telegram_id,
                 text=text,
                 username=username,
+                account=account,
             )
     finally:
         stop_typing.set()
@@ -846,11 +834,9 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
             "▶ Open start card", callback_data=f"strategy:{card}")]])
     raw = (result.get("response") or "").strip() or "Done."
     if route == "analysis":
-        answer_mode = str(result.get("mode") or answer_mode_for_text(text))
-        formatted = fmt_bro_answer_card(raw, mode=answer_mode)
-        reply_markup = bro_answer_kb(answer_mode)
-    else:
-        formatted = format_ai_response(raw)
+        await _send_chat_answer(update.message, raw)
+        return True
+    formatted = format_ai_response(raw)
     try:
         await _reply_loc(
             update.message,
@@ -859,7 +845,7 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
             reply_markup=reply_markup,
         )
     except Exception:
-        await _reply_loc(update.message, escape_md(raw), reply_markup=reply_markup)
+        await _reply_loc(update.message, raw, reply_markup=reply_markup)
     return True
 
 
