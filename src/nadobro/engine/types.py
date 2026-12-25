@@ -197,6 +197,10 @@ class RiskLimits:
     max_position_size_quote: Optional[Decimal] = None
 
 
+# Pre-tick block reasons that expire at 00:00 UTC (see RiskState.rolled_over).
+DAILY_BLOCK_REASONS = frozenset({"daily_pnl_floor", "daily_cost_cap"})
+
+
 @dataclass
 class RiskState:
     daily_pnl_quote: Decimal = Decimal(0)
@@ -204,6 +208,9 @@ class RiskState:
     executor_count: int = 0
     drawdown_pct: Decimal = Decimal(0)
     daily_cost_usd: Decimal = Decimal(0)
+    # A block decided by the PROVIDER (a limit already hit and latched, or account
+    # figures it could not read) — the gate honours it even when the live numbers
+    # have since recovered past the limit.
     is_blocked: bool = False
     block_reason: Optional[str] = None
     # BUG-RISK-1 fix: snapshot the UTC date the daily aggregates were
@@ -213,16 +220,21 @@ class RiskState:
     daily_anchor_utc: Optional[str] = None
 
     def rolled_over(self, today_utc: str) -> "RiskState":
-        """Return a copy with daily counters reset if the day rolled over."""
+        """Return a copy with daily counters reset if the day rolled over.
+
+        A block raised by a DAILY limit ends with the day; any other block (the
+        drawdown stop, an unreadable account) has nothing to do with the date and
+        survives midnight."""
         if self.daily_anchor_utc == today_utc:
             return self
+        keep_block = self.is_blocked and self.block_reason not in DAILY_BLOCK_REASONS
         return RiskState(
             daily_pnl_quote=Decimal(0),
             total_exposure_quote=self.total_exposure_quote,
             executor_count=self.executor_count,
             drawdown_pct=self.drawdown_pct,
             daily_cost_usd=Decimal(0),
-            is_blocked=False,
-            block_reason=None,
+            is_blocked=keep_block,
+            block_reason=self.block_reason if keep_block else None,
             daily_anchor_utc=today_utc,
         )

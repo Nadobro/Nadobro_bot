@@ -1163,3 +1163,80 @@ def query_nlp_lp_events(
         "events": [e for e in (result.get("events") or []) if isinstance(e, dict)],
         "txs": [t for t in (result.get("txs") or []) if isinstance(t, dict)],
     }
+
+
+# ---------------------------------------------------------------------------
+# Money moved in or out of an account (deposits, withdrawals, transfers).
+# ---------------------------------------------------------------------------
+
+_COLLATERAL_FLOW_EVENTS = ("deposit_collateral", "withdraw_collateral", "transfer_quote")
+
+
+def query_collateral_flows(
+    network: str,
+    subaccount_hex: str,
+    *,
+    limit: int = 50,
+    own_subaccounts: Optional[set[str]] = None,
+) -> list[dict]:
+    """USD that entered (+) or left (-) ``subaccount_hex``, oldest first.
+
+    Rows: ``{"idx": int, "usd": float, "type": str}``. Trading results, fees and
+    funding are NOT flows — this exists so an equity change can be split into
+    "the account traded" and "the owner moved money".
+
+    A transfer to or from one of ``own_subaccounts`` (the account's isolated-margin
+    children) is dropped: the venue's portfolio value already counts their margin,
+    so the account is worth the same before and after.
+
+    Raises :class:`ArchiveReadUnavailable` when the read could not be made or a row
+    could not be understood. A caller must treat that as "unknown", never as "no
+    money moved" — a missed withdrawal reads exactly like a trading loss.
+    """
+    if not subaccount_hex:
+        raise ArchiveReadUnavailable("collateral flows: no subaccount")
+    payload = {
+        "events": {
+            "subaccounts": [subaccount_hex],
+            "event_types": list(_COLLATERAL_FLOW_EVENTS),
+            "limit": {"raw": max(1, min(int(limit), 500))},
+        },
+    }
+    result = _post(archive_url_for_network(network), payload)
+    if not isinstance(result, dict) or not isinstance(result.get("events") or [], list):
+        raise ArchiveReadUnavailable("collateral flows read unavailable")
+
+    own = {str(s).lower() for s in (own_subaccounts or set())}
+    parent = str(subaccount_hex).lower()
+    txs = {
+        str(t.get("submission_idx")): (t.get("tx") or {})
+        for t in (result.get("txs") or []) if isinstance(t, dict)
+    }
+    flows: list[dict] = []
+    for ev in result.get("events") or []:
+        try:
+            etype = str(ev.get("event_type") or "")
+            if etype not in _COLLATERAL_FLOW_EVENTS or ev.get("isolated"):
+                continue
+            if str(ev.get("subaccount") or parent).lower() != parent:
+                continue
+            if etype == "transfer_quote" and own:
+                body = (txs.get(str(ev.get("submission_idx"))) or {}).get("transfer_quote") or {}
+                ends = {str(body.get("sender") or "").lower(), str(body.get("recipient") or "").lower()}
+                if ends & own:
+                    continue
+            before, after = (
+                Decimal(str(ev[side]["spot"]["balance"]["amount"])) / _INK_X18
+                for side in ("pre_balance", "post_balance")
+            )
+            price = Decimal(1)
+            if int(ev.get("product_id") or 0) != 0:
+                price = Decimal(str(ev["product"]["spot"]["oracle_price_x18"])) / _INK_X18
+            usd = float((after - before) * price)
+            idx = int(ev["submission_idx"])
+        except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation) as exc:
+            raise ArchiveReadUnavailable(f"collateral flows: unreadable event ({exc!r})") from exc
+        if usd:
+            flows.append({"idx": idx, "usd": usd, "type": etype})
+    flows.sort(key=lambda f: f["idx"])
+    return flows

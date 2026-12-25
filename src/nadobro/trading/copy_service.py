@@ -59,6 +59,7 @@ from src.nadobro.models.database import (
 )
 from src.nadobro.users.admin_service import is_trading_paused
 from src.nadobro.users.user_service import get_user, get_user_nado_client
+from src.nadobro.trading.loss_limits import blocked_reason, opening_block
 from src.nadobro.trading.trade_service import _SUBMIT_UNKNOWN_PREFIX, execute_limit_order, execute_market_order
 from src.nadobro.venue.nado_client import NadoClient
 from src.nadobro.venue.nado_archive import query_order_by_digest, query_orders_by_digests
@@ -528,6 +529,9 @@ def start_copy(
     # and the poller's own open/scale-up commits (which need no user action).
     if is_trading_paused():
         return False, "Trading is temporarily paused by admin controls."
+    loss_block = opening_block(telegram_id, network)
+    if loss_block:
+        return False, loss_block
 
     user = get_user(telegram_id)
     if not user:
@@ -739,6 +743,9 @@ def resume_copy(telegram_id: int, mirror_id: int) -> tuple[bool, str]:
     # "▶ Resume" button, so post-redeploy this is the only way copy restarts.
     if is_trading_paused():
         return False, "Trading is temporarily paused by admin controls."
+    loss_block = opening_block(telegram_id, str(mirror.get("network", "mainnet")))
+    if loss_block:
+        return False, loss_block
     wallet = mirror.get("follower_address")
     if _on_other_wallet(telegram_id, wallet):
         return False, _user_text(
@@ -1224,8 +1231,13 @@ async def _poll_all_mirrors():
             for mirror in copying_mirrors:
                 synced_ids.add(int(mirror["id"]))
                 try:
+                    # The follower's own loss limits block opens and scale-ups
+                    # exactly like the global pause; closes keep mirroring.
+                    loss_blocked = bool(await run_blocking(
+                        blocked_reason, int(mirror["user_id"]), str(network),
+                    ))
                     await _sync_mirror_positions(
-                        mirror, leader_pos_map, opens_blocked=opens_blocked,
+                        mirror, leader_pos_map, opens_blocked=opens_blocked or loss_blocked,
                         leader_trusted=leader_trusted,
                     )
                 except Exception as e:

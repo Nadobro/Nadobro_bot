@@ -1086,6 +1086,14 @@ def start_scheduler():
         tick_sltp_safety, "interval", seconds=_sltp_poll_seconds,
         id="sltp_safety_poll", replace_existing=True, **_SHORT_TICK,
     )
+    # Account loss limits (daily loss, total drop): reads the account value of
+    # every user who set one. No-op when nobody has.
+    from src.nadobro.strategy.loss_limit_guard import tick_loss_limits
+
+    scheduler.add_job(
+        tick_loss_limits, "interval", seconds=max(5, env_int("NADO_LOSS_LIMIT_POLL_SECONDS", 20)),
+        id="loss_limits", replace_existing=True, **_SHORT_TICK,
+    )
     # Grade elapsed overlay signals. Read-only against the venue; no trading
     # side effects, so it is safe on a short interval.
     if _SIGNAL_SCORER_SECONDS > 0:

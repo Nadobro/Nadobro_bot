@@ -1919,6 +1919,12 @@ def start_user_bot(
     if strategy == "bro":
         return False, "Legacy Alpha Agent has been retired. Pick a strategy from the Strategy hub."
 
+    from src.nadobro.trading.loss_limits import opening_block
+
+    loss_block = opening_block(telegram_id, network)
+    if loss_block:
+        return False, loss_block
+
     vol_market_kw = "perp"
     if strategy == "vol":
         # Volume is spot-only as of 2026-05. Ignore stale callers that still pass
@@ -5232,6 +5238,11 @@ async def _run_cycle(
     if engine_v2_enabled() and strategy in ENGINE_MAPPED_STRATEGIES:
         # Engine v2 owns execution for this strategy (feature-gated).
         with timed_metric(f"runtime.strategy.engine.{strategy}"):
+            if mm_twap_paused:
+                # A hit loss limit has to reach the controller even in a fast move:
+                # it is what takes the resting entries off the venue.
+                from src.nadobro.trading.loss_limits import blocked_reason
+                mm_twap_paused = await run_blocking(blocked_reason, telegram_id, network) is None
             if mm_twap_paused:
                 # Skip the controller tick (no re-quote/re-anchor) this cycle;
                 # resting orders stay put. The SL + duration rails below still

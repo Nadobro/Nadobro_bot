@@ -1179,6 +1179,8 @@ class RGridController(MarketMakingController):
         # Absorb fills BEFORE pricing: the anchor is defined by them.
         for ex in self.my_executors(active_only=True):
             await self.orchestrator.tick(ex.id)
+        if self.loss_halt:
+            await self._retry_unconfirmed_cancels()
         self._absorb_fills()
 
         mid = await self.adapter.mid_price(self.trading_pair)

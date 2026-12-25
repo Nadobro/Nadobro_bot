@@ -364,6 +364,8 @@ class ReverseGridController(Controller):
         mid = await self._mid()
         if mid is None or mid <= 0:
             self._note_venue_hold("mid")
+            if self.loss_halt:
+                await self._withdraw_rungs()      # needs no market read
             return
         # Pending-trigger snapshot FIRST, position second: a rung that fires between
         # the two reads then shows as "still pending + net grew" (the normal fill
@@ -371,6 +373,8 @@ class ReverseGridController(Controller):
         pending = await self._pending_snapshot(mid)
         net = await self._read_net(mid)
         if net is None:
+            if self.loss_halt:
+                await self._withdraw_rungs()
             if self._baseline_net is None and self.gate_reason == "venue_foreign_position":
                 return                    # holding on a foreign position (surfaced by _read_net)
             # Unreadable venue — hold. Never act (open, close, reset) on a bad read.
@@ -390,6 +394,8 @@ class ReverseGridController(Controller):
         if self._unclear and net == self._pos_base:
             # Something changed on the account that the run cannot place yet. Move
             # nothing until the next read decides whose it is; the stop stays armed.
+            if self.loss_halt:
+                await self._withdraw_rungs()
             return
         # Ladder vs venue: drop rungs/stops the venue no longer holds so the
         # bookkeeping below never trusts a trigger that is gone (see _reconcile).
@@ -430,6 +436,8 @@ class ReverseGridController(Controller):
             if self._rungs_resting():
                 await self._cancel_all_rungs()
             self._note_foreign_position(self._baseline_net)
+        if self.loss_halt:
+            await self._withdraw_rungs()      # the remaining same-side rungs are adds
         await self._maintain_position(net, mid)
 
     async def on_stop(self, reason: str = "stopped") -> None:
@@ -881,6 +889,12 @@ class ReverseGridController(Controller):
 
     # -- flat: arm / re-anchor the ladder ------------------------------------
     async def _maintain_flat(self, mid: Decimal) -> None:
+        if self.loss_halt:
+            # Loss limit hit: an armed rung opens a position by itself, so the
+            # ladder comes off the venue and nothing is re-armed until it clears.
+            await self._withdraw_rungs()
+            self._anchor = None
+            return
         # PRESENCE-FIRST (user directive): the FIRST arming of the run is never gated
         # — the reverse grid enters the market immediately so a break in either
         # direction fills from the first tick. The chop stand-down only governs
@@ -1105,6 +1119,12 @@ class ReverseGridController(Controller):
                 self.trading_pair, refused, self.order_amount_quote, why,
                 self._min_notional_ticks, self.user_id,
             )
+
+    async def _withdraw_rungs(self) -> None:
+        """Take every armed entry off the venue, retrying the cancels that failed."""
+        if self._rungs_resting():
+            await self._cancel_all_rungs()
+        await self._settle_stale_rungs()
 
     def _note_rejected_hold(self, rejected: int) -> None:
         """gridengine-9: the venue took no rung at all. Say so on the card instead of

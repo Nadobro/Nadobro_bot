@@ -678,7 +678,24 @@ class VolumeBotController(Controller):
 
     # -- buy leg -------------------------------------------------------------
 
+    async def _hold_buys_for_loss_limit(self) -> bool:
+        """While a loss limit is hit: pull a working buy, sell what it bought, then
+        sit flat between cycles. True when this tick is fully handled here; the sell
+        side is never touched. ``cycle_gap`` restarts the loop by itself once the
+        limit clears."""
+        if self.phase == "pending_fill" and self.buy_id is not None:
+            buy_ex = self.orchestrator.get(self.buy_id)
+            if buy_ex is not None:
+                self._leg_next = "requote"       # sells what is held; _place_buy buys nothing
+                await self._after_buy(buy_ex)
+                return True
+        return self.phase == "cycle_gap" or (
+            self.phase == "market_closed" and self.entry_base - self.sold_base <= 0)
+
     async def _start_buy_cycle(self) -> bool:
+        if self.loss_halt:
+            self.phase = "cycle_gap"
+            return False
         self.sell_id = None
         self.leg_crossed = False
         self.entry_base = Decimal(0)
@@ -699,6 +716,9 @@ class VolumeBotController(Controller):
 
     async def _place_buy(self) -> bool:
         """Buy what the leg still lacks at the fresh touch."""
+        if self.loss_halt:
+            self.phase, self._leg_next = "cycle_gap", ""
+            return False
         touch = await self._touch()
         if touch is None:
             self._enter_market_closed()
@@ -1068,7 +1088,11 @@ class VolumeBotController(Controller):
         if self.orchestrator.finishing(self.id):
             return                           # what it placed is not known yet
         self._claim_unclaimed()
-        if self.completed or time.time() < self._retry_at:
+        if self.completed:
+            return
+        if self.loss_halt and await self._hold_buys_for_loss_limit():
+            return
+        if time.time() < self._retry_at:
             return
 
         if self.phase == "market_closed":

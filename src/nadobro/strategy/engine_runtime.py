@@ -12,7 +12,7 @@ all the real wiring lives here.
 """
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 import asyncio
 import logging
@@ -304,6 +304,63 @@ async def _sweep_triggers_for_stop(user_id: int, network: str, strategy: str) ->
     return res
 
 
+async def _hold_build_for_loss_limit(
+    user_id: int, network: str, strategy: str, state: dict,
+) -> None:
+    """A run without a working controller while a loss limit is hit. Nobody drives its
+    orders, so take them off the venue as a rebuild would, and close what only the
+    controller would have closed (the hedge legs of dn, the held spot of vol — the
+    session SL/TP rail covers the other strategies' positions). Retried every cycle
+    until confirmed, then left alone until the build is allowed again."""
+    from src.nadobro.core.async_utils import run_blocking_db, run_blocking_sdk
+    from src.nadobro.strategy.strategy_lifecycle import cleanup_strategy_positions
+    from src.nadobro.trading.engine_persistence import get_controller_progress
+
+    if state.get("loss_hold_clean"):
+        return
+    if strategy == "dn" and not state.get("loss_hold_dn_progress"):
+        # stop() clears it, and the resumed run must not restart its cycle count.
+        cid = deterministic_controller_id(strategy, user_id, network)
+        progress = await run_blocking_db(get_controller_progress, cid) or {}
+        if progress:
+            state["loss_hold_dn_progress"] = {
+                "cycles_completed": int(progress.get("cycles_completed") or 0),
+                "funding_earned_usd": float(progress.get("funding_earned_usd") or 0),
+            }
+    await RUNTIME.stop(user_id, network, strategy)
+    if strategy in ("dn", "vol"):
+        result = await run_blocking_sdk(cleanup_strategy_positions, user_id, network, state)
+    else:
+        result = await run_blocking_sdk(_cancel_resting_for_stop, user_id, network, strategy)
+        if result.get("success") and strategy in ("rgrid", "dgrid"):
+            result = await _sweep_triggers_for_stop(user_id, network, strategy)
+    if result.get("success"):
+        state["loss_hold_clean"] = True
+    else:
+        logger.warning(
+            "loss-limit hold: orders of a run without a controller not confirmed off user=%s "
+            "network=%s strategy=%s: %s", user_id, network, strategy, result.get("error"),
+        )
+
+
+async def _refresh_loss_limits(orch: ExecutorOrchestrator, user_id: int, network: str) -> None:
+    """Give the risk gate this tick's account loss limits and figures.
+
+    Read here, on every tick, rather than fixed at session start: the figures move
+    each poll, and strategies outside the live-reconfigure path (dn, vol, desk)
+    would otherwise keep whatever limit they started with. Only the loss fields are
+    replaced — the per-strategy size caps from ``map_risk_limits`` stay as they are."""
+    from src.nadobro.core.async_utils import run_blocking_db
+    from src.nadobro.trading import loss_limits
+
+    risk = getattr(orch, "risk", None)
+    if risk is None:
+        return
+    floor, max_drawdown, state = await run_blocking_db(loss_limits.risk_state, int(user_id), network)
+    risk.limits = replace(risk.limits, daily_pnl_floor_quote=floor, max_drawdown_pct=max_drawdown)
+    orch.risk_state_provider = lambda _cid: replace(state)
+
+
 class EngineRuntime:
     """Owns live controllers keyed by (user_id, network, strategy). Driven from
     bot_runtime's async loop: ``start`` once, ``tick`` each cycle, ``stop`` on
@@ -530,6 +587,7 @@ class EngineRuntime:
         if callable(begin_cycle):
             begin_cycle()
         orch.prune_keep_predicate = lambda ex, _key=key: self._unpersisted(_key, ex)
+        await _refresh_loss_limits(orch, user_id, network)
         await orch.tick_controller(controller.id)
         await self._persist_executors(orch, key)
         # Venue read-budget visibility: the gateway bucket logs denials at DEBUG,
@@ -3617,6 +3675,23 @@ async def _run_engine_cycle_locked(
         if not await _run_db_live(is_run_live, telegram_id, network, state):
             logger.info("engine build skipped: run no longer live user=%s strategy=%s", telegram_id, strategy)
             return _not_live
+        # A build OPENS (the ladder / hedge / first buy is placed in on_start,
+        # before any tick is gated), so it waits while a loss limit is hit.
+        from src.nadobro.core.async_utils import run_blocking_db
+        from src.nadobro.trading import loss_limits
+
+        _halt = await run_blocking_db(loss_limits.blocked_reason, int(telegram_id), network)
+        if _halt:
+            logger.warning(
+                "engine build held by loss limit (%s) user=%s network=%s strategy=%s",
+                _halt, telegram_id, network, strategy,
+            )
+            if int(_f(state, "runs", 0)) > 0:       # a fresh run has nothing out there
+                await _hold_build_for_loss_limit(telegram_id, network, strategy, state)
+            return {"success": True, "action": "loss_limit_hold", "strategy": strategy,
+                    "paused_reason": _halt}
+        state.pop("loss_hold_clean", None)
+        _held_dn_progress = state.pop("loss_hold_dn_progress", None)
         meta = build_product_meta_from_catalog(client)
         # ensure the traded pair has metadata (fallback to a permissive default)
         if product not in meta:
@@ -3711,7 +3786,7 @@ async def _run_engine_cycle_locked(
                     )
 
                     _cid = deterministic_controller_id(strategy, telegram_id, network)
-                    _prog = get_controller_progress(_cid) or {}
+                    _prog = get_controller_progress(_cid) or _held_dn_progress or {}
                     if _prog:
                         configs["restore_cycles_completed"] = int(
                             _prog.get("cycles_completed") or 0
@@ -3914,7 +3989,17 @@ async def _run_engine_cycle_locked(
                 _cap_grid_levels(strategy, configs, _floor, mid)
             old_sig = _live_config_signature(controller.configs, controller.limits)
             new_sig = _live_config_signature(configs, limits)
-            if old_sig != new_sig:
+            # A grid edit re-places the ladder, so it waits while a loss limit is hit
+            # (the signature still differs, so it is applied once the limit clears).
+            await _refresh_loss_limits(orch, telegram_id, network)
+            _provider = getattr(orch, "risk_state_provider", None)
+            _requote_held = (
+                strategy in ("grid", "dgrid")
+                and configs.get("controller_override") != "fill_anchored"
+                and _provider is not None and orch.risk is not None
+                and not orch.risk.loss_check(_provider(controller.id))[0]
+            )
+            if old_sig != new_sig and not _requote_held:
                 await _apply_live_controller_update(strategy, controller, orch, configs, limits, mid)
                 logger.info(
                     "engine live config updated user=%s network=%s strategy=%s",

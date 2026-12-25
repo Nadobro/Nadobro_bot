@@ -972,6 +972,8 @@ class DeltaNeutralController(Controller):
             # The user lowered the cycle count to what has already been done.
             self.phase = DNPhase.DONE
             return
+        if self.loss_halt:
+            return                    # loss limit hit: no new hedge until it clears
         if self.wait_until is not None and time.time() >= self.wait_until:
             self.wait_until = None
             self.phase = DNPhase.OPENING

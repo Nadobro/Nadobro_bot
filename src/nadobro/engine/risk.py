@@ -11,6 +11,9 @@ Current risk telemetry (daily PnL, drawdown, exposure, executor count) is
 passed in as a :class:`RiskState` snapshot rather than read from the DB, so
 the gates are unit-testable without persistence (Phase 2 wires the provider).
 
+The live provider is ``trading/loss_limits.py``: whole-account figures (venue
+equity net of deposits/withdrawals), wired in by ``EngineRuntime.tick``.
+
 Implemented in Phase 1.
 """
 from __future__ import annotations
@@ -127,6 +130,16 @@ class RiskEngine:
         ok, reason = self._kill_block()
         if not ok:
             return ok, reason
+        return self.loss_check(state)
+
+    def loss_check(self, state: RiskState) -> CheckResult:
+        """The loss/cost gates alone (no kill switch).
+
+        A failed loss gate means "no NEW exposure", not "freeze": the orchestrator
+        keeps ticking the controller in reduce-only mode so its stops, close legs
+        and trailing exits go on working (see ``tick_controller``)."""
+        if state.is_blocked:
+            return False, state.block_reason or "risk_blocked"
         lim = self.limits
         if (
             lim.daily_pnl_floor_quote is not None

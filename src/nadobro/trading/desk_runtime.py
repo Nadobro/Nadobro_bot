@@ -336,6 +336,8 @@ _EVENT_TEXT = {
     "entry_filled": "✅ Desk: {product} entry filled — {filled_base} at ~{vwap}. Exit watch armed.",
     "entry_suspended": "⏸ Desk: {product} market is closed — TWAP paused, fills kept. Resumes at open.",
     "entry_resumed": "▶️ Desk: {product} market reopened — TWAP resuming the remainder.",
+    "entry_halted": "⏸ Desk: a loss limit was reached — {product} entry paused, fills kept. Exits keep working.",
+    "entry_unhalted": "▶️ Desk: the loss limit no longer applies — {product} entry resuming the remainder.",
     "exit_triggered": "🎯 Desk: {reason} hit on {product} — closing now.",
     "exit_partial": "⚠️ Desk: partial close on {product} ({closed_base}) — retrying the remainder.",
     "exit_retry": (
