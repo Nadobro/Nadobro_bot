@@ -58,6 +58,7 @@ class Facts:
     restarted: Optional[dict] = None               # the newest run, when a restart ended it and it held something
     left: dict = field(default_factory=dict)       # product id -> signed size that run still held
     watched: frozenset = frozenset()               # coins with a stop loss of the user's own on Nadobro
+    ended: tuple[int, float] = (0, 0.0)            # product id of the newest run, and when it ended
 
     @property
     def strategy(self) -> str:
@@ -177,6 +178,7 @@ def read_facts(user_id: int) -> Facts:
 
     session = restarted = None
     left: dict = {}
+    ended = (0, 0.0)
     if running or stopping:
         from src.nadobro.trading.session_resolver import resolve_current_strategy_session
 
@@ -184,6 +186,8 @@ def read_facts(user_id: int) -> Facts:
     else:
         newest = next((s for s in db.get_strategy_sessions_by_user(user_id, network=network, limit=5) or []
                        if s.get("strategy") != "copy"), None)
+        if newest:
+            ended = int(newest.get("product_id") or 0), epoch(newest.get("stopped_at")) or 0.0
         if newest and newest.get("stop_reason") == RESTARTED:
             left = run_holds(int(newest["id"]), network, user_id)
             restarted = newest if left else None
@@ -202,7 +206,19 @@ def read_facts(user_id: int) -> Facts:
         pending=tuple(pending_cleanup.list_entries(user_id, network)), restarted=restarted, left=left,
         watched=frozenset(coin_of(r.get("product"))
                           for r in stop_loss_service.list_active_stop_loss_rules(user_id, network)),
+        ended=ended,
     )
+
+
+def read_run(user_id: int) -> Facts:
+    """Only the record of the bot: all that a stop needs."""
+    user = user_service.get_user(user_id)
+    if user is None:
+        raise LookupError(f"user {user_id} is not known")
+    network = user.network_mode.value
+    state = bot_runtime.get_user_bot_state(user_id, network) or {}
+    return Facts(int(user_id), network, state=state, running=bool(state.get("running")),
+                 stopping=bot_runtime.is_stop_in_progress(user_id, network))
 
 
 def held_by_copies(copies, network: str) -> dict[int, float]:
@@ -393,6 +409,10 @@ def _own_positions(facts: Facts, figures: Optional[Figures], snapshot: dict) -> 
         pnl = _number(row.get("est_pnl"))
         market["pnl"] = None if pnl is None or market["pnl"] is None else market["pnl"] + pnl
 
+    market, at = facts.ended
+    if market in markets and (epoch(snapshot.get("last_sync")) or 0) < at:
+        return None      # read before that run ended: this can be what it has closed since
+
     bots_market = int((facts.session or {}).get("product_id") or 0) if facts.running or facts.stopping else 0
     positions, sizes = [], {}
     for pid, market in markets.items():
@@ -418,20 +438,33 @@ def _own_positions(facts: Facts, figures: Optional[Figures], snapshot: dict) -> 
     return positions, sizes
 
 
+def gate_reason(state: dict) -> Optional[str]:
+    """Why the engine holds new orders. None: it does not."""
+    paused = str(state.get("mm_gate_verdict") or "").upper().startswith("PAUSE")
+    return str(state.get("mm_gate_reason") or "") if paused else None
+
+
+def _interval(strategy: str, state: dict) -> float:
+    return bot_runtime.effective_interval_seconds(strategy, int(_number(state.get("interval_seconds")) or 60))
+
+
 def _bot(facts: Facts, figures: Optional[Figures], now: float) -> Optional[Run]:
     if not (facts.running or facts.stopping):
         return None
     state, strategy = facts.state, facts.strategy
-    started = epoch(state.get("started_at"))
+    started, last = epoch(state.get("started_at")), bot_runtime._safe_last_run_ts(state.get("last_run_ts"))
+    beat = last or started
     since, at = started, RUNNING
     if facts.stopping:
         at = STOPPING
-    elif not bot_runtime._safe_last_run_ts(state.get("last_run_ts")) and started and now - started < _START_SECONDS:
+    elif not last and started and now - started < _START_SECONDS:
         at = STARTING
-    elif strategy in MODES and str(state.get("mm_gate_verdict") or "").upper().startswith("PAUSE"):
+    elif strategy in MODES and gate_reason(state) is not None:
         at, since = WAITING, _number(state.get("mm_gate_since_ts")) or None
     elif strategy == "vol" and "market price" in str(state.get("last_error") or ""):
         at, since = WAITING, _number(state.get("last_run_ts"))
+    elif strategy in MODES and beat and now - beat > max(90, 2 * _interval(strategy, state)):
+        at, since = WAITING, beat      # its cycles fail or do not come, so it places nothing
     percent, margin = stop_percent(facts), _number(state.get(bot_runtime.RUN_MARGIN_KEY))
     f = figures or Figures(facts.run_id)
     return Run(
@@ -528,9 +561,11 @@ def summary(facts: Facts, figures: Optional[Figures], snapshot: dict, *, now: Op
         if not any(int(r["product_id"]) == pid for r in snapshot.get("positions") or []):
             figures = replace(figures, at=read_at)
     own = _own_positions(facts, figures, snapshot)
+    # Without the account summary the total is a sum of nothing.
+    no_total = snapshot.get("positions_unknown") and not snapshot.get("summary")
     active = [c for c in facts.copies if not c.get("paused") and not c.get("stop_requested")]
     return Account(
-        facts=facts, balance=_number((snapshot.get("equity") or {}).get("total")),
+        facts=facts, balance=None if no_total else _number((snapshot.get("equity") or {}).get("total")),
         positions=None if own is None else tuple(own[0]), sizes={} if own is None else own[1],
         bot=_bot(facts, figures, now), figures=figures,
         copies=tuple(_copy_run(c) for c in active if c["network"] == facts.network),
@@ -553,15 +588,25 @@ async def load(user_id: int) -> Account:
     return summary(facts, figures, snapshot_of(facts))
 
 
+async def load_to_stop(user_id: int) -> Account:
+    """``load``, or the bot alone when any other record cannot be read: a stop never waits for those."""
+    try:
+        return await load(user_id)
+    except Exception:  # noqa: BLE001 - the bot's own record decides
+        logger.warning("only the bot of user=%s is read, for a stop", user_id, exc_info=True)
+        return summary(await run_blocking_db(read_run, user_id), None, {})
+
+
 # ── bringing it up to date ──────────────────────────────────────
 
 _jobs: dict[tuple[int, str], asyncio.Task] = {}
 
 
 def is_fresh(account: Account, within: float = REFRESH_AFTER) -> bool:
-    """Nothing on the screen is older than ``within`` seconds, and the result of the bot is there."""
+    """Nothing on the screen is older than ``within`` seconds or still unknown."""
     at = account.updated_at
-    return at is not None and time.time() - at < within and not (account.bot and account.bot.result is None)
+    unknown = account.balance is None or account.positions is None or (account.bot and account.bot.result is None)
+    return at is not None and time.time() - at < within and not unknown
 
 
 async def refresh(user_id: int, network: str) -> None:

@@ -71,12 +71,31 @@ def test_a_user_who_is_not_connected_goes_on_connecting(daily):  # noqa: F811
     assert "not connected yet" in words(daily.tap("nav:main")[-1]) and not daily.synced
 
 
-@pytest.mark.parametrize("button", ["nav:main", "strategy:status", "x:run:stop:m", STOP, "x:home:issue:m", "mm:fills",
-                                    "x:run:sl:m:1:0"])
+@pytest.mark.parametrize("button", ["nav:main", "strategy:status", "x:home:issue:m", "mm:fills", "x:run:sl:m:1:0"])
 def test_when_the_records_cannot_be_read_nobody_says_that_no_bot_runs(daily, monkeypatch, button):  # noqa: F811
     monkeypatch.setattr(account, "read_facts", lambda _u: 1 / 0)
     text = words(daily.tap(button)[-1])
     assert "could not be read" in text and "No bot" not in text and not daily.engine_stops
+
+
+def test_a_balance_that_was_never_read_is_not_zero(daily):  # noqa: F811
+    daily.snapshot.update(positions_unknown=True, summary={}, equity={"total": 0}, spot_balances={})
+    daily.sync_error = RuntimeError("throttled")
+    text = words(daily.tap("nav:main")[0])
+    assert "$0.00" not in text and "loading" in text and daily.synced == 1
+
+
+def test_the_position_of_a_run_that_just_ended_is_not_shown_as_the_users_own(daily):  # noqa: F811
+    """The account was read before the run ended, so it may still show what the run has closed since."""
+    state = daily.bot()
+    daily.holds(0.5)
+    daily.read_at(8)
+    daily.kv[f"strategy_bot:{UID}:{NET}"] = json.dumps({**state, "running": False})
+    daily.sessions[1].update(status="stopped", stop_reason="sl_hit", stopped_at=datetime.now(timezone.utc).isoformat())
+    daily.venue.pos = {}
+    first, second = daily.tap("nav:main")
+    assert "BTC" not in words(first) and "No positions open" not in words(first)
+    assert "No positions open" in words(second)
 
 
 def test_home_lists_only_the_users_own_part(daily):  # noqa: F811
@@ -206,6 +225,14 @@ def test_a_bot_that_quotes_is_running_and_a_fresh_one_is_starting(daily):  # noq
     assert "Running for" in words(daily.tap("strategy:status")[-1])
     daily.bot("mid", last_run_ts=0.0, started_at=datetime.now(timezone.utc).isoformat())
     assert "Placing the first orders" in words(daily.tap("strategy:status")[-1])
+
+
+@pytest.mark.parametrize("state", [{"last_run_ts": time.time() - 900}, {"last_run_ts": 0.0}])
+def test_a_bot_whose_cycles_do_not_come_is_not_called_running(daily, state):  # noqa: F811
+    daily.bot(mm_gate_verdict="QUOTE", mm_gate_reason="venue_cancel_pending", interval_seconds=60, **state)
+    text = words(daily.tap("strategy:status")[-1])
+    assert "No new orders right now" in text and "Waiting for" in text and "Running" not in text
+    assert "🟡 Market Maker waiting" in words(daily.tap("nav:main")[-1])
 
 
 def test_without_a_bot_its_card_is_home(daily):  # noqa: F811
@@ -368,16 +395,76 @@ def test_the_result_does_not_wipe_the_screen_the_user_went_on_to(daily, monkeypa
     assert [how for how, *_ in shown].count("photo") == 1 and "deleted" not in [how for how, *_ in shown]
 
 
-@pytest.mark.parametrize("break_it", ["close", "crash"])
-def test_a_stop_that_nado_did_not_confirm_is_never_called_done(daily, monkeypatch, break_it):  # noqa: F811
+def test_a_stop_that_did_not_go_through_says_that_the_bot_still_runs(daily, monkeypatch):  # noqa: F811
     daily.bot()
     daily.holds(0.0012)
-    if break_it == "close":
-        daily.venue.positions_error = RuntimeError("429")
-        daily.sync_error = RuntimeError("429")
-    else:
-        monkeypatch.setattr(daily.br, "stop_user_bot", lambda *_a: 1 / 0)
-        daily.sync_error = asyncio.TimeoutError()
+    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *_a: 1 / 0)
+    shown = daily.tap(STOP)[-1]
+    assert daily.running and "Market Maker is still running" in words(shown) and "has stopped" not in words(shown)
+    assert buttons(shown[2])["Stop bot"] == "x:run:stop:m"
+
+
+@pytest.mark.parametrize("strategy", ["grid", "vol", "dn"])
+def test_a_stop_needs_only_the_records_of_the_bot(daily, monkeypatch, strategy):  # noqa: F811
+    """Copies, settings or an odd row of the account may not stand between the user and Stop."""
+    daily.bot(strategy)
+    monkeypatch.setattr("src.nadobro.trading.copy_service.get_user_copies", lambda *_a, **_k: 1 / 0)
+    asked = []
+    monkeypatch.setattr(daily.br, "stop_user_bot", lambda *a: (asked.append(a), (False, "?"))[1])
+    review = daily.tap("strategy:stop")[-1]
+    red = next(b for row in review[2].inline_keyboard for b in row if b.callback_data.startswith("x:"))
+    assert not asked
+    daily.tap(red.callback_data)
+    assert len(asked) == 1
+
+
+def test_a_stop_whose_progress_cannot_be_drawn_is_not_called_an_error(daily, monkeypatch):  # noqa: F811
+    daily.bot()
+    daily.holds(0.0012)
+    daily.closes()
+    draw, calls = daily.message.edit_text, []
+
+    async def edit(*a, **k):
+        calls.append(a)
+        if len(calls) == 1:
+            raise TimedOut()
+        return await draw(*a, **k)
+
+    monkeypatch.setattr(daily.message, "edit_text", edit)
+    shown = daily.tap(STOP)
+    assert not daily.running and not any("error" in words(s).lower() for s in shown)
+
+
+def test_a_position_closed_after_the_last_read_is_not_called_the_users_own(daily):  # noqa: F811
+    daily.bot()
+    daily.holds(0.0012)
+    daily.closes()
+    daily.sync_error = RuntimeError("429")      # the account shown is from before the stop
+    text = words(next(s for s in daily.tap(STOP) if s[0] == "photo"))
+    assert "Your own" not in text and "still open" not in text
+
+
+def test_a_run_that_something_else_ended_first_is_not_called_closed(daily, monkeypatch):  # noqa: F811
+    """The stop loss won the race and could not close: Stop then only cancelled leftover orders."""
+    daily.bot()
+    daily.holds(0.0012)
+
+    def lost_the_race(*_a):
+        state = daily.state()
+        daily.kv[f"strategy_bot:{UID}:{NET}"] = json.dumps({**state, "running": False})
+        daily.sessions[1].update(status="stopped", stop_reason="sl_hit")
+        return True, "No active loop was running - cancelled 1 leftover resting order(s)"
+
+    monkeypatch.setattr(daily.br, "stop_user_bot", lost_the_race)
+    daily.sync_error = RuntimeError("429")
+    shown = daily.tap(STOP)
+    assert "may still be open" in words(shown[-1]) and "photo" not in [how for how, *_ in shown]
+
+
+def test_a_stop_that_nado_did_not_confirm_is_never_called_done(daily):  # noqa: F811
+    daily.bot()
+    daily.holds(0.0012)
+    daily.venue.positions_error = daily.sync_error = RuntimeError("429")
     shown = daily.tap(STOP)
     text = words(shown[-1])
     assert "may still be open" in text and "Needs you" in text and "photo" not in [how for how, *_ in shown]
@@ -461,6 +548,12 @@ def test_check_again_only_reads_and_settles_the_record_when_all_is_gone(daily): 
     assert shown[0][0] == "photo" and not pending_cleanup.list_entries(UID, NET)
 
 
+def test_a_second_check_does_not_bring_a_second_card(daily):  # noqa: F811
+    _unconfirmed(daily)
+    shown = daily.tap("x:res:check:m:1", "x:res:check:m:1")
+    assert [how for how, *_ in shown] == ["photo", "deleted"]
+
+
 def test_cancel_its_orders_cancels_them(daily):  # noqa: F811
     _unconfirmed(daily, closed=True)
     daily.venue.orders = [{"product_id": 2, "digest": "0x1"}]
@@ -539,6 +632,58 @@ def test_stop_all_says_what_is_not_confirmed_and_can_check_again(daily, monkeypa
     daily.venue.pos = {}
     message = Message(daily.log)
     assert "All bots stopped" in words(daily.tap("x:res:checkall", message=message)[-1])
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_stop_all_does_not_call_an_older_unconfirmed_close_done(daily, answers):  # noqa: F811
+    """It cancels the orders of that stop and closes nothing."""
+    _unconfirmed(daily)
+    daily.holds(0.5)
+    if not answers:
+        daily.sync_error = RuntimeError("429")
+    shown = daily.type("/stop_all")
+    text = words(shown[-1])
+    assert "Not everything is confirmed stopped" in text and "position closed" not in text
+    assert ("BTC still open" if answers else "BTC may still be open") in text
+    assert "photo" not in [how for how, *_ in shown]
+
+
+def test_stop_all_keeps_what_an_older_stop_had_seen_closed(daily):  # noqa: F811
+    _unconfirmed(daily, closed=True)
+    daily.sync_error = RuntimeError("429")
+    assert "Market Maker, Mainnet  stopped, position closed" in words(daily.type("/stop_all")[1])
+
+
+def test_stop_all_stops_without_waiting_for_telegram_or_for_its_records(daily, monkeypatch):  # noqa: F811
+    daily.bot()
+    daily.holds(0.5)
+    monkeypatch.setattr("src.nadobro.trading.copy_service.get_user_copies", lambda *_a, **_k: 1 / 0)
+    reply, stopped_first = daily.message.reply_text, []
+
+    async def slow(*a, **k):
+        for _ in range(100):
+            if daily.engine_stops:
+                break
+            await asyncio.sleep(0.01)
+        stopped_first.append(bool(daily.engine_stops))
+        return await reply(*a, **k)
+
+    monkeypatch.setattr(daily.message, "reply_text", slow)
+    text = words(daily.type("/stop_all")[-1])
+    assert stopped_first[0] and not daily.running
+    assert "Nothing was changed" not in text and "not confirmed" in text
+
+
+def test_a_second_stop_all_gets_the_one_answer(daily, monkeypatch):  # noqa: F811
+    daily.bot()
+    daily.holds(0.5)
+    daily.closes()
+    calls, stop = [], daily.br.stop_all_automation_for_user
+    monkeypatch.setattr(daily.br, "stop_all_automation_for_user",
+                        lambda *a: (calls.append(a), time.sleep(0.2), stop(*a))[2])
+    shown = daily.type("/stop_all", "/stop_all")
+    assert len(calls) == 1
+    assert [how for how, *_ in shown] == ["new", "new", "deleted", "edit", "photo"]
 
 
 def test_more_opens_the_page_of_the_rest(daily, monkeypatch):  # noqa: F811

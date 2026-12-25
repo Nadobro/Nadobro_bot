@@ -32,7 +32,8 @@ _ENDED = {
     "user_stop": "user", "user_stop_all": "user", "sl_hit": "stop_loss", "tp_hit": "take_profit",
     "duration_reached": "time_limit", "target_volume_hit": "target", "target_reached": "target",
     "liq_guard": "near_liquidation", "overlay_drawdown": "safety_limit", "network_switch": "network",
-    account.RESTARTED: "restart",
+    "cycles_complete": "time_limit", "session_loss_limit": "stop_loss", "hedge_broken": "uneven",
+    "buy_spawn_failed": "order_failed", "sell_spawn_failed": "order_failed", account.RESTARTED: "restart",
 }
 _FILLS_WAIT = (3, 8, 15, 30)      # seconds between looks for closing fills that are not in yet
 _SYNC_SECONDS = 25.0
@@ -72,7 +73,9 @@ def _record_of(user_id: int, network: str, run: int) -> tuple[str, dict]:
 
 def read_end(user_id: int, network: str, run: int, *, since: float, done: bool = False) -> End:
     """Only reads. ``since``: an account read older than this proves nothing. ``done``: the stop
-    function has just reported, so a stop it has no open record of is confirmed."""
+    function has just stopped this run, so without an open record of it everything is confirmed.
+    That holds only for a run the user's stop ended: when something else ended it first, the stop
+    function has at most cancelled leftover orders."""
     from src.nadobro.models.database import get_strategy_session_by_id
 
     record, entry = _record_of(user_id, network, run)
@@ -91,7 +94,8 @@ def read_end(user_id: int, network: str, run: int, *, since: float, done: bool =
     if entry and not failed and bot_runtime.is_stop_in_progress(user_id, network):
         return end
     # A failed stop can have seen the position closed; then only its orders are open.
-    closed: Optional[bool] = (failed and not entry.get("flatten_unconfirmed")) or (done and not entry) or None
+    closed: Optional[bool] = (failed and not entry.get("flatten_unconfirmed")) or (
+        done and not entry and end.ended == "user") or None
     cancelled: Optional[bool] = None if entry else True
 
     snapshot = nado_sync.get_cached_snapshot(user_id, network) or {}
@@ -148,19 +152,20 @@ async def _sync(user_id: int, network: str) -> None:
         logger.warning("reading the account after a stop failed user=%s network=%s", user_id, network, exc_info=True)
 
 
-async def _user_part(user_id: int, network: str, coin: str) -> tuple[Optional[float], tuple[str, ...]]:
-    """The user's own position in ``coin``, and the coins of the others."""
+async def _user_part(user_id: int, network: str, coin: str, since: float) -> tuple[Optional[float], tuple[str, ...]]:
+    """The user's own position in ``coin``, and the coins of the others. Nothing from an account
+    read before ``since``: it can still show what the bot has closed."""
     try:
         now = await account.load(user_id)
     except Exception:  # noqa: BLE001 - only an extra sentence of the result
         logger.warning("own positions not readable user=%s", user_id, exc_info=True)
         return None, ()
-    if now.network != network:
+    if now.network != network or (now.account_at or 0) < since:
         return None, ()
     return now.sizes.get(coin), tuple(c for c in now.sizes if c != coin)
 
 
-async def _result(user_id: int, network: str, end: End, held: bool) -> tuple[Screen, Optional[bytes]]:
+async def _result(user_id: int, network: str, end: End, held: bool, since: float) -> tuple[Screen, Optional[bytes]]:
     from src.nadobro.portfolio.pnl_card_type_b import generate_type_b_card
 
     totals = None
@@ -190,7 +195,7 @@ async def _result(user_id: int, network: str, end: End, held: bool) -> tuple[Scr
         return screens.volume_result(traded=card and card["volume"], **facts), png
     if end.strategy == "dn":
         return screens.delta_neutral_result(funding=totals and totals["funding"], **facts), png
-    yours, others = await _user_part(user_id, network, end.coin)
+    yours, others = await _user_part(user_id, network, end.coin, since)
     return screens.bot_result(strategy=end.strategy, held=held, yours=yours, others=others, **facts), png
 
 
@@ -238,7 +243,7 @@ async def conclude(user_id: int, network: str, run: int, *, done: bool = False,
         await run_blocking_db(pending_cleanup.delete, end.record)
     if not end.confirmed or end.ended == "restart":
         return await _open_screen(user_id, network, end), None
-    return await _result(user_id, network, end, held)
+    return await _result(user_id, network, end, held, since)
 
 
 # ── into the chat ───────────────────────────────────────────────
@@ -285,9 +290,16 @@ async def deliver(message, screen: Screen, png: Optional[bytes] = None, *, seq: 
             logger.debug("progress message stays", exc_info=True)
 
 
+_settling: dict[tuple, int] = {}      # a check at work -> the newest tap on its button
+
+
 async def settle(user_id: int, network: str, run: int, message, *, cancel: bool) -> None:
     """Check a stop again, after cancelling its leftover orders when ``cancel``."""
-    seq = seq_of(message)
+    key = (user_id, network, run, cancel)
+    again = key in _settling
+    _settling[key] = seq_of(message)
+    if again:      # one check, one answer
+        return
     try:
         if cancel:
             record, _entry = await run_blocking_db(_record_of, user_id, network, run)
@@ -297,4 +309,6 @@ async def settle(user_id: int, network: str, run: int, message, *, cancel: bool)
     except Exception:  # noqa: BLE001 - nothing new is known, so the message stays as it is
         logger.warning("checking run %s of user %s again failed", run, user_id, exc_info=True)
         return
+    finally:
+        seq = _settling.pop(key)
     await deliver(message, screen, png, seq=seq)

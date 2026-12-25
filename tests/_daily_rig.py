@@ -102,7 +102,7 @@ class Daily(Rig):
             p(callbacks, name, self._nothing)
         p(callbacks, "clear_pending_user_state", lambda *_a: None)
         p(messages, "clear_pending_user_state", lambda *_a: None)
-        account._figures.clear(), stopping._stopping.clear(), stopping._last_all.clear()
+        account._figures.clear(), stopping._stopping.clear(), stopping._last_all.clear(), stopping._progress.clear()
 
     async def _nothing(self, *_a, **_k):
         return None
@@ -190,16 +190,17 @@ class Daily(Rig):
             await self._settled()
         return self._run(go())
 
-    def type(self, text):
-        """A command, or text typed at an open page."""
+    def type(self, *texts):
+        """Commands, or text typed at an open page, one after another."""
         update = SimpleNamespace(message=self.message, effective_user=SimpleNamespace(id=UID, username="u", language_code="en"),
                                  effective_chat=SimpleNamespace(id=UID))
 
         async def go():
-            if text.startswith("/"):
-                await getattr(commands, "cmd_" + text[1:])(update, self.context)
-            else:
-                self.taken = await router.typed(update, self.context, UID, text)
+            for text in texts:
+                if text.startswith("/"):
+                    await getattr(commands, "cmd_" + text[1:])(update, self.context)
+                else:
+                    self.taken = await router.typed(update, self.context, UID, text)
             await self._settled()
         return self._run(go())
 

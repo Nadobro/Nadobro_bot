@@ -42,7 +42,7 @@ async def tap(t: Tap) -> None:
     elif what == "stop":
         await stopping.review(t)
     elif what == "stopnow" and len(rest) >= 2:
-        await stopping.stop_now(t, rest[0], rest[1])
+        await stopping.stop_now(t, *rest[:3])
     elif what == "sl" and len(rest) >= 2:
         await stop_loss(t, *rest[:3])
     else:
@@ -143,7 +143,7 @@ def bot_screen(a: Account, now: float) -> Screen:
             closes_in=None if f.closes_at is None else max(0.0, f.closes_at - now),
             seconds=run.seconds, run_id=run.run_id, network=a.network, updated_at=at)
     if run.state == screens.WAITING:
-        return screens.waiting(run, str(facts.state.get("mm_gate_reason") or ""), network=a.network,
+        return screens.waiting(run, account.gate_reason(facts.state) or "", network=a.network,
                                updated_at=at, now=now)
     return screens.running(run, network=a.network, updated_at=at, now=now)
 
