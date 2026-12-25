@@ -617,6 +617,9 @@ def test_the_words_of_a_result_agree_with_the_card_and_with_history(held, monkey
     held.answers["close_position"] = lambda *_a, **_k: held.market.exits.clear() or {"success": True, "cancelled": 0.5}
     text = _walk(held, "x:tr:shut:t:ETH:all:any")
     assert "\u2212$0.72 after $0.84 in fees" in text, "the card prints $0.12, History lists $0.42 twice"
+    from src.nadobro.portfolio.pnl_card_builder import position_fees
+
+    assert position_fees({"open_fee": Decimal("0.105"), "close_fee": Decimal("0.105")}) == pytest.approx(0.22)
 
 
 def test_close_half_keeps_the_other_orders_and_the_stop(held):

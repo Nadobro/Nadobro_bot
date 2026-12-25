@@ -301,7 +301,8 @@ def _closed_trade(row: dict) -> screens.Closed:
 def _finished_run(row: dict) -> screens.Closed:
     from src.nadobro.handlers.pnl_cards import run_title
 
-    traded = any(row.get(k) for k in ("total_volume_usd", "net", "fees"))
+    known = row["net"] is not None     # there is no card for a result that is not known
+    traded = known and any(row.get(k) for k in ("total_volume_usd", "net", "fees"))
     return screens.Closed(run_title(row["strategy"], row["product_name"]), row["net"],
                           _lasted(row["started_at"], row["ended_at"]), card=int(row["id"]) if traded else None)
 

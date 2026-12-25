@@ -34,16 +34,38 @@ _TRADE_NET = "(round(v.realized_pnl, 2) - round(v.open_fee, 2) - round(v.close_f
 _TRADE_FEES = "(round(v.open_fee, 2) + round(v.close_fee, 2))"
 
 
+def incomplete_runs(user_id: int, network: str) -> list[int]:
+    """Runs of the last 24 hours that stopped while their own fills still show a position: its
+    close failed, or its closing fills have not arrived. What they made is not known yet, and the
+    message about their end says the same. A run whose venue positions are all closed is complete."""
+    from src.nadobro.models.database import get_session_open_legs
+
+    rows = query_all(
+        f"""
+        SELECT s.id FROM strategy_sessions s
+         WHERE s.user_id = %s AND s.network = %s AND s.status <> 'running' AND s.strategy <> 'copy'
+           AND COALESCE(s.stopped_at, s.started_at) >= now() - {DAY}
+           AND (s.strategy IN ('dn', 'delta_neutral')
+                OR (SELECT COALESCE(bool_or(w.is_open), true) FROM venue_positions w
+                     WHERE w.strategy_session_id = s.id))
+        """, (int(user_id), network)) or []
+    # Less than a dollar is what rounding to the market's step leaves.
+    return [int(r["id"]) for r in rows
+            if any(abs(size * entry) >= 1 for size, entry in get_session_open_legs(r["id"], network, user_id).values())]
+
+
 def _runs_from(user_id: int, network: str) -> str:
     """Finished runs with ``net`` and ``fees``, as ``pnl_card_builder.build_type_b_card_data`` has
     them: the card of Delta Neutral prints the result after fees with funding, the others the
-    PnL before fees."""
+    PnL before fees. Unknown for a run that is not complete."""
+    unknown = incomplete_runs(user_id, network)
+    skip = f"WHEN s.id IN ({', '.join(map(str, unknown))}) THEN NULL " if unknown else ""
     funding = f"funding_payments_{'testnet' if network == 'testnet' else 'mainnet'}"
     pnl, fees = "COALESCE(s.venue_realized_pnl, s.realized_pnl)::numeric", "abs(s.total_fees_paid::numeric)"
     return f"""(
         SELECT s.id, s.strategy, s.product_name, s.started_at, s.total_volume_usd,
                COALESCE(s.stopped_at, s.started_at) AS ended_at, round({fees}, 2) AS fees,
-               CASE WHEN lower(s.strategy) IN ('dn', 'delta_neutral')
+               CASE {skip}WHEN lower(s.strategy) IN ('dn', 'delta_neutral')
                     THEN round({pnl} - {fees} + COALESCE((
                          SELECT -SUM(f.amount_x18) / 1e18 FROM {funding} f
                           WHERE f.user_id = s.user_id AND f.product_id = s.product_id

@@ -81,6 +81,24 @@ class NadoSyncTests(unittest.IsolatedAsyncioTestCase):
         assert client.summary_calls == 1
         assert execute_calls
 
+    async def test_an_account_read_before_a_trade_is_not_kept_after_it(self):
+        client = _Client()
+
+        class _Slow(_Client):
+            async def calculate_account_summary(self, ts=None):
+                nado_sync.clear_cache(42)       # the user's own trade, while this read is on its way
+                return await super().calculate_account_summary(ts)
+
+        user = SimpleNamespace(network_mode=SimpleNamespace(value="testnet"))
+        with patch.object(nado_sync, "get_user", return_value=user), patch.object(
+            nado_sync, "get_user_nado_client", side_effect=[_Slow(), client]
+        ), patch.object(nado_sync, "execute"), patch.object(nado_sync, "query_one", return_value=None):
+            await nado_sync.sync_user(42, network="testnet", force=True)
+            assert nado_sync.get_cached_snapshot(42, "testnet") is None
+            await nado_sync.sync_user(42, network="testnet")
+        assert client.summary_calls == 1
+        assert nado_sync.get_cached_snapshot(42, "testnet") is not None
+
     async def test_fill_nudge_subscribes_without_enabling_portfolio_ws(self):
         from src.nadobro.venue import nado_ws
 

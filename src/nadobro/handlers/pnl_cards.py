@@ -94,6 +94,9 @@ async def _build(telegram_id: int, network: str, what: tuple[str, ...]):
     data = await run_blocking_db(builder.build_type_b_card_data, telegram_id, network, int(kind) if kind else None)
     if data["run"] is None:
         return None
+    if data["closed_at"] is not None and int(data["run"]) in await run_blocking_db(
+            ledger.incomplete_runs, telegram_id, network):
+        return None     # its figures lack the part that is not closed or not reported yet
     return await run_blocking(generate_type_b_card, data), _run_text(data, network)
 
 

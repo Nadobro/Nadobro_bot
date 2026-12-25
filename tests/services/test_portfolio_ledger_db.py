@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(not _db_reachable(), reason="no reachable Postgr
 def _wipe():
     from src.nadobro.db import execute
 
-    for table in ("venue_positions", "strategy_sessions", "funding_payments_mainnet"):
+    for table in ("trades_mainnet", "venue_positions", "strategy_sessions", "funding_payments_mainnet"):
         execute(f"DELETE FROM {table} WHERE user_id = %s", (UID,))
     execute("DELETE FROM order_intents WHERE order_digest LIKE %s", ("0xfolio%",))
     execute("DELETE FROM users WHERE telegram_id = %s", (UID,))
@@ -115,6 +115,48 @@ def test_a_figure_that_is_missing_makes_the_sum_unknown_and_not_zero():
     _run(total_fees_paid=None)
     assert ledger.closed_total(UID, NET) == {"count": 2, "result": None, "fees": None}
     assert ledger.finished_runs(UID, NET)["result"] is None
+
+
+def _fill(run: int, side: str, size="0.002", price="100000", at=0.5) -> None:
+    _add("trades_mainnet", user_id=UID, product_id=2, product_name="BTC-PERP", order_type="match", side=side,
+         size=size, fill_size=size, price=price, fill_price=price, status="filled", source="strategy",
+         strategy_session_id=run, filled_at=NOW - timedelta(hours=at))
+
+
+@pytest.mark.parametrize("window", [None, True])     # the venue's record of the position: none, still open
+def test_a_run_that_still_holds_something_has_no_result_yet(monkeypatch, window):
+    """The close failed, or its fills have not arrived: the message about the end says loading, and
+    the list of runs called the part before the close the result."""
+    import asyncio
+
+    from src.nadobro.handlers import pnl_cards
+    from src.nadobro.handlers.taps.portfolio import _finished_run
+    from src.nadobro.portfolio import ledger
+
+    async def direct(call, *args):
+        return call(*args)
+
+    monkeypatch.setattr(pnl_cards, "run_blocking_db", direct)
+    run, done = _run(0.0, hours=0.2), _run(5.0)
+    _fill(run, "long")
+    if window:
+        _trade("0", 0.5, strategy_session_id=run, source="strategy", is_open=True)
+    rows = {r["id"]: r for r in ledger.finished_runs(UID, NET)["rows"]}
+    assert rows[run]["net"] is None and rows[done]["net"] == D("3.50")
+    assert _finished_run(rows[run]).card is None and _finished_run(rows[done]).card == done
+    assert ledger.closed_total(UID, NET)["result"] is None
+    assert asyncio.run(pnl_cards._build(UID, NET, (str(run),))) is None      # an older button to its card
+    _fill(run, "short", at=0.3)
+    assert ledger.finished_runs(UID, NET)["rows"][0]["net"] == D("-1.50")
+
+
+def test_a_run_whose_position_the_user_closed_himself_is_complete():
+    from src.nadobro.portfolio import ledger
+
+    run = _run(-4.0, hours=0.2)
+    _fill(run, "long")
+    _trade("-4", 0.1, strategy_session_id=run, source="strategy")
+    assert ledger.finished_runs(UID, NET)["rows"][0]["net"] == D("-5.50")
 
 
 def test_nothing_closed_is_zero():

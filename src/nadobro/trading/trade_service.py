@@ -1,3 +1,4 @@
+import functools
 import logging
 import os
 import time
@@ -356,6 +357,21 @@ def _clear_portfolio_caches(user_id: int, network: str) -> None:
         clear_portfolio_snapshot_cache(int(user_id), network)
     except Exception:
         logger.debug("Failed to clear portfolio caches user=%s network=%s", user_id, network, exc_info=True)
+
+
+def _makes_the_account_old(send):
+    """After a trade of the user's own the saved account still shows the state before it, and Home
+    and the portfolio would say "no positions" about what the chat has just called bought."""
+    @functools.wraps(send)
+    def sent(telegram_id, *args, **kwargs):
+        network = None
+        try:
+            network = _resolve_user_network(telegram_id, kwargs.get("network"))
+            return send(telegram_id, *args, **kwargs)
+        finally:
+            if network and str(kwargs.get("source") or "manual") in ("manual", "desk"):
+                _clear_portfolio_caches(telegram_id, network)
+    return sent
 
 
 def _build_fill_update(fill_data: dict | None, mid_price: float = 0.0) -> dict:
@@ -992,6 +1008,7 @@ def validate_trade(
     return True, ""
 
 
+@_makes_the_account_old
 def execute_market_order(
     telegram_id: int,
     product: str,
@@ -1946,6 +1963,7 @@ LIMIT_TPSL_REFUSED = (
 )
 
 
+@_makes_the_account_old
 def execute_limit_order(
     telegram_id: int,
     product: str,
@@ -3340,6 +3358,7 @@ def _close_leg(
     return out
 
 
+@_makes_the_account_old
 def close_position(
     telegram_id: int,
     product: str,
@@ -3905,6 +3924,7 @@ def cancel_resting_orders_for_user(
     return out
 
 
+@_makes_the_account_old
 def close_all_positions(
     telegram_id: int, network: str | None = None, only_product: str | None = None,
     strategy_session_id: int | None = None, **kwargs

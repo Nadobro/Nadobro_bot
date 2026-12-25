@@ -37,6 +37,7 @@ from src.nadobro.utils.x18 import from_x18
 logger = logging.getLogger(__name__)
 
 _snapshot_cache: dict[tuple[int, str], dict[str, Any]] = {}
+_cleared: dict[int, int] = {}      # user -> how often the saved account was dropped
 _inflight: dict[tuple[int, str], asyncio.Lock] = {}
 # One writer of fills per user: a rail or a Stop also stores what it reads.
 _fill_locks: dict[int, threading.Lock] = {}
@@ -70,6 +71,7 @@ def clear_cache(user_id: int | None = None, network: str | None = None) -> None:
     if user_id is None:
         _snapshot_cache.clear()
         return
+    _cleared[int(user_id)] = _cleared.get(int(user_id), 0) + 1
     normalized_network = _normalize_network(network) if network is not None else None
     for key in list(_snapshot_cache.keys()):
         if key[0] == int(user_id) and (normalized_network is None or key[1] == normalized_network):
@@ -571,7 +573,7 @@ async def sync_user(
                 "monotonic_ts": time.time(),
             }
 
-        started = time.perf_counter()
+        started, cleared = time.perf_counter(), _cleared.get(int(user_id))
         try:
             from src.nadobro.core.async_utils import run_blocking_sdk
 
@@ -800,7 +802,8 @@ async def sync_user(
                         "venue_positions_backfill", client, int(user_id), network, venue_windows, "open_id")
                 except Exception:  # policy: degrade-ok(the mark stays behind; the next heavy pass moves it)
                     logger.debug("ledger high-water mark not saved user=%s", user_id, exc_info=True)
-            _snapshot_cache[key] = deepcopy(snapshot)
+            if _cleared.get(int(user_id)) == cleared:  # else it may have been read before that trade
+                _snapshot_cache[key] = deepcopy(snapshot)
             return deepcopy(snapshot)
         except Exception as exc:
             logger.warning("portfolio sync failed user=%s network=%s reason=%s: %s", user_id, network, reason, exc)
