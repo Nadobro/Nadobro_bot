@@ -2850,6 +2850,15 @@ def get_strategy_sessions_by_user(
     )
 
 
+def get_last_strategy_session(user_id: int, network: str, strategies: tuple[str, ...]) -> Optional[dict]:
+    """The newest run of any of ``strategies``, finished or not. RAISES when unreadable."""
+    return query_one(
+        "SELECT strategy, product_name FROM strategy_sessions "
+        "WHERE user_id = %s AND network = %s AND strategy = ANY(%s) ORDER BY started_at DESC, id DESC LIMIT 1",
+        (user_id, network, list(strategies)),
+    )
+
+
 def get_active_strategy_session(user_id: int, network: str) -> Optional[dict]:
     return query_one(
         "SELECT * FROM strategy_sessions WHERE user_id = %s AND network = %s AND status = 'running' ORDER BY started_at DESC LIMIT 1",

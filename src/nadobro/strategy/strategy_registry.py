@@ -282,7 +282,6 @@ SETTINGS_STRATEGY_DEFAULTS: Mapping[str, dict] = {
         "max_spread_bp": 20.0,
         "quote_ttl_seconds": 90,
         "directional_bias": "neutral",
-        "inventory_soft_limit_usd": 45.0,
         "cycle_notional_usd": 75.0,
         "session_notional_cap_usd": 0.0,
         "grid_reset_threshold_pct": 0.2,

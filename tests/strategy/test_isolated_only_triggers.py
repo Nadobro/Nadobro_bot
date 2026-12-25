@@ -19,7 +19,7 @@ def start(rig):  # noqa: F811
     rig.mp.setattr(rig.er, "run_engine_cycle", _cycle)
     rig.mp.setattr(product_catalog, "is_product_isolated_only", lambda *_a, **_k: True)
     rig.mp.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
-    return lambda strategy: rig.br.start_user_bot(UID, strategy, "BTC", leverage=3)
+    return lambda strategy: rig.br.start_user_bot(UID, strategy, "BTC", leverage=5)
 
 
 def test_the_reverse_grid_refuses_an_isolated_only_market(rig, start):  # noqa: F811

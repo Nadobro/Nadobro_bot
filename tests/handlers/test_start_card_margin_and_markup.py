@@ -27,7 +27,7 @@ def guard(cards, monkeypatch):
     p = monkeypatch.setattr
     p(br, "get_user_readonly_client", lambda *a, **k: object())
     p(br, "get_product_id", lambda *a, **k: 2)
-    p(br, "_active_position_size_for_product", lambda *a: 0.0)
+    p(br, "_open_position", lambda *a: 0.0)
     p(br, "_open_orders_before_start", lambda *a: [])
     p(br, "_active_desk_plans_on", lambda *a: [])
     p(br, "_available_quote_balance_for_network", lambda _c: cards.balance)
@@ -44,7 +44,7 @@ def guard(cards, monkeypatch):
 
 @pytest.mark.parametrize("sid", MM)
 @pytest.mark.parametrize("balance", [18.0, 50.0, 110.0, 131.0, 5000.0])
-@pytest.mark.parametrize("extra", [{}, {"mm_leverage_override": 2}, {"inventory_soft_limit_usd": 400.0}])
+@pytest.mark.parametrize("extra", [{}, {"mm_leverage_override": 4}, {"inventory_soft_limit_usd": 400.0}])
 def test_the_start_card_warns_exactly_when_the_start_is_refused(cards, guard, sid, balance, extra):
     cards.save(sid, notional_usd=100.0, cycle_notional_usd=100.0, **extra)
     cards.balance = balance

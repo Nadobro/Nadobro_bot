@@ -189,31 +189,35 @@ def test_a_stop_smaller_than_the_first_orders_fees_is_refused_at_start():
     """SL-BELOW-FIRST-FILL-FEES: a 0.5%-of-$100 stop is $0.50; one $5,000 order
     at 50x costs ~$4.30 in and out. The rail would fire on fees before price
     moved, so Start refuses it and says why. The same stop at 5x is fine."""
-    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+    from src.nadobro.strategy.market_maker_plan import Market
+    from src.nadobro.strategy.start_guards import settings_refusal
     from src.nadobro.strategy.strategy_registry import runtime_strategy_default
 
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
     state = dict(runtime_strategy_default("mid"))
     state.update({"notional_usd": 100.0, "cycle_notional_usd": 100.0, "sl_pct": 0.5})
-    ok, msg = sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=60000, product="BTC", leverage=50)
-    assert ok is False
-    assert "0.5%" in msg and "fees" in msg
-    assert sl_fee_floor_verdict("mid", dict(state, leverage=5), mid=60000, product="BTC", leverage=5)[0]
-    # A disarmed stop has nothing to trip; an unknown price gives no verdict.
-    assert sl_fee_floor_verdict("mid", dict(state, sl_pct=0, leverage=50), mid=60000, product="BTC", leverage=50)[0]
-    assert sl_fee_floor_verdict("mid", dict(state, leverage=50), mid=0, product="BTC", leverage=50)[0]
+    refusal = settings_refusal("mid", dict(state, leverage=50), btc)
+    assert refusal.reason == "tight_stop" and refusal.values["first_fees"] > 0.5
+    # The stop loss it offers instead does start.
+    works = refusal.values["works_from_pct"]
+    assert works > 0.5 and settings_refusal("mid", dict(state, leverage=50, sl_pct=works), btc) is None
+    assert settings_refusal("mid", dict(state, leverage=5), btc) is None
+    # A disarmed stop has nothing to trip.
+    assert settings_refusal("mid", dict(state, sl_pct=0, leverage=50), btc) is None
 
 
 @pytest.mark.parametrize("strategy", ["grid", "rgrid", "dgrid", "mid"])
-def test_every_default_config_clears_its_own_fee_floor(strategy):
+def test_every_default_config_clears_its_own_fee_floor(monkeypatch, strategy):
     """The shipped defaults must start: default stop vs default size, at the 5x
     default leverage AND at the pair maximum a user may still pick."""
-    from src.nadobro.strategy.start_guards import sl_fee_floor_verdict
+    from src.nadobro.strategy.market_maker_plan import Market
+    from src.nadobro.strategy.start_guards import settings_refusal
     from src.nadobro.strategy.strategy_registry import runtime_strategy_default
 
+    monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
     for lev in (5, 50):
-        state = dict(runtime_strategy_default(strategy), leverage=lev)
-        ok, msg = sl_fee_floor_verdict(strategy, state, mid=60000, product="BTC", leverage=lev)
-        assert ok, (strategy, lev, msg)
+        assert settings_refusal(strategy, dict(runtime_strategy_default(strategy), leverage=lev), btc) is None, lev
 
 
 @pytest.mark.parametrize("margin,lev", [(100.0, 5), (100.0, 50), (2000.0, 10)])
@@ -1729,11 +1733,12 @@ def test_the_pair_leverage_cap_binds_on_the_engine():
 def test_the_fee_floor_judges_one_order_not_one_side():
     """A laddered side is split over its rungs: 10 rungs of $500 must not be
     refused as if the first order were $5,000."""
-    from src.nadobro.strategy.start_guards import first_order_notional_usd
+    from src.nadobro.strategy.market_maker_plan import Market, plan
 
-    assert first_order_notional_usd({"order_amount_quote": 5000, "ladder_levels": 10}) == 500
-    assert first_order_notional_usd({"order_amount_quote": 250}) == 250
-    assert first_order_notional_usd({"total_amount_quote": 1000, "levels_count": 4}) == 250
+    btc = Market(coin="BTC", max_leverage=50, min_order=100, trigger_orders=True)
+    conf = {"notional_usd": 100.0, "leverage": 50, "levels": 10}
+    for mode in ("mid", "grid"):
+        assert plan(mode, conf, btc).order_size == 500
 
 
 def test_an_explicit_mid_hard_limit_is_not_raised_by_the_auto_soft_limit():

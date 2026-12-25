@@ -49,6 +49,8 @@ _AUTO_LADDER_STEP_FLOOR_BP = Decimal("1")
 # back-loads sells); short bias is the mirror. Bounded so neither factor goes
 # non-positive for bias in [-1, 1].
 _BIAS_SKEW_STRENGTH = Decimal("0.2")
+# Mid quotes the side that works its inventory off this much closer.
+REDUCING_SIDE_MULT = Decimal("0.75")
 
 from src.nadobro.utils.env import env_float
 
@@ -814,8 +816,8 @@ class MarketMakingController(Controller):
             # Widen the exposure-increasing side while making the reducing side
             # more competitive. Both quotes remain active inside the hard zone.
             if base_value > 0:
-                return allow_buy, allow_sell, Decimal("1.5"), Decimal("0.75")
-            return allow_buy, allow_sell, Decimal("0.75"), Decimal("1.5")
+                return allow_buy, allow_sell, Decimal("1.5"), REDUCING_SIDE_MULT
+            return allow_buy, allow_sell, REDUCING_SIDE_MULT, Decimal("1.5")
         self.inventory_state = "neutral"
         return allow_buy, allow_sell, Decimal(1), Decimal(1)
 

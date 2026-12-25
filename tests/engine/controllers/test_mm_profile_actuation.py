@@ -226,15 +226,17 @@ def test_the_shift_is_reported_for_the_dashboard():
     assert "reservation_offset_bp" in m
 
 
+async def _dead(_pair, _mid):
+    return None
+
+
+async def _harm(_half_bp):
+    return 2.0
+
+
 def test_nothing_moves_a_gap_the_user_chose():
     """A wide book, a dead signal feed, measured losses and a full inventory each widen or
     narrow the automatic gap. A chosen one stays, below the fees too."""
-    async def _dead(_pair, _mid):
-        return None
-
-    async def _harm(_half_bp):
-        return 2.0
-
     def _load(c):
         c.inventory.apply_fill(1, "P", c.id, TradeType.BUY, Decimal("0.6"), Decimal("60"))
 

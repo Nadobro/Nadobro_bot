@@ -2,7 +2,8 @@ import json
 import logging
 from datetime import datetime
 
-from src.nadobro.models.database import get_bot_state_raw, set_bot_state
+from src.nadobro.models.database import get_bot_state_raw, get_last_strategy_session, set_bot_state
+from src.nadobro.strategy import market_maker as mm
 from src.nadobro.strategy.strategy_registry import (
     GRID_FAMILY_DEFAULT_SL_PCT,
     MARKET_MAKING_STRATEGIES,
@@ -14,6 +15,8 @@ from src.nadobro.users.user_service import get_user
 logger = logging.getLogger(__name__)
 
 SETTINGS_PREFIX = "user_settings:"
+# The Market Maker's one record for its four modes (strategy/market_maker.py).
+MARKET_MAKER = "market_maker"
 
 # One-time, owner-approved (2026-09-27) migration of the grid-family default
 # session stop-loss to GRID_FAMILY_DEFAULT_SL_PCT. Saved settings are persisted
@@ -180,6 +183,13 @@ def _migrate_loaded_strategies(loaded_strats: dict) -> dict:
 
 
 def get_user_settings(telegram_id: int) -> tuple[str, dict]:
+    network, settings, _readable = _load_settings(telegram_id)
+    return network, settings
+
+
+def _load_settings(telegram_id: int) -> tuple[str, dict, bool]:
+    """Network, settings, and False when saved settings exist but could not be read."""
+    readable = True
     user = get_user(telegram_id)
     network = user.network_mode.value if user else "mainnet"
     key = _settings_key(telegram_id, network)
@@ -188,6 +198,7 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
     if raw:
         try:
             loaded = json.loads(raw)
+            readable = isinstance(loaded, dict)
             if isinstance(loaded, dict):
                 settings.update(loaded)
                 default_strats = _default_strategy_settings()
@@ -222,8 +233,9 @@ def get_user_settings(telegram_id: int) -> tuple[str, dict]:
                     loaded_migrations.append(MM_TP_MIGRATION)
                 settings["migrations"] = loaded_migrations
         except Exception:
+            readable = False
             logger.warning("saved settings of user %s are unreadable, using the defaults", telegram_id, exc_info=True)
-    return network, settings
+    return network, settings, readable
 
 
 def save_user_settings(telegram_id: int, network: str, settings: dict):
@@ -260,5 +272,53 @@ def get_strategy_settings(telegram_id: int, strategy: str) -> tuple[str, dict]:
     network, settings = get_user_settings(telegram_id)
     strategies = settings.get("strategies", {})
     strategy = _normalize_strategy_id(strategy)
+    if strategy in MARKET_MAKING_STRATEGIES:
+        record = mm.from_saved(settings.get(MARKET_MAKER))
+        if record is not None:
+            return network, mm.engine_settings(record, strategy)
     strat = strategies.get(strategy, _default_strategy_settings().get(strategy, {}))
     return network, strat
+
+
+def get_market_maker(telegram_id: int) -> tuple[str, mm.MarketMaker]:
+    """The Market Maker's record. The first call fills it from the mode the user ran last
+    and saves it; nothing starts and the old settings stay as they are.
+
+    RAISES when the old settings or the last run could not be read: a record made of
+    defaults would replace the user's numbers for good. The caller shows "loading"."""
+    network, settings, readable = _load_settings(telegram_id)
+    record = mm.from_saved(settings.get(MARKET_MAKER))
+    if record is not None:
+        return network, record
+    if not readable:
+        raise RuntimeError("the saved settings could not be read")
+    record = _record_from_modes(telegram_id, network, settings)
+    settings[MARKET_MAKER] = mm.to_saved(record)
+    save_user_settings(telegram_id, network, settings)
+    return network, record
+
+
+def _record_from_modes(telegram_id: int, network: str, settings: dict) -> mm.MarketMaker:
+    strategies, defaults = settings["strategies"], _default_strategy_settings()
+    last = get_last_strategy_session(telegram_id, network, MARKET_MAKING_STRATEGIES)
+    if last:
+        mode = str(last["strategy"])
+        return mm.from_mode_settings(mode, strategies[mode], str(last.get("product_name") or ""))
+    for mode in MARKET_MAKING_STRATEGIES:       # never ran: the first mode with own numbers
+        record = mm.from_mode_settings(mode, strategies[mode])
+        if record != mm.from_mode_settings(mode, defaults[mode]):
+            return record
+    return mm.MarketMaker()
+
+
+def update_market_maker(telegram_id: int, **changes) -> tuple[str, mm.MarketMaker]:
+    """Save ``changes`` to the record. ``ValueError`` for a value that may not be set."""
+    network, settings, _readable = _load_settings(telegram_id)
+    record = mm.from_saved(settings.get(MARKET_MAKER))
+    if record is None:
+        _network, record = get_market_maker(telegram_id)
+        network, settings, _readable = _load_settings(telegram_id)
+    record = mm.change(record, **changes)
+    settings[MARKET_MAKER] = mm.to_saved(record)
+    save_user_settings(telegram_id, network, settings)
+    return network, record
