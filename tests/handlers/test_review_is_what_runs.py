@@ -142,6 +142,20 @@ def start_other(rig, monkeypatch, bot, **setup):  # noqa: F811
     return shown, run(monkeypatch, saved=rig.conf(bot), **kwargs)
 
 
+@pytest.mark.parametrize("bot, size", [("vol", "session_margin_usd"), ("dn", "fixed_margin_usd")])
+def test_a_stop_loss_changed_after_the_tap_starts_nothing(rig, monkeypatch, bot, size):  # noqa: F811
+    rig.save(bot, sl_pct=5.0, **{size: 200.0})
+    rig.tap(f"strategy:start:{bot}")
+    rig.tap(rig.button(f"x:{bot}:go:"))
+    [(_uid, kwargs)] = rig.started
+    strategy, product = kwargs.pop("strategy"), kwargs.pop("product")
+    r = life.Rig(monkeypatch)
+    monkeypatch.setattr(copy_service, "copied_products", lambda *_a: set())
+    r.settings = {**rig.conf(bot), "sl_pct": 80.0}
+    assert REAL_START(life.UID, strategy, product, **kwargs) == (False, bot_runtime.SETUP_CHANGED)
+    assert not r.sessions
+
+
 @pytest.mark.parametrize("margin, target, stop, profit", [(200.0, 10_000.0, 5.0, 50.0), (350.0, 25_000.0, 10.0, 0.0)])
 def test_volume(rig, monkeypatch, margin, target, stop, profit):  # noqa: F811
     shown, e = start_other(rig, monkeypatch, "vol", session_margin_usd=margin, target_volume_usd=target,

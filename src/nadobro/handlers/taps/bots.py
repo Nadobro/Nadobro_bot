@@ -546,10 +546,13 @@ async def _begin(t: Tap, strategy: str, args: list[str]):
     ready, said = await ask_nado((False, None), ensure_active_wallet_ready, t.telegram_id)
     if not ready:
         return refused(daily.NADO_SILENT) if said is None else refused("", detail=localize_text(said))
+    shown = dict(s.conf)
     if costs is not None:
-        await _save(t, s, **_agreed(setup, costs, Decimal(args[-1])))
+        agreed = _agreed(setup, costs, Decimal(args[-1]))
+        await _save(t, s, **agreed)
+        shown.update(agreed)
     message = message_of(t, await t.show(daily.starting(_run_of(strategy, s.product), network=s.network)))
-    fire_and_forget(_start(t.telegram_id, s, message, seq_of(message)), name=f"bot-start-{t.telegram_id}")
+    fire_and_forget(_start(t.telegram_id, s, shown, message, seq_of(message)), name=f"bot-start-{t.telegram_id}")
     return STARTED
 
 
@@ -574,12 +577,13 @@ def _agreed(setup: VolumeSetup, costs, shown: Decimal) -> dict:
     }
 
 
-async def _start(user_id: int, s: Saved, message, seq: int) -> None:
-    """Behind the tap: it can take as long as Nado needs for the first orders."""
+async def _start(user_id: int, s: Saved, shown: dict, message, seq: int) -> None:
+    """Behind the tap: it can take as long as Nado needs for the first orders. ``shown``: the settings of
+    the tapped card. The start compares them with the saved ones, which another tap can change meanwhile."""
     try:
         ok, said = await run_blocking_sdk(
             bot_runtime.start_user_bot, user_id, strategy=s.strategy, product=s.product, leverage=1.0,
-            slippage_pct=_number(s.settings.get("slippage"), 1), network=s.network, direction="long",
+            slippage_pct=_number(s.settings.get("slippage"), 1), network=s.network, settings=shown, direction="long",
             vol_market="spot")
     except Exception:  # noqa: BLE001 - the user must hear that it did not start
         logger.exception("start of %s failed user=%s", s.strategy, user_id)
