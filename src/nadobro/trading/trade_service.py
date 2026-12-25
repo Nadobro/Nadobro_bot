@@ -1652,6 +1652,7 @@ def execute_spot_market_order(
             "product_id": spot_product_id,
             "digest": digest,
             "network": network,
+            "trade_id": trade_id,
         }
 
     update_trade(trade_id, {

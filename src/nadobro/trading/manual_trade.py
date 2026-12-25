@@ -238,7 +238,36 @@ def exits(telegram_id: int, network: str, market: Rules, long: bool) -> tuple:
     except Exception:  # policy: degrade-ok(None is shown as "not checked")
         logger.warning("take profits of user %s not read", telegram_id, exc_info=True)
         profit = None
+    try:
+        for level in _desk_exits(telegram_id, network, market.coin, long):
+            if stop == OFF:
+                stop = level[0]
+            elif stop is not None and level[0] not in (OFF, None):
+                stop = (max if long else min)(stop, level[0])
+            if profit == OFF:
+                profit = level[1]
+            elif profit is not None and level[1] not in (OFF, None):
+                profit = (min if long else max)(profit, level[1])
+    except Exception:  # policy: degrade-ok(None is shown as "not checked")
+        logger.warning("Desk exits of user %s not read", telegram_id, exc_info=True)
+        stop, profit = (None if level == OFF else level for level in (stop, profit))
     return stop, profit
+
+
+def _desk_exits(telegram_id: int, network: str, coin: str, long: bool) -> list[tuple]:
+    """``(stop loss, take profit)`` of each Desk order that watches this position. None: it has
+    one, at a price that follows the fill or the market."""
+    from src.nadobro.trading.desk_store import list_active_plans
+
+    found = []
+    for record in list_active_plans(telegram_id, network):
+        plan, ends = record["plan"], record["plan"].exits
+        if (ends is None or plan.market != "perp" or plan.is_long != long or not record["state"].get("entry_done")
+                or str(plan.product or "").upper() != coin.upper()):
+            continue
+        found.append((ends.sl_price or (None if ends.sl_pct or ends.trailing_pct else OFF),
+                      ends.tp_price or (None if ends.tp_pct else OFF)))
+    return found
 
 
 def remove_exit(telegram_id: int, network: str, market: Rules, kind: str) -> bool:
@@ -294,9 +323,22 @@ def closed_window(telegram_id: int, network: str, product_id: int, long: bool, s
     return None
 
 
-def order_outcome(telegram_id: int, network: str, trade_id: int) -> tuple[str, dict]:
+def last_order(telegram_id: int, network: str, product_id: int, long: bool, size: float) -> Optional[int]:
+    """The trade row of an order that was just sent and ended in an error, None when there is none."""
+    from src.nadobro.models.database import get_trades_by_user
+
+    for row in get_trades_by_user(telegram_id, limit=10, network=network) or []:
+        sent = trade_service._parse_trade_timestamp(row.get("created_at"))
+        if (int(row.get("product_id") or 0) == int(product_id) and abs(float(row.get("size") or 0) - size) < 1e-10
+                and str(row.get("side")).lower() == ("long" if long else "short")
+                and sent and time.time() - sent < 300):
+            return int(row["id"])
+    return None
+
+
+def order_outcome(telegram_id: int, network: str, trade_id: int, *, reduces: bool = False) -> tuple[str, dict]:
     """``("filled" | "waits" | "failed" | "unknown", trade row)`` of an order Nado did not answer
-    for. Reads only."""
+    for. Reads only. ``reduces``: it made a position smaller, so nothing open does not mean it failed."""
     from src.nadobro.models.database import get_trade_by_id
 
     row = get_trade_by_id(int(trade_id), network=network)
@@ -318,7 +360,7 @@ def order_outcome(telegram_id: int, network: str, trade_id: int) -> tuple[str, d
     # A market order lives ten seconds on Nado. Well after that, with nothing open there, it did nothing.
     sent = trade_service._parse_trade_timestamp(row.get("created_at"))
     perps = {get_product_id(c, network=network) for c in markets(network, False)}
-    if not waits and sent and time.time() - sent > 60 and int(row["product_id"]) in perps:
+    if not waits and not reduces and sent and time.time() - sent > 60 and int(row["product_id"]) in perps:
         try:
             if position(telegram_id, network, int(row["product_id"]), fresh=True) is None:
                 return "failed", row

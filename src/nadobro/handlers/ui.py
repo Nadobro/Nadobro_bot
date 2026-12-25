@@ -265,6 +265,11 @@ def toast_for(data: str) -> str | None:
         return any(data.startswith(p) for p in prefixes)
 
     # --- actions that execute something (verb = what is happening now) ---
+    # An order and a close first compare what they showed with Nado; only then do they send.
+    if pre("x:tr:go:"):
+        return "Checking the price…"
+    if pre("x:tr:shut:"):
+        return "Checking the position…"
     if data == "pos:confirm_close_all" or data.startswith("pos:confirm_close_all:"):
         # The confirm is network-tagged (``pos:confirm_close_all:<network>``).
         return "Closing everything…"
@@ -309,7 +314,7 @@ def toast_for(data: str) -> str | None:
     if data == "desk:view":
         return "Opening Nadobro…"
     if data == "card:trade:start":
-        return "Opening trade console…"
+        return "Opening the ticket…"
     if data == "nav:strategy_hub":
         return "Loading strategies…"
 

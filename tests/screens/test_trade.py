@@ -665,6 +665,9 @@ def every_screen(network="mainnet", coin="ETH"):
     yield trade.not_checked(network, coin, ticket_id=ID, bots=True)
     yield trade.close_unknown(**on, size=0.25)
     yield trade.close_unknown(**on, size=None)
+    yield trade.order_not_read(network, "t9")
+    yield trade.closed(**on, long=True, orders_unsure=True)
+    yield trade.close_all(**{**CLOSE, **on, "bot_unread": True})
     for kind in ("sl", "tp"):
         yield trade.exit_not_saved(kind, **on, reason="Below $10")
         yield trade.exit_not_saved(kind, **on, unsure=True)

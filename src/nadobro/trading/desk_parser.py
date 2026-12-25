@@ -284,8 +284,8 @@ def _fast_parse(
 
     # -- size: "$500 (of|worth of)", "500 usd of", or base amount near product
     size_base = size_quote = None
-    q_m = re.search(rf"\$\s*(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\b", raw) or re.search(
-        rf"\b(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\s*(?:usd[ct]?|usdt0|dollars?|bucks)\b", low
+    q_m = re.search(rf"(?<!\d)\$\s*(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\b", raw) or re.search(
+        rf"\b(\d+(?:[\d,]*\d)?(?:\.\d+)?[kK]?)\s*(?:(?:usd[ct]?|usdt0|dollars?|bucks)\b|\$)", low
     )
     if q_m and not spans.taken(q_m.span(1)):
         size_quote = _to_float(q_m.group(1))

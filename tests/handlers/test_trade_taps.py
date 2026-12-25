@@ -403,12 +403,49 @@ def test_checking_an_unknown_order(app, outcome, says):
     assert "BTC" not in _last(app)
 
 
-def test_a_check_that_reads_nothing_leaves_the_screen(app):
-    mark = app.screen.mark()
-    _walk(app, "x:tr:check:t:t9")
-    app.market.down.add("order_outcome")
-    _walk(app, "x:tr:check:t:t9")
-    assert app.screen.mark() == mark
+@pytest.mark.parametrize("why", ["no row", "not readable"])
+def test_a_check_that_reads_nothing_says_so_and_can_be_repeated(app, why):
+    if why == "not readable":
+        app.market.down.add("order_outcome")
+    text = _walk(app, "x:tr:check:t:t9")
+    assert "could not be checked" in text and "Do not send it again" in text
+    assert _buttons(app)["Check again"] == "x:tr:check:t:t9"
+
+
+def test_a_check_of_an_order_that_closed_the_position_is_told_so(app):
+    asked = []
+    app.market.outcome = lambda reduces: asked.append(reduces) or ("unknown", {})
+    _walk(app, "x:tr:check:t:r9", "x:tr:check:t:t9")
+    assert asked == [True, False]
+
+
+def test_an_order_that_ended_in_an_error_can_be_checked(app):
+    _expect_errors(app)
+    app.answers["execute_market_order"], app.market.last_order = _boom, 41
+    _walk(app, START, "Review", "Open ETH long")
+    assert _buttons(app)["Check again"] == "x:tr:check:t:t41"
+
+
+@pytest.mark.parametrize("outcome, says", [("filled", "0.0017 KBTC at $60,010.00"), ("unknown", "may have gone through")])
+def test_a_spot_fill_not_on_record_yet_is_asked_for_again(app, outcome, says):
+    app.answers["execute_spot_market_order"] = {"success": True, "filled_size": None, "price": 60_000.0, "trade_id": 12}
+    app.market.outcome = (outcome, {"fill_size": 0.0017, "fill_price": 60_010.0})
+    _walk(app, START, "Market: ETH", "Spot markets", "KBTC", "Review", "Buy KBTC")
+    assert says in _last(app)
+    assert outcome == "filled" or _buttons(app)["Check again"] == "x:tr:check:t:s12"
+
+
+def test_save_on_an_older_page_saves_the_price_it_shows(app):
+    _walk(app, START, "Stop loss: 20%")
+    older = _buttons(app)["Save $1,866.70"]
+    _walk(app, "say 10%", older)
+    d = app.ctx.user_data[taps.DRAFT]
+    assert d.sl == ("price", 1866.7) and "$1,866.70" in _last(app)
+
+
+@pytest.mark.parametrize("at, fee", [("say 1900", "$0.06"), ("say 2100", "$0.13")])
+def test_a_price_the_market_has_reached_costs_what_a_market_order_does(app, at, fee):
+    assert f"Fee  about {fee}" in _walk(app, START, "Price: now", at, "Review")
 
 
 def test_trading_paused_or_no_wallet_stops_before_the_review(app, monkeypatch):
@@ -452,6 +489,12 @@ def test_a_position_that_is_gone_is_said(held, data):
     held.market.positions[TESTNET] = {}
     _walk(held, data.format("t"))
     assert not held.venue.calls
+
+
+def test_a_position_opened_a_moment_ago_is_not_called_none(held, monkeypatch):
+    # On a market with its own margin account the cached list does not have that account yet.
+    monkeypatch.setattr(taps.manual_trade, "position", lambda *a, fresh=False: held.market.position(*a) if fresh else None)
+    assert "ETH long" in _walk(held, "x:tr:pos:t:ETH")
 
 
 def test_the_position_page_and_its_exits(held):
@@ -570,6 +613,30 @@ def test_a_close_without_a_clear_answer_is_unknown(held, part, answer, unknown):
     text = _walk(held, f"x:tr:close:t:ETH:{part}", "Close now" if part == "all" else "Close half now")
     assert ("Rate limited." in text) is not unknown
     assert "is closed" not in text and "long closed" not in text
+
+
+@pytest.mark.parametrize("answer, says, orders", [
+    ({"success": False, "error": "No open positions on ETH."}, "No ETH position is open", False),
+    ({"success": False, "cancelled": 0.0, "order_errors": ["x"], "error": "Could not confirm the order book is clear"}, "ETH long closed", True),
+    ({"success": False, "unconfirmed": True, "error": "x"}, "ETH long closed", True), (_boom, "ETH long closed", True)])
+def test_a_position_that_is_gone_is_never_called_open(held, answer, says, orders):
+    _expect_errors(held)
+
+    def close(*a, **k):
+        held.market.positions[TESTNET] = {}
+        return answer(*a, **k) if callable(answer) else dict(answer)
+    held.answers["close_position"] = close
+    text = _walk(held, "x:tr:close:t:ETH:all", "Close now")
+    assert says in text and "still" not in text.replace("orders may still be open", "")
+    assert ("Some ETH orders may still be open" in text) is orders
+
+
+@pytest.mark.parametrize("part", ["all", "half"])
+def test_a_close_says_when_the_bots_could_not_be_read(held, part):
+    held.market.down.add("bot_on_market")
+    text = _walk(held, f"x:tr:close:t:ETH:{part}")
+    assert "could not check if a bot is trading ETH" in text
+    assert [v for v in _buttons(held).values() if v.startswith("x:tr:shut:")], "a close is still possible"
 
 
 def test_closing_on_a_market_with_a_bot_says_what_it_closes(held):

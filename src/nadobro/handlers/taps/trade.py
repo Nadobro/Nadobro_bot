@@ -39,6 +39,7 @@ BUSY = "trade_busy"               # user_data: closes and exits that are at work
 GREEN_SECONDS = 300               # after this a review is drawn again before it sends
 NADO_SECONDS = 4.0                # a page does not wait longer for one figure
 RECORD_WAITS = (0, 2, 3, 5)       # seconds before each look for Nado's record of a close
+FILL_WAITS = (1, 3)               # and of a spot order
 POPULAR = ("BTC", "ETH", "SOL", "XRP", "HYPE", "BNB", "DOGE", "SUI", "ZEC")
 SL_CHOICES, TP_CHOICES = (10, 20), (20, 50)
 UNREAD = object()                 # None already means "nothing is open" or "no bot"
@@ -58,7 +59,7 @@ class Draft:
     at: float | None = None
     sl: object = ("percent", 20)
     tp: object = OFF
-    picked: tuple | None = None    # (kind, choice) on an open exit page, not saved yet
+    picked: tuple | None = None    # (kind, choice, the price on its Save button), not saved yet
     reviewed: tuple | None = None  # (Order, held, time) under the green button
 
 
@@ -150,7 +151,9 @@ def _order(d: Draft, f: Figures) -> Order:
     if not d.spot:
         margin = value if kind == "margin" else None if position is None else kit.cents(position / leverage)
     waits = d.at is not None
-    market = (rules.maker if waits else rules.taker) if rules else None
+    # A price the market has reached already fills at once, and pays what a market order pays.
+    rests = waits and price is not None and (entry < price if d.long else entry > price)
+    market = (rules.maker if rests else rules.taker) if rules else None
     rate = None if rules is None else market + rules.nadobro
     order = Order(
         network=d.network, coin=d.coin, long=d.long, size=size, position=None if position is None else kit.cents(position),
@@ -294,7 +297,8 @@ async def _draft_exit(t: Tap, d: Draft, kind: str, choice) -> None:
     order = _order(replace(d, **{kind: choice}), f)
     level = order.stop if kind == "sl" else order.take_profit
     wrong = _wrong_side(level, f.price, d.long, kind)
-    d.picked = None if wrong or level is None else (kind, choice)
+    d.picked = None if wrong or level is None else (
+        kind, choice, OFF if level == OFF else kit.plain(kit.tick(level.price)))
     page, choices = (screens.stop_loss, SL_CHOICES) if kind == "sl" else (screens.take_profit, TP_CHOICES)
     isolated = {"isolated": bool(f.rules and f.rules.isolated)} if kind == "sl" else {}
     await t.show(page(network=d.network, coin=d.coin, long=d.long, price=f.price, level=None if wrong else level,
@@ -472,7 +476,8 @@ async def _send(t: Tap, d: Draft, order: Order, held, rules, seq: int) -> None:
         result = await run_blocking_exec(_submit, t.telegram_id, d.id, order, held)
     except Exception:  # noqa: BLE001 - it may have been sent: unknown, never "failed"
         logger.exception("trade: order of user %s ended without an answer", t.telegram_id)
-        result = {"outcome_unknown": True}
+        result = {"outcome_unknown": True, "trade_id": await _ask(
+            manual_trade.last_order, t.telegram_id, order.network, rules.product_id, order.long, float(order.size))}
     result = result or {"outcome_unknown": True}
     if result.get("success") and result.get("duplicate"):
         result = {"outcome_unknown": True, "trade_id": result.get("trade_id")}
@@ -510,6 +515,15 @@ async def _opened(t: Tap, order: Order, held, rules, result: dict) -> kit.Screen
                                     updated_at=time.time())
     size, price = result.get("filled_size"), result.get("price")
     signed = float(order.size) * (1 if order.long else -1)
+    if not size and order.spot and result.get("trade_id"):
+        # No position tells about a spot order, so its record is asked again.
+        for wait in FILL_WAITS:
+            await asyncio.sleep(wait)
+            outcome, row = await _ask(manual_trade.order_outcome, t.telegram_id, order.network, int(result["trade_id"]),
+                                      default=("unknown", {}), seconds=9.0)
+            if outcome == "filled":
+                size, price = row.get("fill_size"), row.get("fill_price") or price
+                break
     if not size:
         # Nado took the order, but its fill is not on record yet. The position tells.
         now = UNREAD if order.spot else await _position_now(t.telegram_id, order.network, rules.product_id, fresh=True)
@@ -561,9 +575,10 @@ async def _check(t: Tap, tag: str, ref: str) -> None:
     kind, trade_id = ref[:1], ref[1:]
     spot = kind == "s"
     outcome, row = await _ask(manual_trade.order_outcome, t.telegram_id, network, int(trade_id or 0),
-                              default=("unknown", {}), seconds=9.0)
+                              reduces=kind == "r", default=("unknown", {}), seconds=9.0)
     if not row:
-        return  # not readable: the screen already says that it is not known
+        await t.show(screens.order_not_read(network, ref))
+        return
     coin, long, size = str(row.get("product_name") or "").removesuffix("-PERP"), str(row.get("side")).lower() == "long", row.get("size")
     if outcome == "filled":
         price, filled = row.get("fill_price") or row.get("price"), row.get("fill_size")
@@ -574,6 +589,7 @@ async def _check(t: Tap, tag: str, ref: str) -> None:
         elif kind == "r":
             now = await _position_now(t.telegram_id, network, int(row["product_id"]), fresh=True)
             if now is UNREAD:
+                await t.show(screens.order_not_read(network, ref))
                 return
             screen = screens.filled(**done, stays=now.size if now else 0)
         else:
@@ -624,6 +640,9 @@ async def _held(t: Tap, network: str, name: str, *, exits: bool = True, fresh: b
     coin = await _ask(manual_trade.find_market, name, network, False)
     rules = await _ask(manual_trade.rules, coin or name, network)
     now = await _position_now(t.telegram_id, network, rules.product_id, fresh=fresh) if rules else UNREAD
+    if now is None and not fresh:
+        # The list of isolated accounts may be from before this position: look past it.
+        now = await _position_now(t.telegram_id, network, rules.product_id, fresh=True)
     if now is UNREAD or now is None:
         await t.show(screens.not_read(network, name) if now is UNREAD else screens.no_position(network, coin or name))
         return None
@@ -751,9 +770,10 @@ async def _close_review(t: Tap, network: str, name: str, part: str) -> None:
     p = await _held(t, network, name, fresh=True)
     if p is None:
         return
-    bot = await _ask(manual_trade.bot_on_market, t.telegram_id, network, p.rules.product_id)
+    bot = await _ask(manual_trade.bot_on_market, t.telegram_id, network, p.rules.product_id, default=UNREAD)
     where = dict(network=network, coin=p.rules.coin, long=p.now.long)
-    what = dict(stop=p.stop, take_profit=p.profit, bot=_bot_name(bot) if bot else None, updated_at=time.time())
+    what = dict(stop=p.stop, take_profit=p.profit, bot=_bot_name(bot) if bot and bot is not UNREAD else None,
+                bot_unread=bot is UNREAD, updated_at=time.time())
     if part != HALF:
         await t.show(screens.close_all(**where, size=p.size, value=p.size * p.price if p.price else None,
                                        result=p.ends(p.price), **what))
@@ -804,10 +824,20 @@ async def _close(t: Tap, p: Held, network: str, part: str, size, key: str, seq: 
         result = {"outcome_unknown": True}
     finally:
         t.context.user_data.get(BUSY, set()).discard(key)
-    if result.get("outcome_unknown") or result.get("pending") or result.get("unconfirmed"):
-        await _finish(t, seq, screens.close_unknown(network=network, coin=coin, size=size))
-    elif not result.get("success"):
-        await _finish(t, seq, screens.not_closed(**where, part=part, reason=_reason(result)))
+    if not result.get("success"):
+        unsure = result.get("outcome_unknown") or result.get("pending") or result.get("unconfirmed")
+        now = await _position_now(t.telegram_id, network, p.rules.product_id, fresh=True)
+        if now is None and not (unsure or result.get("order_errors")):
+            await _finish(t, seq, screens.no_position(network, coin))
+        elif now is None:
+            # Closed all the same: only its orders, or the answer, are in doubt.
+            await _finish(t, seq, screens.closed(**where, orders_unsure=part != HALF))
+            if not await _result_card(t, p, network, since):
+                await _finish(t, seq, screens.closed(**where, reported=False, orders_unsure=part != HALF))
+        elif unsure or now is UNREAD:
+            await _finish(t, seq, screens.close_unknown(network=network, coin=coin, size=size))
+        else:
+            await _finish(t, seq, screens.not_closed(**where, part=part, reason=_reason(result)))
     elif not result.get("cancelled"):
         await _finish(t, seq, screens.no_position(network, coin))  # it was closed meanwhile, only orders were left
     elif part == HALF:
@@ -935,7 +965,7 @@ async def _save_draft_exit(t: Tap, d: Draft, kind: str, value: str) -> None:
     picked, d.picked = d.picked, None
     if value == OFF:
         setattr(d, kind, OFF)
-    elif picked and picked[0] == kind and picked[1] != OFF:
+    elif picked and (picked[0], picked[2]) == (kind, value):  # not the button of an older page
         # A share of the margin stays one: the review shows its price again at the price then.
         setattr(d, kind, picked[1])
     elif _number(value):

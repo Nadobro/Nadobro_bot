@@ -659,6 +659,15 @@ def order_unknown(*, network: str, coin: str, long: bool, size, ref: str, stop_w
     )
 
 
+def order_not_read(network: str, ref: str) -> Screen:
+    """The check of ``order_unknown`` found nothing: that says nothing about the order."""
+    return Screen(
+        page(_title(say("**Your order could not be checked**"), network),
+             say("Nado did not answer. Do not send it again before you check.")),
+        keyboard([button("Check again", f"x:tr:check:{_net(network)}:{ref}", BLUE)],
+                 [button("Portfolio", PORTFOLIO), open_nado(network)]))
+
+
 # ── one position ────────────────────────────────────────────────
 
 def position(*, network: str, coin: str, long: bool, size, entry, price, result, keep, stop: ExitOrOff,
@@ -841,8 +850,9 @@ def exit_not_saved(kind: str, *, network: str, coin: str, reason: str | None = N
 # ── closing ─────────────────────────────────────────────────────
 
 def close_all(*, network: str, coin: str, long: bool, size, value, result, stop: ExitOrOff,
-              take_profit: ExitOrOff = OFF, bot: str | None = None, updated_at: float | None = None) -> Screen:
-    """``result`` is after fees. ``bot``: the bot that trades this market now."""
+              take_profit: ExitOrOff = OFF, bot: str | None = None, bot_unread: bool = False,
+              updated_at: float | None = None) -> Screen:
+    """``result`` is after fees. ``bot``: the bot that trades this market now. ``bot_unread``: that is not known."""
     sl, tp = not _off(stop), not _off(take_profit)  # not checked counts as there: both go either way
     also = say("Also cancels  its stop loss, its take profit and all {coin} orders" if sl and tp else
                "Also cancels  its stop loss and all {coin} orders" if sl else
@@ -852,11 +862,12 @@ def close_all(*, network: str, coin: str, long: bool, size, value, result, stop:
                   title=say("**Close your {coin} long?**" if long else "**Close your {coin} short?**", coin=coin),
                   facts=[say("You end at  **{result}**" if result is None else
                              "You end at  about **{result}** after fees", result=kit.signed(result)), also],
-                  end=block(say("It closes at the market price."), _bots_part(bot, coin)))
+                  end=block(say("It closes at the market price."), _bots_part(bot, coin, bot_unread)))
 
 
 def close_half(*, network: str, coin: str, long: bool, size, left, value, result, stop: ExitOrOff,
-               take_profit: ExitOrOff = OFF, bot: str | None = None, updated_at: float | None = None) -> Screen:
+               take_profit: ExitOrOff = OFF, bot: str | None = None, bot_unread: bool = False,
+               updated_at: float | None = None) -> Screen:
     """``size``, ``value`` and ``result`` are of the part that closes, ``left`` is what stays."""
     if isinstance(stop, Exit):
         guard = say("Stop loss  **{price}** stays for the rest", price=_level(stop.price))
@@ -872,10 +883,12 @@ def close_half(*, network: str, coin: str, long: bool, size, left, value, result
                          say("Stays open  **{size}** long" if long else "Stays open  **{size}** short",
                              size=kit.coins(left, coin)), guard, profit],
                   end=block(say("It closes at the market price. Your other {coin} orders stay.", coin=coin),
-                            _bots_part(bot, coin)))
+                            _bots_part(bot, coin, bot_unread)))
 
 
-def _bots_part(bot: str | None, coin: str) -> Html | None:
+def _bots_part(bot: str | None, coin: str, unread: bool) -> Html | None:
+    if unread:
+        return say("Nadobro could not check if a bot is trading {coin}.", coin=coin)
     return None if bot is None else say("{bot} is trading {coin}. This also closes what the bot holds.", bot=bot, coin=coin)
 
 
@@ -906,15 +919,17 @@ def half_too_small(*, network: str, coin: str, long: bool, value, smallest) -> S
     )
 
 
-def closed(*, network: str, coin: str, long: bool, reported: bool = True) -> Screen:
+def closed(*, network: str, coin: str, long: bool, reported: bool = True, orders_unsure: bool = False) -> Screen:
     """The whole position is closed. Its figures follow as a card, once Nado reports them.
-    ``reported=False``: they did not come in time."""
+    ``reported=False``: they did not come in time. ``orders_unsure``: its orders may still wait on Nado."""
     title = Html(f"<b>{say('{coin} long closed' if long else '{coin} short closed', coin=coin)}</b>")
     return Screen(
         page(_title(title, network),
              say("The result comes to this chat when Nado reports it.") if reported
-             else say("Nado has not reported the result yet. You find it in History.")),
-        keyboard([button("History", HISTORY), button("Trade", START)], [button("Home", HOME)]),
+             else say("Nado has not reported the result yet. You find it in History."),
+             say("Some {coin} orders may still be open. Check them in Portfolio.", coin=coin) if orders_unsure else None),
+        keyboard([button("Portfolio", PORTFOLIO, BLUE)] if orders_unsure else [],
+                 [button("History", HISTORY), button("Trade", START)], [button("Home", HOME)]),
     )
 
 

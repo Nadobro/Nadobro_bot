@@ -22,7 +22,8 @@ class Market:
         self.exits: dict[str, tuple] = {}
         self.leverage: float | None = 5.0
         self.window: dict | None = None
-        self.outcome: tuple = ("unknown", {})
+        self.outcome: object = ("unknown", {})
+        self.last_order: int | None = None
         self.down: set[str] = set()     # names of reads that raise
 
     def _read(self, name: str):
@@ -65,7 +66,8 @@ def install(mp, h) -> Market:
     read("exits", lambda _uid, _net, rules, _long: m.exits.get(rules.coin, (OFF, OFF)))
     read("bot_on_market", lambda _uid, _net, pid: m.bots.get(coin(pid)))
     read("closed_window", lambda *_a: m.window)
-    read("order_outcome", lambda *_a: m.outcome)
+    read("order_outcome", lambda *_a, reduces=False: m.outcome(reduces) if callable(m.outcome) else m.outcome)
+    read("last_order", lambda *_a: m.last_order)
 
     def remove(_uid, network, rules, kind):
         h.venue.calls.append(("remove_exit", (rules.coin, kind), {"network": network}))
@@ -75,6 +77,7 @@ def install(mp, h) -> Market:
     mp.setattr(trade_service, "apply_tp_sl_to_open_position",
                h.venue.spy("apply_tp_sl_to_open_position", lambda: {"success": True}))
     mp.setattr(taps, "RECORD_WAITS", (0,))
+    mp.setattr(taps, "FILL_WAITS", (0, 0))
     return m
 
 

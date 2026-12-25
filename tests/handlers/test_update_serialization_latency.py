@@ -108,6 +108,10 @@ def test_action_taps_get_a_present_tense_toast():
     assert _ack_and_capture("pos:confirm_close_all:mainnet") == "Closing everything…"
     assert _ack_and_capture("strategy:stop") == "Stopping strategy…"
     assert _ack_and_capture("portfolio:view") == "Loading portfolio…"
+    # These two compare with Nado before they send, so the toast does not promise an order.
+    assert _ack_and_capture("x:tr:go:m:ab12cd34:0011aabb") == "Checking the price…"
+    assert _ack_and_capture("x:tr:shut:m:ETH:all:0011aabb") == "Checking the position…"
+    assert _ack_and_capture("x:tr:close:m:ETH:all") is None
 
 
 def test_unmapped_tap_keeps_the_silent_bare_ack():

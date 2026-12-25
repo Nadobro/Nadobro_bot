@@ -12,6 +12,8 @@ from _stubs import install_test_stubs
 install_test_stubs()
 
 from src.nadobro.models import database as db  # noqa: E402
+from src.nadobro.engine.desk_plan import ExecutionPlan, ExitPlan  # noqa: E402
+from src.nadobro.trading import desk_store  # noqa: E402
 from src.nadobro.trading import live_session, manual_trade as mt, order_intents as oi  # noqa: E402
 from src.nadobro.trading import stop_loss_service as sl, trade_service as ts  # noqa: E402
 from src.nadobro.venue import nado_sync  # noqa: E402
@@ -111,7 +113,31 @@ def rules(monkeypatch):
             {"product": "BTC", "side": "SHORT", "stop_price": 120}, {"product": "ETH", "side": "LONG", "stop_price": 99}]
     monkeypatch.setattr(sl, "list_active_stop_loss_rules", lambda *_a: kept)
     monkeypatch.setattr(oi, "take_profit_digests", lambda _n, digests: {d for d in digests if d.startswith("0xtp")})
+    monkeypatch.setattr(desk_store, "list_active_plans", lambda *_a: [])
     return kept
+
+
+def _desk(done=True, **plan):
+    exits = ExitPlan(**{k: plan.pop(k) for k in list(plan) if k.startswith(("sl_", "tp_", "trailing"))})
+    return {"state": {"entry_done": done}, "plan": ExecutionPlan(
+        **{"market": "perp", "product": "BTC", "side": "buy", "exits": exits, **plan})}
+
+
+@pytest.mark.parametrize("record, stop, profit", [
+    (_desk(sl_price=93.0), 93.0, "off"), (_desk(sl_pct=5.0, tp_price=130.0), None, 130.0), (_desk(trailing_pct=2.0), None, "off"),
+    (_desk(tp_pct=3.0), "off", None), (_desk(done=False, sl_price=93.0), "off", "off"), (_desk(side="sell", sl_price=93.0), "off", "off"),
+    (_desk(product="ETH", sl_price=93.0), "off", "off"), (_desk(market="spot", sl_price=93.0), "off", "off")])
+def test_a_stop_the_desk_watches_is_not_no_stop(client, rules, monkeypatch, record, stop, profit):
+    rules.clear()
+    monkeypatch.setattr(desk_store, "list_active_plans", lambda *_a: [record])
+    assert mt.exits(UID, NET, MARKET, True) == (stop, profit)
+
+
+def test_the_first_stop_counts_and_unread_desk_orders_are_unknown(client, rules, monkeypatch):
+    monkeypatch.setattr(desk_store, "list_active_plans", lambda *_a: [_desk(sl_price=97.0)])
+    assert mt.exits(UID, NET, MARKET, True) == (97.0, "off")
+    monkeypatch.setattr(desk_store, "list_active_plans", lambda *_a: _denied())
+    assert mt.exits(UID, NET, MARKET, True) == (95.0, None)
 
 
 def test_the_exits_are_the_first_that_fire_on_this_side(client, rules):
@@ -211,6 +237,22 @@ def test_what_came_of_an_order_without_an_answer(order, client, change, held, ou
     assert mt.order_outcome(UID, NET, 9)[0] == outcome
 
 
+def test_an_order_that_closed_the_position_did_not_fail(order, client):
+    client.rows = []
+    assert mt.order_outcome(UID, NET, 9, reduces=True)[0] == "unknown", "flat is what it was sent for"
+
+
+def test_the_order_just_sent_is_found_by_what_was_asked(monkeypatch):
+    now = datetime.now(timezone.utc)
+    row = {"id": 7, "product_id": BTC, "size": 0.5, "side": "long", "created_at": now.isoformat()}
+    book = [{**row, "id": 1, "side": "short"}, {**row, "id": 2, "size": 0.4},
+            {**row, "id": 3, "created_at": (now - timedelta(hours=1)).isoformat()}]
+    monkeypatch.setattr(db, "get_trades_by_user", lambda *_a, **_k: book)
+    assert mt.last_order(UID, NET, BTC, True, 0.5) is None
+    book.append(row)
+    assert mt.last_order(UID, NET, BTC, True, 0.5) == 7
+
+
 def test_an_order_filled_when_the_position_moved_by_exactly_that():
     assert mt.bought(1.0, mt.Position(1.5, None), 0.5) and mt.bought(0.5, None, -0.5)
     assert not mt.bought(1.0, mt.Position(1.4, None), 0.5) and not mt.bought(0, None, 0.5)
@@ -220,7 +262,8 @@ def test_an_order_filled_when_the_position_moved_by_exactly_that():
 def test_the_worst_price_goes_out_as_the_limit(open_wire):  # noqa: F811
     w = open_wire(opening.Venue())
     assert opening._market(limit_price=60_600.0)["success"] is True
-    assert ts.execute_spot_market_order(UID, "BTC", 0.01, True, network=NET, spot_product_id=1, limit_price=60_500.0)["success"] is True
+    spot = ts.execute_spot_market_order(UID, "BTC", 0.01, True, network=NET, spot_product_id=1, limit_price=60_500.0)
+    assert spot["success"] is True and spot["trade_id"], "without it a fill not on record yet cannot be checked"
     assert [o.limit_price for o in w.v.market] == [60_600.0, 60_500.0]
     opening._market()
     assert not hasattr(w.v.market[-1], "limit_price"), "bots keep their own slippage"
