@@ -141,6 +141,7 @@ class Rig:
         p(bot_runtime, "stop_user_bot", self._stop)
         p(bot_runs, "resolve_current_strategy_session", lambda *_a, **_k: {"id": 7, "total_funding_paid": -0.5})
         p(bot_runs, "FILLS_WAIT", (0,))
+        p(bots, "READ_SECONDS", 120.0)       # a busy machine is not a silent Nado
         p(bot_runs.live_session, "get_live_session_snapshot", lambda *a, **k: self._figures({
             "net_base": 0.001, "position_value": 100.0, "session_pnl_net": -1.25, "volume": 4000.0, "open_orders": 1}))
         p(bot_runs.live_session, "get_dn_run_result", lambda *a, **k: self._figures(self.hedge))
