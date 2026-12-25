@@ -522,7 +522,7 @@ class Harness:
         mark = self.screen.mark()
         await callbacks.handle_callback(update, self.ctx)
         # Close all and the refresh of a page go on after the tap is answered.
-        while jobs := [t for t in asyncio.all_tasks() if t.get_name().startswith(("close-all", "portfolio-refresh"))]:
+        while jobs := [t for t in asyncio.all_tasks() if t.get_name().startswith(("close-all", "portfolio-"))]:
             await asyncio.gather(*jobs)
         self._check(mark, f"tap {data!r}")
 

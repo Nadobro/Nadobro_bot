@@ -478,6 +478,9 @@ EVERY = {
     "orders_of_a_plan": (lambda: _orders(others=[("Your plan", 3)]), ["3"]),
     "cancelling": (lambda: pf.cancelling(network="mainnet"), ["Mainnet"]),
     "no_card": (lambda: pf.no_card(network="mainnet"), ["Mainnet"]),
+    "close_all_kept_list": (lambda: pf.close_all(network="mainnet", positions=[Position("ETH", "long", 1, 1)], bots=[],
+                                                 complete=False), ["ETH"]),
+    "no_account": (lambda: pf.no_account(network="mainnet"), ["Mainnet"]),
     "cancel_all_plain": (lambda: pf.cancel_all(network="mainnet", orders=[Order("ETH", True, 1, 1, "a")]), ["1"]),
     "history": (_history, ["+$16.19", "ETH", "+$12.50", "6h 30m", "BTC", "−$2.41", "48m", "SOL", "+$6.10", "2h 5m"]),
     "history_bots": (lambda: _history(bots=True, page=1, items=[Closed("BTC Grid", -5.08, 11520, card=61)]),
@@ -553,7 +556,7 @@ def test_every_screen_in_every_language(lang, name):
 def test_every_function_is_in_the_language_test():
     screens = {"portfolio", "orders", "cancel_all", "history", "close_all", "close_all_working", "close_all_result", "more",
                "wallet", "disconnect", "language", "price_limit", "result_cards", "network", "network_working",
-               "network_refused", "cancelling", "no_card"}
+               "network_refused", "cancelling", "no_card", "no_account"}
     public = {n for n, f in vars(pf).items() if callable(f) and getattr(f, "__module__", "") == pf.__name__
               and str(getattr(f, "__annotations__", {}).get("return")) == "Screen"}
     assert public == screens

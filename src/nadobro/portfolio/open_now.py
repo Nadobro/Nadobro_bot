@@ -7,7 +7,7 @@ what the bot and the copies do not explain. ``None`` always means "could not be 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -155,8 +155,9 @@ def _positions(user_id: int, network: str, snapshot: dict, shared: bool, plans: 
             size = Decimal(str(mine)).copy_abs().normalize()
         elif all(r.get("est_pnl") is not None for r in rows):
             result = sum(Decimal(r["est_pnl"]) for r in rows)
-            if opened.get(pid) is not None:
-                fees = opened[pid] + rate * sum(abs(Decimal(r["notional_value"] or 0)) for r in rows)
+            worth = [abs(Decimal(r["notional_value"] or 0)) for r in rows]
+            if opened.get(pid) is not None and all(worth):  # a position worth 0 was not valued
+                fees = opened[pid] + rate * sum(worth)
         stop = next((r.get("stop_price") for r in rules or ()
                      if coin_of(r.get("product")) == market and str(r.get("side")).lower() == side), None)
         found.append(Holding(pid, market, side, size, result, fees, stop,
@@ -170,6 +171,20 @@ def _stop_rules(user_id: int, network: str) -> list[dict]:
     from src.nadobro.trading.stop_loss_service import list_active_stop_loss_rules
 
     return list_active_stop_loss_rules(user_id, network)
+
+
+def _with_stops_on_nado(positions: list[Holding], orders: Optional[list[OpenOrder]], read: bool) -> list[Holding]:
+    """A stop loss can also wait at Nado itself. ``read`` False: those orders are not known, so
+    "no stop loss" cannot be said. Neither can it when one is not the user's, or too small."""
+    def with_stop(h: Holding) -> Holding:
+        stops = [o for o in orders or () if o.kind == "stop" and o.product_id == h.product_id]
+        mine = [o for o in stops if not o.owner and o.price is not None]
+        if sum(o.size for o in mine) >= h.size:
+            first = max if h.side == "long" else min
+            return replace(h, stop=float(first(o.price for o in mine)), stop_known=True)
+        return h if read and not stops else replace(h, stop_known=False)
+
+    return [h if h.stop is not None else with_stop(h) for h in positions]
 
 
 # ── open orders ─────────────────────────────────────────────────
@@ -222,7 +237,8 @@ def _run_marks(user_id: int, network: str, state: dict) -> tuple[set[str], set[s
     from src.nadobro.strategy.pending_cleanup import product_ids_for
 
     sessions = {str(s["id"]) for s in get_running_strategy_sessions(user_id, network) if s.get("strategy") != "copy"}
-    sessions.add(str(state.get("strategy_session_id")))
+    if state.get("strategy_session_id"):
+        sessions.add(str(state["strategy_session_id"]))
     kept = list(state.get("grid_trigger_digests") or []) + [state.get("grid_stop_digest")]
     kept += list((state.get("_venue_stop") or {}).get("digests") or [])
     pids = product_ids_for(_strategy(state), str(state.get("product") or ""), network)
@@ -295,5 +311,8 @@ def read(user_id: int, network: str, snapshot: Optional[dict]) -> OpenNow:
     if (snapshot.get("open_orders") is not None and not (unread and not snapshot["open_orders"])
             and runners is not None and plans is not None):
         orders = _try("orders", user_id, _orders, user_id, network, snapshot, state, copies, plans)
+    if positions:
+        positions = _with_stops_on_nado(positions, orders, orders is not None and not (
+            snapshot.get("trigger_orders_unknown") or snapshot.get("stale")))
     return OpenNow(network, positions, runners, [int(c["mirror_id"]) for c in copies or ()], plans, orders,
                    orders_complete=orders is not None and not unread and not snapshot.get("stale"))

@@ -259,3 +259,28 @@ def test_what_was_not_read_is_unknown_and_not_empty(running, monkeypatch):
     assert now.runners is None and now.orders is None, "whose order it is cannot be said"
     monkeypatch.setattr(open_now, "_plans", _down)
     assert _read().plans is None
+
+
+def test_a_stop_loss_that_waits_at_nado_counts(running):
+    stop = _trigger(1, "oracle_price_below", "-0.5")
+
+    def seen(*orders, **snap):
+        held = _read(orders, **snap).positions[0]
+        return held.stop, held.stop_known
+
+    assert seen(stop) == (61000.0, True)
+    assert seen() == (None, True)
+    assert seen(trigger_orders_unknown=True) == (None, False), "it may wait there unseen"
+    assert seen(stale=True) == (None, False)
+    assert seen(_trigger(1, "oracle_price_below", "-0.1")) == (None, False), "it covers a part only"
+
+
+def test_a_run_without_a_session_does_not_own_every_order(running):
+    running.bot = {"strategy": "grid", "product": "BTC"}
+    assert [o.owner for o in _read([_order(7, 4)]).orders] == [""]
+
+
+def test_a_position_without_a_value_has_no_known_closing_fee(running):
+    _trade(is_open=True, amount="0.5", total_open_amount="0.5", open_fee="2")
+    assert _read().positions[0].fees is not None
+    assert _read(positions=[{**BTC, "notional_value": "0"}]).positions[0].fees is None

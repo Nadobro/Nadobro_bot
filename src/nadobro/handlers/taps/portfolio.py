@@ -107,7 +107,9 @@ def _all_open(now) -> dict:
 
 
 def _close_all_screen(now, snap: dict) -> Screen:
-    return screens.close_all(network=now.network, **_all_open(now), **_times(snap))
+    from src.nadobro.portfolio.clearing import positions_read
+
+    return screens.close_all(network=now.network, **_all_open(now), complete=positions_read(snap), **_times(snap))
 
 
 def _parts(progress) -> list:
@@ -116,8 +118,8 @@ def _parts(progress) -> list:
 
 # ── a page: at once from the cache, then fresh ──────────────────
 
-# One refresh per chat and page. The number is the last tap that wants its result.
-_refreshing: dict[tuple[int, str], int] = {}
+# One refresh per chat, network and page: the last tap that wants its result, and its message.
+_refreshing: dict[tuple[int, str, str], tuple[int, object]] = {}
 
 
 def _tap_number(chat: int) -> int:
@@ -132,9 +134,9 @@ def _chat(target, telegram_id: int) -> int:
 
 def _refresh(target, telegram_id: int, network: str, page: str, draw: Draw, force: bool) -> None:
     chat = _chat(target, telegram_id)
-    key = (chat, page)
+    key = (chat, network, page)
     running = key in _refreshing
-    _refreshing[key] = _tap_number(chat)
+    _refreshing[key] = (_tap_number(chat), target)
     if running:
         return
 
@@ -149,17 +151,28 @@ def _refresh(target, telegram_id: int, network: str, page: str, draw: Draw, forc
                 logger.warning("portfolio refresh failed user=%s page=%s: %s", telegram_id, page, exc)
                 snap = get_cached_snapshot(telegram_id, network) or {}
             screen = await draw(snap)
-            if _tap_number(chat) == _refreshing.get(key):  # else the user is on another page by now
-                await show.show(target, screen)
+            number, latest = _refreshing[key]
+            if _tap_number(chat) == number:  # else the user is on another page by now
+                await show.show(latest, screen)
         finally:
             _refreshing.pop(key, None)
 
     fire_and_forget(job(), name=f"portfolio-refresh-{page}")
 
 
+def _has_account(telegram_id: int) -> bool:
+    from src.nadobro.users.user_service import get_user
+
+    user = get_user(telegram_id)
+    return user is None or bool(user.main_address)
+
+
 async def _page(tap: Tap, network: str, page: str, draw: Draw, force: bool = False) -> None:
     from src.nadobro.venue.nado_sync import get_cached_snapshot, mark_user_active
 
+    if not await run_blocking_db(_has_account, tap.telegram_id):
+        await tap.show(screens.no_account(network=network))  # nothing would ever finish loading
+        return
     mark_user_active(tap.telegram_id)
     snap = get_cached_snapshot(tap.telegram_id, network) or {}
     sent = await tap.show(await draw(snap))
@@ -320,23 +333,37 @@ _cancelling: set[tuple[int, str]] = set()  # a second tap while one works sends 
 
 async def _cancel(tap: Tap, network: str, pick: Callable, mismatch: Callable) -> None:
     """``pick(own)``: the orders to cancel, None when they are not the ones the button showed."""
-    from src.nadobro.portfolio import clearing
-
     key = (tap.telegram_id, network)
     if key in _cancelling:
         return
     _cancelling.add(key)
     try:
         await tap.show(screens.cancelling(network=network))
+    except Exception:  # noqa: BLE001 - a lost edit must not stop a cancel
+        logger.warning("cancel: progress not shown user=%s", tap.telegram_id, exc_info=True)
+    # Not awaited: the next tap does not wait for Nado.
+    fire_and_forget(_send_cancel(tap, network, pick, mismatch, _tap_number(_chat(tap.query, tap.telegram_id))),
+                    name="portfolio-cancel")
+
+
+async def _send_cancel(tap: Tap, network: str, pick: Callable, mismatch: Callable, tap_number: int) -> None:
+    from src.nadobro.portfolio import clearing
+
+    confirmed = False
+    try:
         now, snap = await clearing.fresh(tap.telegram_id, network)
         chosen = None if now.orders is None else pick(_own_orders(now))
         if not chosen:
-            await tap.show(mismatch(now, snap))
-            return
-        confirmed, now, snap = await clearing.cancel_and_check(tap.telegram_id, network, chosen)
-        await tap.show(_orders_screen(now, snap, unconfirmed=not confirmed))
+            screen = mismatch(now, snap)
+        else:
+            confirmed, now, snap = await clearing.cancel_and_check(tap.telegram_id, network, chosen)
+            screen = _orders_screen(now, snap, unconfirmed=not confirmed)
+    except Exception:  # noqa: BLE001 - never leave "in progress" on the screen
+        logger.exception("cancel failed user=%s", tap.telegram_id)
+        screen = screens.orders(network=network, orders=None, cancel_unconfirmed=not confirmed)
     finally:
-        _cancelling.discard(key)
+        _cancelling.discard((tap.telegram_id, network))
+    await _deliver(tap, tap_number, screen)
 
 
 async def cancel_all(tap: Tap, network: str, code: str) -> None:
@@ -398,7 +425,8 @@ async def _close(tap: Tap, network: str, code: str, progress, tap_number: int) -
     try:
         now, snap = await clearing.fresh(tap.telegram_id, network)
         # "unknown" was a review that said it closes everything, also what it could not list.
-        if code not in ("unknown", screens.open_code(**_all_open(now))):
+        # A kept list is no fresh read: then that review is what is asked.
+        if code != "unknown" and not (clearing.positions_read(snap) and code == screens.open_code(**_all_open(now))):
             await _deliver(tap, tap_number, _close_all_screen(now, snap))
             return
         progress.parts = ([clearing.Part("working", bot=r.name) for r in now.runners or ()]
@@ -437,16 +465,21 @@ def _outcome(progress, now, snap: dict) -> Screen:
 
 async def close_check(tap: Tap, network: str) -> None:
     """Reads what the last close all left. Sends no order."""
-    from src.nadobro.portfolio import clearing
-
     key = (tap.telegram_id, network)
     if key in _closing:
         await tap.show(screens.close_all_working(network=network, parts=_parts(_closing[key])))
         return
-    progress = _closed.get(key) or clearing.Progress(network)  # empty after a restart: lists what is open now
+    # Not awaited: the next tap does not wait for Nado.
+    fire_and_forget(_check(tap, network, _tap_number(_chat(tap.query, tap.telegram_id))), name="portfolio-check")
+
+
+async def _check(tap: Tap, network: str, tap_number: int) -> None:
+    from src.nadobro.portfolio import clearing
+
+    progress = _closed.get((tap.telegram_id, network)) or clearing.Progress(network)  # empty after a restart
     now, snap = await clearing.fresh(tap.telegram_id, network)
     clearing.check(progress, now, snap)
-    await tap.show(_outcome(progress, now, snap))
+    await _deliver(tap, tap_number, _outcome(progress, now, snap), final=False)
 
 
 # ── x:pf:... ────────────────────────────────────────────────────

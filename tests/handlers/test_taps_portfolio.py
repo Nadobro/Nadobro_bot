@@ -557,3 +557,109 @@ def test_the_menu_keyboard_leaves_a_waiting_question(app):
     app.ctx.user_data["pending_trade"] = {"x": 1}
     asyncio.run(_steps(app.say("📁 Portfolio")))
     assert "pending_trade" not in app.ctx.user_data
+
+
+# ── what a slow Nado must not do ────────────────────────────────
+
+def _slow_sync(app, monkeypatch, gate):
+    """Nado answers when ``gate`` opens; until then only what the bot remembers is there."""
+    async def _slow(_uid, *, network, **_k):
+        await gate.wait()
+        return app.snapshot(network)
+
+    rig._swap(monkeypatch, nado_sync, "sync_user", _slow)
+
+
+async def _tap_only(app, data, message_id=rig.CARD_MSG):
+    """A tap without waiting for what goes on after it."""
+    query = rig._Query(app.screen, data, message_id=message_id)
+    await rig.callbacks.handle_callback(NS(callback_query=query, effective_user=query.from_user), app.ctx)
+
+
+async def _finish(gate):
+    gate.set()
+    while jobs := [t for t in asyncio.all_tasks() if t.get_name().startswith(("close-all", "portfolio-"))]:
+        await asyncio.gather(*jobs)
+
+
+@pytest.mark.parametrize("data", ["x:pf:closecheck:t", "portfolio:cancel_order:d:" + "1a" * 8 + ":testnet"])
+def test_the_next_tap_does_not_wait_for_nado(app, monkeypatch, data):
+    async def scenario():
+        gate = asyncio.Event()
+        _slow_sync(app, monkeypatch, gate)
+        await asyncio.wait_for(_tap_only(app, data), 2)
+        await _finish(gate)
+
+    asyncio.run(scenario())
+
+
+def test_a_refresh_of_the_other_network_does_not_answer_for_this_one(app, monkeypatch):
+    rig._swap(monkeypatch, nado_sync, "get_cached_snapshot", lambda *_a, **_k: None)
+
+    async def scenario():
+        gate = asyncio.Event()
+        _slow_sync(app, monkeypatch, gate)
+        await _tap_only(app, "portfolio:view")
+        app.flip_elsewhere(MAINNET)
+        await _tap_only(app, "portfolio:view")
+        await _finish(gate)
+
+    asyncio.run(scenario())
+    assert "Mainnet" in _last(app) and "Testnet" not in _last(app) and "$500" in _last(app)
+
+
+def test_the_message_that_was_tapped_last_gets_the_fresh_figures(app, monkeypatch):
+    edited = []
+
+    async def edit(self, text, **_k):
+        edited.append((self.message.message_id, text))
+
+    monkeypatch.setattr(rig._Query, "edit_message_text", edit)
+    rig._swap(monkeypatch, nado_sync, "get_cached_snapshot", lambda *_a, **_k: None)
+
+    async def scenario():
+        gate = asyncio.Event()
+        _slow_sync(app, monkeypatch, gate)
+        await _tap_only(app, "portfolio:view", message_id=1)
+        await _tap_only(app, "portfolio:view", message_id=2)
+        await _finish(gate)
+
+    asyncio.run(scenario())
+    assert [m for m, text in edited if "$500" in text] == [2]
+
+
+def test_a_read_that_hangs_does_not_block_the_next_close(app, monkeypatch):
+    from src.nadobro.portfolio import clearing
+
+    yes = _review(app)
+    monkeypatch.setattr(clearing, "READ_TIMEOUT_SECONDS", 0.01)
+
+    async def scenario():
+        _slow_sync(app, monkeypatch, asyncio.Event())
+        await asyncio.wait_for(app.tap(yes), 2)
+
+    asyncio.run(scenario())
+    assert not pages._closing and not app.venue.calls and app.button(CLOSE).endswith("unknown")
+
+
+def test_without_an_account_nothing_is_loading(app, monkeypatch):
+    monkeypatch.setattr(rig.user_service, "_get_cached_user", lambda _tid: rig.UserRow({
+        "telegram_id": UID, "network_mode": TESTNET, "main_address": None, "language": "en"}))
+    for data in ("portfolio:view", "portfolio:orders", f"portfolio:close_all_confirm:{TESTNET}"):
+        asyncio.run(_steps(app.tap(data)))
+        assert "No Nado account is connected" in _last(app) and "wallet:view" in _codes(app)
+
+
+def test_a_list_that_nado_did_not_confirm_is_asked_again_and_can_then_be_closed(app, monkeypatch):
+    """A failed read keeps the last known list. It is not a fresh one."""
+    _closes(app, _closed_all(app))
+    yes = _review(app)
+
+    async def _kept(_uid, *, network, **_k):
+        return {**app.snapshot(network), "stale": True}
+
+    rig._swap(monkeypatch, nado_sync, "sync_user", _kept)
+    asyncio.run(_steps(app.tap(yes)))
+    assert not app.calls and "BTC" in _last(app) and "may not be complete" in _last(app)
+    asyncio.run(_steps(lambda: app.tap(app.button(CLOSE))))
+    assert app.calls == [f"positions {TESTNET}"]

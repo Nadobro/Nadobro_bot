@@ -91,3 +91,19 @@ def test_a_bot_that_runs_on_another_network_is_not_stopped(monkeypatch):
     monkeypatch.setattr(clearing, "_still_on", lambda *_a: False)
     monkeypatch.setattr(bot_runtime, "stop_user_bot", lambda *_a: pytest.fail("the wrong bot"))
     assert clearing._stop_bot(7, "testnet") is False
+
+
+def test_one_copy_that_cannot_be_stopped_does_not_keep_the_others_running(monkeypatch):
+    from src.nadobro.trading import copy_service
+
+    asked = []
+
+    def stop(_uid, mirror):
+        asked.append(mirror)
+        if mirror == 1:
+            raise RuntimeError("db down")
+        return True, ""
+
+    monkeypatch.setattr(copy_service, "get_user_copies", lambda *_a: [{"mirror_id": 1}, {"mirror_id": 2}])
+    monkeypatch.setattr(copy_service, "stop_copy", stop)
+    assert clearing._stop_copies(7, "testnet") is False and asked == [1, 2]

@@ -6,6 +6,7 @@ at Nado's trigger service are cancelled. A stop loss goes last, so a position th
 closed keeps it. What counts as done is a fresh read, never the answer of a send."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable, Optional, Sequence
@@ -15,6 +16,9 @@ from src.nadobro.portfolio import open_now
 from src.nadobro.portfolio.open_now import COPY, OpenNow, OpenOrder, coin_of
 
 logger = logging.getLogger(__name__)
+
+# A read that hangs would leave a close "in progress" for ever, and refuse the next one.
+READ_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -42,7 +46,8 @@ async def snapshot(user_id: int, network: str) -> Optional[dict]:
     from src.nadobro.venue.nado_sync import sync_user
 
     try:
-        return await sync_user(int(user_id), network=network, force=True, reason="ui")
+        return await asyncio.wait_for(
+            sync_user(int(user_id), network=network, force=True, reason="ui"), READ_TIMEOUT_SECONDS)
     except Exception:  # noqa: BLE001 - unread is unknown
         logger.warning("portfolio read failed user=%s", user_id, exc_info=True)
         return None
@@ -80,7 +85,14 @@ def _stop_bot(user_id: int, network: str) -> bool:
 def _stop_copies(user_id: int, network: str) -> bool:
     from src.nadobro.trading.copy_service import get_user_copies, stop_copy
 
-    return all([stop_copy(user_id, int(c["mirror_id"]))[0] for c in get_user_copies(user_id, network)])
+    done = True
+    for copy in get_user_copies(user_id, network):
+        try:
+            done = stop_copy(user_id, int(copy["mirror_id"]))[0] and done
+        except Exception:  # noqa: BLE001 - the other copies must stop all the same
+            logger.warning("close all: copy not stopped user=%s", user_id, exc_info=True)
+            done = False
+    return done
 
 
 def _stop_plans(user_id: int, network: str) -> bool:

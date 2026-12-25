@@ -276,6 +276,11 @@ def portfolio(*, network: str, total: Optional[Number], free: Optional[Number],
     )
 
 
+def no_account(*, network: str) -> Screen:
+    return Screen(say("**No Nado account is connected** · {network}", network=kit.network_name(network)),
+                  keyboard([button("Connect my Nado account", WALLET, BLUE)], [button("Home", HOME)]))
+
+
 # ── open orders ─────────────────────────────────────────────────
 
 def _order_line(number: int, o: Order) -> Html:
@@ -426,9 +431,11 @@ def history(*, network: str, items: Optional[Sequence[Closed]], result: Optional
 # ── close all ───────────────────────────────────────────────────
 
 def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Optional[Sequence[Bot]],
-              plans: int = 0, updated: Optional[float] = None, stale_since: Optional[float] = None) -> Screen:
+              plans: int = 0, complete: bool = True, updated: Optional[float] = None,
+              stale_since: Optional[float] = None) -> Screen:
+    """``complete`` False: Nado did not answer, so ``positions`` are the last known ones."""
     name = kit.network_name(network)
-    unknown = positions is None or bots is None
+    unknown = positions is None or bots is None or not complete
     if not unknown and not positions and not bots and not plans:
         return Screen(
             say("**There is nothing to close** · {network}", network=name),
@@ -448,6 +455,7 @@ def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Op
     if plans:
         lines.append(say("Cancels plans  **{count}**", count=plans))
     lines.append(say("Also cancels  all open orders"))
+    code = "unknown" if unknown else open_code(positions, bots, plans)
     return Screen(
         text_page(
             block(say("**Close all your positions?** · {network}", network=name), _waiting(stale_since)),
@@ -457,7 +465,7 @@ def close_all(*, network: str, positions: Optional[Sequence[Position]], bots: Op
             say("It closes at the market price. Coins you hold on spot are not sold."),
             None if unknown or stale_since is not None else kit.updated(updated),
         ),
-        keyboard([button("Close all now", f"x:pf:closeall:{net(network)}:{open_code(positions, bots, plans)}", RED)],
+        keyboard([button("Close all now", f"x:pf:closeall:{net(network)}:{code}", RED)],
                  [button("Keep them", PORTFOLIO)]),
     )
 

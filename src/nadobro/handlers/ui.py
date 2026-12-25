@@ -274,6 +274,8 @@ def toast_for(data: str) -> str | None:
     # --- refreshes ---
     if data in ("nav:refresh", "status:refresh", "strategy:status"):
         return "Refreshing…"
+    if pre("x:pf:closecheck:"):
+        return "Checking Nado…"
 
     # --- screen loads that do real fetching (verb = loading X) ---
     if data in ("portfolio:view", "pos:view"):
