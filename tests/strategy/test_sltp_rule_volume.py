@@ -6,6 +6,7 @@ import asyncio
 import os
 import time
 from decimal import Decimal as D
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -34,7 +35,9 @@ def run(rig):  # noqa: F811
     p("src.nadobro.config.get_spot_product_id", lambda *_a, **_k: SPOT)
     p(rig.br, "cleanup_strategy_positions", lambda _u, _n, state: rig.cleanups.append(state) or {"success": True})
     rig.cleanups, rig.bid, rig.result = [], 100.0, {"success": True, "action": "engine_ticked"}
-    rig.venue.get_market_price = lambda _pid, **_k: {"bid": rig.bid, "ask": rig.bid, "mid": rig.bid or 100.0}
+    rig.ask = None                              # None: the same as the bid
+    rig.venue.get_market_price = lambda _pid, **_k: {
+        "bid": rig.bid, "ask": rig.bid if rig.ask is None else rig.ask, "mid": rig.bid or 100.0}
 
     async def _cycle(*_a, **_k):
         return dict(rig.result)
@@ -55,7 +58,7 @@ def run(rig):  # noqa: F811
         rig.settings = dict(rig.br._strategy_defaults("vol"), sl_pct=sl, tp_pct=tp,
                             session_margin_usd=200.0, interval_seconds=0)
         rig.run_state("vol", "KBTC", session=SID, run_margin_usd=200.0, session_margin_usd=200.0, **extra)
-        rig.sessions[SID]["product_id"] = None      # what a spot run's row says
+        rig.sessions[SID].update(row)
         asyncio.run(rig.job(strategy="vol"))
         assert rig.state()["running"] is (rig.sessions[SID].get("stop_reason") is None)
         return rig.sessions[SID].get("stop_reason")
@@ -63,7 +66,8 @@ def run(rig):  # noqa: F811
     def clean():
         execute("DELETE FROM trades_mainnet WHERE strategy_session_id = %s", (SID,))
 
-    rig.fill, rig.look = fill, look
+    row = {"product_id": None}                  # what a spot run's row says
+    rig.fill, rig.look, rig.row = fill, look, row
     clean()
     try:
         yield rig
@@ -106,11 +110,24 @@ def test_a_raised_and_a_lowered_number_are_followed_live(run):
     assert run.look(_bid(30), tp=14.0) == "tp_hit"
 
 
-@pytest.mark.parametrize("bid", [0.0])
-def test_a_bid_that_cannot_be_read_stops_nothing(run, bid):
-    run.fill("long", 2.0, 50.0)
-    run.fill("short", 1.0, 500.0)               # +450 realized, so both rails would have a say
+@pytest.mark.parametrize("bid, ask", [(0.0, 0.0), (0.0, 80.0), (80.0, 0.0), (500.0, 400.0)])
+def test_a_book_that_cannot_be_read_stops_nothing(run, bid, ask):
+    run.fill("long", 2.0, 100.0)
+    run.ask = ask                               # $80 is -$40, $500 is +$800
     assert run.look(bid) is None and run.cleanups == []
+
+
+def test_the_users_own_position_is_no_part_of_the_run(run):
+    """A perp the user already held when the run started is on its row as a baseline. No
+    exchange stop is placed on it for the run's coins either."""
+    run.mp.setenv("NADO_VENUE_STOP_ENABLED", "1")
+    run.venue.list_trigger_orders = AsyncMock(return_value=[])
+    run.venue.place_reduce_only_stop = AsyncMock(return_value={"success": True, "digest": "0xstop"})
+    run.row.update(product_id=2, config_snapshot={"baseline_size": 1.0, "baseline_entry": 150.0})
+    run.fill("long", 2.0, 100.0)
+    assert run.look(_bid(-9.99)) is None and run.look(_bid(99.99)) is None
+    run.venue.place_reduce_only_stop.assert_not_called()
+    assert run.look(_bid(-10.001)) == "sl_hit"
 
 
 def test_the_rail_leaves_a_running_exit_to_the_controller_for_a_minute(run):
@@ -171,6 +188,11 @@ def test_a_rebuild_that_cannot_know_what_is_held_places_nothing(rebuilt, unknown
     rebuilt.off_book = unknown != "book"
     res = rebuilt.cycle(vol_open_base=2.0)
     assert res["success"] is False and rebuilt.venue.placed == []
+
+
+def test_a_first_cycle_that_cannot_read_the_fills_places_nothing(rebuilt, monkeypatch):
+    monkeypatch.setattr("src.nadobro.models.database.get_session_live_metrics", lambda *_a, **_k: {})
+    assert rebuilt.cycle(runs=0)["success"] is False and rebuilt.venue.placed == []
 
 
 def test_a_new_run_starts_by_buying(rebuilt):

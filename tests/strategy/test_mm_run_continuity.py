@@ -186,6 +186,28 @@ def test_a_volume_run_never_exceeds_the_terms_the_user_agreed_to(engine, rebuild
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("result, reason", [("-8", "session_loss_limit"), ("40", "take_profit")])
+def test_a_volume_run_follows_a_raise_and_a_cut_of_stop_and_target(engine, result, reason):
+    """$200 run: the live controller is held to the user's latest two numbers, in dollars
+    of the margin it started with, and ends on them."""
+    async def go():
+        state = _vol(session_margin_usd=200.0, tp_pct=50.0)
+        await engine.cycle(state)
+        c = engine.controller("vol")
+        assert (c.session_loss_limit_usd, c.profit_target_usd) == (10, 100)
+        for sl, tp, pnl in ((10.0, 80.0, -15), (10.0, 80.0, 120), (20.0, 200.0, 399), (5.0, 0.0, 5_000)):
+            state.update(sl_pct=sl, tp_pct=tp)
+            c.session_realized_pnl_usd = Decimal(pnl)
+            await engine.cycle(state)
+            assert (c.session_loss_limit_usd, c.profit_target_usd) == (2 * sl, 2 * tp)
+            assert engine.controller("vol") is c and not c._emergency_exit_reason
+        state.update(sl_pct=4.0, tp_pct=20.0)
+        c.session_realized_pnl_usd = Decimal(result)
+        await engine.cycle(state)
+        assert c.completed and c.stop_reason == reason
+    asyncio.run(go())
+
+
 def _dn(**over):
     return {"strategy": "dn", "runs": 0, "leverage": 1, "fixed_margin_usd": 100.0,
             "dn_hold_seconds": 21_600, "dn_cycles": 3, **over}

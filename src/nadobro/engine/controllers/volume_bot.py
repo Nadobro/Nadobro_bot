@@ -1114,10 +1114,8 @@ class VolumeBotController(Controller):
         self._finish_cycle()
         self.sell_id = None
         self.phase = "cycle_gap"
-        if not self._emergency_exit_reason:
-            reason = self._limit_hit(self.session_realized_pnl_usd)
-            if reason:
-                self._begin_exit(reason, self.session_realized_pnl_usd)
+        self._last_bag_check_ts = 0.0        # judged before the next buy, a rest included
+        await self._check_limits()
         if self._emergency_exit_reason:
             # Never open a fresh cycle on top of a stop that just fired.
             self._complete(self._emergency_exit_reason)

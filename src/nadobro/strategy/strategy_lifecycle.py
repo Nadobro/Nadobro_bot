@@ -308,9 +308,12 @@ def volume_run_so_far(
     from src.nadobro.models.database import get_session_live_metrics
 
     session_id = int(state["strategy_session_id"])
-    if not int(state.get("runs") or 0) and not get_session_live_metrics(
-            session_id, network, user_id=telegram_id).get("fills"):
-        return {}
+    if not int(state.get("runs") or 0):
+        run = get_session_live_metrics(session_id, network, user_id=telegram_id)
+        if not run:
+            return None                       # unreadable is not "no fills"
+        if not run["fills"]:
+            return {}
     try:
         cleared = cancel_resting_orders_for_user(
             telegram_id, network, only_pid=spot_pid, only_session_id=session_id)

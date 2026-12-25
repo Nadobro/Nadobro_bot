@@ -541,7 +541,7 @@ def _spot_run_position(session: dict, state: Optional[dict], network: str, metri
         logger.warning("spot bid unreadable session=%s", session.get("id"), exc_info=True)
         price = {}
     bid = _f(price.get("bid"))
-    if bid <= 0:
+    if not 0 < bid <= _f(price.get("ask")):     # no live book, or a crossed one: not a price
         return {**flat, "unknown": True}
     cost = _f(metrics.get("open_cost"))
     return {"size_signed": base, "entry": cost / base, "upnl": base * bid - cost, "mark": bid,
@@ -648,7 +648,9 @@ def get_live_session_snapshot(
     position_estimated = bool(pos.get("estimated"))
     # An unreadable position is not a flat one: subtracting the baseline from it
     # invented a -baseline position and its phantom PnL.
-    baseline_size, baseline_entry = _session_baseline(session) if position_known else (0.0, 0.0)
+    # A Volume run is measured on its own fills alone, so it has none.
+    baseline_size, baseline_entry = (
+        _session_baseline(session) if position_known and _session_strategy(session, state) != "vol" else (0.0, 0.0))
 
     # Live mark for valuing the position / deriving entry.
     mark_f = _f(mark, 0.0)

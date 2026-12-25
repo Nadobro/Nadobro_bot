@@ -4623,7 +4623,8 @@ async def _evaluate_session_pnl_rail(
         try:
             from src.nadobro.strategy.venue_stop import sync_session_venue_stop
             # Not off an estimate: the stop already resting was priced from a real read.
-            if not position_estimated:
+            # Not for Volume: its coins are spot, and the stop would sit on a perp.
+            if not position_estimated and strategy != "vol":
                 venue_stop_changed = await sync_session_venue_stop(client, snap, sl_pct, state)
         except Exception:  # noqa: BLE001 - backstop must never break the rail
             logger.debug("venue stop sync failed", exc_info=True)

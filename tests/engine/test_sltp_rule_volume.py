@@ -164,3 +164,20 @@ def test_a_rest_too_small_to_sell_stays_in_the_result_and_goes_with_the_next_sel
         assert venue.placed[-1].side is TradeType.SELL
         assert venue.placed[-1].amount_base == left + buy.amount_base
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("bid_now,stops", [(D(130), False), (D(100), True)])
+def test_a_rest_is_part_of_the_result_a_cycle_ends_on(bid_now, stops):
+    """Realized alone is past -$10 here; the coins still held decide whether the run is."""
+    async def go():
+        venue, orch, c = await _run("resting_sell")
+        venue._min_notional = D(50)
+        sell = orch.get(c.sell_id).order
+        venue.fill_order(sell.id, amount=c.entry_base * D("0.9"), price=D(100), partial=True)
+        await venue.cancel_order(sell.id)
+        venue._mid = bid_now
+        c._last_bag_check_ts = 9e12              # only the look at the end of the cycle counts
+        c.session_realized_pnl_usd = D("-10")
+        await orch.tick_controller(c.id)
+        assert c.completed is stops and (c.stop_reason == "session_loss_limit") is stops
+    asyncio.run(go())
