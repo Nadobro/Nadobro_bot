@@ -51,7 +51,6 @@ def chat(cards, monkeypatch):
 
     p(messages, "_handle_wallet_flow", _no)
     p(messages, "handle_pending_text_trade_confirmation", _no)
-    p(messages, "_handle_pending_text_close_all_confirmation", _no)
     p(messages, "handle_position_management_intent", _records("position"))
     p(messages, "_handle_interaction_intent_message", _records("view"))
     p(messages, "handle_trade_intent_message", _no)

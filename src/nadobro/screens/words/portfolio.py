@@ -190,4 +190,7 @@ WORDS: dict[str, dict[str, str]] = {
     "Everything has stopped, but the network could not be changed.": {"zh": "一切都已停止，但网络未能切换。", "fr": "Tout est arrêté, mais le réseau n'a pas pu être changé.", "ar": "توقف كل شيء، لكن تعذر تغيير الشبكة.", "ru": "Всё остановлено, но сменить сеть не удалось.", "ko": "모두 중지됐지만 네트워크를 바꾸지 못했습니다."},
     "Try again": {"zh": "重试", "fr": "Réessayer", "ar": "حاول مرة أخرى", "ru": "Повторить", "ko": "다시 시도"},
     "After fees.": {"zh": "已扣手续费。", "fr": "Après frais.", "ar": "بعد الرسوم.", "ru": "После комиссий.", "ko": "수수료 차감 후."},
+    "Your plan": {"zh": "你的计划", "fr": "Votre plan", "ar": "خطتك", "ru": "Ваш план", "ko": "내 플랜"},
+    "**Cancelling your orders** · {network}": {"zh": "**正在撤销你的挂单** · {network}", "fr": "**Annulation de vos ordres** · {network}", "ar": "**جارٍ إلغاء أوامرك** · {network}", "ru": "**Отменяем ваши ордера** · {network}", "ko": "**주문 취소 중** · {network}"},
+    "**This result card is not available** · {network}": {"zh": "**此结果卡片无法显示** · {network}", "fr": "**Cette carte de résultat n'est pas disponible** · {network}", "ar": "**بطاقة النتيجة هذه غير متاحة** · {network}", "ru": "**Эта карточка результата недоступна** · {network}", "ko": "**이 결과 카드는 볼 수 없습니다** · {network}"},
 }

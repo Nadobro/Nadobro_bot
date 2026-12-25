@@ -15,46 +15,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 from _stubs import install_test_stubs
 
 install_test_stubs()
 
 from src.nadobro.handlers import ui  # noqa: E402
-from src.nadobro.handlers.orders_view import render_orders_view  # noqa: E402
-from src.nadobro.handlers.positions_view import render_positions_view  # noqa: E402
 
 HANDLERS_DIR = Path(__file__).resolve().parents[2] / "src" / "nadobro" / "handlers"
-
-
-def _order(idx: int) -> dict:
-    return {
-        "product_id": 1,
-        "product_name": "BTC",
-        "side": "LONG",
-        "amount": "1",
-        "price": str(90000 + idx),
-        "digest": f"0x{idx:04x}",
-        "created_at": f"2026-08-{10 + idx:02d}T00:00:00+00:00",
-    }
-
-
-def _snapshot(order_count: int) -> dict:
-    return {
-        "user_id": 42,
-        "network": "testnet",
-        "last_sync": "2026-01-01T00:00:00+00:00",
-        "equity": {"spot": "1000", "cross": "500", "isolated": "0", "total": "1500"},
-        "positions": [],
-        "open_orders": [_order(i) for i in range(order_count)],
-        "matches": [],
-        "stats": {},
-    }
-
-
-def _labels(markup) -> list[str]:
-    return [b.text for row in markup.inline_keyboard for b in row]
 
 
 # --------------------------------------------------------------------------
@@ -70,45 +37,6 @@ def test_pagination_and_hierarchical_labels_are_disjoint():
     # And they must be distinguishable at a glance: different arrow glyphs.
     assert all("‹" in p or "›" in p for p in pagination)
     assert not any("‹" in h or "›" in h for h in hierarchical)
-
-
-def test_pager_labels_name_their_list():
-    """A screen with two pagers needs each one labelled, or arrows are ambiguous."""
-    prev, nxt = ui.pager("Positions")
-    assert prev == "‹ Positions" and nxt == "Positions ›"
-    assert ui.pager("Orders") != ui.pager("Positions")
-
-
-# --------------------------------------------------------------------------
-# rendered surfaces
-# --------------------------------------------------------------------------
-
-
-def test_orders_view_paginates_with_chronological_verbs():
-    """Orders sort created_at DESC, so 'previous page' means more recent."""
-    snap = _snapshot(8)  # page_size is 6 -> two pages
-
-    first = _labels(render_orders_view(snap, 0)[1])
-    assert ui.NAV_OLDER in first, first
-    assert ui.NAV_NEWER not in first, "page 0 has nothing newer"
-
-    second = _labels(render_orders_view(snap, 1)[1])
-    assert ui.NAV_NEWER in second, second
-
-    # The regression itself: no page control may read as hierarchical back.
-    for labels in (first, second):
-        assert ui.NAV_BACK not in labels
-        assert not any(lbl.startswith("⬅") for lbl in labels)
-
-
-def test_orders_view_back_button_names_its_destination():
-    labels = _labels(render_orders_view(_snapshot(1), 0)[1])
-    assert ui.nav_back_to("Portfolio") in labels, labels
-
-
-def test_positions_view_back_button_is_consistent():
-    labels = _labels(render_positions_view(_snapshot(1))[1])
-    assert ui.nav_back_to("Portfolio") in labels, labels
 
 
 # --------------------------------------------------------------------------

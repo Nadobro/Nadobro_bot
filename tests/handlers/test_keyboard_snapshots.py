@@ -32,7 +32,7 @@ from _stubs import install_test_stubs
 install_test_stubs()
 
 from src.nadobro.handlers import keyboards as K  # noqa: E402
-from tests.handlers.formatter_fixtures import ALERTS, POSITION_LONG, POSITION_SHORT  # noqa: E402
+from tests.handlers.formatter_fixtures import ALERTS  # noqa: E402
 
 SNAPSHOT_PATH = Path(__file__).parent / "__snapshots__" / "keyboards.snap.md"
 UPDATE = os.environ.get("NADO_UPDATE_SNAPSHOTS") == "1"
@@ -46,11 +46,8 @@ PARAMETERISED: list[tuple[str, str, tuple, dict]] = [
     ("alert_delete_kb__empty", "alert_delete_kb", ([],), {}),
     # PREVIEW-NETWORK-BIND: executing buttons are bound to the network their
     # card was rendered on, so these builders take a required ``network``.
-    ("positions_kb__two", "positions_kb", ([POSITION_LONG, POSITION_SHORT],), {"network": "mainnet"}),
-    ("positions_kb__empty", "positions_kb", ([],), {"network": "mainnet"}),
     ("strategy_action_kb__grid", "strategy_action_kb", ("grid",), {"network": "mainnet"}),
     ("close_product_kb__mainnet", "close_product_kb", (), {"network": "mainnet"}),
-    ("confirm_close_all_kb__mainnet", "confirm_close_all_kb", (), {"network": "mainnet"}),
     # Single-slot confirms: the button carries the network of the preview it showed.
     ("trade_confirm_kb__mainnet", "trade_confirm_kb", (), {"network": "mainnet"}),
     ("copy_confirm_kb__mainnet", "copy_confirm_kb", (), {"network": "mainnet", "setup_id": "0a1b2c3d"}),

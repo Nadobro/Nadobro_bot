@@ -241,18 +241,6 @@ def _calc_position_pnl(position: dict, current_price: float) -> Optional[float]:
     return (entry - float(current_price)) * amount
 
 
-def _has_exchange_unrealized_pnl(position: dict) -> bool:
-    """True when the position dict carries a parseable uPnL from the exchange."""
-    raw = position.get("unrealized_pnl")
-    if raw is None:
-        return False
-    try:
-        float(raw)
-        return True
-    except Exception:
-        return False
-
-
 def fmt_price(price, product="BTC"):
     if price is None or price == 0:
         return "N/A"
@@ -266,96 +254,6 @@ def alert_target_text(condition: str, target: float) -> str:
     if condition.startswith("pnl"):
         return f"${target:,.2f}"
     return f"${price_text(target, exact=True)}"
-
-
-def fmt_positions(positions, prices=None, mode_label: str | None = None):
-    if not positions:
-        header = [_ui_header("Open Positions", icon="📋"), md2_rule()]
-        if mode_label:
-            header.append(_ui_section("Snapshot", [f"└ 🌐 *{_loc('Mode:')}* {escape_md(mode_label)}"]))
-        # F-06: a zero-state is a moment to guide, not a dead end. Say it plainly,
-        # say why, and point onward (the keyboard carries Trade / Strategy).
-        return (
-            "\n".join(header)
-            + "\n\n"
-            + _loc("You're flat — no open positions right now\\.")
-            + "\n"
-            + _loc("Open one from the Trade Console, or let a strategy work the book\\.")
-        )
-
-    lines = [
-        _ui_header("Open Positions", icon="📋"),
-        md2_rule(),
-        "",
-    ]
-    if mode_label:
-        lines.append(_ui_section("Snapshot", [f"├ 🌐 *{_loc('Mode:')}* {escape_md(mode_label)}", f"└ 📌 *{_loc('Total')}:* {escape_md(str(len(positions)))}"]))
-    else:
-        lines.append(_ui_section("Snapshot", [f"└ 📌 *{_loc('Total')}:* {escape_md(str(len(positions)))}"]))
-    lines.append("")
-    any_estimated_pnl = False
-
-    for i, p in enumerate(positions, 1):
-        side = p.get("side", "LONG")
-        side_emoji = "🟢" if side == "LONG" else "🔴"
-        amount = abs(p.get("amount", 0))
-        pname = p.get("product_name", "???")
-        entry = float(p.get("price", 0) or 0)
-        base = pname.replace("-PERP", "")
-
-        lines.append(f"{side_emoji} *{escape_md(side)}* {escape_md(pname)}")
-
-        current = 0.0
-        if prices and base in prices:
-            current = float(prices[base].get("mid", 0) or 0)
-
-        mark_str = f"${fmt_price(current, base)}" if current else "—"
-
-        pnl = None
-        if current:
-            pnl = _calc_position_pnl(p, current)
-        if pnl is not None:
-            if not _has_exchange_unrealized_pnl(p):
-                any_estimated_pnl = True
-            pnl_str = f"+${pnl:,.2f}" if pnl >= 0 else f"-${abs(pnl):,.2f}"
-            pnl_emoji = "🟢" if pnl >= 0 else "🔴"
-        else:
-            pnl_emoji = ""
-            pnl_str = "—"
-
-        liq_raw = p.get("liquidation_price")
-        if liq_raw is not None:
-            try:
-                liq_v = float(liq_raw)
-                if liq_v > 0:
-                    liq_str = f"${fmt_price(liq_v, base)}"
-                else:
-                    liq_str = "—"
-            except Exception:
-                liq_str = "—"
-        else:
-            liq_str = "—"
-
-        lines.append(
-            f"{_loc('Size')}: *{escape_md(f'{amount:.4f}')} {escape_md(base)}* \\| "
-            f"{_loc_md('uPnL')}: {pnl_emoji} *{escape_md(pnl_str)}*"
-        )
-        lines.append(
-            f"{_loc('Entry')}: {escape_md(f'${price_text(entry)}')} \\| "
-            f"{_loc('Mark')}: {escape_md(mark_str)} \\| "
-            f"{_loc('Liq')}: {escape_md(liq_str)}"
-        )
-        if i < len(positions):
-            lines.extend(["", _ui.subrule(), ""])
-
-    if any_estimated_pnl:
-        lines.append("")
-        lines.append(
-            _loc(
-                "ℹ️ PnL is estimated from mark vs\\. entry when the exchange does not report uPnL for this position\\."
-            )
-        )
-    return "\n".join(lines)
 
 
 def fmt_balance(balance_data, wallet_addr=None):
@@ -793,16 +691,6 @@ def fmt_mode_view(current_network: str) -> str:
         f"└ *Current mode:* {escape_md(network_label)}\n\n"
         "_Mainnet trades real funds\\. Testnet is your sandbox\\. Flip anytime\\._"
     )
-
-
-def fmt_close_all_confirm() -> str:
-    return (
-        "⚠️ *Close everything?*\n"
-        f"{md2_rule()}\n\n"
-        "This closes every open position in your current mode\\.\n\n"
-        "_Only tap continue if you want all the way out\\._"
-    )
-
 
 
 def fmt_points_dashboard(payload: dict) -> str:

@@ -4,10 +4,7 @@ from telegram.ext import CallbackContext
 
 from src.nadobro.core.async_utils import run_blocking_db
 from src.nadobro.strategy.strategy_pending_input import clear_strategy_pending_input
-from src.nadobro.trading.text_trade_pending import (
-    clear_text_close_all_pending,
-    clear_text_trade_pending,
-)
+from src.nadobro.trading.text_trade_pending import clear_text_trade_pending
 from src.nadobro.users.wallet_pending_flow import clear_wallet_pending_flow
 
 logger = logging.getLogger(__name__)
@@ -28,7 +25,6 @@ _TRANSIENT_USER_DATA_KEYS = (
     "wallet_main_address",
     "wallet_linked_signer_address",
     "pending_text_trade",
-    "pending_text_close_all",
     "trade_flow",
     "trade_flow_custom_size",
     "trade_flow_tp_input",
@@ -61,7 +57,6 @@ def _clear_persisted_pending(telegram_user_id: int) -> None:
     for clearer in (
         clear_strategy_pending_input,
         clear_text_trade_pending,
-        clear_text_close_all_pending,
         clear_wallet_pending_flow,
     ):
         try:
@@ -148,25 +143,16 @@ _TYPED_CONFIRMS_SYNCED = "_typed_confirms_synced"
 async def leave_typed_confirms(
     context: CallbackContext | None, telegram_user_id: int, callback_data: str = "",
 ) -> None:
-    """Forget the typed trade and the typed close-all that wait for "confirm".
-
-    They outlived the screen they were shown on: "confirm" typed under a newer trade
-    preview closed every position. Called for every button and slash command, and when
-    the trade card takes a number. Both are also kept in bot_state (see
-    ``_STRATEGY_PROMPT_SYNCED``)."""
+    """Forget the typed trade that waits for "confirm": it outlived the screen it was shown
+    on. Called for every button and slash command, and when the trade card takes a number.
+    It is also kept in bot_state (see ``_STRATEGY_PROMPT_SYNCED``)."""
     if context is None or callback_data.startswith(_NETWORK_SWITCH_BUTTONS):
         return
-    armed = [key for key in ("pending_text_trade", "pending_text_close_all")
-             if context.user_data.pop(key, None)]
+    armed = context.user_data.pop("pending_text_trade", None)
     if not armed and context.user_data.get(_TYPED_CONFIRMS_SYNCED):
         return
 
-    def _clear() -> bool:
-        trade = clear_text_trade_pending(int(telegram_user_id))
-        close_all = clear_text_close_all_pending(int(telegram_user_id))
-        return bool(trade and close_all)
-
-    context.user_data[_TYPED_CONFIRMS_SYNCED] = await run_blocking_db(_clear)
+    context.user_data[_TYPED_CONFIRMS_SYNCED] = await run_blocking_db(clear_text_trade_pending, int(telegram_user_id))
 
 
 def clear_pending_user_state(context: CallbackContext | None, telegram_user_id: int | None = None) -> None:

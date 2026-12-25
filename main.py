@@ -319,6 +319,7 @@ def setup_bot():
     app.add_handler(CommandHandler("start", with_user_serialized(cmd_start)))
     app.add_handler(CommandHandler("help", with_user_serialized(cmd_help)))
     app.add_handler(CommandHandler("status", with_user_serialized(cmd_status)))
+    app.add_handler(CommandHandler("portfolio", with_user_serialized(cmd_portfolio)))
     app.add_handler(CommandHandler("ops", with_user_serialized(cmd_ops)))
     app.add_handler(CommandHandler("stop_all", with_user_serialized(cmd_stop_all)))
     app.add_handler(CommandHandler("revoke", with_user_serialized(cmd_revoke)))
@@ -582,6 +583,7 @@ async def run_bot():
         BotCommand("help", "Guide and examples"),
         BotCommand("desk", "Talk out a trade, then confirm"),
         BotCommand("status", "Bot and strategy status"),
+        BotCommand("portfolio", "Your account, positions and orders"),
         BotCommand("ops", "Order flow and diagnostics"),
         BotCommand("brief", "Your morning market brief"),
         BotCommand("news", "Latest market news"),

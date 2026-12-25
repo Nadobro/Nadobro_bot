@@ -96,11 +96,10 @@ def test_a_lost_reply_is_not_called_a_failure(fmt):
     assert "Failed" in fmt({"success": False, "error": "Insufficient margin"})
 
 
-@pytest.mark.parametrize("kind,func", [("close_position", "close_position"), ("close_all", "close_all_positions")])
-def test_a_close_with_a_lost_reply_is_not_called_a_failure(monkeypatch, kind, func):
-    monkeypatch.setattr(M, func, lambda *a, **k: dict(LOST))
+def test_a_close_with_a_lost_reply_is_not_called_a_failure(monkeypatch):
+    monkeypatch.setattr(M, "close_position", lambda *a, **k: dict(LOST))
     chat, ctx = _ctx()
-    asyncio.run(M._execute_authorized_action(chat, ctx, 1, {"type": kind, "product": "BTC", "network": "mainnet"}))
+    asyncio.run(M._execute_authorized_action(chat, ctx, 1, {"type": "close_position", "product": "BTC", "network": "mainnet"}))
     assert "not confirmed" in chat.said[-1] and "failed" not in chat.said[-1].lower()
 
 

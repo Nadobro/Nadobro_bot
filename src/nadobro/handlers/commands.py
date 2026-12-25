@@ -278,6 +278,14 @@ async def cmd_status(update: Update, context: CallbackContext):
             )
 
 
+async def cmd_portfolio(update: Update, context: CallbackContext):
+    from src.nadobro.handlers.taps.portfolio import open_portfolio
+
+    telegram_id = update.effective_user.id
+    with language_context(get_user_language(telegram_id)):
+        await open_portfolio(update, context, telegram_id)
+
+
 async def cmd_ops(update: Update, context: CallbackContext):
     telegram_id = update.effective_user.id
     with language_context(get_user_language(telegram_id)):

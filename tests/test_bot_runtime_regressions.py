@@ -28,13 +28,6 @@ def test_init_db_contains_portfolio_sync_columns():
         assert required in source
 
 
-def test_portfolio_deck_does_not_return_unbounded_cached_snapshot():
-    source = (ROOT / "src/nadobro/handlers/portfolio_deck.py").read_text()
-
-    assert "get_cached_snapshot" not in source
-    assert "return await sync_user" in source
-
-
 def test_trade_card_has_markdown_fallback_for_edits():
     source = (ROOT / "src/nadobro/handlers/trade_card.py").read_text()
 

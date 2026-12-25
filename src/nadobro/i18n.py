@@ -242,13 +242,6 @@ _LABELS = {
         "ru": "📜 История сделок",
         "ko": "📜 거래 내역",
     },
-    "📜 View History": {
-        "zh": "📜 查看历史",
-        "fr": "📜 Voir l'historique",
-        "ar": "📜 عرض السجل",
-        "ru": "📜 Смотреть историю",
-        "ko": "📜 내역 보기",
-    },
     "🔔 Create Alert": {
         "zh": "🔔 创建提醒",
         "fr": "🔔 Créer une alerte",
@@ -262,13 +255,6 @@ _LABELS = {
         "ar": "🛡 المخاطر",
         "ru": "🛡 Риск",
         "ko": "🛡 리스크",
-    },
-    "📁 Back to Portfolio": {
-        "zh": "📁 返回投资组合",
-        "fr": "📁 Retour au portefeuille",
-        "ar": "📁 العودة إلى المحفظة",
-        "ru": "📁 Назад к портфелю",
-        "ko": "📁 포트폴리오로",
     },
     "📈 Price Above": {
         "zh": "📈 价格高于",
@@ -402,13 +388,6 @@ _LABELS = {
         "ar": "📌 المراكز المفتوحة",
         "ru": "📌 Открытые позиции",
         "ko": "📌 오픈 포지션",
-    },
-    "❌ Close All Positions": {
-        "zh": "❌ 全部平仓",
-        "fr": "❌ Fermer toutes les positions",
-        "ar": "❌ إغلاق كل المراكز",
-        "ru": "❌ Закрыть все позиции",
-        "ko": "❌ 전체 포지션 종료",
     },
     "🛡 Risk Profile": {
         "zh": "🛡 风险档位",
@@ -564,26 +543,12 @@ _LABELS = {
         "ru": "📊 Обновить доску MM",
         "ko": "📊 MM 보드 새로고침",
     },
-    "📊 Refresh portfolio": {
-        "zh": "📊 刷新投资组合",
-        "fr": "📊 Actualiser le portefeuille",
-        "ar": "📊 تحديث المحفظة",
-        "ru": "📊 Обновить портфель",
-        "ko": "📊 포트폴리오 새로고침",
-    },
     "🔗 Refresh referrals": {
         "zh": "🔗 刷新推荐",
         "fr": "🔗 Actualiser les parrainages",
         "ar": "🔗 تحديث الإحالات",
         "ru": "🔗 Обновить рефералов",
         "ko": "🔗 추천 새로고침",
-    },
-    "📌 Reload positions": {
-        "zh": "📌 重新加载持仓",
-        "fr": "📌 Recharger les positions",
-        "ar": "📌 إعادة تحميل المراكز",
-        "ru": "📌 Обновить позиции",
-        "ko": "📌 포지션 다시 불러오기",
     },
     "📊 Refresh copy dashboard": {
         "zh": "📊 刷新跟单面板",
@@ -864,13 +829,6 @@ _LABELS = {
         "ar": "🏠 العودة للرئيسية",
         "ru": "🏠 На главную",
         "ko": "🏠 홈으로",
-    },
-    "✅ Yes, Close All": {
-        "zh": "✅ 是，全部平仓",
-        "fr": "✅ Oui, tout fermer",
-        "ar": "✅ نعم، أغلق الكل",
-        "ru": "✅ Да, закрыть все",
-        "ko": "✅ 네, 모두 종료",
     },
     "❌ Dismiss All": {
         "zh": "❌ 全部忽略",
@@ -1785,13 +1743,6 @@ _TEXTS = {
         "ar": "اكتب `confirm` لإغلاق كل المراكز أو `cancel` للإلغاء\\.",
         "ru": "Введите `confirm`, чтобы закрыть все позиции, или `cancel`, чтобы отменить\\.",
         "ko": "모든 포지션을 닫으려면 `confirm`, 취소하려면 `cancel`을 입력하세요\\.",
-    },
-    "⚠️ *Close All Positions*\n\nAre you sure you want to close *ALL open positions*\\?\n\nType `confirm` to execute or `cancel` to discard\\.": {
-        "zh": "⚠️ *全部平仓*\n\n确定要关闭所有未平仓订单吗？\n\n输入 `confirm` 执行，或输入 `cancel` 取消\\。",
-        "fr": "⚠️ *Fermer toutes les positions*\n\nVoulez\\-vous vraiment fermer TOUS les ordres ouverts ?\n\nTapez `confirm` pour exécuter ou `cancel` pour annuler\\.",
-        "ar": "⚠️ *إغلاق جميع المراكز*\n\nهل أنت متأكد من إغلاق جميع الأوامر المفتوحة؟\n\nاكتب `confirm` للتنفيذ أو `cancel` للإلغاء\\.",
-        "ru": "⚠️ *Закрыть все позиции*\n\nВы уверены, что хотите закрыть ВСЕ открытые ордера?\n\nВведите `confirm` для выполнения или `cancel` для отмены\\.",
-        "ko": "⚠️ *모든 포지션 종료*\n\n모든 오픈 주문을 종료하시겠습니까?\n\n실행하려면 `confirm`, 취소하려면 `cancel`을 입력하세요\\.",
     },
     "❌ Trade cancelled\\.": {
         "zh": "❌ 交易已取消\\。",
@@ -3793,13 +3744,6 @@ _TEXTS = {
         "ar": "⚠️ *إغلاق جميع الأوامر*\n\nهل أنت متأكد؟",
         "ru": "⚠️ *Закрыть все ордера*\n\nВы уверены?",
         "ko": "⚠️ *모든 주문 청산*\n\n확실합니까?",
-    },
-    "⚠️ *Close All Positions*\n\nAre you sure you want to close ALL open orders?": {
-        "zh": "⚠️ *关闭所有仓位*\n\n确定要关闭所有未平仓订单吗？",
-        "fr": "⚠️ *Fermer toutes les positions*\n\nÊtes\\-vous sûr de vouloir fermer TOUS les ordres ouverts ?",
-        "ar": "⚠️ *إغلاق جميع المراكز*\n\nهل أنت متأكد من إغلاق جميع الأوامر المفتوحة؟",
-        "ru": "⚠️ *Закрыть все позиции*\n\nВы уверены, что хотите закрыть ВСЕ открытые ордера?",
-        "ko": "⚠️ *모든 포지션 청산*\n\n모든 미체결 주문을 청산하시겠습니까?",
     },
     "⚠️ Choose: conservative, balanced, or aggressive": {
         "zh": "⚠️ 请选择：conservative、balanced 或 aggressive",

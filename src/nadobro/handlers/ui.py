@@ -192,16 +192,6 @@ NAV_PREV = "‹ Prev"
 NAV_NEXT = "Next ›"
 
 
-def pager(label: str) -> tuple[str, str]:
-    """Prev/next labels for a screen with MORE THAN ONE paginated list.
-
-    ``positions_view`` stacks a positions pager and an orders pager on one
-    screen. Unlabelled arrows there are ambiguous — the user cannot tell which
-    list a bare "‹ Newer" moves — so each pager keeps its list's name.
-    """
-    return f"‹ {label}", f"{label} ›"
-
-
 # ---------------------------------------------------------------------------
 # Numbers — deliberately NOT defined here.
 #
@@ -240,9 +230,8 @@ def pager(label: str) -> tuple[str, str]:
 # UNMAPPED callback keeps today's silent bare ack (no regression), while a WRONG
 # verb would actively lie about what a tap does. So a verb is added only for a
 # callback whose behaviour was read from the handler, and the screen-vs-execute
-# distinction is honoured: ``pos:close_all`` merely opens a confirm dialog and
-# is intentionally NOT mapped, while ``pos:confirm_close_all`` (which executes)
-# is. Sub-flow micro-steps (a size tap, a leverage tap) stay silent too —
+# distinction is honoured: ``portfolio:close_all_confirm`` merely opens a review and
+# is intentionally NOT mapped. Sub-flow micro-steps (a size tap, a leverage tap) stay silent too —
 # toasting each one would be noise, not feedback.
 #
 # Localization is intentionally deferred to Phase 5 (the i18n/copy pass): these
@@ -271,9 +260,6 @@ def toast_for(data: str) -> str | None:
         return "Placing your order…"
     if pre("pos:close:"):
         return "Closing position…"
-    if data == "pos:confirm_close_all" or data.startswith("pos:confirm_close_all:"):
-        # The confirm is network-tagged (``pos:confirm_close_all:<network>``).
-        return "Closing everything…"
     if pre("strategy:startok:", "strategy:start:"):
         return "Starting strategy…"
     if data == "strategy:stop":
@@ -288,15 +274,11 @@ def toast_for(data: str) -> str | None:
     # --- refreshes ---
     if data in ("nav:refresh", "status:refresh", "strategy:status"):
         return "Refreshing…"
-    if data == "pos:view":
-        return "Loading positions…"
 
     # --- screen loads that do real fetching (verb = loading X) ---
-    if data == "portfolio:view":
+    if data in ("portfolio:view", "pos:view"):
         return "Loading portfolio…"
-    if data == "portfolio:performance":
-        return "Loading performance…"
-    if pre("portfolio:history"):
+    if pre("portfolio:history", "portfolio:performance"):
         return "Loading history…"
     if data == "wallet:view":
         return "Loading wallet…"

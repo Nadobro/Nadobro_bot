@@ -283,16 +283,6 @@ def referral_kb(has_code: bool = False, **_compat):
     return InlineKeyboardMarkup(rows)
 
 
-def portfolio_analytics_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📁 Back to Portfolio", callback_data="portfolio:view"),
-            InlineKeyboardButton("📜 View History", callback_data="portfolio:history"),
-        ],
-        [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
-    ])
-
-
 def trade_direction_kb():
     return ReplyKeyboardMarkup(
         [
@@ -598,38 +588,6 @@ def trade_confirm_kb(trade_id="pending", *, network: str):
             InlineKeyboardButton("✅ Confirm Trade", callback_data=bind_cb(f"exec_trade:{trade_id}", network)),
         ],
     ])
-
-
-def positions_kb(positions, *, network: str):
-    """``network``: the network ``positions`` were read from. Each one-tap close,
-    and the "Close All" opener (whose confirm inherits it), is bound to it
-    (PREVIEW-NETWORK-BIND); there is deliberately no default."""
-    rows = [
-        [InlineKeyboardButton("📌 Reload positions", callback_data="pos:view")],
-    ]
-    seen = set()
-    for p in positions:
-        pname = p.get("product_name", "").replace("-PERP", "")
-        if pname and pname not in seen:
-            seen.add(pname)
-            rows.append([InlineKeyboardButton(
-                f"❌ Close {pname}-PERP", callback_data=bind_cb(f"pos:close:{pname}", network),
-            )])
-    if positions:
-        rows.append([InlineKeyboardButton(
-            "❌ Close All Positions", callback_data=bind_cb("pos:close_all", network),
-        )])
-    else:
-        # Nothing open yet: point the user at the next move instead of a dead end.
-        rows.append([
-            InlineKeyboardButton("🤖 Trade Console", callback_data="card:trade:start"),
-            InlineKeyboardButton("🧠 Strategy Lab", callback_data="nav:strategy_hub"),
-        ])
-    rows.append([
-        InlineKeyboardButton("📁 Back to Portfolio", callback_data="portfolio:view"),
-        InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-    ])
-    return InlineKeyboardMarkup(rows)
 
 
 def wallet_kb():
@@ -1124,16 +1082,6 @@ def close_product_kb(*, network: str):
         rows.append(row)
     rows.append([InlineKeyboardButton("◀ Back", callback_data="nav:main")])
     return InlineKeyboardMarkup(rows)
-
-
-def confirm_close_all_kb(*, network: str):
-    """"Yes, Close All" bound to the network the prompt was shown on."""
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ Yes, Close All", callback_data=bind_cb("pos:confirm_close_all", network)),
-            InlineKeyboardButton("❌ Cancel", callback_data="nav:main"),
-        ],
-    ])
 
 
 def mode_kb(current_network="testnet"):
