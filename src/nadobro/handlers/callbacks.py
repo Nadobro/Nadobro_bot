@@ -513,10 +513,10 @@ async def _handle_points(query, data, telegram_id, context):
 
 
 async def _handle_alert(query, data, telegram_id, context):
-    """Shim: the alerts domain lives in alerts_handler.py (lazy import avoids a cycle)."""
-    from src.nadobro.handlers.alerts_handler import _handle_alert as _impl
+    """``alert:*`` buttons of older messages open the pages of taps/alerts.py."""
+    from src.nadobro.handlers.taps import alerts
 
-    return await _impl(query, data, telegram_id, context)
+    await alerts.old_button(Tap(telegram_id, context, "alerts", query=query, message=query.message), data)
 
 
 async def _handle_strategy(query, data, context, telegram_id):

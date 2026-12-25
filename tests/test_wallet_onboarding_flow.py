@@ -42,7 +42,7 @@ class WalletOnboardingFlowTests(unittest.TestCase):
         query = SimpleNamespace(edit_message_text=AsyncMock())
         context = SimpleNamespace(
             user_data={
-                "pending_alert": {"product": "BTC"},
+                "x_wait": {"area": "alerts", "what": "value:BTC:above", "network": "mainnet"},
                 "pending_strategy_input": {"strategy": "grid", "field": "spread_bp"},
                 "pending_bro_input": {"field": "tp_sl"},
                 "pending_admin_copy_wallet": True,

@@ -1,8 +1,6 @@
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
-from src.nadobro.config import DUAL_MODE_CARD_FLOW, get_perp_products
+from src.nadobro.config import DUAL_MODE_CARD_FLOW
 
-def _perp_products(network: str = "mainnet", client=None):
-    return get_perp_products(network=network, client=client)
 
 HOME_MODULE_EMOJIS = {
     "trade": "🤖",
@@ -166,80 +164,6 @@ def referral_kb(has_code: bool = False, **_compat):
         ])
     rows.append([
         InlineKeyboardButton("🔗 Refresh referrals", callback_data="refer:view"),
-        InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def alerts_kb():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🔔 Create Alert", callback_data="alert:set"),
-            InlineKeyboardButton("📋 Active Alerts", callback_data="alert:view"),
-        ],
-        [
-            InlineKeyboardButton("◀ Back", callback_data="nav:main"),
-        ],
-    ])
-
-
-def alert_product_kb(network: str = "mainnet"):
-    rows = []
-    row = []
-    for name in _perp_products(network=network):
-        row.append(InlineKeyboardButton(name, callback_data=f"alert:product:{name}"))
-        if len(row) == 4:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([
-        InlineKeyboardButton("◀ Back", callback_data="alert:menu"),
-        InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def alert_condition_kb(product):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📈 Price Above", callback_data=f"alert:cond:{product}:above"),
-            InlineKeyboardButton("📉 Price Below", callback_data=f"alert:cond:{product}:below"),
-        ],
-        [
-            InlineKeyboardButton("💹 Funding Above", callback_data=f"alert:cond:{product}:funding_above"),
-            InlineKeyboardButton("💸 Funding Below", callback_data=f"alert:cond:{product}:funding_below"),
-        ],
-        [
-            InlineKeyboardButton("🟢 PnL Above", callback_data=f"alert:cond:{product}:pnl_above"),
-            InlineKeyboardButton("🔴 PnL Below", callback_data=f"alert:cond:{product}:pnl_below"),
-        ],
-        [
-            InlineKeyboardButton("◀ Back", callback_data="alert:set"),
-            InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
-        ],
-    ])
-
-
-def alert_delete_kb(alerts):
-    from src.nadobro.handlers.formatters import alert_target_text
-
-    rows = []
-    for a in alerts:
-        if a.get("kind") == "vault_deposit":
-            # Bug #2: vault deposit watch is toggled off via the vault screen,
-            # not the numeric alert:del path (its id is non-numeric).
-            rows.append([InlineKeyboardButton(
-                f"🔕 Stop {a['product']} deposit alert",
-                callback_data="vault:watch:off",
-            )])
-            continue
-        rows.append([InlineKeyboardButton(
-            f"🗑 #{a['id']} {a['product']} {a['condition']} {alert_target_text(str(a['condition']), float(a['target'] or 0))}",
-            callback_data=f"alert:del:{a['id']}",
-        )])
-    rows.append([
-        InlineKeyboardButton("◀ Back", callback_data="alert:menu"),
         InlineKeyboardButton("🏠 Home", callback_data="nav:main"),
     ])
     return InlineKeyboardMarkup(rows)

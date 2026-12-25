@@ -217,15 +217,6 @@ def fmt_price(price, product="BTC"):
     return price_text(price)
 
 
-def alert_target_text(condition: str, target: float) -> str:
-    """The level an alert fires at, the same on every screen that names it."""
-    if condition.startswith("funding"):
-        return f"{target:,.4f}%"
-    if condition.startswith("pnl"):
-        return f"${target:,.2f}"
-    return f"${price_text(target, exact=True)}"
-
-
 def humanize_exchange_error(error) -> str:
     """Turn raw JSON / engine errors into user-friendly text (Telegram-safe)."""
     if error is None:
@@ -309,95 +300,6 @@ def fmt_limit_close_result(result: dict) -> str:
         ]
         return "\n".join(lines)
     return order_failure_text(result, f"❌ *{_loc('Trade Failed')}:* limit close")
-
-
-def fmt_alerts(alerts):
-    if not alerts:
-        return (
-            _ui_header("Alerts", icon="🔔")
-            + "\n"
-            + md2_rule()
-            + "\n\n"
-            + _loc("No alerts set yet — you'll never miss a move once you add one\\.")
-            + "\n\n"
-            + _loc("Tap *Create Alert* to watch a price, funding, or PnL trigger\\.")
-        )
-
-    lines = [
-        _ui_header("Alerts", icon="🔔"),
-        md2_rule(),
-        "",
-        _ui_section("Snapshot", [f"└ 📌 *{_loc('Active alerts')}:* {escape_md(str(len(alerts)))}"]),
-        "",
-    ]
-
-    for idx, a in enumerate(alerts, start=1):
-        condition = str(a.get("condition") or "")
-        mode_str = escape_md(str(a.get("network", "mainnet")).upper())
-        if a.get("kind") == "vault_deposit":
-            # Bug #2: the NLP vault deposit watch is a separate, read-only kind
-            # of alert (no numeric target / id). Render it with its own line.
-            lines.append(f"🔔 *{escape_md(a['product'])}* \\| {_loc('Deposit Capacity Open')}")
-            lines.append(
-                f"{_loc('Notifies when vault deposit space opens')} \\| "
-                f"{_loc('Mode')}: *{mode_str}*"
-            )
-        else:
-            target = float(a.get("target") or 0)
-            target_str = alert_target_text(condition, target)
-            lines.append(f"🔔 *{escape_md(a['product'])}* \\| {escape_md(condition.replace('_', ' ').title())}")
-            lines.append(
-                f"{_loc('Target')}: *{escape_md(target_str)}* \\| "
-                f"{_loc('ID')}: *\\#{escape_md(str(a['id']))}* \\| "
-                f"{_loc('Mode')}: *{mode_str}*"
-            )
-        if idx < len(alerts):
-            lines.extend(["", _ui.subrule(), ""])
-
-    return "\n".join(lines)
-
-
-def fmt_alert_menu_intro() -> str:
-    return (
-        "🔔 *Alerts*\n"
-        f"{md2_rule()}\n\n"
-        "*What you can set*\n"
-        "├ Price alerts\n"
-        "├ Funding thresholds\n"
-        "└ PnL triggers\n\n"
-        "_Pick an action below\\._"
-    )
-
-
-def fmt_alert_product_prompt() -> str:
-    return "\n\n".join(
-        [
-            _ui_header("Create Alert", icon="🔔"),
-            md2_rule(),
-            _ui_footer_hint("Choose the asset you want to monitor\\."),
-        ]
-    )
-
-
-def fmt_alert_condition_prompt(product: str) -> str:
-    return "\n\n".join(
-        [
-            f"🔔 *{escape_md(product)}\\-PERP Alert*",
-            md2_rule(),
-            _ui_footer_hint("Choose the trigger type below\\."),
-        ]
-    )
-
-
-def fmt_alert_target_prompt(product: str, label: str, example: str) -> str:
-    return "\n\n".join(
-        [
-            f"🔔 *{escape_md(product)}\\-PERP*",
-            md2_rule(),
-            _ui_section("Trigger", [f"└ {escape_md(label)}"]),
-            "Enter the target value in chat\\.\n" + f"{example}",
-        ]
-    )
 
 
 def fmt_points_dashboard(payload: dict) -> str:

@@ -139,29 +139,6 @@ async def _order_left_book(entry: dict) -> bool:
     return time.time() - _off_book_since.setdefault(sync_id, time.time()) >= _FILL_SYNC_OFF_BOOK_SECONDS
 
 
-def _format_alert_metric_value(condition: str, value: float) -> str:
-    condition = str(condition or "")
-    if condition.startswith("funding_"):
-        return f"{float(value):,.4f}%"
-    if condition.startswith("pnl_"):
-        return f"${float(value):,.2f}"
-    from src.nadobro.utils.visual import price_text
-
-    return f"${price_text(value, exact=True)}"
-
-
-def _alert_condition_label(condition: str) -> str:
-    labels = {
-        "above": "Price Above",
-        "below": "Price Below",
-        "funding_above": "Funding Above",
-        "funding_below": "Funding Below",
-        "pnl_above": "PnL Above",
-        "pnl_below": "PnL Below",
-    }
-    return labels.get(str(condition or ""), str(condition or ""))
-
-
 _ZERO_ADDRESS = "0x" + "0" * 40
 _ALERT_NETWORKS = ("mainnet", "testnet")
 # Older than this, a price snapshot is not judged against: the client serves its last good
@@ -238,6 +215,8 @@ async def _build_alert_context(network: str | None = None, active_alerts: list |
                 if isinstance(fr, dict) and fr.get("funding_rate") is not None:
                     funding_rates[product] = float(fr["funding_rate"]) * 100.0
             except Exception:
+                # Not judged this round. Logged: an alert that never fires must be findable.
+                logger.warning("Alert scan: funding of %s unread on %s", product, network, exc_info=True)
                 continue
 
     if needs_pnl:
@@ -252,6 +231,7 @@ async def _build_alert_context(network: str | None = None, active_alerts: list |
                 positions = await run_blocking(client.get_all_positions)
                 positions_by_user[user_id] = positions or []
             except Exception:
+                logger.warning("Alert scan: positions of user %s unread on %s", user_id, network, exc_info=True)
                 continue
 
     return funding_rates, positions_by_user
@@ -327,8 +307,9 @@ async def handle_alert_job(payload: dict):
 
 
 async def _queue_triggered_alerts(network: str) -> None:
-    from src.nadobro.i18n import get_active_language, get_user_language, language_context, localize_text
+    from src.nadobro.i18n import get_user_language, language_context
     from src.nadobro.models.database import get_all_active_alerts
+    from src.nadobro.screens import alerts as alert_screens
 
     active = await run_blocking(get_all_active_alerts, network)
     if not active:
@@ -339,20 +320,12 @@ async def _queue_triggered_alerts(network: str) -> None:
         get_triggered_alerts, prices, funding_rates, positions_by_user, network, active,
     )
     for alert in triggered:
+        reached = alert_screens.PriceAlert(
+            str(alert["product"] or "").upper().removesuffix("-PERP"), alert["condition"], alert["target"])
         with language_context(await run_blocking(get_user_language, alert["user_id"])):
-            lang = get_active_language()
-            condition_label = _alert_condition_label(alert.get("condition"))
-            target_fmt = _format_alert_metric_value(alert.get("condition"), alert.get("target", 0))
-            current_fmt = _format_alert_metric_value(
-                alert.get("condition"),
-                alert.get("current_value", alert.get("current_price", 0)),
-            )
-            msg = (
-                f"{localize_text('Alert Triggered!', lang)}\n"
-                f"{alert['product']} {localize_text('is', lang)} {condition_label}: {target_fmt}\n"
-                f"{localize_text('Current value:', lang)} {current_fmt}"
-            )
-        queue_notice(alert["user_id"], msg, alert=(network, alert["id"]))
+            notice = alert_screens.reached(reached, network=network, now=alert.get("current_value"))
+        queue_notice(alert["user_id"], notice.text, alert=(network, alert["id"]),
+                     parse_mode=notice.parse_mode, plain=notice.plain)
         logger.info("Alert triggered for user %s: %s %s", alert["user_id"], alert["product"], alert["condition"])
 
 

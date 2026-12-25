@@ -11,7 +11,6 @@ logger = logging.getLogger(__name__)
 # when users intentionally navigate back home.
 _TRANSIENT_USER_DATA_KEYS = (
     "pending_question",
-    "pending_alert",
     "pending_strategy_input",
     "pending_bro_input",
     "pending_admin_copy_wallet",
@@ -73,7 +72,7 @@ async def leave_strategy_prompt(context: CallbackContext | None, telegram_user_i
 # Prompts that take the next message, whatever it is. An alert price became the Alpha
 # Agent's budget, and a typed trade became a wallet address.
 _TYPED_PROMPT_KEYS = (
-    "pending_alert", "pending_question", "pending_bro_input",
+    "pending_question", "pending_bro_input",
     "pending_admin_copy_wallet", "pending_referral_claim", "vault_pending_amount", "x_wait",
 )
 

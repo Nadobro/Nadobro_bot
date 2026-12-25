@@ -103,6 +103,10 @@ async def cmd_trade(update: Update, context: CallbackContext):
     await _open(update, context, "nav:trade")
 
 
+async def cmd_alerts(update: Update, context: CallbackContext):
+    await _open(update, context, "alert:menu")
+
+
 async def _open_bot(update: Update, context: CallbackContext, page) -> None:
     telegram_id = update.effective_user.id
     with language_context(get_user_language(telegram_id)):

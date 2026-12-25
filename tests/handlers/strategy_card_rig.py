@@ -49,15 +49,15 @@ class CardRig:
         p(spi, "get_bot_state", lambda k: json.loads(self.kv[k]) if k in self.kv else None)
         p(spi, "execute", lambda _sql, args=(): self.kv.pop(args[0], None))
         p("src.nadobro.models.database.get_strategy_sessions_by_user", lambda *a, **k: [])
-        p(messages, "create_alert", self._alert)
+        p("src.nadobro.notify.alert_service.create_alert", self._alert)
         monkeypatch.setenv("NADO_REVGRID_TRIGGER_ENABLED", "1")
 
     def _set(self, key, value):
         self.kv[key] = value if isinstance(value, str) else json.dumps(value)
 
-    def _alert(self, _uid, product, condition, target):
+    def _alert(self, _uid, product, condition, target, **_k):
         self.alerts.append((product, condition, target))
-        return {"success": True, "product": product}
+        return {"success": True, "alert_id": len(self.alerts), "product": product}
 
     # -- state -----------------------------------------------------------------
     def conf(self, strategy: str) -> dict:

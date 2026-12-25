@@ -41,13 +41,14 @@ class _Client:
 @pytest.fixture
 def w(monkeypatch):
     p = monkeypatch.setattr
-    w = SimpleNamespace(alerts={"mainnet": [], "testnet": []}, marked=[], sent=[], fail=[], now=1_000.0, stops=[],
+    w = SimpleNamespace(alerts={"mainnet": [], "testnet": []}, marked=[], sent=[], modes=[], fail=[], now=1_000.0, stops=[],
                         clients={"mainnet": _Client("mainnet", 110_000.0), "testnet": _Client("testnet", 90_000.0)})
 
-    async def _send(chat_id, text):
+    async def _send(chat_id, text, **more):
         if w.fail:
             raise w.fail.pop(0)
         w.sent.append(text)
+        w.modes.append(more)
 
     def _mark(i, network="mainnet"):
         w.marked.append((network, i))
@@ -168,3 +169,97 @@ def test_a_stop_is_not_judged_on_an_old_snapshot(w, monkeypatch):
     w.job()
     source = w.stops[0]
     assert source("mainnet")["BTC"]["mid"] == 110_000.0 and source("testnet") == {}
+
+
+# ── the message of a reached alert ──────────────────────────────
+
+def test_a_reached_alert_is_told_in_the_short_style_with_its_network(w):
+    w.alerts["mainnet"] = [_alert(1)]
+    w.alerts["testnet"] = [_alert(2, "below", 95_000.0)]
+    w.job()
+    assert w.sent == ["<b>BTC is above $100,000</b>\nNow  $110,000.00",
+                      "<b>BTC is below $95,000</b>\nTestnet\nNow  $90,000.00"]
+    assert w.modes == [{"parse_mode": "HTML"}] * 2
+
+
+def test_a_reached_alert_is_told_in_the_language_of_its_user(w, monkeypatch):
+    monkeypatch.setattr("src.nadobro.i18n.get_user_language", lambda _u: "fr")
+    w.alerts["mainnet"] = [_alert(1)]
+    w.job()
+    assert "$100,000" in w.sent[0] and "$110,000.00" in w.sent[0] and "is above" not in w.sent[0]
+
+
+def test_a_stop_loss_notice_is_sent_as_it_always_was(w, monkeypatch):
+    monkeypatch.setattr(sch, "process_stop_losses", lambda _s: [{"user_id": UID, "text": "stopped <b>{x}</b>"}])
+    w.job()
+    assert w.sent == ["stopped <b>{x}</b>"] and w.modes == [{}]
+
+
+def test_a_notice_telegram_cannot_read_is_sent_in_plain_words(w):
+    from telegram.error import BadRequest
+
+    w.alerts["mainnet"] = [_alert(1)]
+    w.fail = [BadRequest("Can't parse entities: unsupported start tag")]
+    w.job()
+    assert w.sent == ["BTC is above $100,000\nNow  $110,000.00"] and w.modes == [{}]
+    assert w.marked == [("mainnet", 1)]
+
+
+def test_a_reached_alert_that_was_removed_before_it_was_told_is_not_told(w, monkeypatch):
+    row = {**_alert(1), "is_active": True}
+    monkeypatch.setattr(al, "get_alert_by_id_and_user", lambda i, uid, network="mainnet": row if i == 1 else None)
+    monkeypatch.setattr(al, "update_alert", lambda i, is_active, network="mainnet": w.alerts[network].clear())
+    w.alerts["mainnet"] = [row]
+    w.fail = [NetworkError("down")]
+    w.job()
+    assert ("mainnet", 1) in al._outbox
+    assert al.delete_alert(UID, 1, network="mainnet")["success"]
+    w.now += 600
+    w.job()
+    assert w.sent == [] and w.marked == [] and al._outbox == {}
+
+
+class _Holder:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def get_all_positions(self):
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return self.rows
+
+
+def _held(pnl, amount=0.01):
+    return {"product_name": "BTC-PERP", "amount": abs(amount), "signed_amount": amount, "unrealized_pnl": pnl}
+
+
+@pytest.mark.parametrize("rows, fires", [
+    ([_held(30.0), _held(25.0)], True),             # main account and an isolated one: together
+    ([_held(60.0), _held(-25.0)], False),
+    ([_held(60.0), _held(None)], False),            # one part unknown: the sum is unknown
+    ([_held(60.0, amount=0.0)], False),             # closed
+    ([{"product_name": "ETH-PERP", "amount": 1, "unrealized_pnl": 60.0}], False),
+])
+def test_a_pnl_alert_is_judged_on_every_position_of_the_coin_together(w, monkeypatch, rows, fires):
+    monkeypatch.setattr("src.nadobro.users.user_service.get_user_readonly_client", lambda _u, network=None: _Holder(rows))
+    w.alerts["mainnet"] = [_alert(1, "pnl_above", 50.0)]
+    w.job()
+    assert bool(w.sent) is fires
+    if fires:
+        assert w.sent == ["<b>Your BTC PnL is above $50</b>\nNow  +$55.00"]
+
+
+def test_positions_and_funding_that_cannot_be_read_are_logged_and_fire_nothing(w, monkeypatch, caplog):
+    monkeypatch.setattr("src.nadobro.users.user_service.get_user_readonly_client",
+                        lambda _u, network=None: _Holder(RuntimeError("positions down")))
+
+    def _no_rate(_pid):
+        raise RuntimeError("funding down")
+
+    w.clients["mainnet"].get_funding_rate = _no_rate
+    w.alerts["mainnet"] = [_alert(1, "pnl_below", 50.0), _alert(2, "funding_below", 5.0)]
+    with caplog.at_level("WARNING"):
+        w.job()
+    assert w.sent == [] and w.marked == []
+    said = " ".join(r.getMessage() for r in caplog.records)
+    assert "positions" in said.lower() and "funding" in said.lower()

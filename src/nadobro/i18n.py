@@ -179,20 +179,6 @@ _LABELS = {
         "ru": "📊 Выходы",
         "ko": "📊 청산",
     },
-    "📋 Active Alerts": {
-        "zh": "📋 活跃提醒",
-        "fr": "📋 Alertes actives",
-        "ar": "📋 التنبيهات النشطة",
-        "ru": "📋 Активные оповещения",
-        "ko": "📋 활성 알림",
-    },
-    "🔔 Create Alert": {
-        "zh": "🔔 创建提醒",
-        "fr": "🔔 Créer une alerte",
-        "ar": "🔔 إنشاء تنبيه",
-        "ru": "🔔 Создать оповещение",
-        "ko": "🔔 알림 생성",
-    },
     "🛡 Risk": {
         "zh": "🛡 风险",
         "fr": "🛡 Risque",
@@ -778,13 +764,6 @@ _TEXTS = {
         "ru": "🤖 *Лаборатория стратегий Nadobro*",
         "ko": "🤖 *Nadobro 전략 랩*",
     },
-    "🔔 *Alert Engine*\n\nManage your trigger alerts\\.": {
-        "zh": "🔔 *提醒中心*\n\n管理你的价格提醒\\.",
-        "fr": "🔔 *Moteur d'alertes*\n\nGérez vos alertes de déclenchement\\.",
-        "ar": "🔔 *محرك التنبيهات*\n\nقم بإدارة تنبيهاتك\\.",
-        "ru": "🔔 *Центр оповещений*\n\nУправляйте триггер\\-алертами\\.",
-        "ko": "🔔 *알림 엔진*\n\n트리거 알림을 관리하세요\\.",
-    },
     "⚠️ Something went wrong\\. Please try again\\.": {
         "zh": "⚠️ 出现错误\\，请重试\\.",
         "fr": "⚠️ Une erreur est survenue\\. Veuillez réessayer\\.",
@@ -961,13 +940,6 @@ _TEXTS = {
         "ar": "رقم غير صالح. حاول مرة أخرى\\.",
         "ru": "Неверное число. Попробуйте снова\\.",
         "ko": "잘못된 숫자입니다. 다시 시도하세요\\.",
-    },
-    "Alert Triggered!": {
-        "zh": "提醒已触发！",
-        "fr": "Alerte déclenchée !",
-        "ar": "تم تفعيل التنبيه!",
-        "ru": "Оповещение сработало!",
-        "ko": "알림이 발생했습니다!",
     },
     "not set": {
         "zh": "未设置",
@@ -1538,13 +1510,6 @@ _TEXTS = {
         "ru": "✅ Профиль риска установлен на *{profile}*\n\n{settings}",
         "ko": "✅ 위험 프로필이 *{profile}*으로 설정되었습니다\n\n{settings}",
     },
-    "🔔 *Alert for {product}\\-PERP*\n\n{enter_condition}\n{ex_above}\n{ex_below}": {
-        "zh": "🔔 *{product}\\-PERP 提醒*\n\n{enter_condition}\n{ex_above}\n{ex_below}",
-        "fr": "🔔 *Alerte pour {product}\\-PERP*\n\n{enter_condition}\n{ex_above}\n{ex_below}",
-        "ar": "🔔 *تنبيه لـ {product}\\-PERP*\n\n{enter_condition}\n{ex_above}\n{ex_below}",
-        "ru": "🔔 *Уведомление для {product}\\-PERP*\n\n{enter_condition}\n{ex_above}\n{ex_below}",
-        "ko": "🔔 *{product}\\-PERP 알림*\n\n{enter_condition}\n{ex_above}\n{ex_below}",
-    },
     "🧠 *Ask NadoBro AI Console*\n\nAsk me anything about Nado \\(docs, dev docs, API, website, X updates, troubleshooting\\)\\!\n\nExamples:\n  • `What is unified margin?`\n  • `How do liquidations work?`\n  • `What order types are available?`\n  • `How do I deposit funds?`\n  • `What changed recently on Nado X?`\n  • `How do I sign gateway API requests?`\n  • `What is the NLP vault?`\n  • `What are the trading fees?`\n\nType your question below:": {
         "zh": "🧠 *NadoBro AI 控制台*\n\n关于 Nado 的任何问题都可以问我\\(文档、开发文档、API、网站、X 动态、故障排除\\)\\!\n\n示例:\n  • `什么是统一保证金？`\n  • `清算如何运作？`\n  • `有哪些订单类型？`\n  • `如何充值？`\n  • `Nado X 最近有什么变化？`\n  • `如何签署网关API请求？`\n  • `什么是NLP金库？`\n  • `交易手续费是多少？`\n\n在下方输入您的问题：",
         "fr": "🧠 *Console IA NadoBro*\n\nPosez\\-moi n'importe quelle question sur Nado \\(docs, API, site web, X, dépannage\\)\\!\n\nExemples :\n  • `Qu'est-ce que la marge unifiée ?`\n  • `Comment fonctionnent les liquidations ?`\n  • `Quels types d'ordres sont disponibles ?`\n  • `Comment déposer des fonds ?`\n  • `Quoi de neuf sur Nado X ?`\n  • `Comment signer les requêtes API ?`\n  • `Qu'est-ce que le vault NLP ?`\n  • `Quels sont les frais de trading ?`\n\nTapez votre question ci\\-dessous :",
@@ -1937,27 +1902,6 @@ _TEXTS = {
         "ru": "Лимитная цена",
         "ko": "지정가",
     },
-    "🔔 *Alert Engine*": {
-        "zh": "🔔 *警报引擎*",
-        "fr": "🔔 *Moteur d'alertes*",
-        "ar": "🔔 *محرك التنبيهات*",
-        "ru": "🔔 *Система оповещений*",
-        "ko": "🔔 *알림 엔진*",
-    },
-    "Alert not found.": {
-        "zh": "未找到警报。",
-        "fr": "Alerte introuvable.",
-        "ar": "التنبيه غير موجود.",
-        "ru": "Оповещение не найдено.",
-        "ko": "알림을 찾을 수 없습니다.",
-    },
-    "Failed to create alert.": {
-        "zh": "创建警报失败。",
-        "fr": "Échec de la création de l'alerte.",
-        "ar": "فشل في إنشاء التنبيه.",
-        "ru": "Не удалось создать оповещение.",
-        "ko": "알림 생성 실패.",
-    },
     "User not found.": {
         "zh": "未找到用户。",
         "fr": "Utilisateur introuvable.",
@@ -2041,20 +1985,6 @@ _TEXTS = {
         "ar": "منتج غير معروف '{product}'.",
         "ru": "Неизвестный продукт '{product}'.",
         "ko": "알 수 없는 상품 '{product}'.",
-    },
-    "Unknown condition '{condition}'. Use: above, below": {
-        "zh": "未知条件 '{condition}'。请使用：above、below",
-        "fr": "Condition inconnue '{condition}'. Utilisez : above, below",
-        "ar": "شرط غير معروف '{condition}'. استخدم: above أو below",
-        "ru": "Неизвестное условие '{condition}'. Используйте: above, below",
-        "ko": "알 수 없는 조건 '{condition}'. above 또는 below를 사용하세요",
-    },
-    "Alert #{alert_id} deleted.": {
-        "zh": "警报 #{alert_id} 已删除。",
-        "fr": "Alerte #{alert_id} supprimée.",
-        "ar": "تم حذف التنبيه #{alert_id}.",
-        "ru": "Оповещение #{alert_id} удалено.",
-        "ko": "알림 #{alert_id} 삭제됨.",
     },
     "{network} wallet unlinked. You can link again via Wallet button.": {
         "zh": "{network} 钱包已解绑。可通过钱包按钮重新连接。",

@@ -28,9 +28,7 @@ from _stubs import install_test_stubs
 
 install_test_stubs()
 
-from src.nadobro.config import PRODUCTS  # noqa: E402
 from src.nadobro.handlers import keyboards as K  # noqa: E402
-from tests.handlers.formatter_fixtures import ALERTS  # noqa: E402
 
 SNAPSHOT_PATH = Path(__file__).parent / "__snapshots__" / "keyboards.snap.md"
 UPDATE = os.environ.get("NADO_UPDATE_SNAPSHOTS") == "1"
@@ -38,11 +36,7 @@ UPDATE = os.environ.get("NADO_UPDATE_SNAPSHOTS") == "1"
 # Keyboards that take arguments, with fixtures chosen to exercise the branch a
 # user actually lands on. Anything reaching the venue or the DB is left out —
 # those belong in the click-path tests, not a layout snapshot.
-PARAMETERISED: list[tuple[str, str, tuple, dict]] = [
-    ("alert_condition_kb__btc", "alert_condition_kb", ("BTC",), {}),
-    ("alert_delete_kb__two", "alert_delete_kb", (ALERTS,), {}),
-    ("alert_delete_kb__empty", "alert_delete_kb", ([],), {}),
-]
+PARAMETERISED: list[tuple[str, str, tuple, dict]] = []
 
 
 def _zero_arg_builders() -> list[str]:
@@ -122,21 +116,6 @@ def _cases() -> list[tuple[str, str, tuple, dict]]:
 
 
 def _render_all() -> str:
-    # Hermetic product list: ``alert_product_kb`` reads the LIVE venue catalog
-    # (``config.get_perp_products`` -> ``product_catalog.list_perp_names``), so
-    # every new Nado listing drifted this snapshot and broke CI on unrelated PRs
-    # (2026-09-27: "USELESS" was listed). Pin it to the static config list — the
-    # snapshot guards layout and callback wiring, not today's listings.
-    original = K._perp_products
-    K._perp_products = lambda network="mainnet", client=None: [
-        name for name, info in PRODUCTS.items() if info["type"] == "perp"]
-    try:
-        return _render_cases()
-    finally:
-        K._perp_products = original
-
-
-def _render_cases() -> str:
     cases = _cases()
     chunks = [
         "# Keyboard snapshots",

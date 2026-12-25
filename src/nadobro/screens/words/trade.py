@@ -104,7 +104,6 @@ WORDS: dict[str, dict[str, str]] = {
     "**Half of your {coin} short is too small to close**": {"zh": "**{coin} 空单的一半太小，无法平仓**", "fr": "**La moitié de votre short {coin} est trop petite pour être fermée**", "ar": "**نصف مركز بيع {coin} أصغر من أن يُغلق**", "ru": "**Половина шорта {coin} слишком мала, чтобы её закрыть**", "ko": "**{coin} 숏의 절반은 너무 작아 닫을 수 없습니다**"},
     "Half  {amount}": {"zh": "一半  {amount}", "fr": "La moitié  {amount}", "ar": "النصف  {amount}", "ru": "Половина  {amount}", "ko": "절반  {amount}"},
     "**Which coin do you want to trade?**": {"zh": "**你想交易哪个币？**", "fr": "**Quelle crypto voulez-vous trader ?**", "ar": "**أي عملة تريد أن تتداول؟**", "ru": "**Какой монетой хотите торговать?**", "ko": "**어떤 코인을 거래할까요?**"},
-    "Nado has no market called {name}.": {"zh": "Nado 上没有名为 {name} 的市场。", "fr": "Nado n'a pas de marché nommé {name}.", "ar": "لا يوجد على Nado سوق باسم {name}.", "ru": "На Nado нет рынка {name}.", "ko": "Nado에 {name} 마켓이 없습니다."},
     "Spot markets": {"zh": "现货市场", "fr": "Marchés spot", "ar": "الأسواق الفورية", "ru": "Спотовые рынки", "ko": "현물 마켓"},
     "Long and short": {"zh": "做多和做空", "fr": "Long et short", "ar": "شراء وبيع", "ru": "Лонг и шорт", "ko": "롱과 숏"},
     "**At which price?**": {"zh": "**以什么价格成交？**", "fr": "**À quel prix ?**", "ar": "**بأي سعر؟**", "ru": "**По какой цене?**", "ko": "**어떤 가격에 거래할까요?**"},
