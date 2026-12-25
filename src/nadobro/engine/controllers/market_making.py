@@ -25,7 +25,7 @@ from src.nadobro.engine.controllers.controller_base import Controller
 from src.nadobro.engine.inventory import InventoryRepository, PositionHold
 from src.nadobro.engine.executors.order_executor import OrderExecutor, OrderExecutorConfig
 from src.nadobro.engine.risk import ExecutorRequest
-from src.nadobro.engine.types import ExecutionStrategy, OrderType, TradeType, _dec
+from src.nadobro.engine.types import ExecutionStrategy, OrderType, PositionAction, TradeType, _dec
 from src.nadobro.quant import alpha as _alpha
 from src.nadobro.quant import microstructure as _ms
 from src.nadobro.quant import mm_profile as _mp
@@ -167,6 +167,7 @@ class MarketMakingController(Controller):
         self._touch_bid: Optional[Decimal] = None
         self._touch_ask: Optional[Decimal] = None
         self._slots: Dict[Tuple[bool, int], _QuoteSlot] = {}
+        self._loss_halt_seen = False      # mode the resting quotes were placed in
         self._cap_floor_warned = False
         self._last_plan_desc: str = ""
         # --- Mid Mode v3 Phase 2: microstructure telemetry ------------------
@@ -821,7 +822,30 @@ class MarketMakingController(Controller):
         self.inventory_state = "neutral"
         return allow_buy, allow_sell, Decimal(1), Decimal(1)
 
+    async def _sync_loss_halt(self) -> None:
+        """On the tick a loss limit is hit (or clears), pull every resting quote.
+
+        The quotes on the book were sized and flagged for the other mode: a full
+        deployment that is NOT reduce-only, so the "reducing" side of a small
+        position could fill straight through flat into a new one. The quotes placed
+        next carry the right size and flag (``_side_deployment``, ``_reconcile``).
+        A quote whose cancel is not confirmed stays bound to its slot and is
+        retried by the normal not-allowed path."""
+        halted = bool(self.loss_halt)
+        if halted == self._loss_halt_seen:
+            return
+        self._loss_halt_seen = halted
+        await self.stop_all_quotes()
+
+    def _side_deployment(self, mid: Decimal) -> Decimal:
+        """Notional this side may rest: the full deployment, or — while a loss
+        limit is hit — no more than the position there is left to close."""
+        if not self.loss_halt:
+            return self.order_amount_quote
+        return min(self.order_amount_quote, abs(self._base_value(mid)))
+
     async def on_tick(self) -> None:
+        await self._sync_loss_halt()
         # BUG-MM-1 fix: tick all child OrderExecutors FIRST so fills are
         # absorbed into inventory before we read base_value for the
         # inventory-skew decision. Without this, the MM controller is blind
@@ -1081,7 +1105,7 @@ class MarketMakingController(Controller):
         except Exception:  # noqa: BLE001  # policy: degrade-ok(no product meta -> no clamp)
             min_notional = Decimal(0)
         return plan_ladder(
-            self.order_amount_quote,
+            self._side_deployment(mid),
             levels=self._effective_levels(),
             step_bp=self._effective_step_bp(mid),
             first_offset_bp=0,
@@ -1308,7 +1332,7 @@ class MarketMakingController(Controller):
         is_opening: bool = True,
     ) -> None:
         is_bid = side is TradeType.BUY
-        order_quote = self.order_amount_quote if size_quote is None else size_quote
+        order_quote = self._side_deployment(mid) if size_quote is None else size_quote
         slot = self._slot(is_bid, level)
         cur_id, cur_price = slot.ex_id, slot.price
 
@@ -1407,6 +1431,7 @@ class MarketMakingController(Controller):
                 # that fails is atomic — the old order is untouched — so we fall
                 # through to the classic stop-then-spawn with no double order.
                 if (self.cancel_and_place_enabled
+                        and not self.loss_halt       # the fused quote is never reduce-only
                         and target > 0 and order_quote > 0
                         and not self._would_self_trade(is_bid, target)):
                     old_order = getattr(ex, "order", None)
@@ -1442,6 +1467,10 @@ class MarketMakingController(Controller):
         if self._would_self_trade(is_bid, target):
             return
         amount_base = order_quote / target
+        if self.loss_halt and mid > 0:
+            # ``order_quote`` is the position valued at mid; a cover priced under
+            # mid would otherwise come out slightly larger than the position.
+            amount_base = min(amount_base, order_quote / mid)
         cfg = OrderExecutorConfig(
             self.trading_pair, side, amount_base, ExecutionStrategy.LIMIT_MAKER,
             price=target,
@@ -1452,6 +1481,9 @@ class MarketMakingController(Controller):
             # worse, disagree with the fused replace's margin for the same
             # logical quote. One leverage everywhere.
             leverage=int(self.leverage_hint),
+            # While a loss limit is hit the only quote allowed here is the reducing
+            # one; flag it so the venue itself refuses to let it flip the position.
+            position_action=PositionAction.CLOSE if self.loss_halt else PositionAction.OPEN,
         )
         ex = OrderExecutor(
             cfg, user_id=self.user_id, controller_id=self.id, adapter=self.adapter,

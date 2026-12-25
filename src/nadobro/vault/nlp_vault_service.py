@@ -483,6 +483,12 @@ def deposit_to_vault(telegram_id: int, usdt0_amount: float) -> dict:
         return {"success": False, "error": "Enter a positive USDT0 amount."}
     user = get_user(telegram_id)
     network = _user_network(user) if user else "mainnet"
+    # A deposit is new market exposure (withdrawals are never held back).
+    from src.nadobro.trading.loss_limits import opening_block
+
+    refusal = opening_block(telegram_id, network)
+    if refusal:
+        return {"success": False, "error": refusal}
     client = get_user_nado_client(telegram_id)
     if not client:
         return {"success": False, "error": "Wallet not linked. Open 💼 Wallet Vault from the home menu first."}

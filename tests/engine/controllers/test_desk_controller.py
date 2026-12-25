@@ -16,8 +16,11 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 
+import pytest
+
 from tests.engine._mock_nado import MockNadoAdapter
 
+from src.nadobro.engine.adapter.base import AdapterError
 from src.nadobro.engine.controllers.desk import (
     PH_ENTRY,
     PH_EXIT_WATCH,
@@ -520,5 +523,146 @@ def test_one_bad_feed_does_not_stall_other_plans():
         await orch.spawn_controller(c)
         await ticks(orch, c, 3)
         assert any(s for s in store["finished"] if s[0] == good.plan_id)
+
+    asyncio.run(body())
+
+
+# ---------------------------------------------------------------------------
+# loss limits: entries wait, exits keep watching
+# ---------------------------------------------------------------------------
+
+def test_loss_limit_holds_a_waiting_trigger_until_it_clears():
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal(100))
+        plan = spot_market_plan(entry_trigger=EntryTrigger(kind="price_below", price=95.0))
+        orch, c, store = make_desk(adapter, [record(plan)])
+        await orch.spawn_controller(c)
+        await ticks(orch, c, 1)
+        c.set_loss_halt("daily_pnl_floor")
+        adapter.set_mid(Decimal(90))
+        await ticks(orch, c, 3)
+        assert adapter.placed == [] and store["claims"] == [], "the trigger is not even claimed"
+        c.set_loss_halt("")
+        await ticks(orch, c, 2)
+        assert len(adapter.placed) == 1
+
+    asyncio.run(body())
+
+
+def test_loss_limit_pulls_a_resting_entry_and_keeps_the_exit_watch_on_what_filled():
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal(100), auto_fill_market=True)
+        plan = spot_market_plan(algo="limit", limit_price=99.0, exits=ExitPlan(tp_price=110.0, sl_price=90.0))
+        orch, c, store = make_desk(adapter, [record(plan)])
+        await orch.spawn_controller(c)
+        await ticks(orch, c, 2)
+        entry = adapter.placed[0]
+        adapter.fill_order(entry.id, amount=Decimal("0.4"), price=Decimal(99), partial=True)
+        c.set_loss_halt("max_drawdown")
+        await ticks(orch, c, 3)
+        assert entry.id in adapter.cancelled
+        adapter.set_mid(Decimal(89))
+        await ticks(orch, c, 3)
+        sells = [o for o in adapter.placed if o.side is TradeType.SELL]
+        assert sells and sells[0].amount_base == Decimal("0.4"), "the stop still sells what filled"
+
+    asyncio.run(body())
+
+
+def test_loss_limit_only_pauses_a_resting_entry_and_places_it_again():
+    """Turning a limit on, or one unreadable minute, must not destroy the plan."""
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal(100))
+        plan = spot_market_plan(algo="limit", limit_price=99.0, size_base=2.0)
+        orch, c, store = make_desk(adapter, [record(plan)])
+        await orch.spawn_controller(c)
+        await ticks(orch, c, 2)
+        first = adapter.placed[0]
+        adapter.fill_order(first.id, amount=Decimal("0.5"), price=Decimal(99), partial=True)
+        c.set_loss_halt("loss_limits_unreadable")
+        await ticks(orch, c, 2)
+        assert first.id in adapter.cancelled and store["finished"] == []
+        assert store["checkpoints"][plan.plan_id]["entry_started"] is False, "safe to resume after a restart"
+        c.set_loss_halt("")
+        await ticks(orch, c, 2)
+        assert [o.amount_base for o in adapter.placed] == [Decimal(2), Decimal("1.5")], "only the remainder"
+
+    asyncio.run(body())
+
+
+def test_loss_limit_keeps_retrying_a_cancel_that_failed():
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal(100), fail_on=[])
+        plan = spot_market_plan(algo="limit", limit_price=99.0)
+        orch, c, store = make_desk(adapter, [record(plan)])
+        await orch.spawn_controller(c)
+        await ticks(orch, c, 2)
+        entry, real = adapter.placed[0], adapter.cancel_order
+
+        async def refuse(_oid):
+            raise AdapterError("venue busy")
+
+        adapter.cancel_order = refuse
+        c.set_loss_halt("max_drawdown")
+        await ticks(orch, c, 3)
+        assert store["finished"] == [] and not adapter._orders[entry.id].state.is_terminal
+        adapter.cancel_order = real
+        await ticks(orch, c, 1)
+        assert entry.id in adapter.cancelled
+
+    asyncio.run(body())
+
+
+def test_loss_limit_never_holds_back_a_spot_sale():
+    async def body():
+        adapter = MockNadoAdapter(mid=Decimal(100))
+        orch, c, _ = make_desk(adapter, [record(spot_market_plan(side="sell"))])
+        await orch.spawn_controller(c)
+        c.set_loss_halt("max_drawdown")
+        await ticks(orch, c, 2)
+        assert [o.side for o in adapter.placed] == [TradeType.SELL]
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("held,placed", [("1", 1), ("0.5", 0), ("0", 0), ("-1", 0)])
+def test_loss_limit_lets_a_perp_order_close_a_position_but_not_flip_it(held, placed):
+    async def body():
+        plan = spot_market_plan(market="perp", side="sell", size_base=1.0)
+        adapter = MockNadoAdapter(mid=Decimal(100), venue_held={plan.venue_pair(): Decimal(held)})
+        reduce_flags, real = [], adapter.place_order
+
+        async def place(*args, **kw):
+            reduce_flags.append(args[6] if len(args) > 6 else kw.get("reduce_only"))
+            return await real(*args, **kw)
+
+        adapter.place_order = place
+        orch, c, _ = make_desk(adapter, [record(plan)])
+        await orch.spawn_controller(c)
+        c.set_loss_halt("max_drawdown")
+        await ticks(orch, c, 3)
+        assert reduce_flags == [True] * placed
+
+    asyncio.run(body())
+
+
+def test_loss_limit_stops_a_twap_before_its_next_slice(monkeypatch):
+    async def body():
+        from src.nadobro.engine.executors import twap_executor
+
+        clock = [1000.0]
+        monkeypatch.setattr(twap_executor.time, "time", lambda: clock[0])
+        adapter = MockNadoAdapter(mid=Decimal(100))
+        plan = spot_market_plan(algo="twap", size_base=None, size_quote=600.0,
+                                duration_minutes=5.0, interval_seconds=30.0)
+        orch, c, _ = make_desk(adapter, [record(plan)])
+        await orch.spawn_controller(c)
+        await ticks(orch, c, 2)
+        before = len(adapter.placed)
+        clock[0] += 95
+        c.set_loss_halt("daily_pnl_floor")
+        await ticks(orch, c, 2)
+        assert before >= 1 and len(adapter.placed) == before
+        assert "entry_halted" in kinds(c)
 
     asyncio.run(body())

@@ -68,6 +68,8 @@ class TWAPExecutorConfig:
     # Set when the size was given in coins: the slices are then shares of it, and
     # the price decides only what they cost.
     total_amount_base: Optional[Decimal] = None
+    # Slices that close an existing position: the venue then refuses to flip it.
+    reduce_only: bool = False
 
     def __post_init__(self) -> None:
         self.total_amount_quote = _dec(self.total_amount_quote)
@@ -193,7 +195,8 @@ class TWAPExecutor(Executor):
                 lambda: self.adapter.place_order(
                     self.trading_pair, self.config.side,
                     OrderType.LIMIT_MAKER if self.is_maker else OrderType.MARKET,
-                    base, px if self.is_maker else None, self.config.leverage, False,
+                    base, px if self.is_maker else None, self.config.leverage,
+                    self.config.reduce_only,
                 ),
                 label="twap_maker" if self.is_maker else "twap_taker",
             )

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Deque, Dict, Lis
 from src.nadobro.engine.adapter.base import AdapterThrottled, track_inflight
 from src.nadobro.engine.executor_base import Executor, ExecutorFailed, TradeRecorder
 from src.nadobro.engine.risk import ExecutorRequest, RiskEngine
-from src.nadobro.engine.types import CloseType, OrderType, RiskState
+from src.nadobro.engine.types import CloseType, OrderType, PositionAction, RiskState
 from src.nadobro.utils.env import env_int
 
 if TYPE_CHECKING:
@@ -289,6 +289,13 @@ class ExecutorOrchestrator:
             ok, reason = self.risk.pre_executor_check(
                 executor.controller_id, request, state
             )
+            if ok and request.position_action is PositionAction.OPEN:
+                # Backstop behind the controllers' own reduce-only mode: an order
+                # DECLARED as opening never spawns while a loss limit is hit.
+                # Undeclared requests are left to the controller — several carry
+                # a reducing quote without saying so, and a loss limit must never
+                # refuse an exit.
+                ok, reason = self.risk.loss_check(state)
             if not ok:
                 self._last_spawn_reason[executor.controller_id] = f"risk:{reason}"
                 self._emit(
@@ -585,20 +592,34 @@ class ExecutorOrchestrator:
         controller = self._controllers.get(controller_id)
         if controller is None or not controller.is_active:
             return
+        newly_halted = False
+        if self.risk is not None:
+            if self.risk.is_killed():
+                _, reason = self.risk.pre_tick_check(controller_id, RiskState())
+                self._emit(ExecutorEvent(kind="controller_skipped", controller_id=controller_id, reason=reason))
+                return
+            # LOSS-LIMIT-REDUCE-ONLY: a hit loss limit must stop the digging, not
+            # the exits. Skipping the tick froze both — a held position lost its
+            # trailing stop and close legs at the exact moment they mattered, while
+            # opening orders already resting on the venue stayed there and could
+            # still fill. The controller is ticked in reduce-only mode instead.
+            ok, reason = self.risk.pre_tick_check(controller_id, self._state_for(controller_id))
+            newly_halted = not ok and not controller.loss_halt
+            controller.set_loss_halt("" if ok else str(reason or "loss_limit"))
+            if not ok:
+                self._emit(ExecutorEvent(
+                    kind="controller_reduce_only", controller_id=controller_id, reason=reason,
+                ))
         # BUG-TICK-1: honor an active transient-failure backoff window so we
         # don't hammer a saturated/rate-limited venue on every scheduled tick.
+        # The tick a loss limit is hit goes through: it takes entries off the book.
         backoff_until = self._controller_backoff_until.get(controller_id, 0.0)
-        if backoff_until and time.time() < backoff_until:
+        if backoff_until and time.time() < backoff_until and not newly_halted:
             self._emit(ExecutorEvent(
                 kind="controller_skipped", controller_id=controller_id,
                 reason="transient_backoff",
             ))
             return
-        if self.risk is not None:
-            ok, reason = self.risk.pre_tick_check(controller_id, self._state_for(controller_id))
-            if not ok:
-                self._emit(ExecutorEvent(kind="controller_skipped", controller_id=controller_id, reason=reason))
-                return
         # Executors already terminated BEFORE this tick: the controller gets this
         # tick to read them (fills, anchors, counts); after it they are prunable.
         terminated_before = {e.id for e in self.list(controller_id) if e.is_terminated}

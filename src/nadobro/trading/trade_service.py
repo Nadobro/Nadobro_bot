@@ -1008,6 +1008,38 @@ def validate_trade(
     return True, ""
 
 
+def _loss_limit_gate(
+    telegram_id: int, network: str, *, product: str, is_buy: bool, size: float,
+    reduce_only: bool = False,
+) -> tuple[str | None, bool]:
+    """``(why the loss limits refuse this perp order or None, reduce_only to send)``.
+
+    Only orders that ADD exposure are refused. A plain order no larger than an
+    opposite position closes it, so it passes — as reduce-only, because by the time
+    it fills the position may be gone and it would open a new one. The position is
+    read only once a limit has actually been hit."""
+    if reduce_only:
+        return None, True
+    from src.nadobro.trading.loss_limits import opening_block
+
+    refusal = opening_block(telegram_id, network)
+    if not refusal:
+        return None, False
+    try:
+        client = get_user_readonly_client(telegram_id, network=network)
+        pid = get_product_id(product, network=network, client=client)
+        held = sum(
+            float(p.get("signed_amount") or 0)
+            for p in (client.get_all_positions() if client else []) or []
+            if pid is not None and int(p.get("product_id") or 0) == int(pid)
+        )
+    except Exception:  # noqa: BLE001 - position unknown: refuse; the Close button is reduce-only
+        logger.warning("loss-limit position check failed user=%s", telegram_id, exc_info=True)
+        return refusal, False
+    closes = (held < 0 if is_buy else held > 0) and abs(float(size)) <= abs(held) * (1 + 1e-9)
+    return (None, True) if closes else (refusal, False)
+
+
 @_makes_the_account_old
 def execute_market_order(
     telegram_id: int,
@@ -1043,6 +1075,13 @@ def execute_market_order(
     )
     if not valid:
         return {"success": False, "error": msg}
+
+    refusal, reduce_only = _loss_limit_gate(
+        telegram_id, selected_network, product=product, is_buy=bool(is_long), size=size,
+        reduce_only=bool(reduce_only),
+    )
+    if refusal:
+        return {"success": False, "error": refusal}
 
     user = get_user(telegram_id)
     selected_network = str(network or (user.network_mode.value if user else "mainnet"))
@@ -1490,6 +1529,12 @@ def execute_spot_market_order(
     spot_symbol = str(spot_symbol or spot_meta.get("symbol") or display_asset).upper()
     if size <= 0:
         return {"success": False, "error": "Spot size must be positive."}
+    if is_buy:
+        from src.nadobro.trading.loss_limits import opening_block
+
+        refusal = opening_block(telegram_id, selected_network)
+        if refusal:
+            return {"success": False, "error": refusal}
 
     wallet_ok, wallet_msg = ensure_active_wallet_ready(telegram_id)
     if not wallet_ok:
@@ -1774,6 +1819,13 @@ def execute_spot_limit_order(
     if not valid:
         return {"success": False, "error": msg}
 
+    if is_buy:
+        from src.nadobro.trading.loss_limits import opening_block
+
+        refusal = opening_block(telegram_id, selected_network)
+        if refusal:
+            return {"success": False, "error": refusal}
+
     client = get_user_nado_client(telegram_id, network=selected_network)
     if not client:
         return {"success": False, "error": "Wallet not initialized or key migration required. Check Wallet settings."}
@@ -2003,6 +2055,13 @@ def execute_limit_order(
     )
     if not valid:
         return {"success": False, "error": msg}
+
+    refusal, reduce_only = _loss_limit_gate(
+        telegram_id, selected_network, product=product, is_buy=bool(is_long), size=size,
+        reduce_only=bool(reduce_only),
+    )
+    if refusal:
+        return {"success": False, "error": refusal}
 
     network = selected_network
     product_id = get_product_id(product, network=network)

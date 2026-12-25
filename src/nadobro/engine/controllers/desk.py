@@ -182,6 +182,8 @@ class _PlanRun:
     notified: set = dc_field(default_factory=set)
     cancelled: bool = False              # by the user; only its orders are still handled
     dirty: bool = True                   # needs checkpoint
+    halted: bool = False                 # entry suspended by a loss limit
+    reduces: bool = False                # entry closes a position: sent reduce-only
 
     def executor_totals(self, orch) -> tuple[Decimal, Decimal, Decimal]:
         """prior + current entry executor fills = (base, quote, fees)."""
@@ -336,6 +338,62 @@ class DeskController(Controller):
             return mid
         return None
 
+    async def _entries_allowed(self, run: _PlanRun) -> bool:
+        """May this plan's entry leg trade now? (exits never ask) While a loss limit
+        is hit only an entry that shrinks what the account holds may."""
+        if self.loss_halt and not await self._entry_reduces(run):
+            return False
+        return await self._market_open(run.plan)
+
+    async def _entry_reduces(self, run: _PlanRun) -> bool:
+        """Selling spot, or a perp order no larger than the opposite position. The
+        perp case is then sent reduce-only, so it cannot flip the position."""
+        plan = run.plan
+        if plan.market == "spot":
+            return plan.side == "sell"
+        if run.reduces:
+            return True
+        mid = await self._mid(plan.venue_pair())
+        if mid is None:
+            return False
+        try:
+            held = await self.adapter.held_base(plan.venue_pair())
+        except Exception:  # noqa: BLE001 - position unknown: hold, the Close button still works
+            logger.warning("desk[%s]: position read failed", self.user_id, exc_info=True)
+            return False
+        left = (
+            _dec(plan.size_base) - run.prior_base if plan.size_base
+            else (_dec(plan.size_quote or 0) - run.prior_quote) / mid
+        )
+        if held is None or held == 0 or (held > 0) == (plan.side == "buy") or left > abs(held):
+            return False
+        run.reduces = True
+        return True
+
+    async def _halt_entry(self, run: _PlanRun, ex: Any) -> None:
+        """Take an entry off the venue, keep its fills, and wait. Repeated until the
+        cancel is confirmed: until then the order is live and must stay ours."""
+        if not await self._pull(ex):
+            self._unsettled(run)
+            return
+        run.unsettled_since = 0.0
+        self._absorb_entry(run, ex)
+        if run.unread > 0:
+            await self._cut_entry(run, FILLS_UNREAD, "entry_unread")
+            return
+        if run.prior_base > 0 and run.plan.exits and not run.plan.exits.is_empty():
+            # Part of it filled: its stop matters now, the remainder does not.
+            run.entry_done = True
+            run.dirty = True
+            await self._entry_finished(run)
+            return
+        # Nothing is on the venue: a restart may simply place the remainder.
+        run.entry_started = run.plan.algo == "twap"
+        run.phase = PH_SUSPENDED
+        run.halted = True
+        run.dirty = True
+        self._emit("entry_halted", run.plan, reason="loss limit")
+
     async def _market_open(self, plan: ExecutionPlan) -> bool:
         if plan.market != "spot" or not callable(self._spot_open):
             return True
@@ -424,10 +482,18 @@ class DeskController(Controller):
         self._mid_cache.clear()
         await self._reconcile()
 
-        # Drive every owned executor first (slices, closes), then read states.
+        # Drive every owned executor first (slices, closes), then read states. While a
+        # loss limit is hit a TWAP entry is not driven: its next slice would open.
+        held_back = {
+            run.entry_exec_id for run in self._runs.values()
+            if self.loss_halt and run.plan.algo == "twap" and not run.reduces
+        }
+        closing_entries = {run.entry_exec_id for run in self._runs.values() if run.reduces}
         for ex in self.my_executors(active_only=True):
+            if ex.id in held_back:
+                continue
             action = getattr(getattr(ex, "config", None), "position_action", None)
-            token = DESK_EXIT.set(action is PositionAction.CLOSE)
+            token = DESK_EXIT.set(action is PositionAction.CLOSE and ex.id not in closing_entries)
             try:
                 await self.orchestrator.tick(ex.id)
             finally:
@@ -651,8 +717,8 @@ class DeskController(Controller):
 
     async def _tick_waiting(self, run: _PlanRun) -> None:
         plan = run.plan
-        if not await self._market_open(plan):
-            return  # hold fire while the (stock-token) market is closed
+        if not await self._entries_allowed(run):
+            return  # hold fire: (stock-token) market closed, or a loss limit is hit
         mid = await self._mid(plan.venue_pair())
         if mid is None:
             return
@@ -709,7 +775,12 @@ class DeskController(Controller):
         else:
             remaining_quote = run.target_quote - run.prior_quote - run.unread
             left = remaining_quote / run.target_quote if run.target_quote > 0 else Decimal(0)
-        if remaining_quote <= 0:
+        # A remainder under the venue minimum cannot be placed at its own size.
+        too_small = (
+            plan.algo != "twap" and run.prior_base > 0
+            and remaining_quote < _dec(self.adapter.min_notional(product) or 0)
+        )
+        if remaining_quote <= 0 or too_small:
             run.entry_done = True
             await self._entry_finished(run)
             return
@@ -737,13 +808,13 @@ class DeskController(Controller):
             twap_cfg = TWAPExecutorConfig(
                 product, side, remaining_quote, total_secs, interval,
                 mode="MAKER" if plan.exec_mode == "maker" else "TAKER",
-                leverage=leverage, total_amount_base=remaining_base,
+                leverage=leverage, total_amount_base=remaining_base, reduce_only=run.reduces,
             )
             ex: Any = TWAPExecutor(twap_cfg, user_id=self.user_id, controller_id=self.id,
                                    adapter=self.adapter, inventory=self.inventory)
         else:
             amount_base = (
-                _dec(plan.size_base) if plan.size_base
+                remaining_base if remaining_base is not None
                 else remaining_quote / (_dec(plan.limit_price) if (plan.algo == "limit" and plan.limit_price) else mid)
             )
             order_cfg = OrderExecutorConfig(
@@ -751,7 +822,7 @@ class DeskController(Controller):
                 ExecutionStrategy.LIMIT if plan.algo == "limit" else ExecutionStrategy.MARKET,
                 price=_dec(plan.limit_price) if plan.algo == "limit" else None,
                 leverage=leverage,
-                position_action=PositionAction.OPEN,
+                position_action=PositionAction.CLOSE if run.reduces else PositionAction.OPEN,
             )
             ex = OrderExecutor(order_cfg, user_id=self.user_id, controller_id=self.id,
                                adapter=self.adapter, inventory=self.inventory)
@@ -819,8 +890,9 @@ class DeskController(Controller):
                 await self._cut_entry(run, SEND_CUT)
                 return
             # recovered remainder (or spawn pending): need a mid to size it
-            if not await self._market_open(plan):
+            if not await self._entries_allowed(run):
                 run.phase = PH_SUSPENDED
+                run.halted = bool(self.loss_halt)
                 run.dirty = True
                 return
             mid = await self._mid(plan.venue_pair())
@@ -834,6 +906,16 @@ class DeskController(Controller):
             run.entry_exec_id = None
             return
 
+        # A loss limit was hit: whatever could still open exposure comes off the venue
+        # and waits. A perp order that turns out to close a position comes off too and
+        # goes straight back as reduce-only. (A market entry has already filled.)
+        live = not ex.is_terminated or bool(_live_orders(ex))
+        if self.loss_halt and live and plan.algo != "market":
+            was_reducing = run.reduces
+            if not await self._entry_reduces(run) or (run.reduces and not was_reducing):
+                await self._halt_entry(run, ex)
+                return
+
         # Spot market closed mid-run: suspend (cancel resting, keep fills).
         if run.suspending or (
             not ex.is_terminated and plan.algo == "twap" and not await self._market_open(plan)
@@ -846,6 +928,7 @@ class DeskController(Controller):
             run.unsettled_since = 0.0
             self._absorb_entry(run, ex)
             run.phase = PH_SUSPENDED
+            run.halted = False
             run.dirty = True
             self._emit("entry_suspended", plan, reason="market closed")
             return
@@ -905,10 +988,16 @@ class DeskController(Controller):
                            filled_base=str(base), filled_quote=str(quote))
 
     async def _tick_suspended(self, run: _PlanRun) -> None:
-        if await self._market_open(run.plan):
+        if run.deadline_ts and time.time() > run.deadline_ts:
+            run.entry_done = True             # a limit entry that expired while waiting
+            run.dirty = True
+            await self._entry_finished(run)
+            return
+        if await self._entries_allowed(run):
             run.phase = PH_ENTRY
             run.dirty = True
-            self._emit("entry_resumed", run.plan)
+            self._emit("entry_unhalted" if run.halted else "entry_resumed", run.plan)
+            run.halted = False
 
     async def _entry_finished(self, run: _PlanRun) -> None:
         plan = run.plan
@@ -919,7 +1008,10 @@ class DeskController(Controller):
             await self._complete(run)    # its close went through before a rebuild
             return
         if base <= 0:
-            await self._fail(run, "entry leg filled nothing")
+            await self._fail(run, (
+                "a loss limit held the entry until it expired"
+                if self.loss_halt else "entry leg filled nothing"
+            ))
             return
 
         if plan.exits and not plan.exits.is_empty():

@@ -174,7 +174,8 @@ def test_risk_pretick_block_skips_quoting():
         _, c = _mm(adapter, InventoryRepository(), dict(BASE), orch=orch)
         await orch.spawn_controller(c)
         await orch.tick_controller(c.id)
-        assert any(ev.kind == "controller_skipped" for ev in orch.event_log)
+        # Not skipped: still ticked, so exits would run — but it opens nothing.
+        assert any(ev.kind == "controller_reduce_only" for ev in orch.event_log)
         assert orch.list(c.id, active_only=True) == []
 
     asyncio.run(body())
