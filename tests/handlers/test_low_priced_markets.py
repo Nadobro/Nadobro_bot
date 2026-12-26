@@ -3,14 +3,12 @@
 Prices at or above $1 keep the text they had; dollar amounts stay at cents."""
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace as NS
 
 import pytest
 
 from tests.handlers.test_preview_network_binding import h, messages  # noqa: F401 - installs the stubs
-from tests.handlers.md2 import find_problems
-from src.nadobro.handlers import formatters, history_view, keyboards
+from src.nadobro.handlers import history_view
 from src.nadobro.utils import visual
 
 
@@ -39,33 +37,21 @@ def test_the_trades_of_a_run_show_the_real_prices():
 
 
 ALERTS = [
-    ("above", 0.0145, "$0.0145"), ("below", 1.2345, "$1.2345"), ("above", 95000, "$95,000.00"),
-    ("funding_above", 0.01, "0.0100%"), ("pnl_below", -50, "$-50.00"),
+    ("above", 0.0145, "$0.0145"), ("below", 1.2345, "$1.2345"), ("above", 95000, "$95,000"),
+    ("funding_above", 0.01, "0.0100%"), ("pnl_below", -50, "−$50"),
 ]
 
 
 @pytest.mark.parametrize("condition,target,shown", ALERTS)
-def test_an_alert_is_listed_with_the_level_it_fires_at(condition, target, shown):
-    alert = {"id": 7, "product": "KBONK", "condition": condition, "target": target, "network": "mainnet"}
-    text = formatters.fmt_alerts([alert])
-    assert not find_problems(text) and f"Target: *{shown}*" in text.replace("\\", "")
-    assert keyboards.alert_delete_kb([alert]).inline_keyboard[0][0].text == f"🗑 #7 KBONK {condition} {shown}"
+def test_an_alert_names_the_level_it_fires_at_on_every_screen(condition, target, shown):
+    from src.nadobro.screens import alerts
 
-
-@pytest.mark.parametrize("condition,target,shown", ALERTS)
-def test_the_alert_confirmation_and_notification_name_the_same_level(h, monkeypatch, condition, target, shown):  # noqa: F811
-    from src.nadobro.runtime.scheduler import _format_alert_metric_value
-
-    monkeypatch.setattr(messages, "create_alert", lambda *_a: {"success": True, "product": "KBONK"})
-
-    async def go():
-        await h.tap(f"alert:cond:KBONK:{condition}")
-        await h.say(str(target))
-
-    asyncio.run(go())
-    assert h.screen.texts()[-1].replace("\\", "").endswith(shown)
-    if condition in ("above", "below"):
-        assert _format_alert_metric_value(condition, target) == shown
+    alert = alerts.PriceAlert("KBONK", condition, target, 7)
+    listed = alerts.alerts([alert], network="mainnet")
+    assert listed.plain.split("\n")[2].endswith(f"  {shown}")
+    assert listed.keyboard.inline_keyboard[0][0].text.endswith(f" {shown}")
+    assert alerts.alert_set(alert, network="mainnet", now=None).plain.split("\n")[2].endswith(f"  {shown}")
+    assert alerts.reached(alert, network="mainnet", now=target).plain.split("\n")[0].endswith(f" {shown}")
 
 
 def test_what_the_ai_and_the_brief_are_told_keeps_the_real_price():

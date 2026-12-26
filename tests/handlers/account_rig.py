@@ -133,7 +133,7 @@ class World:
         mp.setattr(desk_store, "list_active_plans", lambda _uid, network: list(self.plans))
         mp.setattr(stop_loss_service, "list_active_stop_loss_rules", self._stops)
         mp.setattr(copy_service, "get_user_copies", lambda _uid, network=None: list(self.copies))
-        swap(mp, alert_service, "get_user_alerts", lambda _uid: list(self.alerts))
+        swap(mp, alert_service, "get_user_alerts", lambda *_a, **_k: list(self.alerts))
         swap(mp, nado_sync, "get_cached_snapshot", lambda _uid, network=None: self.snapshot)
         swap(mp, nado_sync, "sync_user", self._sync)
         mp.setattr(nado_client, "get_or_create_readonly_client", self._client)

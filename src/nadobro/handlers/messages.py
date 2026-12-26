@@ -1,5 +1,4 @@
 import logging
-import math
 import re
 import time
 import asyncio
@@ -9,17 +8,16 @@ from telegram.ext import CallbackContext
 from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language, resolve_reply_button_text
 from src.nadobro.users.user_service import get_or_create_user, get_user
-from src.nadobro.notify.alert_service import create_alert
 from src.nadobro.llm.conversation_intent import classify_conversation_intent
 from src.nadobro.llm.trading_bro_service import answer_mode_for_text, stream_trading_bro_answer
 from src.nadobro.users.settings_service import update_user_settings
 from src.nadobro.config import DUAL_MODE_CARD_FLOW
 from src.nadobro.handlers.formatters import (
-    alert_target_text, escape_md, format_ai_response, fmt_alert_menu_intro, fmt_bro_answer_card,
+    escape_md, format_ai_response, chat_draft_text, chat_reply_parts,
     fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import (
-    persistent_menu_kb, REPLY_BUTTON_MAP, alerts_kb, bro_answer_kb, referral_kb,
+    persistent_menu_kb, REPLY_BUTTON_MAP, referral_kb,
 )
 from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.taps.portfolio import open_close_all, open_portfolio
@@ -86,7 +84,7 @@ from src.nadobro.handlers.intent_handlers import (
     handle_position_management_intent,
     handle_trade_intent_message,
 )
-from src.nadobro.handlers.intent_parser import parse_interaction_intent, parse_position_management_intent
+from src.nadobro.handlers.intent_parser import parse_interaction_intent
 from src.nadobro.core.async_utils import run_blocking, run_blocking_db
 from src.nadobro.core.perf import timed_metric, log_slow, increment_counter
 
@@ -94,6 +92,7 @@ logger = logging.getLogger(__name__)
 
 STREAM_DRAFT_MIN_CHARS = 24
 STREAM_DRAFT_MIN_SECONDS = 0.35
+_CHAT_ACCOUNT_SECONDS = 2.5
 
 
 def is_trade_card_mode_enabled() -> bool:
@@ -181,9 +180,6 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_pending_question(update, context, telegram_id, text):
         return
 
-    if await _handle_pending_alert(update, context, telegram_id, text):
-        return
-
     if await _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
         return
 
@@ -213,6 +209,12 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if is_brief_request(text):
         from src.nadobro.handlers.brief_commands import _send_brief
         await _send_brief(update, context)
+        return
+
+    # An order about alerts ("alert me when BTC hits 70k"). Before the trade parsers and
+    # the screens that open on a keyword: "my btc pnl above 50" opened Portfolio.
+    from src.nadobro.handlers.taps import alerts as alert_taps
+    if await alert_taps.said(Tap(telegram_id, context, "alerts", message=update.message), text):
         return
 
     conversation_intent = classify_conversation_intent(text)
@@ -255,10 +257,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if not allowed:
         wait = max(1, int(retry_after + 0.5))
         await _reply_loc(
-            update.message,
-            "⏳ Easy bro, you're firing faster than I can think. "
-            f"Give me ~{wait}s and hit me again.",
-        )
+            update.message, "Too many messages at once. Send that again in {wait}s.", wait=wait)
         return
 
     if await _handle_managed_agent_message(update, context, telegram_id, username, text):
@@ -304,10 +303,15 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         await open_portfolio(update, context, telegram_id)
         return
 
+    if callback_data == "alert:menu":
+        from src.nadobro.handlers.taps import alerts as alert_taps
+
+        await alert_taps.show_list(Tap(telegram_id, context, "alerts", message=update.message))
+        return
+
     if is_trade_card_mode_enabled() and callback_data in (
         "points:view",
         "refer:view",
-        "alert:menu",
     ):
         await run_blocking_db(clear_pending_user_state, context, telegram_id)
         await open_home_card_view_from_message(update, context, telegram_id, callback_data)
@@ -373,14 +377,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
             )
         return
 
-    if callback_data == "alert:menu":
-        await _reply_loc(update.message, 
-            fmt_alert_menu_intro(),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(alerts_kb(), lang),
-        )
-        return
-
     await _reply_loc(update.message, 
         localize_text("Use the menu for your next action\\.", lang),
         parse_mode=ParseMode.MARKDOWN_V2,
@@ -408,127 +404,6 @@ def _should_update_streaming_draft(text: str, last_len: int, last_ts: float, now
         return False
     # Prefer word-like updates so the draft feels like it is typing, not dumping paragraphs.
     return text[-1].isspace() or text[-1] in ".,;:!?)]}\n"
-
-
-# Digits with an optional decimal point and exponent; commas only as exact thousands
-# groups, so a decimal comma ("0,0215") is asked for again and never misread.
-_TYPED_AMOUNT = re.compile(r"(?:\d+|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?(?:e[+-]?\d{1,2})?|\.\d+", re.IGNORECASE)
-
-
-def _alert_target(text: str, condition: str) -> float | None:
-    """The alert level in ``text``, or None when it is not clearly one number.
-
-    A price or PnL may carry ``$``, a funding rate ``%``. A price must be above 0."""
-    raw = "".join(text.split()) if re.fullmatch(r"\s*[-+$\s]*\S+\s*%?\s*", text) else ""
-    funding = condition.startswith("funding")
-    sign, body = re.fullmatch(r"([-+]?\$?[-+]?)(.*)", raw).groups()
-    if funding:
-        body = body.removesuffix("%")
-    if (funding and "$" in sign) or len(sign.replace("$", "")) > 1 or not _TYPED_AMOUNT.fullmatch(body):
-        return None
-    value = float(body.replace(",", "")) * (-1.0 if "-" in sign else 1.0)
-    if not math.isfinite(value) or (value <= 0 and condition in ("above", "below")):
-        return None
-    return value
-
-
-async def _handle_pending_alert(update, context, telegram_id, text):
-    pending = context.user_data.get("pending_alert")
-    if not pending:
-        return False
-
-    product = pending["product"]
-    pre_selected_condition = pending.get("condition")
-    valid_conditions = ("above", "below", "funding_above", "funding_below", "pnl_above", "pnl_below")
-    words = text.lower().split(maxsplit=1) or [""]
-
-    if words[0] not in valid_conditions and await run_blocking(_is_chat_command, text, "mainnet"):
-        context.user_data.pop("pending_alert", None)
-        return False
-
-    # The prompt stays armed until an alert exists: one typo used to end it, and the
-    # corrected price then created nothing (ui-alert-typo-drops-pending).
-    if pre_selected_condition:
-        # Condition was picked via button — user only enters target value
-        condition = pre_selected_condition
-        target = _alert_target(text, condition)
-        if target is None:
-            await _reply_loc(update.message,
-                "⚠️ Invalid value\\. Please enter a number\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return True
-    else:
-        # Legacy flow: user types "above 100000"
-        condition = words[0]
-        target = _alert_target(words[1], condition) if len(words) == 2 else None
-        if condition not in valid_conditions or target is None:
-            await _reply_loc(update.message,
-                "⚠️ Invalid format\\. Use: `above 100000` or `below 90000`",
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            return True
-
-    # Defensive wrap: an unhandled exception here was the root cause of the
-    # "I can't create alerts" bug — any DB failure crashed the handler with
-    # no user-visible reply. (Audit 2026-05.)
-    try:
-        result = await run_blocking(create_alert, telegram_id, product, condition, target)
-    except Exception:
-        logger.exception(
-            "alert create failed user=%s product=%s condition=%s",
-            telegram_id, product, condition,
-        )
-        await _reply_loc(update.message,
-            "❌ Could not create alert\\. Please try again in a moment\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-        return True
-    if result["success"]:
-        context.user_data.pop("pending_alert", None)
-        target_str = alert_target_text(condition, target)
-        await _reply_loc(update.message, 
-            f"✅ Alert set\\!\n"
-            f"{escape_md(result['product'])} {escape_md(condition)} "
-            f"{escape_md(target_str)}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-    else:
-        await _reply_loc(update.message, 
-            f"❌ {escape_md(result['error'])}",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=persistent_menu_kb(),
-        )
-    return True
-
-
-def _is_chat_command(text: str, network: str) -> bool:
-    """Is this a request to the bot, not a failed attempt at the number asked for?
-
-    Deliberately narrow: whatever is not recognised is asked for again. Nothing
-    that starts like a number passes, and neither does "sl 1.5", which the chat
-    would apply to a live position without a confirmation. A desk order counts when
-    it names a product and a size; the desk shows its own confirm card. Sync, and it
-    may load the product catalog: call it via run_blocking."""
-    words = text.split()
-    if not words or not words[0][0].isalpha():
-        return False
-    if not any(ch.isdigit() for ch in text):
-        return len(words) >= 2 or text.lower() == "stop"
-    managed = parse_position_management_intent(text, network=network)
-    if managed:
-        return managed.get("action") in ("close_all", "limit_close", "close_market", "close_unclear")
-    if parse_interaction_intent(text, network=network):
-        return True
-    from src.nadobro.trading import desk_parser, desk_plans
-
-    if not desk_parser.looks_like_desk_text(text):
-        return False
-    perps, spots = desk_plans.resolve_catalogs(network)
-    order = desk_parser.parse_desk_intent(text, perp_symbols=perps, spot_symbols=spots, allow_llm=False)
-    return order.plan is not None and not order.clarify
 
 
 async def _handle_pending_strategy_input(update, context, telegram_id, text):
@@ -715,6 +590,23 @@ async def _handle_pending_question(update, context, telegram_id, text):
     return True
 
 
+async def _account_for_chat(telegram_id: int) -> str:
+    """What the chat is told about this trader. It never holds an answer up for long."""
+    from src.nadobro.handlers.chat_context import account_for_chat
+
+    try:
+        return await asyncio.wait_for(account_for_chat(telegram_id), _CHAT_ACCOUNT_SECONDS)
+    except Exception:  # policy: degrade-ok(the chat says it cannot see the account)
+        logger.info("chat: no account summary for user %s in time", telegram_id)
+        return ""
+
+
+async def _send_chat_answer(message, answer: str) -> None:
+    """The answer as it is: no title, no buttons. A long one goes out in several messages."""
+    for part in chat_reply_parts(answer):
+        await _reply_loc(message, part, parse_mode=ParseMode.MARKDOWN_V2)
+
+
 async def _handle_nado_question(update, context, question):
     import random
     chat_id = update.effective_chat.id
@@ -722,7 +614,6 @@ async def _handle_nado_question(update, context, question):
     telegram_id = update.effective_user.id
     user = update.effective_user
     user_name = user.first_name or user.username or "trader"
-    answer_mode = answer_mode_for_text(question)
 
     try:
         await update.message.chat.send_action(ChatAction.TYPING)
@@ -739,18 +630,10 @@ async def _handle_nado_question(update, context, question):
 
     try:
         typing_task = asyncio.create_task(_typing_heartbeat(update.message.chat, stop_typing))
-        try:
-            # Show immediate visual feedback while retrieval/LLM warm-up happens.
-            await context.bot.send_message_draft(
-                chat_id=chat_id,
-                draft_id=draft_id,
-                text=localize_text("🧠 Trading Bro\n\nThinking..."),
-            )
-            last_draft_ts = time.time()
-        except Exception:
-            draft_ok = False
+        account = await _account_for_chat(telegram_id)
 
-        async for chunk in stream_trading_bro_answer(question, telegram_id=telegram_id, user_name=user_name):
+        async for chunk in stream_trading_bro_answer(
+                question, telegram_id=telegram_id, user_name=user_name, account=account):
             full_text += chunk
             now_ts = time.time()
             if draft_ok and _should_update_streaming_draft(full_text, last_draft_len, last_draft_ts, now_ts):
@@ -758,7 +641,7 @@ async def _handle_nado_question(update, context, question):
                     await context.bot.send_message_draft(
                         chat_id=chat_id,
                         draft_id=draft_id,
-                        text=f"🧠 Trading Bro\n\n{full_text}",
+                        text=chat_draft_text(full_text),
                     )
                     last_draft_len = len(full_text)
                     last_draft_ts = now_ts
@@ -766,38 +649,18 @@ async def _handle_nado_question(update, context, question):
                     draft_ok = False
 
         if full_text.strip():
-            await _reply_loc(update.message,
-                fmt_bro_answer_card(full_text, mode=answer_mode),
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=bro_answer_kb(answer_mode),
-            )
+            await _send_chat_answer(update.message, full_text)
         else:
-            await _reply_loc(update.message,
-                "⚠️ I couldn't generate an answer\\. Please try again\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
-                ]),
-            )
+            await _reply_loc(update.message, "No answer came back. Send it again.")
     except Exception as e:
         logger.error(f"Nado Q&A error: {e}", exc_info=True)
         if full_text.strip():
             try:
-                await _reply_loc(update.message,
-                    fmt_bro_answer_card(full_text, mode=answer_mode),
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                    reply_markup=bro_answer_kb(answer_mode),
-                )
+                await _send_chat_answer(update.message, full_text)
                 return
             except Exception:
                 pass
-        await _reply_loc(update.message, 
-            "⚠️ Something went wrong answering your question\\. Please try again\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🏠 Home", callback_data="nav:main")],
-            ]),
-        )
+        await _reply_loc(update.message, "That did not go through. Send it again.")
     finally:
         stop_typing.set()
         if typing_task:
@@ -816,11 +679,13 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
     typing_task = None
     try:
         typing_task = asyncio.create_task(_typing_heartbeat(update.message.chat, stop_typing))
+        account = await _account_for_chat(telegram_id)
         with timed_metric("managed_agent.turn"):
             result = await handle_managed_agent_turn(
                 telegram_id=telegram_id,
                 text=text,
                 username=username,
+                account=account,
             )
     finally:
         stop_typing.set()
@@ -846,11 +711,9 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
             "▶ Open start card", callback_data=f"strategy:{card}")]])
     raw = (result.get("response") or "").strip() or "Done."
     if route == "analysis":
-        answer_mode = str(result.get("mode") or answer_mode_for_text(text))
-        formatted = fmt_bro_answer_card(raw, mode=answer_mode)
-        reply_markup = bro_answer_kb(answer_mode)
-    else:
-        formatted = format_ai_response(raw)
+        await _send_chat_answer(update.message, raw)
+        return True
+    formatted = format_ai_response(raw)
     try:
         await _reply_loc(
             update.message,
@@ -859,7 +722,7 @@ async def _handle_managed_agent_message(update, context, telegram_id, username, 
             reply_markup=reply_markup,
         )
     except Exception:
-        await _reply_loc(update.message, escape_md(raw), reply_markup=reply_markup)
+        await _reply_loc(update.message, raw, reply_markup=reply_markup)
     return True
 
 

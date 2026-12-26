@@ -326,7 +326,6 @@ WORDS: dict[str, dict[str, str]] = {
         "ru": "Каждый ордер  {amount}, около {rounds} кругов",
         "ko": "주문 하나  {amount}, 약 {rounds}회 반복",
     },
-    "**Which coin?**": {"zh": "**哪种币？**", "fr": "**Quelle crypto ?**", "ar": "**أي عملة؟**", "ru": "**Какая монета?**", "ko": "**어떤 코인으로 할까요?**"},
     "Sells  nothing": {"zh": "卖出  无", "fr": "Vend  rien", "ar": "يبيع  لا شيء", "ru": "Ничего не продаст", "ko": "매도  없음"},
     "Each side  {side}, both need about {both}": {
         "zh": "每边  {side}，两边共需约 {both}",

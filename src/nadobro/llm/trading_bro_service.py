@@ -1,7 +1,6 @@
-"""Trading Bro answer orchestration.
+"""Which service answers a chat message: the Market Call desk or the general answer.
 
-This layer keeps broad educational/analysis chat separate from execution flows
-while reusing the existing OpenAI/Grok knowledge pipeline underneath.
+A chat message never executes anything here; orders are parsed before this is reached.
 """
 from __future__ import annotations
 
@@ -32,21 +31,10 @@ def answer_mode_for_text(text: str) -> str:
 
 
 def build_trading_bro_question(text: str, *, mode: str | None = None) -> str:
+    """The user's words with a guess at what kind of message it is. The voice itself is
+    in ``llm/voice.py``, and ``knowledge_service`` takes this frame apart again."""
     selected_mode = mode or answer_mode_for_text(text)
-    return (
-        "TRADING BRO ANSWER MODE\n"
-        f"Mode: {selected_mode}\n\n"
-        "Answer like a cool buddy who trades with the user, not a narrow product-support bot.\n"
-        "- Tone: relaxed, helpful, confident, and human. Warm bro energy, not forced degen slang.\n"
-        "- If the user is asking to learn/build/debug, do not execute trades or strategies.\n"
-        "- Give a clear answer first, then structured sections with practical steps.\n"
-        "- For strategy/build questions, cover architecture, logic, risk controls, execution, monitoring, and tests.\n"
-        "- Keep Telegram readability high: short headings, concise bullets, useful examples, no filler.\n"
-        "- Include sources only when live data, X/social context, quoted docs, or external facts were actually used.\n"
-        "- Whenever the question touches markets or trade ideas, close with one '🎯 Actionable Insight: …' line"
-        " — one concrete next step, or 'sit out' if there is no edge.\n\n"
-        f"User message:\n{text}"
-    )
+    return f"Mode: {selected_mode}\n\nUser message:\n{text}"
 
 
 async def stream_trading_bro_answer(
@@ -55,6 +43,7 @@ async def stream_trading_bro_answer(
     user_name: str | None = None,
     *,
     mode: str | None = None,
+    account: str = "",
 ) -> AsyncIterator[str]:
     if wants_market_call(text):
         from src.nadobro.llm.market_call_service import stream_market_call
@@ -63,7 +52,8 @@ async def stream_trading_bro_answer(
             yield chunk
         return
     framed = build_trading_bro_question(text, mode=mode)
-    async for chunk in stream_nado_answer(framed, telegram_id=telegram_id, user_name=user_name):
+    async for chunk in stream_nado_answer(
+            framed, telegram_id=telegram_id, user_name=user_name, account=account):
         yield chunk
 
 
@@ -73,6 +63,7 @@ async def answer_trading_bro_question(
     user_name: str | None = None,
     *,
     mode: str | None = None,
+    account: str = "",
 ) -> str:
     if wants_market_call(text):
         from src.nadobro.llm.market_call_service import stream_market_call
@@ -82,4 +73,5 @@ async def answer_trading_bro_question(
             chunks.append(chunk)
         return "".join(chunks)
     framed = build_trading_bro_question(text, mode=mode)
-    return await answer_nado_question(framed, telegram_id=telegram_id, user_name=user_name)
+    return await answer_nado_question(
+        framed, telegram_id=telegram_id, user_name=user_name, account=account)

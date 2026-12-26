@@ -42,7 +42,7 @@ def format_ai_response(text: str) -> str:
 # ── Telegram MarkdownV2 converter ────────────────────────────────────
 
 # Characters that Telegram requires escaped outside of formatting spans.
-_TG_SPECIAL = set(r'_[]()~`>#+-=|{}.!')
+_TG_SPECIAL = set(r'_*[]()~`>#+-=|{}.!')
 
 def _escape_tg(s: str) -> str:
     """Escape for MarkdownV2 but leave already-escaped chars alone."""
@@ -133,7 +133,7 @@ def _md_to_tg_md2(text: str) -> str:
             continue
 
         # Bullet point: - text  or • text
-        bullet_match = re.match(r'^(\s*)([-•])\s+(.+)$', line)
+        bullet_match = re.match(r'^(\s*)([-•*])\s+(.+)$', line)
         if bullet_match:
             indent = bullet_match.group(1)
             body = _escape_and_convert_inline(bullet_match.group(3))
@@ -160,6 +160,41 @@ def _md_to_tg_md2(text: str) -> str:
         out.append(_escape_and_convert_inline(line))
 
     return '\n'.join(out)
+
+
+CHAT_PART_CHARS = 3000     # of the model's own text; escaping makes it longer, Telegram takes 4096
+_STAT_TAG = re.compile(r"^\[MARKET STATS?\][ \t]*\n?", re.M)
+
+
+def _chat_text(answer: str) -> str:
+    """The model's answer without the tags that only the prompts use."""
+    return _STAT_TAG.sub("", answer or "").strip()
+
+
+def chat_reply_parts(answer: str, limit: int = CHAT_PART_CHARS) -> list[str]:
+    """A chat answer as the Telegram messages it is sent as: the answer itself, with no
+    title above it. One that is too long for a message is cut between paragraphs, then
+    between lines, and only then inside a line."""
+    parts: list[str] = []
+    rest = _chat_text(answer)
+    while len(rest) > limit:
+        cut = rest.rfind("\n\n", 0, limit)
+        if cut < limit // 3:
+            cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 3:
+            cut = rest.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        parts.append(rest)
+    return [format_ai_response(part) for part in parts if part]
+
+
+def chat_draft_text(answer: str) -> str:
+    """The answer while it is still being written: plain text, without the marks."""
+    return _chat_text(answer).replace("**", "").replace("`", "")[:4000]
 
 
 def fmt_bro_answer_card(
@@ -215,15 +250,6 @@ def fmt_price(price, product="BTC"):
     if price is None or price == 0:
         return "N/A"
     return price_text(price)
-
-
-def alert_target_text(condition: str, target: float) -> str:
-    """The level an alert fires at, the same on every screen that names it."""
-    if condition.startswith("funding"):
-        return f"{target:,.4f}%"
-    if condition.startswith("pnl"):
-        return f"${target:,.2f}"
-    return f"${price_text(target, exact=True)}"
 
 
 def humanize_exchange_error(error) -> str:
@@ -309,95 +335,6 @@ def fmt_limit_close_result(result: dict) -> str:
         ]
         return "\n".join(lines)
     return order_failure_text(result, f"❌ *{_loc('Trade Failed')}:* limit close")
-
-
-def fmt_alerts(alerts):
-    if not alerts:
-        return (
-            _ui_header("Alerts", icon="🔔")
-            + "\n"
-            + md2_rule()
-            + "\n\n"
-            + _loc("No alerts set yet — you'll never miss a move once you add one\\.")
-            + "\n\n"
-            + _loc("Tap *Create Alert* to watch a price, funding, or PnL trigger\\.")
-        )
-
-    lines = [
-        _ui_header("Alerts", icon="🔔"),
-        md2_rule(),
-        "",
-        _ui_section("Snapshot", [f"└ 📌 *{_loc('Active alerts')}:* {escape_md(str(len(alerts)))}"]),
-        "",
-    ]
-
-    for idx, a in enumerate(alerts, start=1):
-        condition = str(a.get("condition") or "")
-        mode_str = escape_md(str(a.get("network", "mainnet")).upper())
-        if a.get("kind") == "vault_deposit":
-            # Bug #2: the NLP vault deposit watch is a separate, read-only kind
-            # of alert (no numeric target / id). Render it with its own line.
-            lines.append(f"🔔 *{escape_md(a['product'])}* \\| {_loc('Deposit Capacity Open')}")
-            lines.append(
-                f"{_loc('Notifies when vault deposit space opens')} \\| "
-                f"{_loc('Mode')}: *{mode_str}*"
-            )
-        else:
-            target = float(a.get("target") or 0)
-            target_str = alert_target_text(condition, target)
-            lines.append(f"🔔 *{escape_md(a['product'])}* \\| {escape_md(condition.replace('_', ' ').title())}")
-            lines.append(
-                f"{_loc('Target')}: *{escape_md(target_str)}* \\| "
-                f"{_loc('ID')}: *\\#{escape_md(str(a['id']))}* \\| "
-                f"{_loc('Mode')}: *{mode_str}*"
-            )
-        if idx < len(alerts):
-            lines.extend(["", _ui.subrule(), ""])
-
-    return "\n".join(lines)
-
-
-def fmt_alert_menu_intro() -> str:
-    return (
-        "🔔 *Alerts*\n"
-        f"{md2_rule()}\n\n"
-        "*What you can set*\n"
-        "├ Price alerts\n"
-        "├ Funding thresholds\n"
-        "└ PnL triggers\n\n"
-        "_Pick an action below\\._"
-    )
-
-
-def fmt_alert_product_prompt() -> str:
-    return "\n\n".join(
-        [
-            _ui_header("Create Alert", icon="🔔"),
-            md2_rule(),
-            _ui_footer_hint("Choose the asset you want to monitor\\."),
-        ]
-    )
-
-
-def fmt_alert_condition_prompt(product: str) -> str:
-    return "\n\n".join(
-        [
-            f"🔔 *{escape_md(product)}\\-PERP Alert*",
-            md2_rule(),
-            _ui_footer_hint("Choose the trigger type below\\."),
-        ]
-    )
-
-
-def fmt_alert_target_prompt(product: str, label: str, example: str) -> str:
-    return "\n\n".join(
-        [
-            f"🔔 *{escape_md(product)}\\-PERP*",
-            md2_rule(),
-            _ui_section("Trigger", [f"└ {escape_md(label)}"]),
-            "Enter the target value in chat\\.\n" + f"{example}",
-        ]
-    )
 
 
 def fmt_points_dashboard(payload: dict) -> str:

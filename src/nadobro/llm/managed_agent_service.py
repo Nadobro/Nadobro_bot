@@ -84,31 +84,19 @@ def _is_strategy_stop_request(text: str) -> bool:
     )
 
 
-def _is_casual_ping(text: str) -> bool:
-    simple = (text or "").strip().lower().rstrip("!.?")
-    return simple in {"gm", "gn", "hi", "hey", "hello", "yo", "thanks", "thank you", "bro"}
-
-
 async def handle_managed_agent_turn(
     telegram_id: int,
     text: str,
     username: str | None = None,
+    account: str = "",
 ) -> ManagedAgentResult:
     prompt_text = (text or "").strip()
     if not prompt_text:
         return {
             "handled": True,
-            "response": "Hey bro, I'm here. Tell me what you want to check, build, or trade.",
+            "response": "I'm here.",
             "show_menu": False,
             "route": "empty",
-        }
-
-    if _is_casual_ping(prompt_text):
-        return {
-            "handled": True,
-            "response": "I'm here, bro. What are we checking: market, strategy, portfolio, or a build idea?",
-            "show_menu": False,
-            "route": "casual",
         }
 
     # Everything below reads the DB / product catalog or talks to the venue.
@@ -120,10 +108,9 @@ async def handle_managed_agent_turn(
 
     if _is_strategy_stop_request(prompt_text):
         ok, msg = await run_blocking(stop_all_automation_for_user, telegram_id)
-        prefix = "Done boss." if ok else "Quick heads-up."
         return {
             "handled": True,
-            "response": f"{prefix} {msg}",
+            "response": str(msg),
             "show_menu": True,
             "route": "strategy_stop",
         }
@@ -135,9 +122,9 @@ async def handle_managed_agent_turn(
         if not readiness.ok:
             route = "strategy_start_blocked_paused" if readiness.code == "trading_paused" else "strategy_start_blocked_wallet"
             response = (
-                "Trading is paused right now by admin controls. I can keep scanning until it's back."
+                "Trading is paused by the admins right now."
                 if readiness.code == "trading_paused"
-                else f"Need your wallet setup first, boss: {readiness.reason}"
+                else f"Set up your wallet first: {readiness.reason}"
             )
             return {
                 "handled": True,
@@ -150,8 +137,8 @@ async def handle_managed_agent_turn(
             return {
                 "handled": True,
                 "response": (
-                    "I couldn't map that strategy request yet. "
- "Try: start grid BTC 3x, run dgrid BTC, run r-grid ETH 4x, start delta neutral BTC, "
+                    "Which bot and which coin? "
+ "For example: start grid BTC 3x, run dgrid BTC, run r-grid ETH 4x, start delta neutral BTC, "
                     "or start volume bot SOL."
                 ),
                 "show_menu": False,
@@ -188,6 +175,7 @@ async def handle_managed_agent_turn(
             telegram_id=telegram_id,
             user_name=username,
             mode=mode,
+            account=account,
         )
         if answer and answer.strip():
             return {
@@ -202,7 +190,7 @@ async def handle_managed_agent_turn(
 
     return {
         "handled": True,
-        "response": "I hit a snag on that request, boss. Try again and I will reroute it clean.",
+        "response": "That did not go through. Send it again.",
         "show_menu": False,
         "route": "error",
     }

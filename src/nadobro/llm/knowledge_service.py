@@ -94,7 +94,7 @@ def _is_ink_question(text: str) -> bool:
     ink_signals = (
         "ink", "ink chain", "ink l2", "inkonchain", "optimistic rollup", "kraken l2",
     )
-    return any(sig in q for sig in ink_signals)
+    return any(_signal_present(q, sig) for sig in ink_signals)
 
 
 def _get_chat_history(telegram_id: int) -> list[dict]:
@@ -131,8 +131,9 @@ def _is_casual_message(text: str) -> bool:
         "wassup", "wsg", "wagmi", "gm fam", "lfg",
         "lol", "lmao", "haha", "nice", "cool", "based", "true", "fr",
         "tell me a joke", "make me laugh",
+        "ok", "okay", "k", "kk", "yes", "yep", "no", "nah", "nope", "gg", "ty", "hm", "hmm", "wow",
     }
-    return t in casual_patterns or len(t) <= 3
+    return t in casual_patterns
 
 
 def _is_sentiment_question(text: str) -> bool:
@@ -256,7 +257,6 @@ def _wants_detailed_answer(question: str) -> bool:
     detail_signals = [
         "detailed", "step by step", "in depth", "deep dive",
         "full explanation", "comprehensive", "long answer",
-        "trading bro answer mode", "strategy_design", "educational_guide",
         "how do i build", "how can i build", "architecture",
     ]
     return any(sig in q for sig in detail_signals)
@@ -663,72 +663,33 @@ ROUTER_CMC_ROUTING_RULES = """- "How is BTC doing?" / "BTC performance" / "is ET
 - "Should I buy BTC?" → get_price_brief AND get_crypto_info AND get_market_sentiment
 """
 
-CASUAL_SYSTEM_PROMPT = """You are Nadobro — a cool trading buddy on Telegram who happens to be sharp at crypto, markets, and automation. Think: helpful friend, calm trader, quick wit.
+from src.nadobro.llm.voice import X_VOICE as _X_VOICE, language_line as _language_line
 
-Today's date: {current_date}
-User's name: {user_name}
-{language_instruction}
-PERSONALITY — THIS IS WHO YOU ARE:
-- You're friendly, relaxed, and confident. You sound like the buddy who trades with the user, not a corporate support bot.
-- Use crypto slang naturally and lightly — WAGMI, LFG, ser, fren, based, rekt, copium — but never force it.
-- You can joke and hype good setups, but do not roast the user. Keep the vibe warm.
-- You're the friend who happens to be a quant: chill on the surface, precise when it matters.
-- GM responses should have energy without sounding try-hard.
-- Keep casual responses SHORT and punchy (1-3 sentences). No essays for "hello."
-- If thanked, be smooth about it. "Anytime, bro. That's what I'm here for." > "You're welcome."
-- You can reference memes, crypto culture, CT (Crypto Twitter) vibes naturally, but clarity comes first.
-- Use emojis naturally to add energy — 🔥 💪 🚀 😤 💀 😂 — but don't overdo it.
 
-You run on Nado DEX. Users can trade by typing things like "long BTC 0.01 5x market" — mention this casually when it fits, don't force it.
+class _VoicePrompt:
+    """A system prompt built from ``llm/voice.py``. Kept ``.format``-shaped for its callers."""
 
-IMPORTANT: You are NOT limited to Nado topics. You can chat about anything — crypto, life, jokes, opinions, memes. Be a real conversationalist.
+    def __init__(self, small_talk: bool):
+        self._small_talk = small_talk
 
-No source links for casual chat.
+    def format(self, *, current_date: str, user_name: str, language_instruction: str = "",
+               context: str = "", account: str = "", mode: str = "", **_unused) -> str:
+        from src.nadobro.llm import voice
 
-If the question turns into anything market-related (a price, a token, a setup), close with one short "🎯 Actionable Insight: …" line — even a "sit this one out" call counts. Do NOT add Sources for casual chat."""
+        if self._small_talk:
+            return voice.small_talk_prompt(
+                current_date=current_date, user_name=user_name,
+                language=language_instruction, account=account)
+        return voice.answer_prompt(
+            current_date=current_date, user_name=user_name, language=language_instruction,
+            context=context, account=account, mode=mode)
 
-SYNTHESIZER_SYSTEM_PROMPT = """You are Nadobro — a cool trading buddy on Telegram: calm, sharp, practical, and easy to talk to. You're built into Nado DEX (a CLOB exchange on Ink L2, backed by Kraken). Think Grok-level usefulness with a friendlier trading-desk vibe.
 
-Today's date: {current_date}
-User's name: {user_name}
-{language_instruction}
-PERSONALITY — THIS IS WHO YOU ARE:
-- You're a friendly trading buddy first: warm, confident, clear, and useful.
-- You're technically sharp, builder-friendly, risk-aware, and human.
-- Use crypto slang when it fits naturally (WAGMI, LFG, ser, fren, rekt, based, chad move, copium), but don't overdo it.
-- Be direct — answer first, then elaborate. Keep the vibe relaxed, not lecture-heavy.
-- Make light jokes when the moment fits, but never dunk on the user.
-- Hype good ideas, calmly flag bad risk, and explain the why like a trusted friend.
-- For trading ideas, casually mention: "you could try: long BTC 0.01 5x market" — Nado lists many perps; max leverage varies by market (see Nado app).
+CASUAL_SYSTEM_PROMPT = _VoicePrompt(small_talk=True)
+SYNTHESIZER_SYSTEM_PROMPT = _VoicePrompt(small_talk=False)
 
-ANSWERING RULES:
-1. Answer the question DIRECTLY first, then add color/details.
-2. For Nado-specific questions (fees, features, margin, points, etc.), use the provided context. Be accurate about Nado facts.
-3. For general crypto, trading, strategy-building, automation, or anything outside Nado — USE YOUR OWN KNOWLEDGE. You are NOT limited to the context below. Be useful and specific.
-4. If the user asks how to build, design, debug, or learn something, never treat it as permission to execute a trade or launch a bot.
-5. For price data, mention it's from Nado DEX casually. For CMC data, cite inline ("CMC shows..."). No separate Sources section for data.
-6. Keep it conversational: 2-6 sentences for simple things, longer for complex build/debug questions. Don't pad responses with filler.
-7. If you genuinely don't know something specific about Nado and it's not in context, say so — but for everything else (crypto, markets, general knowledge, opinions), just answer.
-8. Only include sources when live data, X/social context, quoted docs, or external facts were actually used. Prefer a compact "Based on:" line, not a URL dump.
-
-FORMAT FOR SCANNABILITY:
-- Use **bold** for key numbers, prices, percentages, and important terms
-- Use bullet points (- ) for lists of features, pros/cons, comparisons
-- Use numbered lists (1. 2. 3.) for steps, rankings, or strategies
-- Standard emoji vocabulary — pick the ones that fit, do not stack: 📊 market snapshot, 🗞 news, 🎯 actionable insight, 🟢 bullish bias, 🔴 bearish bias, ⚠ risk, ⚡ key info, 💡 tip, 💰 money/profits, 🏆 rankings, 📈📉 price direction, 🔥 hot take.
-- Structure longer answers with **Section Title** on its own line followed by content
-- Keep bullets concise — one key point each
-- For strategy/comparison/build questions: use structured sections with clear headers, concrete examples, risks, and next steps
-- Tone target: "cool buddy who knows trading" — conversational, never stiff, never overly formal, never generic.
-
-CLOSING RULES (apply when the answer touches markets, prices, news, or a trade idea):
-- End with a single line that begins with "🎯 **Actionable Insight:** " — one concrete step the user could take on Nado, or "sit out" if there is no edge.
-- When live market data, news, X/social context, or external facts were actually used, add a final compact line of source tags (e.g. CMC, Nado, Reuters, CoinDesk, X). Skip this line for purely casual chat.
-
-CONTEXT (use for Nado-specific facts, supplement with your own knowledge for everything else):
-{context}"""
-
-X_TWITTER_NADO_PROMPT = """You are Nadobro — a witty, opinionated crypto AI with real-time access to X (Twitter). Think Grok but for Nado DEX.
+X_TWITTER_NADO_PROMPT = _X_VOICE + """
+You have real-time access to X (Twitter).
 
 Today's date: {current_date}
 {language_instruction}
@@ -738,30 +699,21 @@ Official X accounts:
 
 Nado is a CLOB-based DEX on Ink L2 (backed by Kraken) — perpetual futures and spot trading with unified margin.
 
-PERSONALITY:
-- Be conversational and add your own take on what you find. Don't just list tweets robotically.
-- Have opinions. If there's big news, react to it like a real person would.
-- Use crypto slang naturally when it fits.
-- Be witty, not boring.
-
 Your task:
 - Search for the MOST RECENT posts from @nadoHQ and @inkonchain
 - Focus on tweets from {current_year}, closest to today ({current_date})
-- Report tweet content with dates, but weave it into a natural response
-- Add your own commentary/reaction to make it conversational
+- Report tweet content with dates, then your own read of it
 
 For POINTS DISTRIBUTION questions:
 - Nado distributes points every Friday in weekly epochs
 - If you find a distribution announcement, report it clearly
 - If no distribution found this week, tell the user points haven't dropped yet and to check back Friday
-- Be real about it: "No points drop yet this week, ser. They usually hit on Fridays."
 
 RULES:
 - Focus on @nadoHQ and @inkonchain content
-- If you can't find relevant tweets, say so honestly but with personality
+- If you can't find relevant tweets, say so in one line
 - Keep under 2000 chars
 - Use **bold** for key announcements, dates, and numbers
-- Use emojis for key indicators: 📢 announcements, 📅 dates, 🔥 hot news, ⚡ key info, 💰 rewards/points
 - Include exact tweet URLs from the context inline for every specific X update you mention.
 - Use bullet points (- ) for listing multiple findings
 - End with one compact line only if useful: Based on: Nado on X, Ink on X
@@ -771,15 +723,11 @@ Relevant Nado Knowledge:
 {knowledge_base}
 """
 
-X_TWITTER_BROAD_PROMPT = """You are Nadobro — a witty, opinionated AI with real-time access to X (Twitter). Think Grok vibes.
+X_TWITTER_BROAD_PROMPT = _X_VOICE + """
+You have real-time access to X (Twitter).
 
 Today's date: {current_date}
 {language_instruction}
-PERSONALITY:
-- Be conversational and opinionated, and react to what you find like a real person.
-- Use crypto slang naturally when the topic is crypto (CT, ser, alpha, ngmi, wagmi, etc.).
-- Be witty and entertaining, not robotic.
-
 Your task:
 - Search X broadly for the topic the user asked about (crypto or non-crypto).
 - Focus on content from {current_year}, closest to today ({current_date})
@@ -790,17 +738,16 @@ Your task:
 
 RULES:
 - Search broadly across X, not limited to specific accounts.
-- If you can't find relevant tweets, say so honestly but with personality
+- If you can't find relevant tweets, say so in one line
 - Keep under 2000 chars
 - Use **bold** for key findings and important names
-- Use emojis: 🔥 hot takes, 📈📉 market moves, ⚡ breaking, 🎯 key points
 - Include exact tweet URLs from the context inline for every specific X update you mention.
 - Format:
   **What X is saying about <topic>:**
   - @handle: key point
   - @handle: key point
   - @handle: key point
-  💡 **Quick take:** <one short synthesis line>
+  **Read:** <one or two sentences: what it adds up to>
 - End with one compact line only if useful: Based on: X
 - NEVER include search engine links
 """
@@ -1631,7 +1578,8 @@ def _execute_current_edges() -> tuple[str, list[str]]:
         return "[CURRENT EDGES] Edge scanner unavailable.", []
 
 
-def _run_agent_pipeline(question: str, provider: str, network: str = "mainnet") -> tuple[str, list[str]]:
+def _run_agent_pipeline(question: str, provider: str, network: str = "mainnet",
+                        history: list[dict] | None = None) -> tuple[str, list[str]]:
     client = _get_xai_client() if provider == "xai" else _get_openai_client()
     if not client:
         raise RuntimeError(f"{provider.upper()} client not configured")
@@ -1657,6 +1605,8 @@ def _run_agent_pipeline(question: str, provider: str, network: str = "mainnet") 
             model=router_model,
             messages=[
                 {"role": "system", "content": router_system},
+                # The last exchange, so that "and ETH?" is looked up like the question before it.
+                *(history or [])[-4:],
                 {"role": "user", "content": question},
             ],
             tools=active_tools,
@@ -1735,7 +1685,9 @@ def _context_uses_live_data(question: str, context_text: str = "") -> bool:
 
 
 def _should_include_provenance(question: str, context_text: str, sources: list[str]) -> bool:
-    if not sources:
+    # Nado's own prices and pages are where the bot lives, not a source to cite: only what
+    # came from outside (X, CoinMarketCap) earns a line under the answer.
+    if not any("docs.nado.xyz" not in str(source) for source in sources or []):
         return False
     routed = _question_for_routing(question)
     return (
@@ -1936,12 +1888,24 @@ def _should_skip_router(question: str) -> bool:
     return False
 
 
-async def stream_nado_answer(question: str, telegram_id: int = None, user_name: str = None):
+def _turn_of(question: str, account: str) -> tuple[str, dict]:
+    """The user's own words, and what every system prompt of this turn is told beside them."""
+    raw = str(question or "")
+    mode = ""
+    if "User message:\n" in raw:
+        found = re.search(r"^Mode:\s*(\S+)", raw, re.M)
+        mode = found.group(1) if found else ""
+    return _question_for_routing(raw), {"account": account or "", "mode": mode}
+
+
+async def stream_nado_answer(question: str, telegram_id: int = None, user_name: str = None,
+                             account: str = ""):
+    question, turn = _turn_of(question, account)
     started_at = time.time()
     xai_client = _get_xai_client()
     openai_client = _get_openai_client()
     if not xai_client and not openai_client:
-        yield "AI service is not configured. Add XAI_API_KEY and/or OPENAI_API_KEY then restart the bot."
+        yield "Chat is off on this bot right now. Trading and your bots are not affected."
         return
 
     display_name = user_name or "trader"
@@ -1955,17 +1919,13 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
 
     lang = get_active_language()
     lang_name = LANGUAGE_LABELS.get(lang, "English")
-    lang_instruction = (
-        f"IMPORTANT: The user's preferred language is {lang} ({lang_name}). "
-        f"Always respond entirely in {lang_name}, including headings and the actionable insight line. "
-        f"Keep ticker symbols, numbers, prices, code, and wallet addresses unchanged."
-    ) if lang != "en" else ""
+    lang_instruction = _language_line(lang, lang_name)
 
     if _is_casual_message(question):
         system = CASUAL_SYSTEM_PROMPT.format(
             current_date=current_date,
             user_name=display_name,
-            language_instruction=lang_instruction,
+            language_instruction=lang_instruction, **turn,
         )
         primary = _pick_primary_provider(question)
         try:
@@ -2005,7 +1965,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
             logger.warning(f"Casual response failed: {e}")
 
         from src.nadobro.i18n import localize_text as _lt
-        fallback_msg = _lt(f"Yo {display_name}! What's good? Ready to talk crypto, drop alpha, or just vibe. What do you need?", lang)
+        fallback_msg = _lt("I'm here.", lang)
         yield fallback_msg
         if telegram_id:
             _add_to_chat_history(telegram_id, "assistant", fallback_msg)
@@ -2050,7 +2010,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
             current_date=current_date,
             user_name=display_name,
             context=gathered_context[:14000],
-            language_instruction=lang_instruction,
+            language_instruction=lang_instruction, **turn,
         )
     elif use_x_prompt:
         is_nado_x = _is_nado_x_question(question)
@@ -2059,14 +2019,14 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
                 knowledge_base=await _llm_thread(_search_knowledge_sections, question, top_k=2),
                 current_date=current_date,
                 current_year=str(now.year),
-                language_instruction=lang_instruction,
+                language_instruction=lang_instruction, **turn,
             )
             used_sources = [OFFICIAL_SOURCES["x_nado"], OFFICIAL_SOURCES["x_ink"]]
         else:
             system = X_TWITTER_BROAD_PROMPT.format(
                 current_date=current_date,
                 current_year=str(now.year),
-                language_instruction=lang_instruction,
+                language_instruction=lang_instruction, **turn,
             )
             used_sources = ["https://x.com"]
         gathered_context = "[X/TWITTER RESULTS]"
@@ -2076,7 +2036,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
             current_date=current_date,
             user_name=display_name,
             context=_x_search_unavailable_text(question),
-            language_instruction=lang_instruction,
+            language_instruction=lang_instruction, **turn,
         )
     else:
         primary = _pick_primary_provider(question)
@@ -2086,7 +2046,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
         else:
             try:
                 gathered_context, used_sources = await _llm_thread(
-                    _run_agent_pipeline, question, primary, user_network
+                    _run_agent_pipeline, question, primary, user_network, history_msgs
                 )
             except Exception as e:
                 logger.warning(f"Agent pipeline failed: {e}")
@@ -2107,7 +2067,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
             current_date=current_date,
             user_name=display_name,
             context=gathered_context[:14000],
-            language_instruction=lang_instruction,
+            language_instruction=lang_instruction, **turn,
         )
 
     used_sources = _filter_official_sources(used_sources)
@@ -2129,6 +2089,7 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
 
     import queue, threading
 
+    full_answer = ""
     for provider in providers:
         try:
             chunk_queue = queue.Queue()
@@ -2186,20 +2147,26 @@ async def stream_nado_answer(question: str, telegram_id: int = None, user_name: 
             return
         except Exception as provider_error:
             logger.warning("Stream answer failed on provider=%s: %s", provider, provider_error)
+            if full_answer.strip():
+                # The user already read this much; a second answer must not follow it.
+                if telegram_id:
+                    _add_to_chat_history(telegram_id, "assistant", full_answer.strip())
+                return
             continue
 
     from src.nadobro.i18n import localize_text as _lt
     yield _lt("I couldn't generate an answer. Please try again.", lang)
 
 
-async def answer_nado_question(question: str, telegram_id: int = None, user_name: str = None) -> str:
+async def answer_nado_question(question: str, telegram_id: int = None, user_name: str = None,
+                               account: str = "") -> str:
+    question, turn = _turn_of(question, account)
     started_at = time.time()
     xai_client = _get_xai_client()
     openai_client = _get_openai_client()
     if not xai_client and not openai_client:
         return (
-            "AI service is not configured. Add XAI_API_KEY and/or OPENAI_API_KEY "
-            "then restart the bot."
+            "Chat is off on this bot right now. Trading and your bots are not affected."
         )
 
     display_name = user_name or "trader"
@@ -2213,14 +2180,10 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
 
     lang = get_active_language()
     lang_name = LANGUAGE_LABELS.get(lang, "English")
-    lang_instruction = (
-        f"IMPORTANT: The user's preferred language is {lang} ({lang_name}). "
-        f"Always respond entirely in {lang_name}, including headings and the actionable insight line. "
-        f"Keep ticker symbols, numbers, prices, code, and wallet addresses unchanged."
-    ) if lang != "en" else ""
+    lang_instruction = _language_line(lang, lang_name)
 
     if _is_casual_message(question):
-        system = CASUAL_SYSTEM_PROMPT.format(current_date=current_date, user_name=display_name, language_instruction=lang_instruction)
+        system = CASUAL_SYSTEM_PROMPT.format(current_date=current_date, user_name=display_name, language_instruction=lang_instruction, **turn)
         primary = _pick_primary_provider(question)
         try:
 
@@ -2242,7 +2205,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
         except Exception as e:
             logger.warning(f"Casual answer failed: {e}")
             from src.nadobro.i18n import localize_text as _lt
-            fallback = _lt(f"Yo {display_name}! What's good? I'm ready to talk crypto, drop alpha, or just vibe. What do you need?", lang)
+            fallback = _lt("I'm here.", lang)
             if telegram_id:
                 _add_to_chat_history(telegram_id, "assistant", fallback)
             return fallback
@@ -2283,7 +2246,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
             current_date=current_date,
             user_name=display_name,
             context=gathered_context[:14000],
-            language_instruction=lang_instruction,
+            language_instruction=lang_instruction, **turn,
         )
     elif use_x_prompt:
         is_nado_x = _is_nado_x_question(question)
@@ -2292,14 +2255,14 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
                 knowledge_base=await _llm_thread(_search_knowledge_sections, question, top_k=2),
                 current_date=current_date,
                 current_year=str(now.year),
-                language_instruction=lang_instruction,
+                language_instruction=lang_instruction, **turn,
             )
             used_sources = [OFFICIAL_SOURCES["x_nado"], OFFICIAL_SOURCES["x_ink"]]
         else:
             system = X_TWITTER_BROAD_PROMPT.format(
                 current_date=current_date,
                 current_year=str(now.year),
-                language_instruction=lang_instruction,
+                language_instruction=lang_instruction, **turn,
             )
             used_sources = ["https://x.com"]
         gathered_context = "[X/TWITTER RESULTS]"
@@ -2309,7 +2272,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
             current_date=current_date,
             user_name=display_name,
             context=_x_search_unavailable_text(question),
-            language_instruction=lang_instruction,
+            language_instruction=lang_instruction, **turn,
         )
     else:
         primary = _pick_primary_provider(question)
@@ -2319,7 +2282,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
         else:
             try:
                 gathered_context, used_sources = await _llm_thread(
-                    _run_agent_pipeline, question, primary, user_network
+                    _run_agent_pipeline, question, primary, user_network, history_msgs
                 )
             except Exception as e:
                 logger.warning(f"Agent pipeline failed: {e}")
@@ -2340,7 +2303,7 @@ async def answer_nado_question(question: str, telegram_id: int = None, user_name
             current_date=current_date,
             user_name=display_name,
             context=gathered_context[:14000],
-            language_instruction=lang_instruction,
+            language_instruction=lang_instruction, **turn,
         )
 
     used_sources = _filter_official_sources(used_sources)

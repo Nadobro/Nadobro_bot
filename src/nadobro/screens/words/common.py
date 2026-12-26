@@ -80,4 +80,6 @@ WORDS: dict[str, dict[str, str]] = {
     },
     "Applies to your running bot now.": {"zh": "立即对运行中的机器人生效。", "fr": "S'applique tout de suite à votre bot en marche.", "ar": "يسري الآن على بوتك العامل.", "ru": "Сразу действует для работающего бота.", "ko": "실행 중인 봇에 바로 적용됩니다."},
     "{size} long is still open, about {value}": {"zh": "多单 {size} 仍未平仓，约 {value}", "fr": "Le long de {size} reste ouvert, environ {value}", "ar": "مركز شراء {size} ما زال مفتوحًا، نحو {value}", "ru": "Лонг {size} ещё открыт, около {value}", "ko": "롱 {size}이 아직 열려 있습니다, 약 {value}"},
+    "**Which coin?**": {"zh": "**哪种币？**", "fr": "**Quelle crypto ?**", "ar": "**أي عملة؟**", "ru": "**Какая монета?**", "ko": "**어떤 코인으로 할까요?**"},
+    "Nado has no market called {name}.": {"zh": "Nado 上没有名为 {name} 的市场。", "fr": "Nado n'a pas de marché nommé {name}.", "ar": "لا يوجد على Nado سوق باسم {name}.", "ru": "На Nado нет рынка {name}.", "ko": "Nado에 {name} 마켓이 없습니다."},
 }
