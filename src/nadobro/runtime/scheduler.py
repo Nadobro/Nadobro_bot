@@ -10,7 +10,6 @@ from src.nadobro.venue.nado_client import NadoClient, all_market_prices_age, get
 from src.nadobro.core.async_utils import run_blocking, run_blocking_bg
 from src.nadobro.core.perf import timed_metric
 from src.nadobro.trading.execution_queue import enqueue_alert
-from src.nadobro.users.lowiq_relay_client import relay_poll_interval_seconds, relay_poll_timeout_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -522,27 +521,6 @@ async def tick_markout_scorer():
             logger.error("Markout scorer failed network=%s: %s", network, e)
 
 
-async def poll_lowiqpts_relay():
-    global _bot_app
-    if not _bot_app:
-        return
-    from src.nadobro.core.feature_flags import lowiqpts_relay_poll_enabled
-    if not lowiqpts_relay_poll_enabled():
-        return
-    try:
-        from src.nadobro.users.points_service import poll_lowiqpts_relay_events
-
-        # Cap the tick so a hung relay cannot occupy max_instances=1 for the
-        # 210s session-start timeout and skip-warn every 2s.
-        interval = float(relay_poll_interval_seconds())
-        budget = max(0.6, min(interval * 0.9, relay_poll_timeout_seconds() + 0.4))
-        await asyncio.wait_for(poll_lowiqpts_relay_events(_bot_app), timeout=budget)
-    except asyncio.TimeoutError:
-        logger.debug("LOWIQPTS relay poll exceeded %.1fs budget", budget)
-    except Exception as e:
-        logger.error("LOWIQPTS relay poll failed: %s", e)
-
-
 def _is_partial_fill(requested_size: float, fill_size: float, epsilon: float = 1e-12) -> bool:
     if requested_size <= 0:
         return False
@@ -1015,9 +993,7 @@ async def tick_vault_deposit_watch_job():
 def start_scheduler():
     global _scheduler_started_at
     _scheduler_started_at = time.time()
-    relay_poll_seconds = relay_poll_interval_seconds()
     from src.nadobro.core.feature_flags import (
-        lowiqpts_relay_poll_enabled,
         portfolio_sync_enabled,
         portfolio_sync_interval_seconds,
         vault_deposit_watch_enabled,
@@ -1084,20 +1060,6 @@ def start_scheduler():
             tick_markout_scorer, "interval", seconds=_MARKOUT_SCORER_SECONDS,
             id="markout_scorer", replace_existing=True, **_LONG_TICK,
         )
-    if lowiqpts_relay_poll_enabled():
-        scheduler.add_job(
-            poll_lowiqpts_relay, "interval", seconds=relay_poll_seconds,
-            id="lowiqpts_relay_poll", replace_existing=True, **_SHORT_TICK,
-        )
-    else:
-        try:
-            scheduler.remove_job("lowiqpts_relay_poll")
-        except Exception:
-            pass
-        logger.info(
-            "LOWIQPTS relay poll disabled (LOWIQPTS_RELAY_POLL_ENABLED=0); "
-            "on-demand points refresh is unchanged"
-        )
     # sync_pending_fills can legitimately take longer than its 30s interval
     # when the archive lags. Keep a single in-flight tick so overlapping runs
     # do not amplify archive API pressure.
@@ -1150,9 +1112,8 @@ def start_scheduler():
     )
     scheduler.start()
     logger.info(
-        "Scheduler started - alerts %ss, price tracker 60s, LOWIQ relay %ss, fill sync 30s, edge scanner %ss",
+        "Scheduler started - alerts %ss, price tracker 60s, fill sync 30s, edge scanner %ss",
         _ALERT_SCAN_SECONDS,
-        relay_poll_seconds,
         _EDGE_SCAN_SECONDS,
     )
 

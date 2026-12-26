@@ -914,11 +914,9 @@ class RuntimeAndLeverageTests(unittest.TestCase):
         intent = parse_interaction_intent("What is pnl?")
         self.assertIsNone(intent)
 
-    def test_parse_interaction_intent_routes_market_radar_to_points(self):
-        intent = parse_interaction_intent("market radar")
-        self.assertIsNotNone(intent)
-        self.assertEqual(intent.get("action"), "open_view")
-        self.assertEqual(intent.get("target"), "points:view")
+    def test_parse_interaction_intent_leaves_removed_points_view_to_chat(self):
+        for text in ("points", "market radar"):
+            self.assertIsNone(parse_interaction_intent(text), text)
 
     def test_parse_position_management_close_all(self):
         intent = parse_position_management_intent("close all positions")

@@ -24,7 +24,7 @@ _registry_guard = asyncio.Lock()
 _user_locks: dict[int, asyncio.Lock] = {}
 
 # Head-of-line protection. Every update for a user shares one lock, so a handler
-# that hangs (a wedged gateway call, a relay round-trip) used to freeze that
+# that hangs (a wedged gateway call) used to freeze that
 # user's whole UI: production saw ``callback.total`` max=84s while p50 was 371ms.
 # Waiting forever is worse than declining — by the time the queue drains the user
 # has tapped five more times and those stale actions all replay. Bound the wait,
@@ -35,14 +35,6 @@ _BUSY_NOTICE_COOLDOWN_SECONDS = env_float("NADO_UPDATE_BUSY_NOTICE_SECONDS", 5.0
 _busy_notice_sent: dict[int, float] = {}
 
 _BUSY_TEXT = "⏳ Still finishing your last action — try that again in a moment."
-
-
-# ``points:cancel`` answers its own callback query with ``show_alert=True`` when
-# no points request is pending (see handlers/callbacks.py::_handle_points). A
-# pre-ack would consume the query and swallow that alert. This mirrors exactly
-# the exclusion ``_handle_callback_inner`` used to apply, so which queries get a
-# bare ack is unchanged — only *when* it happens moved.
-_NO_PREACK_CALLBACK_DATA = frozenset({"points:cancel"})
 
 
 async def _lock_for_user(telegram_id: int) -> asyncio.Lock:
@@ -87,7 +79,7 @@ def with_callback_ack(
 
     async def _wrapped(update: Update, context: CallbackContext):
         query = update.callback_query
-        if query is not None and (query.data or "") not in _NO_PREACK_CALLBACK_DATA:
+        if query is not None:
             # Toast text is derived from callback_data alone (pure map, no IO) so
             # it stays on the "instant, no work" pre-ack path. An unmapped tap
             # gets today's silent bare ack — no regression, never a wrong verb.

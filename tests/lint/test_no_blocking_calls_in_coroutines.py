@@ -34,7 +34,6 @@ import pathlib
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCAN_ROOTS = (
     REPO_ROOT / "src" / "nadobro",
-    REPO_ROOT / "relay",
 )
 
 BLOCKING_OK_MARKER = "policy: blocking-ok"

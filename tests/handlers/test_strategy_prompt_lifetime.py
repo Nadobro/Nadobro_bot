@@ -32,7 +32,7 @@ def chat(cards, monkeypatch):
     from src.nadobro.handlers.taps import alerts as alert_taps
     from src.nadobro.notify.alert_service import Now
 
-    chat = SimpleNamespace(cards=cards, commands=[], relayed=[], ctx=cards.ctx, pages=[])
+    chat = SimpleNamespace(cards=cards, commands=[], passed_on=[], ctx=cards.ctx, pages=[])
     p = monkeypatch.setattr
 
     async def _no(*_a, **_k):
@@ -44,9 +44,10 @@ def chat(cards, monkeypatch):
             return True
         return _sink
 
-    async def _relay(_ctx, _chat, text):
-        chat.relayed.append(text)
-        return {"handled": True, "ok": True}
+    async def _next_step(update, _ctx):
+        """The first handler after every open question."""
+        chat.passed_on.append(update.message.text)
+        return True
 
     async def _drawn(*_a, **_k):
         return None
@@ -55,8 +56,7 @@ def chat(cards, monkeypatch):
     p(messages, "handle_position_management_intent", _records("position"))
     p(messages, "_handle_interaction_intent_message", _records("view"))
     p(messages, "handle_trade_intent_message", _no)
-    p(messages, "relay_user_reply_to_lowiqpts", _relay)
-    p(vault_handler, "handle_vault_text", _no)
+    p(vault_handler, "handle_vault_text", _next_step)
     p(callbacks, "_edit_loc", _drawn)
 
     async def _page(_tap, screen):
@@ -74,13 +74,9 @@ def chat(cards, monkeypatch):
     p("src.nadobro.handlers.network_guard.get_user", lambda *_a: cards.user)
     p(callbacks, "get_user", lambda *_a: cards.user)
     p(callbacks, "_handle_portfolio", _drawn)
-    p(callbacks, "_handle_points", _drawn)
     p(callbacks.trade_tap, "old_button", _drawn)
 
-    async def _relay_idle(*_a):
-        return {"handled": False}
-
-    chat.no_relay = lambda: p(messages, "relay_user_reply_to_lowiqpts", _relay_idle)
+    chat.past_the_vault = lambda: p(vault_handler, "handle_vault_text", _no)
 
     def tap(data):
         async def _answer(*_a, **_k):
@@ -115,7 +111,7 @@ def _margin(chat):
 
 @pytest.mark.parametrize("restarted", [False, True])
 @pytest.mark.parametrize("left_by", [
-    "portfolio:view", "points:view", "home:mode", "card:trade:start",
+    "portfolio:view", "home:mode", "card:trade:start",
 ])
 def test_any_other_button_ends_the_prompt(chat, left_by, restarted):
     margin = _margin(chat)
@@ -127,7 +123,7 @@ def test_any_other_button_ends_the_prompt(chat, left_by, restarted):
     assert KEY not in chat.cards.kv and "pending_strategy_input" not in chat.ctx.user_data
     chat.say("95000")
     assert _margin(chat) == margin
-    assert chat.relayed == ["95000"]
+    assert chat.passed_on == ["95000"]
 
 
 @pytest.mark.parametrize("restarted", [False, True])
@@ -158,7 +154,7 @@ def test_a_command_typed_at_the_prompt_is_obeyed(chat, monkeypatch, text):
     if "pnl" in text:       # not a position command: it goes on to the views
         monkeypatch.setattr("src.nadobro.handlers.messages.handle_position_management_intent", _declines)
         monkeypatch.setattr("src.nadobro.handlers.desk_handler.handle_desk_text", _declines)
-    chat.no_relay()
+    chat.past_the_vault()
     margin = _margin(chat)
     chat.arm()
     chat.say(text)
@@ -193,7 +189,7 @@ def desk(chat, monkeypatch):
     monkeypatch.setattr("src.nadobro.handlers.messages.handle_position_management_intent", _declines)
     monkeypatch.setattr("src.nadobro.handlers.desk_handler.handle_desk_text", _takes)
     monkeypatch.setattr(desk_plans, "resolve_catalogs", lambda *_a, **_k: ({"BTC", "ETH"}, {"KBTC", "WETH"}))
-    chat.no_relay()
+    chat.past_the_vault()
     return taken
 
 

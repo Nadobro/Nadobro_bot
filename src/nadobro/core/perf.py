@@ -30,7 +30,7 @@ _SLO_THRESHOLDS_MS: dict[str, float] = {
 _SLO_MIN_SAMPLES = env_int("NADO_SLO_MIN_SAMPLES", 20)
 # Re-log a still-breaching SLO at most this often. check_slo used to WARN on
 # every 60s tick with no edge detection — 60 identical lines/hour per metric,
-# which (with the LOWIQ flood) drowned the fresh per-tap slow-path lines.
+# which drowned the fresh per-tap slow-path lines.
 _SLO_RELOG_SECONDS = env_float("NADO_SLO_RELOG_SECONDS", 600.0)
 # Each deque entry is ``(monotonic_ts, value_ms)``.
 _metrics: dict[str, deque] = defaultdict(lambda: deque(maxlen=_MAX_SAMPLES))

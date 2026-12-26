@@ -210,7 +210,7 @@ class SensitiveDataRedactFilter(logging.Filter):
 class ApschedulerOverlapFilter(logging.Filter):
     """Drop APScheduler max_instances skip warnings.
 
-    Short-tick jobs (LOWIQPTS 2s poll, desk 5s, alerts 5s) use ``max_instances=1``
+    Short-tick jobs (desk 5s, alerts 5s) use ``max_instances=1``
     + coalesce, so overlap is expected. Logging each skip at WARNING drowned
     production on 2026-08-13 (poll held the slot while the AMS relay lagged).
     """

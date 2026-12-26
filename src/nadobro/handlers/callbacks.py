@@ -6,10 +6,9 @@ from telegram.ext import CallbackContext
 from telegram.constants import ParseMode, ChatAction
 from src.nadobro.i18n import language_context, get_user_language, localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.formatters import (
-    escape_md, fmt_points_dashboard, fmt_referral_dashboard,
+    escape_md, fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import back_kb, referral_kb
-from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.taps import account, bots, daily, stopping
 from src.nadobro.handlers.taps import trade as trade_tap
 from src.nadobro.handlers.taps.router import Tap, route
@@ -19,12 +18,6 @@ from src.nadobro.handlers.state_reset import (
 )
 from src.nadobro.handlers.network_guard import active_network, refuse_query, same_network, unbind_cb
 from src.nadobro.users.user_service import get_user
-from src.nadobro.users.points_service import (
-    get_points_dashboard,
-    relay_option_reply_to_lowiqpts,
-    relay_user_reply_to_lowiqpts,
-    request_points_refresh,
-)
 from src.nadobro.users.referral_service import (
     auto_generate_referral_code, get_referral_dashboard, MAX_CODE_LEN, MIN_CODE_LEN,
 )
@@ -81,7 +74,7 @@ async def _edit_loc(query, text, parse_mode=None, reply_markup=None, **fmt):
         if "Message is not modified" in msg:
             return
         # Telegram refuses to edit_message_text when the source is a photo/media
-        # card with no text (e.g. the LOWIQPTS report image, the home photo card).
+        # card with no text (e.g. the home photo card).
         # Send a new message instead so navigation still works.
         if (
             "no text in the message to edit" in msg
@@ -120,8 +113,9 @@ async def handle_callback(update: Update, context: CallbackContext):
     started = time.perf_counter()
     query = update.callback_query
     data = query.data
-    if data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
-        data = "points:view"
+    # Nado Points / Market Radar are gone; buttons on old messages land on Home.
+    if data.startswith("points:") or data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
+        data = "nav:main"
     telegram_id = query.from_user.id
 
     with language_context(get_user_language(telegram_id)):
@@ -152,7 +146,6 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
         # BEFORE the per-user serialization lock (main.py wires it outside
         # ``with_user_serialized``), so the spinner clears immediately and this
         # handler doesn't pay a Telegram round-trip before doing real work.
-        # ``points:cancel`` is excluded there and answers itself with show_alert.
         #
         # The typing indicator is cosmetic and costs another round-trip: fire it
         # and move on. Awaiting it added ~1 RTT to every single tap.
@@ -186,8 +179,6 @@ async def _handle_callback_inner(update, context, query, data, telegram_id, star
             await _handle_portfolio(query, data, telegram_id)
         elif data.startswith("status:"):
             await _handle_status_callback(query, data, telegram_id)
-        elif data.startswith("points:"):
-            await _handle_points(query, data, telegram_id, context)
         elif data.startswith("refer:"):
             await _handle_referrals(query, data, telegram_id, context)
         elif data.startswith("alert:"):
@@ -416,100 +407,6 @@ async def _handle_status_callback(query, data: str, telegram_id: int):
     """Old cards: Refresh and Stop. A stop asks first (``taps/stopping.py``)."""
     page = stopping.review if data == "status:stop" else daily.bot
     await page(Tap(telegram_id, None, "run", query=query, message=query.message))
-
-
-async def _handle_points(query, data, telegram_id, context):
-    parts = data.split(":")
-    action = parts[1] if len(parts) > 1 else "view"
-
-    if action == "view":
-        payload = await run_blocking(get_points_dashboard, telegram_id, "week")
-        await _edit_loc(
-            query,
-            fmt_points_dashboard(payload),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=points_scope_kb(),
-        )
-        return
-
-    if action == "scope":
-        # Legacy keyboards used points:scope:*; relay is week-only.
-        payload = await run_blocking(get_points_dashboard, telegram_id, "week")
-        await _edit_loc(
-            query,
-            fmt_points_dashboard(payload),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=points_scope_kb(),
-        )
-        return
-
-    if action == "cancel":
-        relay_result = await relay_user_reply_to_lowiqpts(context, query.message.chat.id, "/cancel")
-        if relay_result.get("cancelled"):
-            try:
-                await query.answer()
-            except BadRequest:
-                pass
-            await _edit_loc(
-                query,
-                "✅ Points request closed\\. Tap *🏆 Refresh points* to start again\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=points_scope_kb(),
-            )
-            return
-        if relay_result.get("handled") is False:
-            try:
-                await query.answer(
-                    relay_result.get("error") or "No active LOWIQPTS request to close.",
-                    show_alert=True,
-                )
-            except BadRequest:
-                pass
-            return
-        try:
-            await query.answer()
-        except BadRequest:
-            pass
-        await _edit_loc(
-            query,
-            escape_md(relay_result.get("error", "Could not cancel LOWIQPTS request.")),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=points_scope_kb(),
-        )
-        return
-
-    if action == "replyopt":
-        raw_idx = parts[2] if len(parts) > 2 else "-1"
-        try:
-            option_index = int(raw_idx)
-        except (TypeError, ValueError):
-            option_index = -1
-        relay_result = await relay_option_reply_to_lowiqpts(context, query.message.chat.id, option_index)
-        if relay_result.get("ok"):
-            return
-        await context.bot.send_message(
-            chat_id=query.message.chat.id,
-            text=str(relay_result.get("error", "Could not send selection."))[:180],
-        )
-        return
-
-    if action == "refresh":
-        result = await request_points_refresh(context, telegram_id, query.message.chat.id)
-        if result.get("ok"):
-            await _edit_loc(
-                query,
-                "⏳ Refresh requested\\. I will post your points update when LOWIQPTS replies\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=points_scope_kb(),
-            )
-            return
-        await _edit_loc(
-            query,
-            escape_md(result.get("error", "Could not refresh points right now.")),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=points_scope_kb(),
-        )
-        return
 
 
 async def _handle_alert(query, data, telegram_id, context):
