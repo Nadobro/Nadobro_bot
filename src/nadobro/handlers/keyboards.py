@@ -7,7 +7,6 @@ HOME_MODULE_EMOJIS = {
     "portfolio": "📁",
     "home": "🏠",
     "wallet": "💼",
-    "points": "🏆",
     "strategies": "🧠",
     "alerts": "🔔",
     "settings": "⚙️",
@@ -18,7 +17,6 @@ HOME_BTN_TRADE = f"{HOME_MODULE_EMOJIS['trade']} Trade Console"
 HOME_BTN_PORTFOLIO = f"{HOME_MODULE_EMOJIS['portfolio']} Portfolio Deck"
 HOME_BTN_HOME = f"{HOME_MODULE_EMOJIS['home']} Home"
 HOME_BTN_WALLET = f"{HOME_MODULE_EMOJIS['wallet']} Wallet Vault"
-HOME_BTN_POINTS = f"{HOME_MODULE_EMOJIS['points']} Nado Points"
 HOME_BTN_REFER = "🎁 Referrals"
 HOME_BTN_STRATEGIES = f"{HOME_MODULE_EMOJIS['strategies']} Strategy Lab"
 HOME_BTN_ALERTS = f"{HOME_MODULE_EMOJIS['alerts']} Alerts"
@@ -31,7 +29,6 @@ REPLY_BUTTON_MAP = {
     HOME_BTN_TRADE: "nav:trade",
     HOME_BTN_PORTFOLIO: "portfolio:view",
     HOME_BTN_WALLET: "wallet:view",
-    HOME_BTN_POINTS: "points:view",
     HOME_BTN_REFER: "refer:view",
     HOME_BTN_STRATEGIES: "nav:strategy_hub",
     HOME_BTN_ALERTS: "alert:menu",
@@ -61,7 +58,6 @@ REPLY_BUTTON_MAP.update({
     "Home": "nav:main",
     "Positions": "pos:view",
     "Wallet": "wallet:view",
-    "Points": "points:view",
     "🎁 Refer Friends": "refer:view",
     "Refer Friends": "refer:view",
     "🎁 Referrals": "refer:view",
@@ -70,8 +66,9 @@ REPLY_BUTTON_MAP.update({
     "Alert Engine": "alert:menu",
     "⚙️ Control Panel": "settings:view",
     "Control Panel": "settings:view",
-    "📡 Market Radar": "points:view",
-    "Market Radar": "points:view",
+    # Removed features: a client still showing the old menu lands on Home.
+    "🏆 Nado Points": "nav:main",
+    "📡 Market Radar": "nav:main",
     "Strategies": "nav:strategy_hub",
     "Alerts": "alert:menu",
     "Settings": "settings:view",
@@ -89,10 +86,9 @@ def persistent_menu_kb():
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton(HOME_BTN_TRADE), KeyboardButton(HOME_BTN_PORTFOLIO)],
-            [KeyboardButton(HOME_BTN_WALLET), KeyboardButton(HOME_BTN_POINTS)],
-            [KeyboardButton(HOME_BTN_STRATEGIES), KeyboardButton(HOME_BTN_REFER)],
-            [KeyboardButton(HOME_BTN_ALERTS), KeyboardButton(HOME_BTN_SETTINGS)],
-            [KeyboardButton(HOME_BTN_MODE)],
+            [KeyboardButton(HOME_BTN_WALLET), KeyboardButton(HOME_BTN_STRATEGIES)],
+            [KeyboardButton(HOME_BTN_REFER), KeyboardButton(HOME_BTN_ALERTS)],
+            [KeyboardButton(HOME_BTN_SETTINGS), KeyboardButton(HOME_BTN_MODE)],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -119,7 +115,7 @@ def bro_answer_kb(mode: str | None = None):
         ])
     elif mode in {"market_analysis", "market_call"}:
         rows.append([
-            InlineKeyboardButton("🏆 Market Radar", callback_data="points:view"),
+            InlineKeyboardButton("🤖 Trade Console", callback_data="card:trade:start"),
             InlineKeyboardButton("📁 Portfolio", callback_data="portfolio:view"),
         ])
     elif mode == "debugging":

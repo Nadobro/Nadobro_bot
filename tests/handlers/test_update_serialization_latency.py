@@ -72,19 +72,6 @@ def test_callback_is_acked_before_the_serialization_lock():
     assert query.answered.is_set()
 
 
-def test_points_cancel_is_not_pre_acked():
-    """It answers itself with show_alert=True when no request is pending."""
-    _reset_state()
-    query = _FakeQuery("points:cancel")
-
-    async def handler(_update, _context):
-        return "done"
-
-    wrapped = us.with_callback_ack(handler)
-    assert asyncio.run(wrapped(_update(query), None)) == "done"
-    assert not query.answered.is_set()
-
-
 def _ack_and_capture(data):
     """Run the pre-ack for one callback and return the toast text it emitted."""
     _reset_state()

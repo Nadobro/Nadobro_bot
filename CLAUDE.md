@@ -50,9 +50,7 @@ Layering (enforced by `tests/lint/test_architecture_layers.py` — domain packag
   `runtime/` (`scheduler.py`, supervisor).
 - `handlers/` — Telegram UI: `commands.py`, `callbacks.py` (button router), `messages.py` (free
   text + passphrase flow), `keyboards.py`, `home_card.py` (edit-in-place card), `taps/` (the approved screens).
-  Domain-owned keyboards a service must send itself live in the domain (`users/points_ui.py`).
-- `relay/` (repo root) — separate FastAPI/Telethon microservice for @lowiqpts points lookups,
-  deployed independently.
+  Domain-owned keyboards a service must send itself live in the domain.
 
 ## Architecture facts that bite
 

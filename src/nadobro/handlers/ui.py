@@ -121,7 +121,6 @@ ICONS: dict[str, str] = {
     "portfolio": "📁",
     "strategy": "🧠",
     "wallet": "💼",
-    "points": "🏆",
     "vault": "💰",
     "alerts": "🔔",
     "referrals": "🎁",
@@ -279,8 +278,8 @@ def toast_for(data: str) -> str | None:
         return "Loading history…"
     if data == "wallet:view":
         return "Loading wallet…"
-    if data == "points:view":
-        return "Loading points…"
+    if pre("points:"):
+        return "Nado Points has been removed"
     if data == "refer:view":
         return "Loading referrals…"
     if data in ("alert:menu", "x:alerts:list"):

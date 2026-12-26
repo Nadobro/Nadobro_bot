@@ -7,13 +7,10 @@ from telegram.ext import CallbackContext
 from src.nadobro.i18n import localize_text, localize_markup, get_active_language
 from src.nadobro.handlers.render_utils import plain_text_fallback
 from src.nadobro.handlers.formatters import (
-    fmt_points_dashboard,
     fmt_referral_dashboard,
 )
 from src.nadobro.handlers.keyboards import referral_kb, persistent_menu_kb
-from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.users.user_service import get_user
-from src.nadobro.users.points_service import get_points_dashboard
 from src.nadobro.users.referral_service import get_referral_dashboard
 from src.nadobro.core.async_utils import run_blocking
 
@@ -181,11 +178,6 @@ async def _edit_or_send_card(
     _remember_home_card(context, chat_id, message.message_id)
 
 
-def _view_points_text(telegram_id: int):
-    payload = get_points_dashboard(telegram_id, scope="week")
-    return fmt_points_dashboard(payload), points_scope_kb()
-
-
 def _view_referral_text(telegram_id: int):
     user = get_user(telegram_id)
     network = user.network_mode.value if user else "mainnet"
@@ -194,10 +186,6 @@ def _view_referral_text(telegram_id: int):
 
 
 async def resolve_home_view(callback_data: str, telegram_id: int):
-    if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
-        callback_data = "points:view"
-    if callback_data == "points:view":
-        return await run_blocking(_view_points_text, telegram_id)
     if callback_data == "refer:view":
         return await run_blocking(_view_referral_text, telegram_id)
     raise ValueError(f"not a view of this card: {callback_data}")      # Home is taps/daily.py

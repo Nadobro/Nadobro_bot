@@ -537,15 +537,6 @@ async def run_bot():
     await bot_app.initialize()
     await bot_app.start()
 
-    # bot_data is process memory: restore any LOWIQPTS points refresh that was
-    # in flight before this process (re)started so the user's flow resumes
-    # instead of silently dropping their pending request.
-    try:
-        from src.nadobro.users.points_service import rehydrate_lowiqpts_pending_state
-        rehydrate_lowiqpts_pending_state(bot_app)
-    except Exception as e:
-        logger.warning("LOWIQPTS pending-state rehydration failed (non-fatal): %s", e)
-
     # Copy trading boots AFTER bot_app.initialize()/start() — the stand-down
     # prompt and poll-loop notifications need a working bot API.
     copy_enabled = env_bool("NADO_COPY_TRADING", True)

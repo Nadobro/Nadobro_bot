@@ -62,18 +62,6 @@ OPS = {
     "account_snapshot": {"positions_count": 2, "open_orders_count": 6},
 }
 
-POINTS_OK = {
-    "ok": True,
-    "points": 18420.5,
-    "volume_usd": 1_284_500.0,
-    "total_costs": 612.40,
-    "cost_per_point": 0.0332,
-    "ppm": 14.34,
-    "window_label": "30d",
-}
-
-POINTS_EMPTY = {"ok": True, "no_activity": True, "window_label": "30d"}
-
 REFERRAL = {
     # ``share_code`` is a nested dict, not a string — the formatter reads
     # public_code/link/redemption_count off it.
@@ -183,9 +171,7 @@ CASES: list[tuple[str, str, tuple, dict]] = [
     # --- strategy / status / ops ---
     ("ops_overview", "fmt_ops_overview", (STATUS_RUNNING, OPS), {}),
 
-    # --- points / referrals ---
-    ("points__populated", "fmt_points_dashboard", (POINTS_OK,), {}),
-    ("points__no_activity", "fmt_points_dashboard", (POINTS_EMPTY,), {}),
+    # --- referrals ---
     ("referral__populated", "fmt_referral_dashboard", (REFERRAL,), {}),
     ("referral__empty", "fmt_referral_dashboard", (REFERRAL_EMPTY,), {}),
 

@@ -38,9 +38,6 @@ def test_a_question_about_stopping_stops_nothing(text):
 
 
 def test_a_start_asked_for_in_chat_opens_the_start_card(h, monkeypatch):  # noqa: F811
-    async def _relay(*_a):
-        return {"handled": False}
-
     async def _quiet(*_a):
         return None
 
@@ -49,7 +46,6 @@ def test_a_start_asked_for_in_chat_opens_the_start_card(h, monkeypatch):  # noqa
     p(desk_handler, "handle_desk_text", REAL_DESK)
     p(desk_handler, "resolve_catalogs", lambda *_a: ({"BTC", "ETH"}, {"KBTC"}))
     p(messages, "is_managed_agent_enabled", lambda *_a: True)
-    p(messages, "relay_user_reply_to_lowiqpts", _relay)
     p(messages, "_typing_heartbeat", _quiet)
     p(rig._Message, "chat", None, raising=False)
     p(bot_runtime, "start_user_bot", lambda *_a, **_k: pytest.fail("started from chat"))
@@ -61,11 +57,7 @@ def test_a_start_asked_for_in_chat_opens_the_start_card(h, monkeypatch):  # noqa
 
 
 @pytest.fixture
-def chat(h, monkeypatch):  # noqa: F811
-    async def _relay(*_a):
-        return {"handled": False}
-
-    monkeypatch.setattr(messages, "relay_user_reply_to_lowiqpts", _relay)
+def chat(h):  # noqa: F811
     return h
 
 

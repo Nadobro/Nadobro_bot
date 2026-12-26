@@ -337,47 +337,6 @@ def fmt_limit_close_result(result: dict) -> str:
     return order_failure_text(result, f"❌ *{_loc('Trade Failed')}:* limit close")
 
 
-def fmt_points_dashboard(payload: dict) -> str:
-    if not payload or not payload.get("ok"):
-        err = (payload or {}).get("error") or "Points data unavailable."
-        return f"🏆 *Nado Points*\n\n{escape_md(err)}"
-
-    no_activity = bool(payload.get("no_activity"))
-    points = float(payload.get("points") or 0.0)
-    volume_usd = float(payload.get("volume_usd") or 0.0)
-    cpp = float(payload.get("cost_per_point") or 0.0)
-    total_costs = float(payload.get("total_costs") or 0.0)
-    ppm = float(payload.get("ppm") or 0.0)
-    window = payload.get("window_label") or "Last 7 Days"
-
-    lines = [
-        "🏆 *Your Nado Points Dashboard*",
-        md2_rule(),
-        _ui_section("Snapshot", [f"└ 📅 *Window:* {escape_md(window)}"]),
-        "",
-    ]
-    if no_activity:
-        lines.extend(
-            [
-                "No points activity found for this period\\.",
-                "",
-                "Tip: increase real trading activity and check again after the next weekly epoch\\.",
-            ]
-        )
-        return "\n".join(lines)
-
-    lines.extend(
-        [
-            f"⭐ *Points:* {escape_md(f'{points:,.2f}')}",
-            f"💰 *Volume:* {escape_md(f'${volume_usd:,.2f}')}",
-            f"🧾 *Cost / Point:* {escape_md(f'${cpp:,.4f}')}",
-            f"💸 *{_loc_md('Est. Costs')}:* {escape_md(f'${total_costs:,.2f}')}",
-            f"📊 *Points / $1M:* {escape_md(f'{ppm:,.2f}')}",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def md2_rule(width: int | None = None) -> str:
     """Horizontal rule for Telegram MarkdownV2 (escaped, safe).
 

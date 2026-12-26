@@ -45,7 +45,7 @@ src/nadobro/
                          # attribution persistence, desk, copy trading, readiness/budgets
   strategy/              # strategy lifecycle + runtime: bot_runtime, engine_runtime,
                          # registry, FSM, schedulers, MM overlay + dashboard
-  users/                 # accounts: users, settings, onboarding, invites/referrals/points,
+  users/                 # accounts: users, settings, onboarding, invites/referrals,
                          # admin, audit log, wallet flows
   portfolio/             # portfolio views, PnL cards
   vault/                 # Nado NLP vault: metrics, deposit watching
@@ -53,7 +53,6 @@ src/nadobro/
   runtime/               # APScheduler job wiring, runtime supervisor
   handlers/              # Telegram UI: commands, callback router, free-text flow,
                          # keyboards, cards and views
-relay/                   # separate FastAPI/Telethon microservice (@lowiqpts lookups)
 tests/                   # full suite incl. DB-backed tests and lint/architecture guards
 docs/ARCHITECTURE.md     # layering rules, package map, and the guards that enforce them
 ```

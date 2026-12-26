@@ -31,15 +31,11 @@ def app(h, monkeypatch):  # noqa: F811
         h.commands.append(text)
         return True
 
-    async def _relay(*_a):
-        return {"handled": False}
-
     async def _no(*_a, **_k):
         return False
 
     monkeypatch.setattr(alert_service, "create_alert", _alert)
     monkeypatch.setattr(messages, "handle_position_management_intent", _position)
-    monkeypatch.setattr(messages, "relay_user_reply_to_lowiqpts", _relay)
     monkeypatch.setattr(vault_handler, "handle_vault_text", _no)
     return h
 

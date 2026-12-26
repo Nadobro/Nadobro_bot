@@ -31,5 +31,3 @@ jobs:
         run: >-
           pip-audit -r requirements.lock.txt --disable-pip --require-hashes
           --ignore-vuln CVE-2026-137940
-      - name: Audit relay requirements
-        run: pip-audit -r relay/requirements.txt

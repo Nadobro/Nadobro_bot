@@ -1,8 +1,8 @@
 """secrets-relay-session-in-image: login and token files stay out of images.
 
-``relay/Dockerfile`` copies the whole relay folder, and the committed
-``relay/fly.toml`` builds from the repo root, so the ROOT ignore file applies.
-Only the ignore files are read here, never the secret files themselves.
+The points relay is gone, but its Telegram login can still sit untracked in
+``relay/`` on a developer machine, and images are built from the repo root.
+Only the ignore file is read here, never the secret files themselves.
 """
 from __future__ import annotations
 
@@ -47,12 +47,5 @@ def _ignored(ignore_file: Path, path: str) -> bool:
 
 
 @pytest.mark.parametrize("name", _RELAY_SECRETS)
-def test_relay_secrets_are_ignored_in_both_build_contexts(name):
-    assert _ignored(_ROOT / ".dockerignore", f"relay/{name}"), "repo root as the build context"
-    assert _ignored(_ROOT / "relay" / ".dockerignore", name), "relay/ as the build context"
-
-
-def test_the_relay_code_itself_is_still_copied():
-    for name in ("main.py", "requirements.txt", "session_manager.py", "db.py"):
-        assert not _ignored(_ROOT / ".dockerignore", f"relay/{name}")
-        assert not _ignored(_ROOT / "relay" / ".dockerignore", name)
+def test_relay_secrets_are_ignored(name):
+    assert _ignored(_ROOT / ".dockerignore", f"relay/{name}")

@@ -137,13 +137,6 @@ _LABELS = {
         "ru": "◀ Назад",
         "ko": "◀ 뒤로",
     },
-    "🏆 Market Radar": {
-        "zh": "🏆 市场雷达",
-        "fr": "🏆 Radar du marché",
-        "ar": "🏆 رادار السوق",
-        "ru": "🏆 Рыночный радар",
-        "ko": "🏆 마켓 레이더",
-    },
     "📁 Portfolio": {
         "zh": "📁 投资组合",
         "fr": "📁 Portefeuille",
@@ -325,20 +318,6 @@ _LABELS = {
         "ar": "📊 تحديث الحالة",
         "ru": "📊 Обновить статус",
         "ko": "📊 상태 새로고침",
-    },
-    "🏆 Refresh points": {
-        "zh": "🏆 刷新积分",
-        "fr": "🏆 Actualiser les points",
-        "ar": "🏆 تحديث النقاط",
-        "ru": "🏆 Обновить баллы",
-        "ko": "🏆 포인트 새로고침",
-    },
-    "❌ Cancel LOWIQPTS": {
-        "zh": "❌ 取消 LOWIQPTS",
-        "fr": "❌ Annuler LOWIQPTS",
-        "ar": "❌ إلغاء LOWIQPTS",
-        "ru": "❌ Отменить LOWIQPTS",
-        "ko": "❌ LOWIQPTS 취소",
     },
     "📊 Strategy snapshot": {
         "zh": "📊 策略快照",
@@ -728,13 +707,6 @@ _TEXTS = {
         "ar": "⚙️ *لوحة التحكم*",
         "ru": "⚙️ *Панель управления*",
         "ko": "⚙️ *제어 패널*",
-    },
-    "🏆 *Your Nado Points Dashboard*": {
-        "zh": "🏆 *你的 Nado 积分面板*",
-        "fr": "🏆 *Votre tableau Points Nado*",
-        "ar": "🏆 *لوحة نقاط Nado الخاصة بك*",
-        "ru": "🏆 *Ваш дашборд баллов Nado*",
-        "ko": "🏆 *내 Nado 포인트 대시보드*",
     },
     "Status": {
         "zh": "状态",

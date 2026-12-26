@@ -19,7 +19,6 @@ from src.nadobro.handlers.formatters import (
 from src.nadobro.handlers.keyboards import (
     persistent_menu_kb, REPLY_BUTTON_MAP, referral_kb,
 )
-from src.nadobro.users.points_ui import points_scope_kb
 from src.nadobro.handlers.taps.portfolio import open_close_all, open_portfolio
 from src.nadobro.handlers.home_card import (
     open_home_card_view_from_message,
@@ -32,13 +31,6 @@ from src.nadobro.handlers.taps import account, bots, daily, market_maker, start
 from src.nadobro.handlers.taps import trade as trade_tap
 from src.nadobro.screens.kit import maybe_key
 from src.nadobro.handlers.taps.router import Tap, typed
-from src.nadobro.handlers.formatters import fmt_points_dashboard
-from src.nadobro.users.points_service import (
-    get_points_dashboard,
-    looks_like_orphan_lowiqpts_reply,
-    request_points_refresh,
-    relay_user_reply_to_lowiqpts,
-)
 from src.nadobro.strategy.strategy_pending_input import (
     clear_strategy_pending_input,
     load_strategy_pending_input,
@@ -171,7 +163,7 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await start.unasked(Tap(telegram_id, context, "start", message=update.message), text):
         return
 
-    # Strategy Lab / Bro FAQ / support-question text beats trade-card numerics, LOWIQPTS relay,
+    # Strategy Lab / Bro FAQ / support-question text beats trade-card numerics
     # and chat agents. Hydrate from bot_state when user_data was lost (multi-worker webhooks).
     if await _handle_pending_strategy_input(update, context, telegram_id, text):
         return
@@ -181,24 +173,6 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
         return
 
     if await _handle_pending_admin_copy_wallet(update, context, telegram_id, text):
-        return
-
-    relay_result = await relay_user_reply_to_lowiqpts(context, update.effective_chat.id, text)
-    if relay_result.get("handled"):
-        if relay_result.get("cancelled"):
-            await _reply_loc(
-                update.message,
-                "✅ Points request closed\\. Tap *🔄 Refresh* to start again\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=points_scope_kb(),
-            )
-        elif not relay_result.get("ok", False):
-            await _reply_loc(
-                update.message,
-                escape_md(relay_result.get("error", "Could not relay your reply right now.")),
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=points_scope_kb(),
-            )
         return
 
     from src.nadobro.handlers.vault_handler import handle_vault_text
@@ -263,19 +237,6 @@ async def _handle_message_inner(update, context, telegram_id, username, text, st
     if await _handle_managed_agent_message(update, context, telegram_id, username, text):
         return
 
-    # Safety net: if every other handler refused the message and it looks like a
-    # LOWIQPTS reply (bare number / yes / no), the user almost certainly intended
-    # it for a points refresh whose pending state was lost. Surface that instead
-    # of dumping the user into the AI chat handler.
-    if looks_like_orphan_lowiqpts_reply(text):
-        await _reply_loc(
-            update.message,
-            "⚠️ No points refresh in progress\\. Tap *🏆 Refresh points* to start a new one\\.",
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=points_scope_kb(),
-        )
-        return
-
     await _handle_nado_question(update, context, text)
 
 
@@ -285,8 +246,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
     await leave_strategy_prompt(context, telegram_id)
     if await account.opens(Tap(telegram_id, context, "account", message=update.message), callback_data):
         return
-    if callback_data in ("market:view", "nav:market_radar", "market:radar", "home:market_radar"):
-        callback_data = "points:view"
 
     if callback_data == "nav:main":
         await run_blocking_db(clear_pending_user_state, context, telegram_id)
@@ -310,7 +269,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         return
 
     if is_trade_card_mode_enabled() and callback_data in (
-        "points:view",
         "refer:view",
     ):
         await run_blocking_db(clear_pending_user_state, context, telegram_id)
@@ -337,16 +295,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
         await bots.other_bots(Tap(telegram_id, context, "vol", message=update.message))
         return
 
-    if callback_data == "points:view":
-        payload = await run_blocking(get_points_dashboard, telegram_id, "week")
-        await _reply_loc(
-            update.message,
-            fmt_points_dashboard(payload),
-            parse_mode=ParseMode.MARKDOWN_V2,
-            reply_markup=localize_markup(points_scope_kb(), lang),
-        )
-        return
-
     if callback_data == "refer:view":
         user = get_user(telegram_id)
         network = user.network_mode.value if user else "mainnet"
@@ -357,24 +305,6 @@ async def _dispatch_reply_button(update, context, telegram_id, callback_data, te
             parse_mode=ParseMode.MARKDOWN_V2,
             reply_markup=localize_markup(referral_kb(can_generate=bool(payload.get("remaining_codes"))), lang),
         )
-        return
-
-    if callback_data == "points:refresh":
-        result = await request_points_refresh(context, telegram_id, update.effective_chat.id)
-        if result.get("ok"):
-            await _reply_loc(
-                update.message,
-                "⏳ Refresh requested\\. I will post your points update as soon as LOWIQPTS replies\\.",
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=localize_markup(points_scope_kb(), lang),
-            )
-        else:
-            await _reply_loc(
-                update.message,
-                escape_md(result.get("error", "Could not refresh points right now.")),
-                parse_mode=ParseMode.MARKDOWN_V2,
-                reply_markup=localize_markup(points_scope_kb(), lang),
-            )
         return
 
     await _reply_loc(update.message, 

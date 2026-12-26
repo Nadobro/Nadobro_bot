@@ -137,7 +137,7 @@ class LogRedactionTests(unittest.TestCase):
             level=logging.WARNING,
             pathname="",
             lineno=1,
-            msg='Execution of job "poll_lowiqpts_relay (trigger: interval[0:00:02], next run at: 2026-08-13 17:13:52 UTC)" skipped: maximum number of running instances reached (1)',
+            msg='Execution of job "tick_desk_runner (trigger: interval[0:00:05], next run at: 2026-08-13 17:13:52 UTC)" skipped: maximum number of running instances reached (1)',
             args=(),
             exc_info=None,
         )
